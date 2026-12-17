@@ -794,16 +794,8 @@ fn elevated_settings_commands(patch: &SettingsPatch) -> Vec<Vec<String>> {
     if patch.allow_admin_windows == Some(true) {
         commands.push(vec!["admin-windows".to_owned(), "on".to_owned()]);
     }
-    if patch.remote_unlock == Some(true) || patch.remote_unlock_keep_after_unlock == Some(true) {
-        let mut args = vec!["remote-unlock".to_owned(), "on".to_owned()];
-        if patch.remote_unlock_keep_after_unlock == Some(true) {
-            args.push("--keep-after-unlock".to_owned());
-        }
-        if let Some(grace_ms) = patch.remote_unlock_grace_ms {
-            args.push("--grace-ms".to_owned());
-            args.push(grace_ms.to_string());
-        }
-        commands.push(args);
+    if patch.remote_unlock == Some(true) {
+        commands.push(vec!["remote-unlock".to_owned(), "on".to_owned()]);
     }
     commands
 }

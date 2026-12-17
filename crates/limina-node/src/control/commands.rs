@@ -319,7 +319,6 @@ fn tail_lines(text: &str, max_lines: usize) -> String {
 fn privileged_windows_opt_in(patch: &SettingsPatch) -> bool {
     patch.allow_admin_windows == Some(true)
         || patch.remote_unlock == Some(true)
-        || patch.remote_unlock_keep_after_unlock == Some(true)
         || patch.remote_sas == Some(true)
 }
 
@@ -855,25 +854,9 @@ mod tests {
             remote_unlock: Some(true),
             ..SettingsPatch::default()
         }));
-        assert!(privileged_windows_opt_in(&SettingsPatch {
-            remote_unlock_keep_after_unlock: Some(true),
-            ..SettingsPatch::default()
-        }));
-        assert!(privileged_windows_opt_in(&SettingsPatch {
-            remote_sas: Some(true),
-            ..SettingsPatch::default()
-        }));
-        assert!(
-            !privileged_windows_opt_in(&SettingsPatch {
-                remote_unlock_grace_ms: Some(120_000),
-                ..SettingsPatch::default()
-            }),
-            "tuning the grace period does not enable privileged input"
-        );
         assert!(!privileged_windows_opt_in(&SettingsPatch {
             allow_admin_windows: Some(false),
             remote_unlock: Some(false),
-            remote_unlock_keep_after_unlock: Some(false),
             ..SettingsPatch::default()
         }));
     }

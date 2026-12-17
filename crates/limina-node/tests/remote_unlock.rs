@@ -1,284 +1,142 @@
-//! Bounded remote-unlock continuity and explicit lock-screen rejection.
+//! Remote-unlock policy: a validated password unlock returns the target to
+//! normal unlocked sharing without a post-unlock grace window or source lock.
 
+use limina_config::ConflictMode;
 use limina_node::input_state::{
-    InputOrigin, NetworkPresence, PlatformSession, RejectReason, UnlockContinuity,
-    inbound_allowed_with_continuity,
+    CaptureIntent, LeaseBook, NetworkPresence, PlatformSession, RejectReason, inbound_allowed,
+    inbound_verdict,
+};
+use limina_node::session::{
+    LogindPolicy, LogindState, SessionGate, logind_policy, remote_lock_input_allowed,
 };
 use limina_proto::PeerId;
 
-const A: PeerId = PeerId([0xaa; 16]);
-const B: PeerId = PeerId([0xbb; 16]);
-const GRACE_MS: u64 = 60_000;
+const P: PeerId = PeerId([0x70; 16]);
+const I: PeerId = PeerId([0x11; 16]);
+const W: PeerId = PeerId([0x77; 16]);
+const UID: u32 = 1000;
+const TTL_MS: u64 = 600_000;
 
-fn inbound(
-    session: PlatformSession,
-    remote_lock_allowed: bool,
-    continuity: UnlockContinuity,
-    source: PeerId,
-    now_ms: u64,
-) -> Result<(), RejectReason> {
-    inbound_allowed_with_continuity(
-        NetworkPresence::Active,
-        session,
-        remote_lock_allowed,
-        continuity,
-        source,
-        now_ms,
-    )
-}
-
-#[test]
-fn remote_unlock_off_rejects_locked_input_explicitly() {
-    assert_eq!(
-        inbound(
-            PlatformSession::Locked,
-            false,
-            UnlockContinuity::Normal,
-            A,
-            1
-        ),
-        Err(RejectReason::Locked)
-    );
-    assert_eq!(
-        inbound(
-            PlatformSession::Locked,
-            true,
-            UnlockContinuity::Normal,
-            A,
-            1
-        ),
-        Ok(())
-    );
-}
-
-#[test]
-fn unlock_grace_is_bounded_to_the_current_source() {
-    let mut continuity = UnlockContinuity::Normal;
-    continuity.on_lock();
-    continuity.on_unlock(Some(A), 10_000, GRACE_MS);
-
-    assert_eq!(
-        continuity,
-        UnlockContinuity::Grace {
-            source: A,
-            expires_at_ms: 70_000
-        }
-    );
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 10_001),
-        Ok(())
-    );
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 69_999),
-        Ok(())
-    );
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, B, 10_001),
-        Err(RejectReason::NotTarget)
-    );
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 70_000),
-        Err(RejectReason::UnlockGraceExpired)
-    );
-    assert!(!continuity.expire_if_due(69_999));
-    assert!(continuity.expire_if_due(70_000));
-    assert_eq!(continuity, UnlockContinuity::Expired);
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 70_001),
-        Err(RejectReason::UnlockGraceExpired)
-    );
-}
-
-#[test]
-fn lock_password_unlock_flow_keeps_input_until_grace_expires() {
-    let mut continuity = UnlockContinuity::Normal;
-    continuity.on_lock();
-    assert_eq!(
-        inbound(PlatformSession::Locked, true, continuity, A, 1_000),
-        Ok(()),
-        "remote password input must reach the lock screen"
-    );
-
-    continuity.on_unlock(Some(A), 2_000, GRACE_MS);
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 2_001),
-        Ok(()),
-        "unlock must not drop the next input batch"
-    );
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 61_999),
-        Ok(())
-    );
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 62_000),
-        Err(RejectReason::UnlockGraceExpired)
-    );
-    assert!(continuity.expire_if_due(62_000));
-    assert_eq!(continuity, UnlockContinuity::Expired);
-}
-
-#[test]
-fn local_recovery_restores_normal_unlocked_input() {
-    let mut continuity = UnlockContinuity::Grace {
-        source: A,
-        expires_at_ms: 70_000,
-    };
-    continuity.recover_from_explicit_command();
-    assert_eq!(continuity, UnlockContinuity::Normal);
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, B, 70_001),
-        Ok(())
-    );
-}
-
-#[test]
-fn zero_grace_requires_local_recovery_immediately() {
-    let mut continuity = UnlockContinuity::Normal;
-    continuity.on_unlock(Some(A), 100, 0);
-    assert_eq!(continuity, UnlockContinuity::Expired);
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 100),
-        Err(RejectReason::UnlockGraceExpired)
-    );
-    continuity.recover_from_explicit_command();
-    assert_eq!(continuity, UnlockContinuity::Normal);
-}
-
-#[test]
-fn injected_pointer_edge_command_does_not_clear_grace() {
-    let mut continuity = UnlockContinuity::Grace {
-        source: A,
-        expires_at_ms: 70_000,
-    };
-
-    // Mirrors the production edge command path: injected pointer motion can
-    // reach the target edge and is reported as LocalPhysical even with capture
-    // on. Edge commands are therefore not a recovery authority.
-    fn edge_command(continuity: &mut UnlockContinuity, _origin: InputOrigin) {
-        let _ = continuity;
+fn logind(locked: bool) -> LogindState {
+    LogindState {
+        locked: Some(locked),
+        active: Some(true),
+        active_uid: Some(UID),
     }
-    edge_command(&mut continuity, InputOrigin::LocalInjectedReturn);
-    edge_command(&mut continuity, InputOrigin::LocalPhysical);
+}
 
-    assert_eq!(
-        continuity,
-        UnlockContinuity::Grace {
-            source: A,
-            expires_at_ms: 70_000
+#[test]
+fn locked_session_requires_remote_lock_opt_in_and_other_states_fail_closed() {
+    assert_eq!(logind_policy(&logind(true), UID), LogindPolicy::Locked);
+    assert!(!remote_lock_input_allowed(&logind(true), UID, false));
+    assert!(remote_lock_input_allowed(&logind(true), UID, true));
+
+    for session in [
+        PlatformSession::Inactive,
+        PlatformSession::Unknown,
+        PlatformSession::Blocked,
+    ] {
+        for remote_lock_allowed in [false, true] {
+            assert!(!inbound_allowed(
+                NetworkPresence::Active,
+                session,
+                remote_lock_allowed
+            ));
+            assert!(!inbound_allowed(
+                NetworkPresence::Away,
+                session,
+                remote_lock_allowed
+            ));
+            assert!(!inbound_allowed(
+                NetworkPresence::Left,
+                session,
+                remote_lock_allowed
+            ));
+            assert!(!inbound_allowed(
+                NetworkPresence::Closed,
+                session,
+                remote_lock_allowed
+            ));
         }
-    );
+    }
     assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 69_999),
-        Ok(())
-    );
-    assert!(continuity.expire_if_due(70_000));
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 70_000),
-        Err(RejectReason::UnlockGraceExpired)
-    );
-}
-
-#[test]
-fn physical_input_recovers_the_gate() {
-    let mut continuity = UnlockContinuity::Grace {
-        source: A,
-        expires_at_ms: 70_000,
-    };
-    continuity.recover_from_physical_input();
-    assert_eq!(continuity, UnlockContinuity::Normal);
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, B, 70_001),
-        Ok(())
-    );
-}
-
-#[test]
-fn explicit_local_command_recovers_the_gate() {
-    let mut continuity = UnlockContinuity::Expired;
-    continuity.recover_from_explicit_command();
-    assert_eq!(continuity, UnlockContinuity::Normal);
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 70_001),
-        Ok(())
-    );
-}
-
-#[test]
-fn unlock_without_remote_input_does_not_create_a_grace_gate() {
-    let mut continuity = UnlockContinuity::Grace {
-        source: A,
-        expires_at_ms: 70_000,
-    };
-    continuity.on_unlock(None, 80_000, GRACE_MS);
-    assert_eq!(continuity, UnlockContinuity::Normal);
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, 80_001),
-        Ok(())
-    );
-}
-
-#[test]
-fn lock_transition_clears_a_pending_grace() {
-    let mut continuity = UnlockContinuity::Grace {
-        source: A,
-        expires_at_ms: 70_000,
-    };
-    continuity.on_lock();
-    assert_eq!(continuity, UnlockContinuity::Normal);
-    assert_eq!(
-        inbound(PlatformSession::Locked, false, continuity, A, 1),
-        Err(RejectReason::Locked)
-    );
-}
-
-#[test]
-fn kept_continuity_stays_source_scoped_and_does_not_expire() {
-    let mut continuity = UnlockContinuity::Normal;
-    continuity.keep_after_unlock(A);
-    assert_eq!(continuity, UnlockContinuity::Kept { source: A });
-    assert!(!continuity.expire_if_due(u64::MAX));
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, A, u64::MAX),
-        Ok(())
-    );
-    assert_eq!(
-        inbound(PlatformSession::Allowed, false, continuity, B, u64::MAX),
-        Err(RejectReason::NotTarget)
-    );
-    assert_eq!(
-        inbound(PlatformSession::Locked, false, continuity, A, 1),
+        inbound_verdict(NetworkPresence::Active, PlatformSession::Locked, false),
         Err(RejectReason::Locked)
     );
     assert_eq!(
-        inbound(PlatformSession::Unknown, false, continuity, A, 1),
-        Err(RejectReason::SessionUnavailable)
-    );
-    continuity.on_lock();
-    assert_eq!(continuity, UnlockContinuity::Normal);
-    assert_eq!(
-        inbound(PlatformSession::Locked, false, continuity, A, 1),
-        Err(RejectReason::Locked)
+        inbound_verdict(NetworkPresence::Active, PlatformSession::Allowed, false),
+        Ok(())
     );
 }
 
 #[test]
-fn clear_kept_preserves_bounded_grace_and_expired_semantics() {
-    let mut kept = UnlockContinuity::Kept { source: A };
-    kept.clear_kept();
-    assert_eq!(kept, UnlockContinuity::Normal);
-    let mut grace = UnlockContinuity::Grace {
-        source: A,
-        expires_at_ms: 70_000,
+fn remote_unlock_allows_all_members_and_keeps_capture_off_after_long_wait() {
+    let mut gate = SessionGate {
+        capture_intent: CaptureIntent::On,
+        platform_session: PlatformSession::Allowed,
+        ..SessionGate::default()
     };
-    grace.clear_kept();
+    let mut leases = LeaseBook::with_conflict_mode(ConflictMode::BlendConcurrent);
+
+    // P locks: capture is forced off and fail-closed, but remote unlock is
+    // explicitly enabled so the paired source I can enter the lock screen.
+    gate.capture_intent = CaptureIntent::Off;
+    gate.platform_session = PlatformSession::Locked;
+    gate.logind_lockdown = true;
+    gate.remote_lock_allowed = remote_lock_input_allowed(&logind(true), UID, true);
+    assert_eq!(gate.capture_intent, CaptureIntent::Off);
+    assert!(gate.inbound_allowed(NetworkPresence::Active));
+
+    // I crosses into P and enters the password. The claim was accepted while
+    // locked and remains valid after the session becomes unlocked.
+    let now = 1_000;
+    leases
+        .accept_claim(P, I, 10, now, TTL_MS)
+        .expect("remote-unlock source claim");
     assert_eq!(
-        grace,
-        UnlockContinuity::Grace {
-            source: A,
-            expires_at_ms: 70_000
-        }
+        leases.inbound_allows(I, 10, now + 1),
+        Ok(leases.inbound_for(I).expect("I holds the lease"))
     );
-    let mut expired = UnlockContinuity::Expired;
-    expired.clear_kept();
-    assert_eq!(expired, UnlockContinuity::Expired);
+
+    gate.platform_session = PlatformSession::Allowed;
+    gate.logind_lockdown = false;
+    gate.remote_lock_allowed = remote_lock_input_allowed(&logind(false), UID, true);
+    assert_eq!(gate.capture_intent, CaptureIntent::Off);
+    assert!(!gate.capture_desired(P, P));
+    assert!(gate.inbound_allowed(NetworkPresence::Active));
+
+    // More than the old 60-second grace window passes. No expiry gate or
+    // unlock-source restriction exists: the active lease, returning to I and
+    // re-entering P, and a third member W all continue normally.
+    let much_later = now + 121_000;
+    assert!(leases.inbound_allows(I, 10, much_later).is_ok());
+    assert!(gate.inbound_allowed(NetworkPresence::Active));
+
+    leases
+        .clear_inbound_if(I, 10)
+        .expect("I returns to its own edge");
+    leases
+        .accept_claim(P, I, 11, much_later + 1, TTL_MS)
+        .expect("I re-enters P after a long wait");
+
+    leases
+        .accept_claim(P, W, 20, much_later + 2, TTL_MS)
+        .expect("third member W can enter P too");
+    assert!(leases.inbound_allows(I, 11, much_later + 3).is_ok());
+    assert!(leases.inbound_allows(W, 20, much_later + 3).is_ok());
+    assert_eq!(gate.capture_intent, CaptureIntent::Off);
+    assert!(!gate.capture_desired(P, P));
+
+    // A real lock clears local authority again, but a later valid password
+    // unlock again admits every authenticated member without a timer.
+    gate.platform_session = PlatformSession::Locked;
+    gate.logind_lockdown = true;
+    gate.capture_intent = CaptureIntent::Off;
+    gate.remote_lock_allowed = remote_lock_input_allowed(&logind(true), UID, true);
+    assert!(gate.inbound_allowed(NetworkPresence::Active));
+    gate.apply_logind_policy(LogindPolicy::Allow);
+    gate.logind_lockdown = false;
+    gate.remote_lock_allowed = remote_lock_input_allowed(&logind(false), UID, true);
+    assert!(gate.inbound_allowed(NetworkPresence::Active));
+    assert_eq!(gate.capture_intent, CaptureIntent::Off);
 }

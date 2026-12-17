@@ -500,118 +500,65 @@ fn remote_sas_json_patches_only_the_switch() {
 }
 
 #[test]
-fn remote_unlock_grace_json_patches_only_supplied_grace() {
-    let path = temp_socket("remote-unlock-grace");
+fn remote_unlock_json_patches_only_the_switch() {
+    let path = temp_socket("remote-unlock");
     let path_text = path.to_string_lossy().into_owned();
-    let server = capture_requests_server(path.clone(), 1, false);
-    let output = run_limina(&[
+    let server = capture_requests_server(path.clone(), 2, false);
+    let on = run_limina(&[
         "--control-socket",
         &path_text,
         "remote-unlock",
         "on",
-        "--keep-after-unlock",
-        "--grace-ms",
-        "60000",
+        "--json",
+    ]);
+    let off = run_limina(&[
+        "--control-socket",
+        &path_text,
+        "remote-unlock",
+        "off",
         "--json",
     ]);
     let captured = server.join().expect("join capture server");
     let _ = fs::remove_file(&path);
-    assert!(output.status.success());
-    let reply = parse_single_json(&String::from_utf8_lossy(&output.stdout));
-    assert_eq!(reply["ok"], true);
+    assert!(on.status.success());
+    assert!(off.status.success());
     assert_eq!(captured[0]["cmd"], "update_settings");
     assert_eq!(captured[0]["patch"]["remote_unlock"], true);
     assert_eq!(
-        captured[0]["patch"]["remote_unlock_keep_after_unlock"],
-        true
-    );
-    assert_eq!(captured[0]["patch"]["remote_unlock_grace_ms"], 60000);
-
-    let path = temp_socket("remote-unlock-no-grace");
-    let path_text = path.to_string_lossy().into_owned();
-    let server = capture_requests_server(path.clone(), 1, false);
-    let output = run_limina(&[
-        "--control-socket",
-        &path_text,
-        "remote-unlock",
-        "on",
-        "--json",
-    ]);
-    let captured = server.join().expect("join capture server");
-    let _ = fs::remove_file(&path);
-    assert!(output.status.success());
-    assert_eq!(captured[0]["cmd"], "update_settings");
-    assert!(captured[0]["patch"].get("remote_unlock_grace_ms").is_none());
-    assert!(
         captured[0]["patch"]
-            .get("remote_unlock_keep_after_unlock")
-            .is_none(),
-        "omitting --keep-after-unlock must preserve the daemon value"
+            .as_object()
+            .expect("patch object")
+            .len(),
+        1
+    );
+    assert_eq!(captured[1]["patch"]["remote_unlock"], false);
+    assert_eq!(
+        captured[1]["patch"]
+            .as_object()
+            .expect("patch object")
+            .len(),
+        1
     );
 }
 
 #[test]
-fn remote_unlock_grace_alone_preserves_keep_after_unlock() {
-    let path = temp_socket("remote-unlock-grace-only");
+fn remote_unlock_rejects_removed_flags_without_connecting() {
+    let path = temp_socket("remote-unlock-removed-flags");
     let path_text = path.to_string_lossy().into_owned();
-    let server = capture_requests_server(path.clone(), 1, false);
-    let output = run_limina(&[
-        "--control-socket",
-        &path_text,
-        "remote-unlock",
-        "on",
-        "--grace-ms",
-        "5000",
-        "--json",
-    ]);
-    let captured = server.join().expect("join capture server");
-    let _ = fs::remove_file(&path);
-    assert!(output.status.success());
-    assert_eq!(captured[0]["cmd"], "update_settings");
-    assert_eq!(captured[0]["patch"]["remote_unlock"], true);
-    assert_eq!(captured[0]["patch"]["remote_unlock_grace_ms"], 5000);
-    assert!(
-        captured[0]["patch"]
-            .get("remote_unlock_keep_after_unlock")
-            .is_none(),
-        "grace-only update must not reset keep_after_unlock"
-    );
-}
-
-#[test]
-fn remote_unlock_grace_rejects_invalid_values_without_connecting() {
-    let path = temp_socket("remote-unlock-grace-invalid");
-    let path_text = path.to_string_lossy().into_owned();
-    for (args, expected) in [
-        (
-            vec![
-                "--control-socket",
-                path_text.as_str(),
-                "remote-unlock",
-                "on",
-                "--grace-ms",
-                "300001",
-                "--json",
-            ],
-            vec!["--grace-ms", "300000"],
-        ),
-        (
-            vec![
-                "--control-socket",
-                path_text.as_str(),
-                "remote-unlock",
-                "off",
-                "--grace-ms",
-                "1000",
-                "--json",
-            ],
-            vec!["--grace-ms", "remote-unlock on"],
-        ),
-    ] {
+    for (flag, value) in [("--keep-after-unlock", None), ("--grace-ms", Some("60000"))] {
+        let mut args = vec![
+            "--control-socket",
+            path_text.as_str(),
+            "remote-unlock",
+            "on",
+            flag,
+        ];
+        if let Some(value) = value {
+            args.push(value);
+        }
+        args.push("--json");
         let output = run_limina(&args);
-        assert_rejected_without_connection(&output, &expected);
-        let error = parse_single_json(&String::from_utf8_lossy(&output.stderr));
-        assert_eq!(error["ok"], false);
+        assert_rejected_without_connection(&output, &[flag]);
     }
 }
 
@@ -779,15 +726,6 @@ fn every_json_command_emits_one_json_document_on_stdout() {
         &["away", "--json"],
         &["resume-network", "--json"],
         &["remote-unlock", "on", "--json"],
-        &["remote-unlock", "on", "--keep-after-unlock", "--json"],
-        &[
-            "remote-unlock",
-            "on",
-            "--keep-after-unlock",
-            "--grace-ms",
-            "60000",
-            "--json",
-        ],
         &["name", "show", "--json"],
         &["name", "set", "Studio", "--json"],
         &["conflict", "get", "--json"],
@@ -912,7 +850,6 @@ fn failed_json_replies_write_one_json_document_to_stderr() {
         &["capture", "on", "--json"],
         &["resume-network", "--json"],
         &["remote-unlock", "on", "--json"],
-        &["remote-unlock", "on", "--grace-ms", "60000", "--json"],
     ];
     for command in cases {
         let args = socket_args(&path_text, command);

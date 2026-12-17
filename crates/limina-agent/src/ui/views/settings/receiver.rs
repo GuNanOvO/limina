@@ -264,13 +264,10 @@ pub(super) fn security_section(
                             model.draft.receiver.allow_admin_windows = allow_admin_windows;
                             if !allow_admin_windows {
                                 model.draft.receiver.remote_unlock = false;
-                                model.draft.receiver.remote_unlock_keep_after_unlock = false;
                             }
                             let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                                 allow_admin_windows: Some(allow_admin_windows),
                                 remote_unlock: (!allow_admin_windows).then_some(false),
-                                remote_unlock_keep_after_unlock: (!allow_admin_windows)
-                                    .then_some(false),
                                 ..Default::default()
                             }));
                         }
@@ -292,69 +289,16 @@ pub(super) fn security_section(
                             .inner;
                         if changed {
                             model.draft.receiver.remote_unlock = remote_unlock;
-                            let mut patch = SettingsPatch {
+                            let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                                 remote_unlock: Some(remote_unlock),
                                 ..Default::default()
-                            };
-                            if !remote_unlock {
-                                model.draft.receiver.remote_unlock_keep_after_unlock = false;
-                                patch.remote_unlock_keep_after_unlock = Some(false);
-                            }
-                            let _ = actions.send(Action::UpdateSettings(patch));
+                            }));
                         }
                         if windows && !model.draft.receiver.allow_admin_windows {
                             ui.label(muted(
                                 t(Key::SettingsRemoteUnlockRequiresAdmin),
                                 SECONDARY_SIZE,
                             ));
-                        }
-                        let continuation_enabled = remote_unlock_enabled && remote_unlock;
-                        let mut keep_after_unlock =
-                            model.draft.receiver.remote_unlock_keep_after_unlock;
-                        let keep_changed = ui
-                            .add_enabled_ui(continuation_enabled, |ui| {
-                                AgentApp::checkbox(
-                                    ui,
-                                    &mut keep_after_unlock,
-                                    t(Key::SettingsRemoteUnlockKeep),
-                                )
-                                .changed()
-                            })
-                            .inner;
-                        if keep_changed {
-                            model.draft.receiver.remote_unlock_keep_after_unlock =
-                                keep_after_unlock;
-                            let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                                remote_unlock_keep_after_unlock: Some(keep_after_unlock),
-                                ..Default::default()
-                            }));
-                        }
-                        let mut grace_ms = model.draft.receiver.remote_unlock_grace_ms;
-                        let mut grace_response = None;
-                        let grace_enabled = continuation_enabled;
-                        ui.add_enabled_ui(grace_enabled, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(muted(t(Key::SettingsRemoteUnlockGrace), SECONDARY_SIZE));
-                                let response = ui.add(
-                                    egui::DragValue::new(&mut grace_ms)
-                                        .range(0..=300_000)
-                                        .speed(1000.0)
-                                        .suffix(" ms"),
-                                );
-                                grace_response = Some(response);
-                            });
-                        });
-                        if let Some(response) = grace_response {
-                            if response.changed() {
-                                model.draft.receiver.remote_unlock_grace_ms = grace_ms;
-                            }
-                            if let Some(committed) = drag_value_commit(ui, &response, grace_ms) {
-                                model.draft.receiver.remote_unlock_grace_ms = committed;
-                                let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                                    remote_unlock_grace_ms: Some(committed),
-                                    ..Default::default()
-                                }));
-                            }
                         }
                     }
                 }

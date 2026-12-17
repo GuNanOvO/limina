@@ -96,7 +96,6 @@ pub(super) async fn run_inner(
     #[cfg(windows)]
     if !settings.allow_admin_windows {
         settings.remote_unlock = false;
-        settings.remote_unlock_keep_after_unlock = false;
         settings.remote_sas = false;
     }
     normalize_emergency_gesture(&mut settings, &settings_path);
@@ -231,8 +230,6 @@ pub(super) async fn run_inner(
         connected: false,
         layout_revision: Some(initial_layout.revision),
         remote_unlock: settings.remote_unlock,
-        remote_unlock_keep_after_unlock: settings.remote_unlock_keep_after_unlock,
-        remote_unlock_grace_ms: settings.remote_unlock_grace_ms,
         allow_admin_windows: settings.allow_admin_windows,
         seat: args.seat.clone(),
         local_input_present: None,
@@ -279,8 +276,6 @@ pub(super) async fn run_inner(
         inbounds: Vec::new(),
         reject: None,
         remote_lock_allowed: false,
-        unlock_grace: "none".to_owned(),
-        unlock_grace_expires_in_ms: None,
         conflict_cooldown_ms: settings.conflict_cooldown_ms,
         conflict_pointer_preempts: settings.conflict_pointer_preempts,
         conflict_mode: settings.conflict_mode.as_str().to_owned(),

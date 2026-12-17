@@ -117,18 +117,9 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
         ),
         CommandLine::Away { json } => send_reply(&socket, &Command::Away, json),
         CommandLine::ResumeNetwork { json } => send_reply(&socket, &Command::ResumeNetwork, json),
-        CommandLine::RemoteUnlock {
-            action,
-            keep_after_unlock,
-            grace_ms,
-            json,
-        } => settings::update_remote_unlock(
-            &socket,
-            matches!(action, ToggleAction::On),
-            keep_after_unlock,
-            grace_ms,
-            json,
-        ),
+        CommandLine::RemoteUnlock { action, json } => {
+            settings::update_remote_unlock(&socket, matches!(action, ToggleAction::On), json)
+        }
         CommandLine::AdminWindows { action, json } => {
             settings::update_admin_windows(&socket, matches!(action, ToggleAction::On), json)
         }

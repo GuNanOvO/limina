@@ -12,6 +12,8 @@ const EDGE_TOLERANCE = 1;
 const EDGE_APPROACH = 48;
 const SEAM_TOLERANCE = 4;
 const EDGE_REPEAT_MS = 20;
+const EDGE_RETRY_BASE_MS = 100;
+const EDGE_RETRY_MAX_MS = 2000;
 const APPROACH_REPEAT_MS = 250;
 // The daemon may hold the Edge reply while it re-checks remote attribution
 // and the source resolves a handoff (claim ack + release). Keep the edge
@@ -27,6 +29,9 @@ let lastScreen = null;
 let lastScreensJson = "";
 let edgePending = false;
 let edgePendingAt = 0;
+let edgeRetryAt = 0;
+let edgeRejectSide = "";
+let edgeRejectStreak = 0;
 
 function screens() {
     return workspace.screens || [];
@@ -191,6 +196,9 @@ function onCursorChanged() {
             edgeArmed = true;
             lastEdgeSide = "";
         }
+        edgeRetryAt = 0;
+        edgeRejectSide = "";
+        edgeRejectStreak = 0;
         return;
     }
     const now = Date.now();
@@ -198,7 +206,7 @@ function onCursorChanged() {
         // A lost/never-called D-Bus callback must not latch the edge forever.
         edgePending = false;
     }
-    if (!edgeArmed || edgePending || side === lastEdgeSide) {
+    if (!edgeArmed || edgePending || side === lastEdgeSide || now < edgeRetryAt) {
         return;
     }
     if (now - lastEdgeAt < EDGE_REPEAT_MS) {
@@ -224,12 +232,27 @@ function onCursorChanged() {
             if (accepted) {
                 edgeArmed = false;
                 lastEdgeSide = side;
+                edgeRetryAt = 0;
+                edgeRejectSide = "";
+                edgeRejectStreak = 0;
             } else {
-                // No neighbour, daemon suppressed the entry edge, or the
-                // forward failed. Stay armed so the next cursor event can
-                // retry instead of requiring a retreat and re-hit.
+                // No neighbour, daemon suppressed the entry edge, locked/away
+                // session, or failed forward. Back off exponentially while
+                // the pointer stays on this edge; leaving the edge resets it.
                 edgeArmed = true;
                 lastEdgeSide = "";
+                const rejectedAt = Date.now();
+                if (edgeRejectSide === side) {
+                    edgeRejectStreak += 1;
+                } else {
+                    edgeRejectSide = side;
+                    edgeRejectStreak = 1;
+                }
+                const delay = Math.min(
+                    EDGE_RETRY_BASE_MS * Math.pow(2, edgeRejectStreak - 1),
+                    EDGE_RETRY_MAX_MS
+                );
+                edgeRetryAt = rejectedAt + delay;
             }
         }
     );

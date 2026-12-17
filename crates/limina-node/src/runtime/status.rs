@@ -85,15 +85,6 @@ impl Runtime {
                 epoch: *epoch,
                 reason: reason.clone(),
             });
-        let (unlock_grace, unlock_grace_expires_in_ms) =
-            match self.session_state.session.unlock_continuity {
-                UnlockContinuity::Normal => ("none", None),
-                UnlockContinuity::Grace { expires_at_ms, .. } => {
-                    ("grace", Some(expires_at_ms.saturating_sub(now)))
-                }
-                UnlockContinuity::Kept { .. } => ("kept", None),
-                UnlockContinuity::Expired => ("expired", None),
-            };
         if let Ok(mut status) = self.shared_status.lock() {
             status.presence = presence.to_owned();
             status.clipboard_enabled = self.clipboard.enabled;
@@ -114,12 +105,8 @@ impl Runtime {
             status.inbounds = inbounds;
             status.reject = reject;
             status.remote_unlock = self.settings.remote_unlock;
-            status.remote_unlock_keep_after_unlock = self.settings.remote_unlock_keep_after_unlock;
-            status.remote_unlock_grace_ms = self.settings.remote_unlock_grace_ms;
             status.allow_admin_windows = self.settings.allow_admin_windows;
             status.remote_lock_allowed = self.session_state.session.remote_lock_allowed;
-            status.unlock_grace = unlock_grace.to_owned();
-            status.unlock_grace_expires_in_ms = unlock_grace_expires_in_ms;
             status.conflict_cooldown_ms = self.conflict_cooldown_ms;
             status.conflict_pointer_preempts = self.conflict_pointer_preempts;
             status.conflict_mode = self.conflict_mode.as_str().to_owned();

@@ -13,7 +13,7 @@ or machine.
 | Edge/approach bridge | KWin script | GNOME Shell extension + bridge | XRandR/XCB bridge | service/helper backend; no desktop-edge bridge claim | unsupported |
 | Physical input capture | Linux helper (`evdev`) | Linux helper (`evdev`) | Linux helper (`evdev`) | per-session helper (low-level hooks/Raw Input) | unsupported |
 | Input injection | Linux helper (`uinput`) | Linux helper (`uinput`) | Linux helper (`uinput`) | `SendInput`; UIPI boundary applies | unsupported |
-| Lock-screen input | Linux only, explicit opt-in, configurable grace and no-input keep; hardware unverified | not supported as a verified path; lock screen not assumed | not verified | installed service only, explicit `admin-windows` + `remote_unlock` opt-in; QEMU-unlocked, physical hardware unverified | **unsupported** |
+| Lock-screen input | Linux only, explicit opt-in; hardware unverified | not supported as a verified path; lock screen not assumed | not verified | installed service only, explicit `admin-windows` + `remote_unlock` opt-in; QEMU-unlocked, physical hardware unverified | **unsupported** |
 | UAC / secure desktop | not applicable | not applicable | not applicable | installed service only, same explicit opt-ins; QEMU-tested secure desktop and UAC consent, physical hardware unverified | not applicable |
 | Multi-monitor / per-output topology | implemented in layout/bridge; hardware unverified | implemented in layout/bridge; hardware unverified | implemented in X11 bridge/layout; hardware unverified | display geometry code exists; hardware unverified | unsupported |
 | Opt-in passive visual cues | layer-shell Overlay from KWin bridge; live compositor unverified | GNOME Shell extension overlay; live Shell unverified | XFixes ARGB click-through overlay when a compositor is present; live unverified | layered no-activate click-through topmost window; cross-target compile only, live unverified | unsupported |
@@ -39,11 +39,13 @@ button events (`InputApplied` acknowledged before helper injection), not
 end-to-end injection latency; pointer/UDP delivery and helper apply time are
 excluded.
 
-“Linux only” lock-screen support means the daemon can use logind lock state and
-an explicitly enabled, source-bound grace after unlock (configurable, with an
-explicit keep-after-unlock option and automatic keep on hosts without local
-input devices). It does not mean that a lock screen can be remotely unlocked on
-every Linux desktop.
+“Linux only” lock-screen support means the daemon follows logind lock state
+and, when remote unlock is explicitly enabled, lets authenticated network
+members enter the lock screen to unlock. After unlock the target returns to
+normal unlocked sharing for every authenticated member, with no post-unlock
+grace window or source restriction; local physical keyboard and mouse input
+remains off until explicitly resumed. It does not mean that a lock screen can
+be remotely unlocked on every Linux desktop.
 
 ## Linux / KDE Wayland
 
@@ -53,9 +55,10 @@ hardware verification pending.
 - KWin script reports outer-edge hints over D-Bus.
 - `limina-bridge` forwards hints to the control endpoint.
 - `limina-helper` owns evdev/uinput and is the only input grabber/injector.
-- logind supplies active-session/lock state; remote unlock is bounded to the
-  current source, requires explicit opt-in, and supports configurable grace,
-  explicit keep-after-unlock, and automatic keep on input-less hosts.
+- logind supplies active-session/lock state; remote unlock requires explicit
+  opt-in and admits authenticated members while locked. After unlock, normal
+  unlocked sharing resumes for all members with no grace window or source
+  restriction, and local physical input stays off until resumed.
 - Per-output topology and multi-screen edge projection are implemented in the
   layout layer; the KWin/bridge geometry path still needs a real multi-monitor
   run before it can be called verified.

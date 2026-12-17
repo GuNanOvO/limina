@@ -681,9 +681,6 @@ impl Runtime {
             // attribution even when it does not preempt the inbound lease.
             self.last_local_pointer_at = Some(Instant::now());
         }
-        self.session_state
-            .session
-            .recover_unlock_from_physical_input();
         // A local pointer frame that lands while a remote handoff is waiting
         // for its source is ambiguous: the compositor Edge may have come from
         // that local device. Cancel the handoff and take the target local
@@ -785,9 +782,6 @@ impl Runtime {
     }
 
     pub(super) async fn on_local_key(&mut self, event: InputEvent) {
-        self.session_state
-            .session
-            .recover_unlock_from_physical_input();
         let now = Instant::now();
         let focus_local = self.focus_state.focus == self.local;
         let lease_active = self.leases.has_active_inbound(Self::now_ms());
@@ -846,16 +840,15 @@ impl Runtime {
                 .await;
             return;
         }
-        if !self.session_state.session.inbound_allowed(
-            self.network.network_presence,
-            source,
-            Self::now_ms(),
-        ) {
-            let reason = self.session_state.session.inbound_reject_reason(
-                self.network.network_presence,
-                source,
-                Self::now_ms(),
-            );
+        if !self
+            .session_state
+            .session
+            .inbound_allowed(self.network.network_presence)
+        {
+            let reason = self
+                .session_state
+                .session
+                .inbound_reject_reason(self.network.network_presence);
             self.reject_input(peer, epoch, input_seq, reason).await;
             return;
         }
@@ -891,7 +884,6 @@ impl Runtime {
         self.observe_inbound_motion(source, &events);
         self.leases
             .refresh_inbound(source, lease.epoch, now, LEASE_TTL_MS);
-        self.session_state.session.note_remote_unlock_source(source);
         self.clear_rejection();
         let pure_pointer = pure_pointer_batch(&events);
         if !pure_pointer {
@@ -1267,16 +1259,15 @@ impl Runtime {
         if !active_matches || !self.network.connected.contains(&peer) {
             return;
         }
-        if !self.session_state.session.inbound_allowed(
-            self.network.network_presence,
-            peer,
-            Self::now_ms(),
-        ) {
-            let reason = self.session_state.session.inbound_reject_reason(
-                self.network.network_presence,
-                peer,
-                Self::now_ms(),
-            );
+        if !self
+            .session_state
+            .session
+            .inbound_allowed(self.network.network_presence)
+        {
+            let reason = self
+                .session_state
+                .session
+                .inbound_reject_reason(self.network.network_presence);
             self.reject_input(peer, epoch, pointer_seq as u32, reason)
                 .await;
             return;
@@ -1326,7 +1317,6 @@ impl Runtime {
         self.observe_inbound_motion(peer, &events);
         self.leases
             .refresh_inbound(peer, lease.epoch, now, LEASE_TTL_MS);
-        self.session_state.session.note_remote_unlock_source(peer);
         self.clear_rejection();
         // UDP pointer batches are pure motion/EV_SYN (validated above). They
         // need no TCP InputApplied confirmation, no held-key bookkeeping, and

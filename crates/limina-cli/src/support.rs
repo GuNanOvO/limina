@@ -771,10 +771,8 @@ pub(crate) fn status_detail_lines(status: &Status) -> Vec<String> {
         format!("enabled:     {}", status.enabled),
         format!("connected:   {}", status.connected),
         format!(
-            "remote unlock: {} (grant: {}, keep after unlock: {})",
-            status.remote_unlock,
-            status.remote_lock_allowed,
-            status.remote_unlock_keep_after_unlock
+            "remote unlock: {} (grant: {})",
+            status.remote_unlock, status.remote_lock_allowed
         ),
         format!("admin windows: {}", status.allow_admin_windows),
     ];

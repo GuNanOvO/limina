@@ -22,7 +22,7 @@ use limina_node::hex;
 use limina_node::input_state::{
     CaptureIntent, EDGE_ATTRIBUTION_HOLD, EdgeDecision, InboundLease, InputOrigin, LeaseBook,
     NetworkPresence, OutboundLease, OutboundState, PlatformSession, RejectPeers, RejectReason,
-    TargetHandoff, TargetHandoffSlot, UnlockContinuity, claim_entry_edge, entry_motion_arms,
+    TargetHandoff, TargetHandoffSlot, claim_entry_edge, entry_motion_arms,
     handoff_already_resolved, handoff_candidate_matches, handoff_candidate_matches_wire,
     is_pointer_motion, lease_epoch_matches_wire, push_handoff_events, remote_pointer_attributed,
     target_edge_decision, validate_handoff_request,
@@ -915,7 +915,6 @@ impl Runtime {
     }
 
     async fn on_focus_tick(&mut self) {
-        session::expire_unlock_grace(self).await;
         self.refresh_runtime_status();
         self.edge_state
             .early_pointer
@@ -1086,7 +1085,6 @@ impl Runtime {
     async fn on_capture_off(&mut self, reply: oneshot::Sender<Reply>) {
         suppress::clear(self);
         self.session_state.session.forget_sleep();
-        self.session_state.session.clear_kept_continuity();
         // Capture-off is a teardown: never replay input that was buffered
         // while a target handoff was waiting for its candidate ack.
         self.abort_handoff("capture suspended", false).await;
@@ -1162,9 +1160,6 @@ impl Runtime {
             let _ = reply.send(session::capture_on_refusal_reply(refusal));
             return;
         }
-        self.session_state
-            .session
-            .recover_unlock_from_explicit_command();
         self.session_state.session.forget_sleep();
         self.session_state.session.capture_intent = CaptureIntent::On;
         self.edge_state.reset_emergency_gesture();
@@ -1182,7 +1177,6 @@ impl Runtime {
     /// Helper mode switch: release leases and ask the active helper to exit
     /// gracefully before the supervisor terminates leftovers.
     async fn restart_helper_for_mode_change(&mut self) {
-        self.session_state.session.clear_kept_continuity();
         self.release_all_leases(RejectReason::NotTarget).await;
         self.clear_rejection();
         self.session_state.session.capture_intent = CaptureIntent::Off;
@@ -1198,7 +1192,6 @@ impl Runtime {
     /// so before the service terminates leftovers. Unlike an explicit
     /// `Shutdown` control command there is no reply to send.
     async fn shutdown_for_service(&mut self) {
-        self.session_state.session.clear_kept_continuity();
         self.release_all_leases(RejectReason::NotTarget).await;
         self.clear_rejection();
         self.session_state.session.capture_intent = CaptureIntent::Off;
@@ -1211,7 +1204,6 @@ impl Runtime {
     }
 
     async fn on_shutdown(&mut self, reply: oneshot::Sender<Reply>) {
-        self.session_state.session.clear_kept_continuity();
         self.release_all_leases(RejectReason::NotTarget).await;
         self.clear_rejection();
         self.session_state.session.capture_intent = CaptureIntent::Off;
@@ -1229,16 +1221,14 @@ impl Runtime {
 mod session_gate_runtime_tests {
     use limina_ipc::ReplyCode;
     use limina_node::input_state::{
-        CaptureIntent, NetworkPresence, PlatformSession, RejectReason, UnlockContinuity,
-        capture_desired, inbound_allowed_with_continuity,
+        CaptureIntent, NetworkPresence, PlatformSession, RejectReason, capture_desired,
+        inbound_verdict,
     };
     use limina_node::session::{CaptureRefusal, SessionGate};
     use limina_proto::PeerId;
 
-    const SOURCE: PeerId = PeerId([0xaa; 16]);
-
     #[test]
-    fn gate_keeps_legacy_capture_and_inbound_decisions() {
+    fn gate_enforces_capture_and_inbound_decisions() {
         let local = PeerId([0x11; 16]);
         let focus = PeerId([0x22; 16]);
         let presences = [
@@ -1254,57 +1244,35 @@ mod session_gate_runtime_tests {
             PlatformSession::Unknown,
             PlatformSession::Blocked,
         ];
-        let continuities = [
-            UnlockContinuity::Normal,
-            UnlockContinuity::Grace {
-                source: SOURCE,
-                expires_at_ms: 500,
-            },
-            UnlockContinuity::Kept { source: SOURCE },
-            UnlockContinuity::Expired,
-        ];
         for presence in presences {
             for platform_session in sessions {
                 for remote_lock_allowed in [false, true] {
-                    for unlock_continuity in continuities {
+                    let gate = SessionGate {
+                        platform_session,
+                        remote_lock_allowed,
+                        ..SessionGate::default()
+                    };
+                    assert_eq!(
+                        gate.session_enabled(presence),
+                        presence == NetworkPresence::Active
+                            && platform_session == PlatformSession::Allowed
+                    );
+                    for intent in [CaptureIntent::Off, CaptureIntent::On] {
                         let gate = SessionGate {
-                            platform_session,
-                            remote_lock_allowed,
-                            unlock_continuity,
-                            ..SessionGate::default()
+                            capture_intent: intent,
+                            ..gate
                         };
                         assert_eq!(
-                            gate.session_enabled(presence),
-                            presence == NetworkPresence::Active
-                                && platform_session == PlatformSession::Allowed
-                        );
-                        for intent in [CaptureIntent::Off, CaptureIntent::On] {
-                            let gate = SessionGate {
-                                capture_intent: intent,
-                                ..gate
-                            };
-                            assert_eq!(
-                                gate.capture_desired(focus, local),
-                                capture_desired(intent, focus, local)
-                            );
-                        }
-                        let expected = inbound_allowed_with_continuity(
-                            presence,
-                            platform_session,
-                            remote_lock_allowed,
-                            unlock_continuity,
-                            SOURCE,
-                            100,
-                        );
-                        assert_eq!(
-                            gate.inbound_allowed(presence, SOURCE, 100),
-                            expected.is_ok()
-                        );
-                        assert_eq!(
-                            gate.inbound_reject_reason(presence, SOURCE, 100),
-                            expected.err().unwrap_or(RejectReason::NotTarget)
+                            gate.capture_desired(focus, local),
+                            capture_desired(intent, focus, local)
                         );
                     }
+                    let expected = inbound_verdict(presence, platform_session, remote_lock_allowed);
+                    assert_eq!(gate.inbound_allowed(presence), expected.is_ok());
+                    assert_eq!(
+                        gate.inbound_reject_reason(presence),
+                        expected.err().unwrap_or(RejectReason::NotTarget)
+                    );
                 }
             }
         }
@@ -1318,9 +1286,9 @@ mod session_gate_runtime_tests {
             ..SessionGate::default()
         };
         assert!(!gate.session_enabled(NetworkPresence::Active));
-        assert!(!gate.inbound_allowed(NetworkPresence::Active, SOURCE, 0));
+        assert!(!gate.inbound_allowed(NetworkPresence::Active));
         assert_eq!(
-            gate.inbound_reject_reason(NetworkPresence::Active, SOURCE, 0),
+            gate.inbound_reject_reason(NetworkPresence::Active),
             RejectReason::SessionUnavailable
         );
     }
@@ -1424,14 +1392,11 @@ mod local_settings_tests {
         let enabled = SettingsPatch {
             allow_admin_windows: Some(true),
             remote_unlock: Some(true),
-            remote_unlock_keep_after_unlock: Some(true),
             ..SettingsPatch::default()
         };
         let (both, _) = apply_settings_patch_for(LocalSettings::default(), &enabled, true)
             .expect("Windows both opt-ins");
-        assert!(
-            both.allow_admin_windows && both.remote_unlock && both.remote_unlock_keep_after_unlock
-        );
+        assert!(both.allow_admin_windows && both.remote_unlock);
 
         let disable = SettingsPatch {
             allow_admin_windows: Some(false),
@@ -1440,7 +1405,6 @@ mod local_settings_tests {
         let (off, _) = apply_settings_patch_for(both, &disable, true).expect("disable admin");
         assert!(!off.allow_admin_windows);
         assert!(!off.remote_unlock);
-        assert!(!off.remote_unlock_keep_after_unlock);
 
         let legacy = LocalSettings {
             remote_unlock: true,
@@ -1503,8 +1467,6 @@ mod local_settings_tests {
             pointer_scale_milli: Some(1500),
             edge_suppress_shortcut: Some("Ctrl+Alt+Shift+Pause".to_owned()),
             remote_unlock: Some(true),
-            remote_unlock_grace_ms: Some(60_000),
-            remote_unlock_keep_after_unlock: None,
             allow_admin_windows: None,
             visual_cues: None,
             remote_sas: None,
@@ -1536,7 +1498,6 @@ mod local_settings_tests {
         );
         assert_eq!(settings.edge_suppress_shortcut, "Ctrl+Alt+Shift+Pause");
         assert!(settings.remote_unlock);
-        assert_eq!(settings.remote_unlock_grace_ms, 60_000);
         assert_eq!(settings.emergency_shortcut, "Ctrl+Alt+Shift+F12");
         assert!(!settings.emergency_single_key);
         assert_eq!(
@@ -2031,6 +1992,87 @@ mod runtime_event_tests {
         );
     }
 
+    #[tokio::test]
+    async fn remote_unlock_after_lock_keeps_capture_off_and_keeps_inbound_session() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.remote_unlock = true;
+        runtime.settings.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        runtime.network.network_presence = NetworkPresence::Active;
+        let source = PeerId([0xaa; 16]);
+        let third = PeerId([0xdd; 16]);
+        allow_session(runtime);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
+
+        session::on_logind_state(
+            runtime,
+            LogindState {
+                locked: Some(true),
+                active: Some(true),
+                active_uid: Some(0),
+            },
+        )
+        .await;
+        assert!(runtime.session_state.session.logind_lockdown);
+        assert_eq!(
+            runtime.session_state.session.platform_session,
+            PlatformSession::Locked
+        );
+        assert!(runtime.session_state.session.remote_lock_allowed);
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
+        assert!(!runtime.session_state.local_capture);
+
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 10, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("remote unlock source enters while locked");
+        session::on_logind_state(
+            runtime,
+            LogindState {
+                locked: Some(false),
+                active: Some(true),
+                active_uid: Some(0),
+            },
+        )
+        .await;
+        assert!(!runtime.session_state.session.logind_lockdown);
+        assert_eq!(
+            runtime.session_state.session.platform_session,
+            PlatformSession::Allowed
+        );
+        assert!(!runtime.session_state.session.remote_lock_allowed);
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
+        assert!(!runtime.session_state.local_capture);
+        assert!(runtime.leases.inbound_for(source).is_some());
+        assert!(
+            runtime
+                .session_state
+                .session
+                .inbound_allowed(NetworkPresence::Active)
+        );
+
+        runtime
+            .leases
+            .accept_claim(runtime.local, third, 20, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("another member can enter after unlock");
+        assert!(runtime.leases.inbound_for(third).is_some());
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
+    }
+
     #[cfg(not(windows))]
     #[tokio::test]
     async fn linux_sleep_releases_outbound_lease_and_wake_does_not_regrab() {
@@ -2069,458 +2111,6 @@ mod runtime_event_tests {
         assert!(runtime.leases.outbound().is_none());
         assert_eq!(runtime.focus_state.focus, runtime.local);
         assert_eq!(runtime.released_outbounds, vec![(target, 7)]);
-    }
-
-    async fn establish_remote_unlock_kept(runtime: &mut Runtime, source: PeerId) {
-        runtime.settings.remote_unlock = true;
-        runtime.settings.remote_unlock_keep_after_unlock = true;
-        runtime.network.network_presence = NetworkPresence::Active;
-        let locked = LogindState {
-            locked: Some(true),
-            active: Some(true),
-            active_uid: Some(0),
-        };
-        let allowed = LogindState {
-            locked: Some(false),
-            active: Some(true),
-            active_uid: Some(0),
-        };
-        session::on_logind_state(runtime, locked).await;
-        runtime
-            .session_state
-            .session
-            .note_remote_unlock_source(source);
-        session::on_logind_state(runtime, allowed).await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Kept { source }
-        );
-    }
-
-    #[tokio::test]
-    async fn remote_unlock_keep_remains_usable_past_grace_until_real_lock() {
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        runtime.settings.remote_unlock_grace_ms = 0;
-        let source = PeerId([0xaa; 16]);
-        let other = PeerId([0xbb; 16]);
-        establish_remote_unlock_kept(runtime, source).await;
-
-        assert!(runtime.session_state.session.inbound_allowed(
-            NetworkPresence::Active,
-            source,
-            u64::MAX
-        ));
-        assert!(!runtime.session_state.session.inbound_allowed(
-            NetworkPresence::Active,
-            other,
-            100
-        ));
-        session::expire_unlock_grace(runtime).await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Kept { source }
-        );
-
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(true),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Normal
-        );
-        assert!(runtime.session_state.session.logind_lockdown);
-        assert_eq!(
-            runtime.session_state.session.capture_intent,
-            CaptureIntent::Off
-        );
-    }
-
-    #[tokio::test]
-    async fn remote_unlock_keeps_automatically_when_no_local_input_devices() {
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        runtime.settings.remote_unlock = true;
-        runtime.settings.remote_unlock_keep_after_unlock = false;
-        runtime.settings.remote_unlock_grace_ms = 60_000;
-        runtime.network.network_presence = NetworkPresence::Active;
-        dispatch::on_control_event(
-            runtime,
-            Event::InputPresence {
-                present: Some(false),
-            },
-        )
-        .await;
-        let source = PeerId([0xaa; 16]);
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(true),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        runtime
-            .session_state
-            .session
-            .note_remote_unlock_source(source);
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(false),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Kept { source }
-        );
-    }
-
-    #[tokio::test]
-    async fn remote_unlock_hotplug_or_disconnect_clears_auto_kept_continuity() {
-        let source = PeerId([0xaa; 16]);
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        runtime.settings.remote_unlock = true;
-        runtime.settings.remote_unlock_keep_after_unlock = false;
-        runtime.network.network_presence = NetworkPresence::Active;
-        dispatch::on_control_event(
-            runtime,
-            Event::InputPresence {
-                present: Some(false),
-            },
-        )
-        .await;
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(true),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        runtime
-            .session_state
-            .session
-            .note_remote_unlock_source(source);
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(false),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Kept { source }
-        );
-        dispatch::on_control_event(
-            runtime,
-            Event::InputPresence {
-                present: Some(true),
-            },
-        )
-        .await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Normal
-        );
-
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        runtime.settings.remote_unlock = true;
-        runtime.settings.remote_unlock_keep_after_unlock = false;
-        runtime.network.network_presence = NetworkPresence::Active;
-        dispatch::on_control_event(
-            runtime,
-            Event::InputPresence {
-                present: Some(false),
-            },
-        )
-        .await;
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(true),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        runtime
-            .session_state
-            .session
-            .note_remote_unlock_source(source);
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(false),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Kept { source }
-        );
-        dispatch::on_control_event(runtime, Event::HelperDisconnected).await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Normal
-        );
-        assert_eq!(runtime.session_state.local_input_presence, None);
-
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        runtime.settings.remote_unlock = true;
-        runtime.settings.remote_unlock_keep_after_unlock = false;
-        runtime.network.network_presence = NetworkPresence::Active;
-        dispatch::on_control_event(
-            runtime,
-            Event::InputPresence {
-                present: Some(false),
-            },
-        )
-        .await;
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(true),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        runtime
-            .session_state
-            .session
-            .note_remote_unlock_source(source);
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(false),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Kept { source }
-        );
-        dispatch::on_control_event(runtime, Event::LocalMonitor { available: true }).await;
-        dispatch::on_control_event(runtime, Event::LocalMonitor { available: false }).await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Normal
-        );
-        assert_eq!(runtime.session_state.local_input_presence, None);
-    }
-
-    #[tokio::test]
-    async fn configured_keep_survives_device_presence_until_physical_input() {
-        let source = PeerId([0xaa; 16]);
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        runtime.settings.remote_unlock = true;
-        runtime.settings.remote_unlock_keep_after_unlock = true;
-        runtime.network.network_presence = NetworkPresence::Active;
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(true),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        runtime
-            .session_state
-            .session
-            .note_remote_unlock_source(source);
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(false),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Kept { source }
-        );
-        dispatch::on_control_event(
-            runtime,
-            Event::InputPresence {
-                present: Some(true),
-            },
-        )
-        .await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Kept { source }
-        );
-        runtime
-            .session_state
-            .session
-            .recover_unlock_from_physical_input();
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Normal
-        );
-    }
-
-    #[tokio::test]
-    async fn remote_unlock_unknown_presence_preserves_grace() {
-        let source = PeerId([0xaa; 16]);
-        for presence in [None, Some(true)] {
-            let mut node = test_node(None).await;
-            let runtime = &mut node.runtime;
-            runtime.settings.remote_unlock = true;
-            runtime.settings.remote_unlock_keep_after_unlock = false;
-            runtime.settings.remote_unlock_grace_ms = 60_000;
-            runtime.network.network_presence = NetworkPresence::Active;
-            dispatch::on_control_event(runtime, Event::InputPresence { present: presence }).await;
-            session::on_logind_state(
-                runtime,
-                LogindState {
-                    locked: Some(true),
-                    active: Some(true),
-                    active_uid: Some(0),
-                },
-            )
-            .await;
-            runtime
-                .session_state
-                .session
-                .note_remote_unlock_source(source);
-            session::on_logind_state(
-                runtime,
-                LogindState {
-                    locked: Some(false),
-                    active: Some(true),
-                    active_uid: Some(0),
-                },
-            )
-            .await;
-            assert!(
-                matches!(
-                    runtime.session_state.session.unlock_continuity,
-                    UnlockContinuity::Grace { source: kept, .. } if kept == source
-                ),
-                "presence {presence:?} must preserve bounded grace"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn remote_unlock_without_keep_still_expires_without_grace() {
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        runtime.settings.remote_unlock = true;
-        runtime.settings.remote_unlock_keep_after_unlock = false;
-        runtime.settings.remote_unlock_grace_ms = 0;
-        runtime.network.network_presence = NetworkPresence::Active;
-        let source = PeerId([0xaa; 16]);
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(true),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        runtime
-            .session_state
-            .session
-            .note_remote_unlock_source(source);
-        session::on_logind_state(
-            runtime,
-            LogindState {
-                locked: Some(false),
-                active: Some(true),
-                active_uid: Some(0),
-            },
-        )
-        .await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Expired
-        );
-        assert!(!runtime.session_state.session.inbound_allowed(
-            NetworkPresence::Active,
-            source,
-            100
-        ));
-    }
-
-    #[tokio::test]
-    async fn remote_unlock_disable_away_and_capture_teardown_clear_kept_state() {
-        let source = PeerId([0xaa; 16]);
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        establish_remote_unlock_kept(runtime, source).await;
-        let (reply, _reply_rx) = oneshot::channel();
-        runtime
-            .on_update_settings(
-                SettingsPatch {
-                    remote_unlock: Some(false),
-                    ..SettingsPatch::default()
-                },
-                reply,
-            )
-            .await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Normal
-        );
-        assert!(!runtime.settings.remote_unlock);
-        assert!(!runtime.settings.remote_unlock_keep_after_unlock);
-
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        establish_remote_unlock_kept(runtime, source).await;
-        runtime
-            .network
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .create_active("manual-network")
-            .expect("active manual network");
-        let (reply, _reply_rx) = oneshot::channel();
-        runtime.on_away(reply).await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Normal
-        );
-        assert_eq!(runtime.network.network_presence, NetworkPresence::Away);
-
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        establish_remote_unlock_kept(runtime, source).await;
-        let (reply, _reply_rx) = oneshot::channel();
-        runtime.on_capture_off(reply).await;
-        assert_eq!(
-            runtime.session_state.session.unlock_continuity,
-            UnlockContinuity::Normal
-        );
     }
 
     async fn operate(runtime: &mut Runtime, target: PeerId) -> oneshot::Receiver<Reply> {
@@ -10823,7 +10413,7 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
-    async fn peer_away_and_unlock_grace_expiry_clear_suppression() {
+    async fn peer_away_clears_suppression() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
@@ -10837,14 +10427,6 @@ mod runtime_event_tests {
         runtime
             .on_member_presence(source, network, 1, hex(&source.0), true)
             .await;
-        assert!(!runtime.edge_state.suppress.active());
-
-        runtime.session_state.session.unlock_continuity = UnlockContinuity::Grace {
-            source,
-            expires_at_ms: 0,
-        };
-        suppress::set_explicit(runtime, true, false);
-        session::expire_unlock_grace(runtime).await;
         assert!(!runtime.edge_state.suppress.active());
     }
 

@@ -592,10 +592,8 @@ mod tests {
     fn local_settings_remote_unlock_defaults_off() {
         let defaults = LocalSettings::default();
         assert!(!defaults.remote_unlock);
-        assert!(!defaults.remote_unlock_keep_after_unlock);
         assert!(!defaults.allow_admin_windows);
         assert!(!defaults.remote_sas);
-        assert_eq!(defaults.remote_unlock_grace_ms, 60_000);
         assert!(defaults.emergency_shortcut.is_empty());
         assert!(!defaults.emergency_single_key);
         assert_eq!(defaults.emergency_hold_ms, 1200);
@@ -607,17 +605,6 @@ mod tests {
         assert_eq!(defaults.conflict_cooldown_ms, 1500);
         assert!(!defaults.conflict_pointer_preempts);
         assert_eq!(defaults.conflict_mode, ConflictMode::LocalExclusive);
-    }
-
-    #[test]
-    fn old_settings_without_grace_get_the_bounded_default() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("settings.toml");
-        std::fs::write(&path, "schema_version = 2\nremote_unlock = true\n").expect("write");
-        let settings = LocalSettings::load(&path).expect("load");
-        assert_eq!(settings.remote_unlock_grace_ms, 60_000);
-        assert!(!settings.remote_unlock_keep_after_unlock);
-        assert!(!settings.allow_admin_windows);
     }
 
     #[test]
@@ -732,8 +719,6 @@ mod tests {
             edge_suppress_shortcut: "Ctrl+Alt+Shift+F11".to_owned(),
             device_name: Some("Desk".to_owned()),
             remote_unlock: true,
-            remote_unlock_grace_ms: 60_000,
-            remote_unlock_keep_after_unlock: true,
             allow_admin_windows: true,
             visual_cues: false,
             remote_sas: true,
@@ -767,14 +752,6 @@ mod tests {
             ..LocalSettings::default()
         };
         assert!(invalid.validate().is_err());
-        let invalid = LocalSettings {
-            remote_unlock_keep_after_unlock: true,
-            ..LocalSettings::default()
-        };
-        assert!(matches!(
-            invalid.validate(),
-            Err(ConfigError::InvalidSettings(_))
-        ));
         let invalid = LocalSettings {
             corner_deadzone_px: 513,
             ..LocalSettings::default()

@@ -70,7 +70,6 @@ impl Runtime {
     }
 
     pub(super) async fn clear_leases_and_reject_inbounds(&mut self, reason: RejectReason) {
-        self.session_state.session.clear_kept_continuity();
         let inbounds = self.leases.clear_inbounds();
         self.leases.clear_leases();
         self.inbound_held.clear();
@@ -885,16 +884,15 @@ impl Runtime {
         if target != self.local || source != peer {
             return;
         }
-        if !self.session_state.session.inbound_allowed(
-            self.network.network_presence,
-            peer,
-            Self::now_ms(),
-        ) {
-            let reason = self.session_state.session.inbound_reject_reason(
-                self.network.network_presence,
-                peer,
-                Self::now_ms(),
-            );
+        if !self
+            .session_state
+            .session
+            .inbound_allowed(self.network.network_presence)
+        {
+            let reason = self
+                .session_state
+                .session
+                .inbound_reject_reason(self.network.network_presence);
             self.record_rejection(peer, epoch, reason);
             self.mesh
                 .send(
@@ -991,7 +989,6 @@ impl Runtime {
         if self.focus_state.focus_recovery_pending.is_some() {
             return;
         }
-        self.session_state.session.note_remote_unlock_source(peer);
         self.clear_rejection();
         // A fresh inbound epoch from the same source replaces its outstanding
         // retarget request; another source's concurrent lease does not.
@@ -1342,9 +1339,7 @@ impl Runtime {
             .leases
             .refresh_inbound(peer, epoch, Self::now_ms(), LEASE_TTL_MS)
             .is_some()
-        {
-            self.session_state.session.note_remote_unlock_source(peer);
-        }
+        {}
     }
 
     pub(super) async fn on_input_rejected(

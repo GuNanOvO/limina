@@ -1,11 +1,10 @@
-//! Session effect handlers: logind transitions, sleep, unlock grace expiry,
-//! and the fail-closed release path. Pure decisions live in
-//! `limina_node::session::SessionGate`; this module owns the side effects.
+//! Session effect handlers: logind transitions, sleep, and the fail-closed
+//! release path. Pure decisions live in `limina_node::session::SessionGate`;
+//! this module owns the side effects.
 
 use limina_node::session::{
-    CaptureRefusal, LogindPolicy, LogindState, keep_remote_unlock_continuity, lock_status_label,
-    logind_confirms_unlock, logind_policy, remote_lock_input_allowed, remote_unlock_gate_closed,
-    sleep_wake_restores,
+    CaptureRefusal, LogindPolicy, LogindState, lock_status_label, logind_confirms_unlock,
+    logind_policy, remote_lock_input_allowed, remote_unlock_gate_closed, sleep_wake_restores,
 };
 
 use super::*;
@@ -35,8 +34,6 @@ pub(super) async fn on_logind_state(runtime: &mut Runtime, state: LogindState) {
             status.lock = label.to_owned();
         }
     }
-    let previous_session = runtime.session_state.session.platform_session;
-    let was_lockdown = runtime.session_state.session.logind_lockdown;
     let previous_remote_lock_allowed = runtime.session_state.session.remote_lock_allowed;
     runtime.session_state.session.remote_lock_allowed = remote_lock_input_allowed(
         &state,
@@ -56,54 +53,6 @@ pub(super) async fn on_logind_state(runtime: &mut Runtime, state: LogindState) {
     runtime.session_state.session.apply_logind_policy(policy);
     match policy {
         LogindPolicy::Allow => {
-            if previous_session == PlatformSession::Locked || was_lockdown {
-                let source = runtime
-                    .session_state
-                    .session
-                    .remote_unlock_source
-                    .take()
-                    .filter(|_| runtime.settings.remote_unlock);
-                if let Some(source) = source {
-                    let keep_after_unlock = keep_remote_unlock_continuity(
-                        runtime.settings.remote_unlock_keep_after_unlock,
-                        runtime.session_state.local_input_presence,
-                    );
-                    if keep_after_unlock {
-                        runtime
-                            .session_state
-                            .session
-                            .unlock_continuity
-                            .keep_after_unlock(source);
-                        tracing::info!(
-                            source = hex(&source.0),
-                            configured = runtime.settings.remote_unlock_keep_after_unlock,
-                            no_local_input_devices =
-                                runtime.session_state.local_input_presence == Some(false),
-                            "remote unlock ended; keeping authenticated remote input continuity"
-                        );
-                    } else {
-                        let now = Runtime::now_ms();
-                        runtime.session_state.session.unlock_continuity.on_unlock(
-                            Some(source),
-                            now,
-                            runtime.settings.remote_unlock_grace_ms,
-                        );
-                        match runtime.session_state.session.unlock_continuity {
-                            UnlockContinuity::Grace { expires_at_ms, .. } => tracing::info!(
-                                source = hex(&source.0),
-                                grace_ms = runtime.settings.remote_unlock_grace_ms,
-                                expires_at_ms,
-                                "remote unlock ended; starting bounded input grace"
-                            ),
-                            UnlockContinuity::Expired => tracing::info!(
-                                source = hex(&source.0),
-                                "remote unlock ended; no grace configured, local recovery required"
-                            ),
-                            UnlockContinuity::Kept { .. } | UnlockContinuity::Normal => {}
-                        }
-                    }
-                }
-            }
             if runtime.session_state.session.logind_lockdown
                 && logind_confirms_unlock(&state, runtime.session_state.target_uid)
             {
@@ -114,39 +63,24 @@ pub(super) async fn on_logind_state(runtime: &mut Runtime, state: LogindState) {
             }
         }
         LogindPolicy::Locked => {
-            runtime.session_state.session.clear_kept_continuity();
-            if previous_session != PlatformSession::Locked {
-                runtime.session_state.session.unlock_continuity.on_lock();
-                runtime.session_state.session.remote_unlock_source = None;
-            }
             if !runtime.session_state.session.logind_lockdown {
                 tracing::info!("logind session locked; releasing capture");
             }
             fail_closed_for_logind(runtime).await;
         }
         LogindPolicy::Inactive => {
-            runtime.session_state.session.clear_kept_continuity();
-            runtime.session_state.session.unlock_continuity.on_lock();
-            runtime.session_state.session.remote_unlock_source = None;
             if !runtime.session_state.session.logind_lockdown {
                 tracing::info!("logind session inactive; releasing capture");
             }
             fail_closed_for_logind(runtime).await;
         }
         LogindPolicy::Unknown => {
-            runtime.session_state.session.clear_kept_continuity();
-            // Keep a locked-to-unlocked source across a transient unknown
-            // snapshot so the bounded grace can begin once logind
-            // confirms the target session.
             if !runtime.session_state.session.logind_lockdown {
                 tracing::warn!("logind session state unknown; releasing capture");
             }
             fail_closed_for_logind(runtime).await;
         }
         LogindPolicy::UserMismatch { uid } => {
-            runtime.session_state.session.clear_kept_continuity();
-            runtime.session_state.session.unlock_continuity.on_lock();
-            runtime.session_state.session.remote_unlock_source = None;
             if !runtime.session_state.session.logind_lockdown {
                 tracing::info!(
                     active_uid = uid,
@@ -164,7 +98,6 @@ pub(super) async fn on_logind_state(runtime: &mut Runtime, state: LogindState) {
 /// without waiting for a Suspend command.
 async fn release_for_stop(runtime: &mut Runtime, reason: RejectReason) {
     suppress::clear(runtime);
-    runtime.session_state.session.clear_kept_continuity();
     runtime.cancel_pending_edge();
     runtime.release_all_leases(reason).await;
     runtime.pending.clear();
@@ -316,8 +249,6 @@ pub(super) async fn on_windows_power_suspend(runtime: &mut Runtime) {
     }
     runtime.session_state.session.capture_intent = CaptureIntent::Off;
     runtime.session_state.session.logind_lockdown = true;
-    runtime.session_state.session.clear_kept_continuity();
-    runtime.session_state.session.remote_unlock_source = None;
     if runtime.session_state.session.platform_session != PlatformSession::Blocked {
         runtime.session_state.session.platform_session = PlatformSession::Unknown;
     }
@@ -425,60 +356,12 @@ pub(super) async fn on_windows_power_resume_with(
     );
 }
 
-pub(super) async fn expire_unlock_grace(runtime: &mut Runtime) {
-    let source = match runtime.session_state.session.unlock_continuity {
-        UnlockContinuity::Grace { source, .. } => Some(source),
-        _ => None,
-    };
-    if !runtime
-        .session_state
-        .session
-        .unlock_continuity
-        .expire_if_due(Runtime::now_ms())
-    {
-        return;
-    }
-    suppress::clear(runtime);
-    let inbounds = runtime.leases.clear_inbounds();
-    runtime.inbound_held.clear();
-    if !inbounds.is_empty() {
-        runtime.edge_state.clear_entry_edge();
-        runtime.focus_state.note_focus_transition();
-        for lease in inbounds {
-            runtime
-                .reject_input(
-                    lease.source,
-                    lease.epoch as u32,
-                    0,
-                    RejectReason::UnlockGraceExpired,
-                )
-                .await;
-        }
-    } else if let Some(source) = source {
-        runtime
-            .reject_input(
-                source,
-                runtime.focus_state.generation as u32,
-                0,
-                RejectReason::UnlockGraceExpired,
-            )
-            .await;
-    }
-    runtime.shortcut_filter.reset();
-    send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
-    runtime.edge_state.deferred_pointer.clear();
-    runtime.edge_state.warp_pending = false;
-    runtime.session_state.session.remote_unlock_source = None;
-    tracing::info!("remote unlock grace expired; local recovery required");
-}
-
 pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String, generation: u32) {
     if !runtime.session_state.session.block_capture(generation) {
         return;
     }
     suppress::clear(runtime);
     runtime.session_state.capture_block_reason = Some(reason.clone());
-    runtime.session_state.session.clear_kept_continuity();
     tracing::warn!(
         reason,
         generation,

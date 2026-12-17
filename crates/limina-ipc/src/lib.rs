@@ -309,12 +309,6 @@ pub struct SettingsPatch {
     /// locked session. Local-only and off by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_unlock: Option<bool>,
-    /// Bounded continuation after remote unlock, in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_unlock_grace_ms: Option<u64>,
-    /// Keep the authenticated remote-unlock source after unlock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_unlock_keep_after_unlock: Option<bool>,
     /// Allow the Windows service to launch its privileged helper. Local-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_admin_windows: Option<bool>,
@@ -581,10 +575,6 @@ pub struct Status {
     pub layout_revision: Option<u64>,
     /// Whether this daemon permits remote unlock.
     pub remote_unlock: bool,
-    /// Whether the authenticated remote-unlock source continues after unlock.
-    pub remote_unlock_keep_after_unlock: bool,
-    /// Post-unlock continuation duration in milliseconds.
-    pub remote_unlock_grace_ms: u64,
     /// Whether the Windows service may launch its privileged helper.
     pub allow_admin_windows: bool,
     pub seat: String,
@@ -665,8 +655,6 @@ pub struct Status {
     pub inbounds: Vec<LeaseView>,
     pub reject: Option<RejectView>,
     pub remote_lock_allowed: bool,
-    pub unlock_grace: String,
-    pub unlock_grace_expires_in_ms: Option<u64>,
     pub conflict_cooldown_ms: u64,
     pub conflict_pointer_preempts: bool,
     pub conflict_mode: String,
@@ -962,8 +950,6 @@ mod tests {
                 clipboard_enabled: false,
                 layout_revision: Some(3),
                 remote_unlock: true,
-                remote_unlock_keep_after_unlock: true,
-                remote_unlock_grace_ms: 60_000,
                 allow_admin_windows: true,
                 visual_cues: true,
                 seat: "seat0".to_owned(),
@@ -1022,8 +1008,6 @@ mod tests {
                 inbounds: Vec::new(),
                 reject: None,
                 remote_lock_allowed: false,
-                unlock_grace: "none".to_owned(),
-                unlock_grace_expires_in_ms: None,
                 conflict_cooldown_ms: 0,
                 conflict_pointer_preempts: false,
                 conflict_mode: String::new(),
@@ -1170,7 +1154,6 @@ mod tests {
             enabled: true,
             connected: true,
             pointer_scale_milli: 1000,
-            remote_unlock_grace_ms: 60_000,
             ..Status::default()
         };
         round_trip_json(
@@ -1178,19 +1161,17 @@ mod tests {
             concat!(
                 r#"{"ok":true,"message":"running","status":{"local_peer_id":"","#,
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"#,
-                r#""remote_unlock":false,"remote_unlock_keep_after_unlock":false,"#,
-                r#""remote_unlock_grace_ms":60000,"allow_admin_windows":false,"seat":"","#,
+                r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","#,
                 r#""peers":[],"networks":[],"peer_outputs":[],"pairing_active":false,"#,
                 r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"#,
                 r#""pointer_scale_milli":1000,"edge_suppress_shortcut":"","presence":"","#,
                 r#""capture":"","capture_effective":false,"session":"","outbound":null,"#,
-                r#""inbounds":[],"reject":null,"remote_lock_allowed":false,"unlock_grace":"","#,
-                r#""unlock_grace_expires_in_ms":null,"conflict_cooldown_ms":0,"#,
-                r#""conflict_pointer_preempts":false,"conflict_mode":"","emergency_shortcut":"","#,
-                r#""emergency_single_key":false,"emergency_hold_ms":0,"#,
-                r#""emergency_double_tap_ms":0,"emergency_allow_inactive":false,"#,
-                r#""emergency_trigger_mode":"","emergency_tap_count":0,"#,
-                r#""watchdog_last_action":"","watchdog_enabled":false,"#,
+                r#""inbounds":[],"reject":null,"remote_lock_allowed":false,"#,
+                r#""conflict_cooldown_ms":0,"conflict_pointer_preempts":false,"#,
+                r#""conflict_mode":"","emergency_shortcut":"","emergency_single_key":false,"#,
+                r#""emergency_hold_ms":0,"emergency_double_tap_ms":0,"#,
+                r#""emergency_allow_inactive":false,"emergency_trigger_mode":"","#,
+                r#""emergency_tap_count":0,"watchdog_last_action":"","watchdog_enabled":false,"#,
                 r#""watchdog_timeout_ms":0,"watchdog_threshold":0,"local_name":null}}"#,
             ),
         );
@@ -1206,8 +1187,6 @@ mod tests {
                 pointer_scale_milli: Some(1250),
                 edge_suppress_shortcut: Some("Ctrl+Alt+Shift+F11".to_owned()),
                 remote_unlock: Some(true),
-                remote_unlock_grace_ms: Some(60_000),
-                remote_unlock_keep_after_unlock: Some(true),
                 allow_admin_windows: Some(false),
                 visual_cues: None,
                 remote_sas: None,
@@ -1228,7 +1207,7 @@ mod tests {
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"edge_suppress_shortcut":"Ctrl+Alt+Shift+F11","remote_unlock":true,"remote_unlock_grace_ms":60000,"remote_unlock_keep_after_unlock":true,"allow_admin_windows":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"edge_suppress_shortcut":"Ctrl+Alt+Shift+F11","remote_unlock":true,"allow_admin_windows":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");

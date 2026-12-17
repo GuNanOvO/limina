@@ -50,7 +50,6 @@ pub(super) fn apply_settings_patch_for(
             // Re-enabling the privileged helper later must not silently
             // re-arm the lock/UAC secure-desktop opt-in.
             settings.remote_unlock = false;
-            settings.remote_unlock_keep_after_unlock = false;
             settings.remote_sas = false;
         }
     }
@@ -68,28 +67,9 @@ pub(super) fn apply_settings_patch_for(
             return Err("remote_unlock requires allow_admin_windows on Windows".to_owned());
         }
         settings.remote_unlock = remote_unlock;
-        if !remote_unlock {
-            settings.remote_unlock_keep_after_unlock = false;
-        }
-    }
-    if let Some(grace_ms) = patch.remote_unlock_grace_ms {
-        settings.remote_unlock_grace_ms = grace_ms;
-    }
-    if let Some(keep_after_unlock) = patch.remote_unlock_keep_after_unlock {
-        if keep_after_unlock && windows && !settings.allow_admin_windows {
-            return Err(
-                "remote_unlock_keep_after_unlock requires allow_admin_windows on Windows"
-                    .to_owned(),
-            );
-        }
-        if keep_after_unlock && !settings.remote_unlock {
-            return Err("remote_unlock_keep_after_unlock requires remote_unlock".to_owned());
-        }
-        settings.remote_unlock_keep_after_unlock = keep_after_unlock;
     }
     if windows && !settings.allow_admin_windows {
         settings.remote_unlock = false;
-        settings.remote_unlock_keep_after_unlock = false;
     }
     if let Some(shortcut) = patch.emergency_shortcut.clone() {
         settings.emergency_shortcut = shortcut;
@@ -344,16 +324,7 @@ impl Runtime {
             });
         if let Ok(mut status) = self.shared_status.lock() {
             status.remote_unlock = settings.remote_unlock;
-            status.remote_unlock_keep_after_unlock = settings.remote_unlock_keep_after_unlock;
-            status.remote_unlock_grace_ms = settings.remote_unlock_grace_ms;
             status.allow_admin_windows = settings.allow_admin_windows;
-        }
-        if !settings.remote_unlock {
-            self.session_state
-                .session
-                .recover_unlock_from_explicit_command();
-        } else if !settings.remote_unlock_keep_after_unlock {
-            self.session_state.session.clear_kept_continuity();
         }
         if !self.session_state.session.remote_lock_allowed
             && self.session_state.session.logind_lockdown

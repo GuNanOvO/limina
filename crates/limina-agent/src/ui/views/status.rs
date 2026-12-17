@@ -289,7 +289,6 @@ fn reject_reason_label(reason: &str) -> String {
         "SourceMismatch" => Key::StatusRejectSourceMismatch,
         "NotTarget" => Key::StatusRejectNotTarget,
         "SessionUnavailable" => Key::StatusRejectSession,
-        "UnlockGraceExpired" => Key::StatusRejectGrace,
         "InvalidInput" => Key::StatusRejectInvalid,
         "LocalInput" => Key::StatusRejectLocalInput,
         _ => Key::StatusRejectUnknown,
@@ -417,24 +416,6 @@ pub(crate) fn lock_access_label(status: &limina_ipc::Status) -> &'static str {
         t(Key::StatusGrantAllowed)
     } else {
         t(Key::StatusGrantDenied)
-    }
-}
-
-pub(crate) fn unlock_grace_label(status: &limina_ipc::Status) -> String {
-    match status.unlock_grace.as_str() {
-        "grace" => i18n::format(
-            Key::StatusGraceActive,
-            &[(
-                "seconds",
-                &status
-                    .unlock_grace_expires_in_ms
-                    .unwrap_or(0)
-                    .div_ceil(1000)
-                    .to_string(),
-            )],
-        ),
-        "expired" => t(Key::StatusGraceExpired).to_owned(),
-        _ => t(Key::StatusGraceNone).to_owned(),
     }
 }
 

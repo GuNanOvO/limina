@@ -19,7 +19,7 @@ const HELP_EXAMPLES: &str = "EXAMPLES
   limina pair start --wait
   limina pair join 12345678
   limina topology move desk --x 1920 --y 0
-  limina remote-unlock on --grace-ms 60000
+  limina remote-unlock on
   limina remote-sas on
   limina visual-cues on
   limina capture off";
@@ -279,18 +279,6 @@ pub(crate) enum CommandLine {
         /// Accept (`on`) or refuse (`off`) input while locked.
         #[arg(value_enum)]
         action: ToggleAction,
-        /// Keep the authenticated remote input source after unlock (valid with `on`).
-        #[arg(
-            long,
-            value_name = "BOOL",
-            num_args = 0..=1,
-            default_missing_value = "true",
-            require_equals = true
-        )]
-        keep_after_unlock: Option<bool>,
-        /// Remote-unlock grace in milliseconds (0..=300000, valid with `on`).
-        #[arg(long, value_name = "MS")]
-        grace_ms: Option<u64>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -1088,26 +1076,6 @@ mod tests {
             parse_cli(&["limina", "remote-unlock", "on"]),
             CommandLine::RemoteUnlock {
                 action: ToggleAction::On,
-                keep_after_unlock: None,
-                grace_ms: None,
-                json: false
-            }
-        ));
-        assert!(matches!(
-            parse_cli(&["limina", "remote-unlock", "on", "--keep-after-unlock"]),
-            CommandLine::RemoteUnlock {
-                action: ToggleAction::On,
-                keep_after_unlock: Some(true),
-                grace_ms: None,
-                json: false
-            }
-        ));
-        assert!(matches!(
-            parse_cli(&["limina", "remote-unlock", "--keep-after-unlock", "on"]),
-            CommandLine::RemoteUnlock {
-                action: ToggleAction::On,
-                keep_after_unlock: Some(true),
-                grace_ms: None,
                 json: false
             }
         ));
@@ -1115,48 +1083,21 @@ mod tests {
             parse_cli(&["limina", "remote-unlock", "off"]),
             CommandLine::RemoteUnlock {
                 action: ToggleAction::Off,
-                keep_after_unlock: None,
-                grace_ms: None,
                 json: false
             }
         ));
         assert!(matches!(
-            parse_cli(&[
-                "limina",
-                "remote-unlock",
-                "on",
-                "--keep-after-unlock",
-                "--grace-ms",
-                "60000",
-                "--json"
-            ]),
+            parse_cli(&["limina", "remote-unlock", "on", "--json"]),
             CommandLine::RemoteUnlock {
                 action: ToggleAction::On,
-                keep_after_unlock: Some(true),
-                grace_ms: Some(60_000),
                 json: true
             }
         ));
-        assert!(matches!(
-            parse_cli(&["limina", "remote-unlock", "on", "--keep-after-unlock=false"]),
-            CommandLine::RemoteUnlock {
-                action: ToggleAction::On,
-                keep_after_unlock: Some(false),
-                grace_ms: None,
-                json: false
-            }
-        ));
-        assert!(matches!(
-            parse_cli(&["limina", "remote-unlock", "on", "--grace-ms", "5000"]),
-            CommandLine::RemoteUnlock {
-                action: ToggleAction::On,
-                keep_after_unlock: None,
-                grace_ms: Some(5_000),
-                json: false
-            }
-        ));
         assert!(
-            Cli::try_parse_from(["limina", "remote-unlock", "on", "--grace-ms", "-1"]).is_err()
+            Cli::try_parse_from(["limina", "remote-unlock", "on", "--keep-after-unlock"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["limina", "remote-unlock", "on", "--grace-ms", "60000"]).is_err()
         );
         assert!(matches!(
             parse_cli(&["limina", "shutdown"]),

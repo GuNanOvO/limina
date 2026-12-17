@@ -45,7 +45,6 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             // A new helper restarts block generations at 1; never treat
             // its first frame as stale from the previous connection.
             set_local_input_presence(runtime, None);
-            runtime.session_state.session.clear_kept_continuity();
             runtime.session_state.session.on_helper_connected();
         }
         Event::HelperDisconnected => {
@@ -54,7 +53,6 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             // generation. Drop the high-water mark and re-derive the
             // session instead of staying blocked forever.
             set_local_input_presence(runtime, None);
-            runtime.session_state.session.clear_kept_continuity();
             let was_blocked = runtime
                 .session_state
                 .session
@@ -99,12 +97,6 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .await
         }
         Event::InputPresence { present } => {
-            if present == Some(true) && !runtime.settings.remote_unlock_keep_after_unlock {
-                // Devices appeared, so an automatic no-device keep is no
-                // longer justified. Explicitly configured keep continues
-                // until physical input, teardown, or disabling remote unlock.
-                runtime.session_state.session.clear_kept_continuity();
-            }
             if runtime.session_state.local_input_presence != present {
                 set_local_input_presence(runtime, present);
                 tracing::info!(?present, "helper local input presence changed");
@@ -115,7 +107,6 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             runtime.session_state.local_monitor_available = available;
             if !available {
                 set_local_input_presence(runtime, None);
-                runtime.session_state.session.clear_kept_continuity();
             }
             if changed {
                 tracing::info!(available, "local input monitor health changed");
@@ -177,7 +168,6 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                     runtime.network.network_presence,
                     NetworkPresence::Left | NetworkPresence::Closed
                 ) {
-                    runtime.session_state.session.clear_kept_continuity();
                     runtime.network.network_presence = NetworkPresence::Active;
                     let _ = runtime
                         .network

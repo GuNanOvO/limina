@@ -172,9 +172,6 @@ impl Runtime {
             ));
             return;
         }
-        self.session_state
-            .session
-            .recover_unlock_from_explicit_command();
         self.reclaim_local_focus().await;
         let _ = reply.send(Reply::ok("focus claimed", None));
     }

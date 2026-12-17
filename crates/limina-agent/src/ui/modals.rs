@@ -6,7 +6,7 @@ use crate::platform;
 
 use super::views::status::{
     capture_label, effective_label, inbounds_label, lock_access_label, outbound_label,
-    participation_label, peer_error_label, reject_label, session_label, unlock_grace_label,
+    participation_label, peer_error_label, reject_label, session_label,
 };
 
 use super::AgentApp;
@@ -201,10 +201,6 @@ fn diagnostics_fields(
         (
             t(Key::DiagnosticsLockGrant).to_owned(),
             lock_access_label(status).to_owned(),
-        ),
-        (
-            t(Key::DiagnosticsUnlockWindow).to_owned(),
-            unlock_grace_label(status),
         ),
         (t(Key::DiagnosticsRecentRejection).to_owned(), rejection),
         (
@@ -781,8 +777,6 @@ mod tests {
                 reason: "LeaseBusy".to_owned(),
             }),
             remote_lock_allowed: true,
-            unlock_grace: "grace".to_owned(),
-            unlock_grace_expires_in_ms: Some(30_000),
             active_network: Some("net-1".to_owned()),
             last_peer_error: Some(limina_proto::LastPeerError {
                 code: limina_proto::PeerErrorCode::NetworkMismatch,
@@ -828,7 +822,6 @@ mod tests {
             Key::DiagnosticsOutbound,
             Key::DiagnosticsInbound,
             Key::DiagnosticsLockGrant,
-            Key::DiagnosticsUnlockWindow,
             Key::DiagnosticsRecentRejection,
             Key::DiagnosticsInputPolicy,
             Key::DiagnosticsSession,
@@ -863,11 +856,6 @@ mod tests {
             value_for(Key::DiagnosticsRecentRejection)
                 .expect("rejection")
                 .contains("Laptop")
-        );
-        assert!(
-            value_for(Key::DiagnosticsUnlockWindow)
-                .expect("unlock window")
-                .contains("30")
         );
         let active_labels = [
             crate::i18n::text(Lang::En, Key::StatusParticipatingActive),

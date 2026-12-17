@@ -387,8 +387,6 @@ mod tests {
             "inbounds",
             "reject",
             "remote_lock_allowed",
-            "unlock_grace",
-            "unlock_grace_expires_in_ms",
             "conflict_cooldown_ms",
             "conflict_pointer_preempts",
             "conflict_mode",

@@ -75,14 +75,6 @@ pub struct LocalSettings {
     /// Allow the current focus owner to inject input while this target user's
     /// session is locked. Local-only and off by default.
     pub remote_unlock: bool,
-    /// Bounded continuation for the current remote-unlock source after the
-    /// session becomes unlocked. Zero requires local recovery immediately.
-    #[serde(default = "default_remote_unlock_grace_ms")]
-    pub remote_unlock_grace_ms: u64,
-    /// Keep the authenticated remote-unlock source's continuity after unlock
-    /// instead of using the bounded grace window. Off by default.
-    #[serde(default)]
-    pub remote_unlock_keep_after_unlock: bool,
     /// Allow the installed LocalSystem service to launch its privileged helper
     /// for Windows lock/UAC desktops. Local-only and off by default.
     #[serde(default)]
@@ -139,10 +131,6 @@ fn default_edge_suppress_shortcut() -> String {
     DEFAULT_EDGE_SUPPRESS_SHORTCUT.to_owned()
 }
 
-fn default_remote_unlock_grace_ms() -> u64 {
-    60_000
-}
-
 fn default_emergency_hold_ms() -> u64 {
     1200
 }
@@ -177,8 +165,6 @@ impl Default for LocalSettings {
             edge_suppress_shortcut: default_edge_suppress_shortcut(),
             device_name: None,
             remote_unlock: false,
-            remote_unlock_grace_ms: default_remote_unlock_grace_ms(),
-            remote_unlock_keep_after_unlock: false,
             allow_admin_windows: false,
             visual_cues: false,
             remote_sas: false,
@@ -277,16 +263,6 @@ impl LocalSettings {
                     "device_name must be 1..=128 visible bytes".to_owned(),
                 ));
             }
-        }
-        if self.remote_unlock_grace_ms > 300_000 {
-            return Err(ConfigError::InvalidSettings(
-                "remote_unlock_grace_ms must be <= 300000".to_owned(),
-            ));
-        }
-        if self.remote_unlock_keep_after_unlock && !self.remote_unlock {
-            return Err(ConfigError::InvalidSettings(
-                "remote_unlock_keep_after_unlock requires remote_unlock".to_owned(),
-            ));
         }
         if self.remote_sas && !self.allow_admin_windows {
             return Err(ConfigError::InvalidSettings(

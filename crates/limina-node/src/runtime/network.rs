@@ -219,7 +219,6 @@ async fn on_removed_from_network(runtime: &mut Runtime, by: PeerId, network: Str
     }
     runtime.network.pairing.cancel_for_network(&network).await;
     runtime.release_all_leases(RejectReason::Unreachable).await;
-    runtime.session_state.session.clear_kept_continuity();
     runtime.clear_rejection();
     runtime.network.network_presence = NetworkPresence::Left;
     runtime.network.away_network = None;
@@ -470,7 +469,6 @@ impl Runtime {
         }
         self.network.pairing.cancel_for_network(&network).await;
         self.release_all_leases(RejectReason::Unreachable).await;
-        self.session_state.session.clear_kept_continuity();
         self.clear_rejection();
         self.network.network_presence = NetworkPresence::Closed;
         self.network.away_network = None;
@@ -2523,7 +2521,6 @@ impl Runtime {
             return;
         }
         self.release_all_leases(RejectReason::Away).await;
-        self.session_state.session.clear_kept_continuity();
         self.clear_rejection();
         self.network.network_presence = NetworkPresence::Away;
         self.session_state.local_capture = false;

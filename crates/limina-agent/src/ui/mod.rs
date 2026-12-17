@@ -361,16 +361,6 @@ fn merge_receiver_changes(
         &after.remote_unlock,
     );
     merge_changed(
-        &mut real.remote_unlock_keep_after_unlock,
-        &before.remote_unlock_keep_after_unlock,
-        &after.remote_unlock_keep_after_unlock,
-    );
-    merge_changed(
-        &mut real.remote_unlock_grace_ms,
-        &before.remote_unlock_grace_ms,
-        &after.remote_unlock_grace_ms,
-    );
-    merge_changed(
         &mut real.conflict_mode,
         &before.conflict_mode,
         &after.conflict_mode,
@@ -1098,8 +1088,6 @@ mod tests {
         model.server.status.capture_effective = true;
         model.server.status.session = "allowed".to_owned();
         model.server.status.remote_lock_allowed = true;
-        model.server.status.unlock_grace = "grace".to_owned();
-        model.server.status.unlock_grace_expires_in_ms = Some(30_000);
         model.server.status.inbounds = vec![LeaseView {
             target: "02020202020202020202020202020202".to_owned(),
             source: "01010101010101010101010101010101".to_owned(),

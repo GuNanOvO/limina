@@ -6,8 +6,8 @@
 use limina_proto::PeerId;
 
 use crate::input_state::{
-    CaptureIntent, NetworkPresence, PlatformSession, RejectReason, UnlockContinuity,
-    capture_desired, inbound_allowed_with_continuity,
+    CaptureIntent, NetworkPresence, PlatformSession, RejectReason, capture_desired,
+    inbound_allowed, inbound_verdict,
 };
 
 /// Lock/session state resolved from systemd-logind. `None` means the value
@@ -64,17 +64,6 @@ pub fn remote_lock_input_allowed(
 
 pub fn remote_unlock_gate_closed(previous: bool, next: bool) -> bool {
     previous && !next
-}
-
-/// Decide whether a remote-unlock transition should keep the authenticated
-/// source beyond the bounded grace. Only an explicit configured keep or a
-/// confidently observed no-local-devices state qualifies; unknown state must
-/// preserve the existing grace behavior.
-pub fn keep_remote_unlock_continuity(
-    keep_after_unlock: bool,
-    local_input_presence: Option<bool>,
-) -> bool {
-    keep_after_unlock || local_input_presence == Some(false)
 }
 
 pub fn lock_status_label(locked: Option<bool>) -> &'static str {
@@ -196,8 +185,6 @@ pub struct SessionGate {
     pub remote_lock_allowed: bool,
     pub last_logind: Option<LogindState>,
     pub sleep_latch: SleepLatch,
-    pub unlock_continuity: UnlockContinuity,
-    pub remote_unlock_source: Option<PeerId>,
     /// Last Windows integrity-boundary generation applied.
     pub capture_block_generation: u32,
 }
@@ -213,8 +200,6 @@ impl Default for SessionGate {
             remote_lock_allowed: false,
             last_logind: None,
             sleep_latch: SleepLatch::default(),
-            unlock_continuity: UnlockContinuity::Normal,
-            remote_unlock_source: None,
             capture_block_generation: 0,
         }
     }
@@ -343,60 +328,18 @@ impl SessionGate {
         }
     }
 
-    pub fn inbound_allowed(&self, presence: NetworkPresence, source: PeerId, now_ms: u64) -> bool {
-        inbound_allowed_with_continuity(
-            presence,
-            self.platform_session,
-            self.remote_lock_allowed,
-            self.unlock_continuity,
-            source,
-            now_ms,
-        )
-        .is_ok()
+    pub fn inbound_allowed(&self, presence: NetworkPresence) -> bool {
+        inbound_allowed(presence, self.platform_session, self.remote_lock_allowed)
     }
 
-    pub fn inbound_reject_reason(
-        &self,
-        presence: NetworkPresence,
-        source: PeerId,
-        now_ms: u64,
-    ) -> RejectReason {
-        inbound_allowed_with_continuity(
-            presence,
-            self.platform_session,
-            self.remote_lock_allowed,
-            self.unlock_continuity,
-            source,
-            now_ms,
-        )
-        .err()
-        .unwrap_or(RejectReason::NotTarget)
+    pub fn inbound_reject_reason(&self, presence: NetworkPresence) -> RejectReason {
+        inbound_verdict(presence, self.platform_session, self.remote_lock_allowed)
+            .err()
+            .unwrap_or(RejectReason::NotTarget)
     }
 
     pub fn capture_desired(&self, focus: PeerId, local: PeerId) -> bool {
         capture_desired(self.capture_intent, focus, local)
-    }
-
-    pub fn note_remote_unlock_source(&mut self, source: PeerId) {
-        if self.platform_session == PlatformSession::Locked && self.remote_lock_allowed {
-            self.remote_unlock_source = Some(source);
-        }
-    }
-
-    pub fn recover_unlock_from_physical_input(&mut self) {
-        self.unlock_continuity.recover_from_physical_input();
-        self.remote_unlock_source = None;
-    }
-
-    pub fn recover_unlock_from_explicit_command(&mut self) {
-        self.unlock_continuity.recover_from_explicit_command();
-        self.remote_unlock_source = None;
-    }
-
-    /// Clear an indefinite kept continuity without altering bounded grace
-    /// state used when keep-after-unlock is disabled.
-    pub fn clear_kept_continuity(&mut self) {
-        self.unlock_continuity.clear_kept();
     }
 
     /// Enter a sleep cycle, returning true only for the first notification.
@@ -433,10 +376,8 @@ impl SessionGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input_state::inbound_allowed_with_continuity;
 
     const TARGET: u32 = 1000;
-    const SOURCE: PeerId = PeerId([0xaa; 16]);
 
     fn state(locked: Option<bool>, active_uid: Option<u32>) -> LogindState {
         LogindState {
@@ -504,15 +445,6 @@ mod tests {
         assert!(!remote_unlock_gate_closed(false, true));
         assert!(!remote_unlock_gate_closed(true, true));
         assert!(!remote_unlock_gate_closed(false, false));
-    }
-
-    #[test]
-    fn no_device_keep_requires_confident_absence_or_explicit_setting() {
-        assert!(keep_remote_unlock_continuity(true, None));
-        assert!(keep_remote_unlock_continuity(true, Some(true)));
-        assert!(keep_remote_unlock_continuity(false, Some(false)));
-        assert!(!keep_remote_unlock_continuity(false, Some(true)));
-        assert!(!keep_remote_unlock_continuity(false, None));
     }
 
     #[test]
@@ -663,10 +595,9 @@ mod tests {
     }
 
     #[test]
-    fn session_gate_matches_the_legacy_session_decisions() {
+    fn session_gate_enforces_active_session_inbound_policy() {
         let local = PeerId([0x11; 16]);
         let focus = PeerId([0x22; 16]);
-        let other = PeerId([0x33; 16]);
         let presences = [
             NetworkPresence::Active,
             NetworkPresence::Away,
@@ -678,75 +609,43 @@ mod tests {
             PlatformSession::Locked,
             PlatformSession::Inactive,
             PlatformSession::Unknown,
-        ];
-        let continuities = [
-            UnlockContinuity::Normal,
-            UnlockContinuity::Grace {
-                source: SOURCE,
-                expires_at_ms: 500,
-            },
-            UnlockContinuity::Expired,
+            PlatformSession::Blocked,
         ];
         for presence in presences {
             for platform_session in sessions {
                 for remote_lock_allowed in [false, true] {
-                    for unlock_continuity in continuities {
-                        let gate = SessionGate {
-                            capture_intent: CaptureIntent::Off,
-                            platform_session,
-                            logind_lockdown: false,
-                            remote_lock_allowed,
-                            last_logind: None,
-                            sleep_latch: SleepLatch::default(),
-                            unlock_continuity,
-                            remote_unlock_source: None,
-                            capture_block_generation: 0,
-                        };
-                        assert_eq!(
-                            gate.session_enabled(presence),
-                            presence == NetworkPresence::Active
-                                && platform_session == PlatformSession::Allowed
-                        );
-                        assert_eq!(
-                            gate.capture_desired(focus, local),
-                            capture_desired(CaptureIntent::Off, focus, local)
-                        );
-                        let expected = inbound_allowed_with_continuity(
-                            presence,
-                            platform_session,
-                            remote_lock_allowed,
-                            unlock_continuity,
-                            SOURCE,
-                            100,
-                        );
-                        assert_eq!(
-                            gate.inbound_allowed(presence, SOURCE, 100),
-                            expected.is_ok(),
-                            "{presence:?} {platform_session:?} {remote_lock_allowed} {unlock_continuity:?}"
-                        );
-                        assert_eq!(
-                            gate.inbound_reject_reason(presence, SOURCE, 100),
-                            expected.err().unwrap_or(RejectReason::NotTarget),
-                            "{presence:?} {platform_session:?} {remote_lock_allowed} {unlock_continuity:?}"
-                        );
-                    }
+                    let gate = SessionGate {
+                        capture_intent: CaptureIntent::Off,
+                        platform_session,
+                        logind_lockdown: false,
+                        remote_lock_allowed,
+                        last_logind: None,
+                        sleep_latch: SleepLatch::default(),
+                        capture_block_generation: 0,
+                    };
+                    assert_eq!(
+                        gate.session_enabled(presence),
+                        presence == NetworkPresence::Active
+                            && platform_session == PlatformSession::Allowed
+                    );
+                    assert_eq!(
+                        gate.capture_desired(focus, local),
+                        capture_desired(CaptureIntent::Off, focus, local)
+                    );
+                    let expected = inbound_verdict(presence, platform_session, remote_lock_allowed);
+                    assert_eq!(
+                        gate.inbound_allowed(presence),
+                        expected.is_ok(),
+                        "{presence:?} {platform_session:?} {remote_lock_allowed}"
+                    );
+                    assert_eq!(
+                        gate.inbound_reject_reason(presence),
+                        expected.err().unwrap_or(RejectReason::NotTarget),
+                        "{presence:?} {platform_session:?} {remote_lock_allowed}"
+                    );
                 }
             }
         }
-
-        let mut locked = SessionGate {
-            platform_session: PlatformSession::Locked,
-            remote_lock_allowed: true,
-            ..SessionGate::default()
-        };
-        locked.note_remote_unlock_source(SOURCE);
-        assert_eq!(locked.remote_unlock_source, Some(SOURCE));
-        locked.platform_session = PlatformSession::Allowed;
-        locked.note_remote_unlock_source(other);
-        assert_eq!(locked.remote_unlock_source, Some(SOURCE));
-        locked.recover_unlock_from_physical_input();
-        assert_eq!(locked.remote_unlock_source, None);
-        assert_eq!(locked.unlock_continuity, UnlockContinuity::Normal);
     }
 
     #[test]
@@ -758,38 +657,28 @@ mod tests {
             NetworkPresence::Closed,
         ] {
             for remote_lock_allowed in [false, true] {
-                for unlock_continuity in [
-                    UnlockContinuity::Normal,
-                    UnlockContinuity::Grace {
-                        source: SOURCE,
-                        expires_at_ms: u64::MAX,
-                    },
-                    UnlockContinuity::Expired,
-                ] {
-                    let gate = SessionGate {
-                        platform_session: PlatformSession::Blocked,
-                        remote_lock_allowed,
-                        unlock_continuity,
-                        ..SessionGate::default()
-                    };
-                    assert!(!gate.session_enabled(presence));
-                    assert!(!gate.inbound_allowed(presence, SOURCE, 100));
-                    assert_eq!(
-                        gate.inbound_reject_reason(presence, SOURCE, 100),
-                        if presence == NetworkPresence::Active {
-                            RejectReason::SessionUnavailable
-                        } else {
-                            match presence {
-                                NetworkPresence::Away => RejectReason::Away,
-                                NetworkPresence::Left | NetworkPresence::Closed => {
-                                    RejectReason::Unreachable
-                                }
-                                NetworkPresence::Active => unreachable!(),
+                let gate = SessionGate {
+                    platform_session: PlatformSession::Blocked,
+                    remote_lock_allowed,
+                    ..SessionGate::default()
+                };
+                assert!(!gate.session_enabled(presence));
+                assert!(!gate.inbound_allowed(presence));
+                assert_eq!(
+                    gate.inbound_reject_reason(presence),
+                    if presence == NetworkPresence::Active {
+                        RejectReason::SessionUnavailable
+                    } else {
+                        match presence {
+                            NetworkPresence::Away => RejectReason::Away,
+                            NetworkPresence::Left | NetworkPresence::Closed => {
+                                RejectReason::Unreachable
                             }
-                        },
-                        "{presence:?} {remote_lock_allowed} {unlock_continuity:?}"
-                    );
-                }
+                            NetworkPresence::Active => unreachable!(),
+                        }
+                    },
+                    "{presence:?} {remote_lock_allowed}"
+                );
             }
         }
     }
