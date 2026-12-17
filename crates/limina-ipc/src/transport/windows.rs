@@ -40,13 +40,14 @@ use windows_sys::Win32::Security::WinTrust::{
     WinVerifyTrust,
 };
 use windows_sys::Win32::Security::{
-    ACL, CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx,
-    EqualSid, GetTokenInformation, InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
-    SecurityImpersonation, SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_ALL_ACCESS,
-    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenElevation,
-    TokenGroups, TokenPrimary, TokenSessionId, TokenUser, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid,
+    ACL, CreateRestrictedToken, CreateWellKnownSid, DuplicateTokenEx, EqualSid,
+    GetTokenInformation, InitializeSecurityDescriptor, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_CHANGE_NOTIFY_NAME, SE_TCB_NAME,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SecurityImpersonation,
+    SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+    TokenGroups, TokenPrimary, TokenPrivileges, TokenSessionId, TokenUser,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_APPEND_DATA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -583,7 +584,13 @@ impl Drop for LocalAcl {
 }
 
 fn cancelled_overlapped_outcome(completed: bool, transferred: u32) -> io::Result<usize> {
-    if completed && transferred > 0 {
+    // Even when GetOverlappedResult reports failure after CancelIoEx, the
+    // transfer counter still reports bytes that were actually moved. Those
+    // bytes are already consumed from the pipe/stream, so discarding them
+    // would desynchronize the line protocol. Only a zero transfer is a pure
+    // timeout.
+    let _ = completed;
+    if transferred > 0 {
         Ok(transferred as usize)
     } else {
         Err(io::Error::new(
@@ -1262,6 +1269,85 @@ pub fn spawn_session_helper(
     attach_helper_to_job(job, process_info, "session", pipe, false)
 }
 
+fn helper_privilege_is_retained(
+    entry: &LUID_AND_ATTRIBUTES,
+    keep: &[windows_sys::Win32::Foundation::LUID],
+) -> bool {
+    !keep
+        .iter()
+        .any(|kept| kept.LowPart == entry.Luid.LowPart && kept.HighPart == entry.Luid.HighPart)
+}
+
+/// Build the delete-privilege list for the privileged session helper.
+///
+/// The helper runs as a restricted LocalSystem token in the interactive
+/// session. Every optional administrative privilege is deleted except:
+/// - `SeChangeNotifyPrivilege`, required for ordinary path traversal; and
+/// - `SeTcbPrivilege`, required narrowly by the `WTSQueryUserToken` session
+///   lock fallback when direct `LockWorkStation` fails. The fallback enables
+///   it only around that call and disables it immediately afterwards; no
+///   other helper operation consults it.
+fn privileged_helper_privileges_to_delete(primary: HANDLE) -> io::Result<Vec<LUID_AND_ATTRIBUTES>> {
+    let mut length = 0u32;
+    // SAFETY: first call queries the required buffer length only.
+    unsafe { GetTokenInformation(primary, TokenPrivileges, null_mut(), 0, &mut length) };
+    if length == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: the word-aligned buffer is at least `length` bytes and the
+    // token handle has TOKEN_QUERY access.
+    if unsafe {
+        GetTokenInformation(
+            primary,
+            TokenPrivileges,
+            buffer.as_mut_ptr().cast(),
+            length,
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful TokenPrivileges query wrote a TOKEN_PRIVILEGES
+    // header followed by `PrivilegeCount` LUID_AND_ATTRIBUTES entries.
+    let privileges = unsafe { &*buffer.as_ptr().cast::<TOKEN_PRIVILEGES>() };
+    let count = privileges.PrivilegeCount as usize;
+    // SAFETY: the buffer length returned by Windows covers all entries; the
+    // fixed array in TOKEN_PRIVILEGES is the first entry's storage.
+    let entries = unsafe { std::slice::from_raw_parts(privileges.Privileges.as_ptr(), count) };
+    let mut tcb = windows_sys::Win32::Foundation::LUID {
+        LowPart: 0,
+        HighPart: 0,
+    };
+    let mut change_notify = windows_sys::Win32::Foundation::LUID {
+        LowPart: 0,
+        HighPart: 0,
+    };
+    // SAFETY: both names are static NUL-terminated UTF-16 strings and the
+    // output LUIDs are writable stack slots.
+    let tcb_ok = unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_TCB_NAME, &mut tcb) };
+    if tcb_ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: same contract as the SeTcb lookup above.
+    let change_ok = unsafe {
+        LookupPrivilegeValueW(std::ptr::null(), SE_CHANGE_NOTIFY_NAME, &mut change_notify)
+    };
+    if change_ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let keep = [tcb, change_notify];
+    Ok(entries
+        .iter()
+        .filter(|entry| helper_privilege_is_retained(entry, &keep))
+        .map(|entry| LUID_AND_ATTRIBUTES {
+            Luid: entry.Luid,
+            Attributes: 0,
+        })
+        .collect())
+}
+
 /// Start the privileged per-session helper from the LocalSystem service. The
 /// service token is duplicated as a primary token, assigned to `session`, and
 /// used with `CreateProcessAsUserW`; the helper listens on a SYSTEM-only pipe.
@@ -1320,21 +1406,26 @@ pub fn spawn_privileged_session_helper(
         return Err(io::Error::last_os_error());
     }
     let primary = OwnedHandle::new(primary)?;
-    // Drop every optional privilege (SeDebug, SeTcb, SeLoadDriver, ...) from
-    // the child while keeping its LocalSystem identity and session. Input
-    // injection and desktop switching need the interactive session, not the
-    // service's administrative privileges.
+    // Delete every optional privilege from the child while keeping its
+    // LocalSystem identity and session. SeChangeNotify stays for ordinary
+    // path traversal; SeTcb is retained narrowly for the remote-lock
+    // session-user fallback and is only enabled around WTSQueryUserToken.
+    // Input injection and desktop switching need the interactive session,
+    // not the service's administrative privileges.
+    let delete_privileges = privileged_helper_privileges_to_delete(primary.raw())?;
+    let delete_count = u32::try_from(delete_privileges.len())
+        .map_err(|_| io::Error::other("token privilege count overflow"))?;
     let mut restricted = null_mut();
-    // SAFETY: `primary` is a live primary token; all empty optional arrays are
-    // null with zero counts.
+    // SAFETY: `primary` is a live primary token; the delete array and counts
+    // describe the unnecessary optional privileges enumerated above.
     if unsafe {
         CreateRestrictedToken(
             primary.raw(),
-            DISABLE_MAX_PRIVILEGE,
+            0,
             0,
             null(),
-            0,
-            null(),
+            delete_count,
+            delete_privileges.as_ptr(),
             0,
             null(),
             &mut restricted,
@@ -1712,9 +1803,8 @@ mod tests {
         );
         assert_eq!(
             cancelled_overlapped_outcome(false, 9)
-                .expect_err("failed completion is a timeout")
-                .kind(),
-            io::ErrorKind::TimedOut
+                .expect("partial bytes survive a failed completion"),
+            9
         );
         assert_eq!(
             cancelled_overlapped_outcome(true, 0)
@@ -1722,6 +1812,30 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn privileged_helper_retains_only_tcb_and_change_notify() {
+        let keep = [
+            windows_sys::Win32::Foundation::LUID {
+                LowPart: 10,
+                HighPart: 0,
+            },
+            windows_sys::Win32::Foundation::LUID {
+                LowPart: 11,
+                HighPart: 0,
+            },
+        ];
+        let entry = |low| LUID_AND_ATTRIBUTES {
+            Luid: windows_sys::Win32::Foundation::LUID {
+                LowPart: low,
+                HighPart: 0,
+            },
+            Attributes: 0,
+        };
+        assert!(!helper_privilege_is_retained(&entry(10), &keep));
+        assert!(!helper_privilege_is_retained(&entry(11), &keep));
+        assert!(helper_privilege_is_retained(&entry(12), &keep));
     }
 
     #[test]

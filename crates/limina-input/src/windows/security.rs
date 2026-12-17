@@ -2,6 +2,8 @@
 //! Pure comparisons stay platform neutral so Linux tests cover the decision
 //! table; Win32 token/desktop queries live in the `win32` submodule.
 
+use std::time::{Duration, Instant};
+
 /// Token integrity levels relevant to UIPI. Ordering is policy, not SID
 /// numeric order: higher levels can block injection from lower ones.
 /// `MediumPlus` is a Medium token carrying `TokenUIAccess`, which can still
@@ -158,6 +160,98 @@ pub fn confirm_transient(
     }
 }
 
+#[derive(Debug, Clone)]
+struct PendingTransient {
+    first: CaptureDecision,
+    retry_at: Instant,
+}
+
+/// Persistent state for one delayed transient confirmation.
+///
+/// The Windows helper loop races request handling against `next_event` in a
+/// `select!`; any future that sleeps while holding the retry state can be
+/// dropped by a concurrent request. Keeping the pending confirmation here
+/// makes cancellation harmless: request handling can interrupt the wait and
+/// the same pending retry resumes on the next loop turn.
+#[derive(Debug, Default)]
+pub struct TransientConfirmation {
+    pending: Option<PendingTransient>,
+}
+
+impl TransientConfirmation {
+    /// Begin a new observation if no transient confirmation is pending.
+    /// Returns `Some` when the decision is final immediately.
+    pub fn begin(
+        &mut self,
+        first: CaptureDecision,
+        now: Instant,
+        delay: Duration,
+    ) -> Option<CaptureDecision> {
+        if self.pending.is_some() {
+            return None;
+        }
+        if first.is_transient() {
+            self.pending = Some(PendingTransient {
+                first,
+                retry_at: now + delay,
+            });
+            None
+        } else {
+            Some(first)
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|pending| pending.retry_at)
+    }
+
+    /// Remove and return the pending first decision once its retry deadline
+    /// has passed. Callers pass it to `confirm_transient` with their own
+    /// evaluator, avoiding a borrow of both the state and the caller.
+    pub fn take_due(&mut self, now: Instant) -> Option<CaptureDecision> {
+        let due = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| now >= pending.retry_at);
+        if !due {
+            return None;
+        }
+        self.pending.take().map(|pending| pending.first)
+    }
+
+    /// Resolve the pending confirmation once its retry deadline has passed.
+    /// Returns `None` before the deadline or when nothing is pending.
+    pub fn resolve_if_due(
+        &mut self,
+        now: Instant,
+        retry: impl FnOnce() -> CaptureDecision,
+    ) -> Option<CaptureDecision> {
+        let first = self.take_due(now)?;
+        Some(confirm_transient(first, retry))
+    }
+}
+
+/// Combine the result of an impersonated `LockWorkStation` attempt with the
+/// mandatory `RevertToSelf` call. A failed revert must never be hidden by a
+/// lock failure or by the token handle being closed.
+pub fn lock_after_impersonation(
+    locked: std::io::Result<()>,
+    reverted: std::io::Result<()>,
+) -> std::io::Result<()> {
+    match (locked, reverted) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(err)) => Err(err),
+        (Err(err), Ok(())) => Err(err),
+        (Err(locked), Err(revert)) => Err(std::io::Error::other(format!(
+            "LockWorkStation failed ({locked}); RevertToSelf failed ({revert})"
+        ))),
+    }
+}
+
 /// Pure capture policy decision. See [`block_reason`] for the fail-closed view.
 pub fn capture_decision_from_parts(
     desktop: DesktopQuery,
@@ -286,11 +380,14 @@ mod win32 {
     use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, GENERIC_ALL, HANDLE, HWND,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOT_ALL_ASSIGNED, GENERIC_ALL, GetLastError,
+        HANDLE, HWND, LUID,
     };
     use windows_sys::Win32::Security::{
-        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, ImpersonateLoggedOnUser,
-        RevertToSelf, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
+        AdjustTokenPrivileges, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+        ImpersonateLoggedOnUser, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, RevertToSelf,
+        SE_PRIVILEGE_ENABLED, SE_TCB_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_MANDATORY_LABEL,
+        TOKEN_PRIVILEGES, TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
     };
     use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken};
     use windows_sys::Win32::System::StationsAndDesktops::{
@@ -307,7 +404,8 @@ mod win32 {
 
     use super::{
         CaptureDecision, DesktopQuery, ForegroundQuery, Integrity, capture_decision_from_parts,
-        capture_decision_privileged_from_parts, integrity_from_rid, secure_desktop,
+        capture_decision_privileged_from_parts, integrity_from_rid, lock_after_impersonation,
+        secure_desktop,
     };
 
     // Win32_System_Shutdown is not enabled in the workspace feature set, so
@@ -539,36 +637,112 @@ mod win32 {
         }
     }
 
+    /// Enable or disable `SeTcbPrivilege` on the current process token for
+    /// the narrow `WTSQueryUserToken` section of the lock fallback. The
+    /// privileged helper keeps this one privilege in its restricted token
+    /// solely for the session-user lock fallback; all other optional
+    /// privileges are deleted at launch.
+    fn set_se_tcb_privilege(enabled: bool) -> io::Result<()> {
+        // SAFETY: GetCurrentProcess returns a valid pseudo-handle.
+        let process = unsafe { GetCurrentProcess() };
+        let mut token: HANDLE = null_mut();
+        // SAFETY: `token` is a writable HANDLE slot and `process` is valid.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &mut token) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        // SAFETY: `luid` is writable and SE_TCB_NAME is a static UTF-16
+        // NUL-terminated privilege name.
+        let lookup = unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_TCB_NAME, &mut luid) };
+        if lookup == 0 {
+            let error = io::Error::last_os_error();
+            close(token);
+            return Err(error);
+        }
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: if enabled { SE_PRIVILEGE_ENABLED } else { 0 },
+            }],
+        };
+        // SAFETY: the struct contains one LUID_AND_ATTRIBUTES and the token
+        // handle has TOKEN_ADJUST_PRIVILEGES access.
+        let adjusted =
+            unsafe { AdjustTokenPrivileges(token, 0, &privileges, 0, null_mut(), null_mut()) };
+        let mut result = Ok(());
+        if adjusted == 0 {
+            result = Err(io::Error::last_os_error());
+        } else {
+            // SAFETY: GetLastError reads the calling thread's last error.
+            let code = unsafe { GetLastError() };
+            if code == ERROR_NOT_ALL_ASSIGNED {
+                result = Err(io::Error::from_raw_os_error(code as i32));
+            }
+        }
+        close(token);
+        result
+    }
+
+    fn revert_to_self() -> io::Result<()> {
+        let mut last_error = None;
+        for _ in 0..3 {
+            // SAFETY: RevertToSelf has no arguments and returns BOOL.
+            if unsafe { RevertToSelf() } != 0 {
+                return Ok(());
+            }
+            last_error = Some(io::Error::last_os_error());
+            std::thread::yield_now();
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("RevertToSelf failed")))
+    }
+
     fn lock_workstation_as_session_user() -> io::Result<()> {
         let mut session = 0u32;
         // SAFETY: ProcessIdToSessionId writes one u32 into the provided slot.
         if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        // The privileged helper's restricted token retains only SeTcb for
+        // this fallback. Enable it only around the token query and restore
+        // the token's previous disabled state immediately afterwards.
+        set_se_tcb_privilege(true)?;
         let mut token: HANDLE = null_mut();
         // SAFETY: token is a writable HANDLE slot; success returns an owned
         // primary token for the active user of this session.
-        if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
-            return Err(io::Error::last_os_error());
+        let queried = unsafe { WTSQueryUserToken(session, &mut token) };
+        let query_error = if queried == 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        let disable_result = set_se_tcb_privilege(false);
+        if let Some(error) = query_error {
+            let _ = disable_result;
+            return Err(error);
+        }
+        if let Err(error) = disable_result {
+            close(token);
+            return Err(error);
         }
         // SAFETY: token is a live token handle from WTSQueryUserToken.
         if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
             let error = io::Error::last_os_error();
             // SAFETY: token is owned by this function.
-            unsafe { CloseHandle(token) };
+            close(token);
             return Err(error);
         }
         let locked = lock_workstation_direct();
-        // SAFETY: the thread is impersonating and must always revert.
-        if unsafe { RevertToSelf() } == 0 && locked.is_ok() {
-            let error = io::Error::last_os_error();
-            // SAFETY: token is owned by this function.
-            unsafe { CloseHandle(token) };
-            return Err(error);
-        }
-        // SAFETY: token is owned by this function.
-        unsafe { CloseHandle(token) };
-        locked
+        let reverted = revert_to_self();
+        // SAFETY: token is owned by this function. Closing it never ends an
+        // impersonation, so the revert result is combined explicitly below.
+        close(token);
+        lock_after_impersonation(locked, reverted)
     }
 
     /// Lock the interactive workstation from the session helper. The calling
@@ -677,11 +851,12 @@ mod win32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CaptureDecision, DesktopQuery, ForegroundQuery, Integrity, block_reason,
-        block_reason_privileged, blocks_capture, capture_decision_from_parts,
+        CaptureDecision, DesktopQuery, ForegroundQuery, Integrity, TransientConfirmation,
+        block_reason, block_reason_privileged, blocks_capture, capture_decision_from_parts,
         capture_decision_privileged_from_parts, confirm_transient, integrity_from_rid,
-        secure_desktop,
+        lock_after_impersonation, secure_desktop,
     };
+    use std::time::{Duration, Instant};
 
     #[test]
     fn transient_foreground_unavailable_requires_confirmation() {
@@ -885,6 +1060,95 @@ mod tests {
                 "rid={rid:#x} ui_access={ui_access}"
             );
         }
+    }
+
+    #[test]
+    fn transient_confirmation_survives_interleaved_observations() {
+        let mut state = TransientConfirmation::default();
+        let start = Instant::now();
+        let transient = CaptureDecision::Transient("foreground unavailable".to_owned());
+        assert!(
+            state
+                .begin(transient.clone(), start, Duration::from_millis(30))
+                .is_none()
+        );
+        assert!(state.is_pending());
+        assert_eq!(state.deadline(), Some(start + Duration::from_millis(30)));
+
+        // A concurrent request or tick can poll before the deadline without
+        // losing the pending retry or starting a second evaluation.
+        assert!(
+            state
+                .begin(
+                    CaptureDecision::Ready,
+                    start + Duration::from_millis(10),
+                    Duration::from_millis(30)
+                )
+                .is_none()
+        );
+        assert!(
+            state
+                .resolve_if_due(start + Duration::from_millis(29), || CaptureDecision::Ready)
+                .is_none()
+        );
+        assert!(state.is_pending());
+
+        assert_eq!(
+            state.resolve_if_due(start + Duration::from_millis(30), || {
+                CaptureDecision::Ready
+            }),
+            Some(CaptureDecision::Ready)
+        );
+        assert!(!state.is_pending());
+        assert!(
+            state
+                .resolve_if_due(start + Duration::from_millis(40), || CaptureDecision::Ready)
+                .is_none()
+        );
+
+        // Two consecutive transient observations still confirm the block.
+        assert!(
+            state
+                .begin(transient.clone(), start, Duration::from_millis(30))
+                .is_none()
+        );
+        assert_eq!(
+            state.resolve_if_due(start + Duration::from_millis(30), || {
+                CaptureDecision::Transient("still unavailable".to_owned())
+            }),
+            Some(CaptureDecision::Blocked("still unavailable".to_owned()))
+        );
+
+        // Deterministic decisions do not enter the retry state.
+        assert_eq!(
+            state.begin(CaptureDecision::Ready, start, Duration::from_millis(30)),
+            Some(CaptureDecision::Ready)
+        );
+        assert!(!state.is_pending());
+    }
+
+    #[test]
+    fn lock_and_revert_results_never_hide_a_failed_revert() {
+        assert!(lock_after_impersonation(Ok(()), Ok(())).is_ok());
+        assert_eq!(
+            lock_after_impersonation(Err(std::io::Error::other("lock failed")), Ok(()))
+                .expect_err("lock failure is reported")
+                .to_string(),
+            "lock failed"
+        );
+        let revert_only =
+            lock_after_impersonation(Ok(()), Err(std::io::Error::other("revert failed")))
+                .expect_err("revert failure is reported");
+        assert!(revert_only.to_string().contains("revert failed"));
+
+        let combined = lock_after_impersonation(
+            Err(std::io::Error::other("lock failed")),
+            Err(std::io::Error::other("revert failed")),
+        )
+        .expect_err("both failures are reported")
+        .to_string();
+        assert!(combined.contains("lock failed"));
+        assert!(combined.contains("revert failed"));
     }
 
     #[test]

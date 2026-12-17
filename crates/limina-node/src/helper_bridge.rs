@@ -84,6 +84,8 @@ pub(crate) enum HelperCommand {
     Apply(InputBatch),
     ApplyNow(InputBatch),
     ReleaseAll,
+    /// Ordered release with completion acknowledgement used before SendSAS.
+    ReleaseAllAck(oneshot::Sender<bool>),
     LockWorkstation,
     ReleaseLocal,
     ReleaseLocalAck(oneshot::Sender<bool>),
@@ -952,7 +954,9 @@ pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCo
         }
         // Keep the lock action ordered after any already-queued Apply batch
         // (so injected Win/L modifiers exist and are released by the helper).
-        // Fall back to the critical queue only if the normal queue is full.
+        // Fall back to the critical queue only if the normal queue is full;
+        // the helper drains queued Apply batches before executing a critical
+        // lock so the fallback cannot overtake earlier input.
         lock @ HelperCommand::LockWorkstation => match helper.apply.try_send(lock) {
             Ok(()) => true,
             Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => {
@@ -960,7 +964,50 @@ pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCo
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
         },
+        // Pre-SAS release must stay FIFO behind the current input batch. Only
+        // this rare command waits for bounded queue capacity instead of
+        // falling back to a priority queue that would reorder it.
+        command @ HelperCommand::ReleaseAllAck(_) => match helper.apply.try_send(command) {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => {
+                match tokio::time::timeout(Duration::from_millis(500), helper.apply.send(command))
+                    .await
+                {
+                    Ok(Ok(())) => true,
+                    Ok(Err(_)) => false,
+                    Err(_) => {
+                        tracing::warn!(
+                            "helper apply queue full; dropping ordered ReleaseAll before SAS"
+                        );
+                        false
+                    }
+                }
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+        },
         command => helper.critical.send(command).is_ok(),
+    }
+}
+
+/// Queue an acknowledged ReleaseAll behind already-submitted Apply batches
+/// and wait for the helper to confirm it completed. Used before SendSAS so
+/// synthetic Ctrl/Alt/Delete never stay held across the secure desktop.
+pub(crate) async fn release_all_ordered(helper: &Option<HelperHandle>) -> bool {
+    if helper.is_none() {
+        // No helper means no helper-injected keys can be stuck.
+        return true;
+    }
+    let (ack_tx, ack_rx) = oneshot::channel();
+    if !send_helper(helper, HelperCommand::ReleaseAllAck(ack_tx)).await {
+        return false;
+    }
+    match tokio::time::timeout(Duration::from_secs(1), ack_rx).await {
+        Ok(Ok(ok)) => ok,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            tracing::warn!("helper ReleaseAll acknowledgement timed out before SAS");
+            false
+        }
     }
 }
 
@@ -1521,6 +1568,80 @@ mod helper_loop_ordering_tests {
             .expect("fake helper did not exit")
             .expect("fake helper task");
         std::iter::from_fn(|| fixture.observed.try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    async fn full_apply_queue_and_acknowledged_release_keep_fifo_order() {
+        let mut fixture = start().await;
+        let handle = Some(super::HelperHandle {
+            apply: fixture.commands.clone(),
+            critical: fixture.critical.clone(),
+            warp: fixture.warps.clone(),
+        });
+        let mut queued = 0u32;
+        loop {
+            let batch = batch(
+                1,
+                queued,
+                vec![rel(0, i32::from((queued as u16) + 1)), syn()],
+            );
+            match fixture.commands.try_send(HelperCommand::Apply(batch)) {
+                Ok(()) => queued += 1,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => break,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    panic!("command channel closed")
+                }
+            }
+        }
+        assert!(queued > 0, "test queue must contain queued Apply batches");
+        assert!(
+            super::send_helper(&handle, HelperCommand::LockWorkstation).await,
+            "lock fallback must be accepted even when the apply queue is full"
+        );
+        let first = next_observed(&mut fixture.observed).await;
+        assert_eq!(
+            first.kind, "apply_fast",
+            "queued Apply batches must flush before the critical lock"
+        );
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "lock_workstation",
+            "LockWorkstation must not overtake already-queued Apply work"
+        );
+
+        // The acknowledged release shares the same ordered queue and must
+        // flush pending Apply work before invoking helper ReleaseAll.
+        fixture
+            .commands
+            .send(HelperCommand::Apply(batch(2, 1, vec![rel(0, 7), syn()])))
+            .await
+            .expect("queue apply before release");
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            super::send_helper(&handle, HelperCommand::ReleaseAllAck(ack_tx)).await,
+            "ReleaseAllAck must queue behind Apply"
+        );
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "apply_fast",
+            "current Apply batch must reach the helper before ReleaseAll"
+        );
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "release_all"
+        );
+        assert!(
+            tokio::time::timeout(WAIT, ack_rx)
+                .await
+                .expect("ack timeout")
+                .expect("ack channel")
+        );
+
+        let rest = shutdown(fixture).await;
+        assert!(
+            rest.iter().all(|item| item.kind == "shutdown"),
+            "unexpected commands after release: {rest:?}"
+        );
     }
 
     #[tokio::test]
@@ -2591,6 +2712,109 @@ mod helper_loop_ordering_tests {
         );
         assert!(input_rx.try_recv().is_err());
 
+        commands
+            .send(HelperCommand::Shutdown)
+            .await
+            .expect("shutdown helper loop");
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("helper loop did not exit")
+            .expect("helper task");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn old_protocol_v10_is_rejected_by_handshake_and_retried() {
+        use limina_helper::PACKAGE_VERSION;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("helper.sock");
+        let listener = UnixListener::bind(&path).expect("bind fake helper socket");
+        let (protocol_tx, mut protocol_rx) = mpsc::unbounded_channel::<&'static str>();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept helper");
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let line = lines
+                    .next_line()
+                    .await
+                    .expect("read version line")
+                    .expect("version line present");
+                let request: Request = serde_json::from_str(&line).expect("parse version");
+                assert!(matches!(request, Request::Version), "got {line}");
+                if attempt == 0 {
+                    let old = format!("protocol=10;package={PACKAGE_VERSION}");
+                    reply(&mut write, &old).await;
+                    let _ = protocol_tx.send("rejected");
+                    drop(lines);
+                    drop(write);
+                    continue;
+                }
+                reply(&mut write, &wire_version()).await;
+                for expected in ["warmup", "monitor_local", "release"] {
+                    let line = lines
+                        .next_line()
+                        .await
+                        .expect("read startup request")
+                        .expect("startup request line");
+                    let request: Request = serde_json::from_str(&line).expect("parse startup");
+                    let kind = match request {
+                        Request::Warmup => "warmup",
+                        Request::MonitorLocal => "monitor_local",
+                        Request::Release => "release",
+                        other => panic!("unexpected startup request: {other:?}"),
+                    };
+                    assert_eq!(kind, expected);
+                    reply(&mut write, "").await;
+                }
+                let _ = protocol_tx.send("accepted");
+                while let Some(line) = lines.next_line().await.expect("read request") {
+                    let request: Request = serde_json::from_str(&line).expect("parse request");
+                    let shutdown = matches!(request, Request::Shutdown);
+                    reply(&mut write, "").await;
+                    if shutdown {
+                        break;
+                    }
+                }
+            }
+        });
+        let (input_tx, _input_rx) = mpsc::channel(8);
+        let (commands, commands_rx) = mpsc::channel(8);
+        let (_critical, critical_rx) = mpsc::unbounded_channel();
+        let (_warps, warp_rx) = mpsc::channel(4);
+        let (node_tx, _node_rx) = mpsc::channel(32);
+        let task = tokio::spawn(helper_loop(
+            super::HelperLoopConfig {
+                path,
+                expected_exe: None,
+                pipe_prefix: None,
+                require_signature: false,
+                session_source: super::HelperSessionSource::Active,
+                portable_helper: None,
+            },
+            super::HelperLoopChannels {
+                input_tx,
+                commands: commands_rx,
+                critical: critical_rx,
+                warps: warp_rx,
+                node_events: node_tx,
+            },
+        ));
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(4), protocol_rx.recv())
+                .await
+                .expect("first handshake timeout")
+                .expect("protocol channel"),
+            "rejected"
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), protocol_rx.recv())
+                .await
+                .expect("retry handshake timeout")
+                .expect("protocol channel"),
+            "accepted"
+        );
         commands
             .send(HelperCommand::Shutdown)
             .await

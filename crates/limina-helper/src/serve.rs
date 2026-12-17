@@ -78,6 +78,11 @@ impl ClientSlot {
                 slot: Arc::clone(self),
             })
     }
+
+    #[cfg(windows)]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
 }
 
 /// RAII occupancy of [`ClientSlot`]; released on every exit path, including
@@ -122,6 +127,8 @@ pub(crate) trait RequestReader {
 /// channel; the `select!` branch only awaits the channel.
 pub(crate) struct LineReader {
     lines: mpsc::Receiver<io::Result<Option<String>>>,
+    task: tokio::task::JoinHandle<()>,
+    prefetched: Option<String>,
 }
 
 impl LineReader {
@@ -137,7 +144,7 @@ impl LineReader {
         R: AsyncBufRead + Unpin + Send + 'static,
     {
         let (tx, lines) = mpsc::channel(8);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut line = String::new();
             loop {
                 line.clear();
@@ -168,7 +175,28 @@ impl LineReader {
                 }
             }
         });
-        Self { lines }
+        Self {
+            lines,
+            task,
+            prefetched: None,
+        }
+    }
+
+    /// Put back a line already consumed by connection admission so the
+    /// normal serve loop sees it in order.
+    #[cfg(any(windows, test))]
+    pub(crate) fn prepend_line(&mut self, line: String) {
+        self.prefetched = Some(line);
+    }
+}
+
+impl Drop for LineReader {
+    fn drop(&mut self) {
+        // The detached read task owns the pipe read half. Without this abort
+        // the named-pipe server would stay open after a hook-loss Stop, so
+        // the node would never observe EOF and never reconnect to reinstall
+        // capture.
+        self.task.abort();
     }
 }
 
@@ -177,8 +205,14 @@ impl RequestReader for LineReader {
         &'a mut self,
         line: &'a mut String,
     ) -> io::Result<Option<&'a str>> {
+        if let Some(text) = self.prefetched.take() {
+            line.clear();
+            *line = text;
+            return Ok(Some(line.as_str()));
+        }
         match self.lines.recv().await {
             Some(Ok(Some(text))) => {
+                line.clear();
                 *line = text;
                 Ok(Some(line.as_str()))
             }
@@ -294,6 +328,7 @@ mod tests {
     use limina_helper::WireMessage;
     use std::sync::Arc;
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn line_reader_rejects_an_oversized_request_at_the_limit() {
@@ -357,5 +392,120 @@ mod tests {
             slot.try_acquire().is_some(),
             "the slot must be reusable after the client leaves"
         );
+    }
+
+    struct StopSession;
+
+    impl limina_helper::dispatch::HelperBackend for StopSession {
+        async fn warmup(&mut self) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
+        async fn prepare(&mut self) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
+        async fn grab(&mut self) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
+        async fn release(&mut self) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
+        async fn release_keep_keys(&mut self) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
+        async fn release_all(&mut self) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
+        async fn monitor_local(&mut self) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
+        async fn monitor_stop(&mut self) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
+        async fn apply(
+            &mut self,
+            _batch: &limina_proto::InputBatch,
+        ) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
+        async fn apply_fast(
+            &mut self,
+            _batch: &limina_proto::InputBatch,
+        ) -> Option<limina_helper::dispatch::Reply> {
+            None
+        }
+        async fn shutdown(&mut self) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
+    }
+
+    impl super::Session for StopSession {
+        async fn next_event(&mut self) -> std::io::Result<super::Step> {
+            Ok(super::Step::Stop)
+        }
+
+        async fn write_reply(
+            &mut self,
+            _reply: limina_helper::dispatch::Reply,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn write_invalid_request(&mut self, _err: &serde_json::Error) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn finish(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn serve_stop_drops_read_task_and_closes_the_peer_pipe() {
+        let (helper_io, peer_io) = tokio::io::duplex(64);
+        let (helper_read, helper_write) = tokio::io::split(helper_io);
+        let mut reader = super::LineReader::spawn(tokio::io::BufReader::new(helper_read));
+        // Let the reader task enter its blocking read.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut session = StopSession;
+        super::serve(&mut reader, &mut session)
+            .await
+            .expect("stop step ends cleanly");
+        drop(reader);
+        drop(helper_write);
+
+        // The split duplex stream shares one handle, so EOF only arrives once
+        // both helper halves are really dropped (no detached read task holds
+        // the read half open).
+        let (mut peer_read, _peer_write) = tokio::io::split(peer_io);
+        let mut buffer = [0u8; 8];
+        let read = tokio::time::timeout(Duration::from_secs(1), peer_read.read(&mut buffer))
+            .await
+            .expect("peer must observe EOF promptly after Step::Stop")
+            .expect("peer read succeeds");
+        assert_eq!(read, 0);
+    }
+
+    #[tokio::test]
+    async fn line_reader_prepended_line_is_delivered_before_channel_data() {
+        let (helper_io, mut peer_io) = tokio::io::duplex(64);
+        let (helper_read, _helper_write) = tokio::io::split(helper_io);
+        let mut reader = super::LineReader::spawn(tokio::io::BufReader::new(helper_read));
+        reader.prepend_line("{\"cmd\":\"shutdown\"}".to_owned());
+        peer_io
+            .write_all(b"{\"cmd\":\"ping\"}\n")
+            .await
+            .expect("write peer request");
+        let mut line = String::new();
+        let first = reader
+            .read_request_line(&mut line)
+            .await
+            .expect("read first")
+            .expect("first line");
+        assert_eq!(first, "{\"cmd\":\"shutdown\"}");
+        let second =
+            tokio::time::timeout(Duration::from_secs(1), reader.read_request_line(&mut line))
+                .await
+                .expect("second line timeout")
+                .expect("read second")
+                .expect("second line");
+        assert_eq!(second, "{\"cmd\":\"ping\"}");
     }
 }

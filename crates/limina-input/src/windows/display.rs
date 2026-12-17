@@ -14,8 +14,20 @@ use std::path::{Path, PathBuf};
 pub const CURSOR_HIDDEN_PREFIX: &str = "cursor-hidden";
 pub const MOUSEKEYS_TEMP_PREFIX: &str = "mousekeys-temp";
 
-/// Temporary directory shared by the helper instances on this host. The
-/// session id in each marker scopes recovery to the crashed session.
+/// Temporary directory shared by helper instances for the same temp scope.
+/// The session id in each marker scopes recovery to the crashed session.
+///
+/// `std::env::temp_dir()` follows each helper's environment block: a normal
+/// session helper uses the interactive user's temp, while the privileged
+/// LocalSystem helper keeps the system temp. If a helper crashes and the
+/// supervisor then flips `allow_admin_windows` before restarting, a marker can
+/// be stranded in the other temp scope. Cursor visibility recovery is
+/// unconditional on startup, and graceful `Shutdown` clears markers on every
+/// non-crash path; only a crash immediately followed by a mode flip can leave
+/// temporary MouseKeys without its marker until the next privileged helper
+/// starts. A machine-wide writable directory shared by SYSTEM and
+/// unprivileged users cannot be created securely by default, so this remains
+/// scoped per temp root and is documented as a known residual limitation.
 pub fn recovery_state_dir() -> PathBuf {
     std::env::temp_dir().join("limina")
 }
@@ -29,8 +41,12 @@ pub fn write_recovery_marker(state_dir: &Path, session: u32, prefix: &str) -> st
     std::fs::write(recovery_marker_path(state_dir, session, prefix), b"")
 }
 
-pub fn clear_recovery_marker(state_dir: &Path, session: u32, prefix: &str) {
-    let _ = std::fs::remove_file(recovery_marker_path(state_dir, session, prefix));
+pub fn clear_recovery_marker(state_dir: &Path, session: u32, prefix: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(recovery_marker_path(state_dir, session, prefix)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 pub fn recovery_marker_present(state_dir: &Path, session: u32, prefix: &str) -> bool {
@@ -53,12 +69,16 @@ pub fn recover_session_sentinels(
     restore_mouse_keys: impl FnOnce() -> bool,
 ) -> SentinelRecovery {
     let mut recovered = SentinelRecovery::default();
-    if recovery_marker_present(state_dir, session, CURSOR_HIDDEN_PREFIX) && restore_cursor() {
-        clear_recovery_marker(state_dir, session, CURSOR_HIDDEN_PREFIX);
+    if recovery_marker_present(state_dir, session, CURSOR_HIDDEN_PREFIX)
+        && restore_cursor()
+        && clear_recovery_marker(state_dir, session, CURSOR_HIDDEN_PREFIX).is_ok()
+    {
         recovered.cursor = true;
     }
-    if recovery_marker_present(state_dir, session, MOUSEKEYS_TEMP_PREFIX) && restore_mouse_keys() {
-        clear_recovery_marker(state_dir, session, MOUSEKEYS_TEMP_PREFIX);
+    if recovery_marker_present(state_dir, session, MOUSEKEYS_TEMP_PREFIX)
+        && restore_mouse_keys()
+        && clear_recovery_marker(state_dir, session, MOUSEKEYS_TEMP_PREFIX).is_ok()
+    {
         recovered.mouse_keys = true;
     }
     recovered
@@ -338,18 +358,18 @@ impl<C: CursorControl> CursorPark<C> {
         let original_position = self.control.position();
         let visible = self.control.visible();
         let hidden_visibility = visible == Some(true) && self.control.hide();
-        let mut saved_position = None;
-        if original_position.is_some() {
-            if let Some((x, y)) = self.control.park_point() {
-                if self.control.move_to(x, y) {
-                    saved_position = original_position;
-                }
-            }
-        }
-        if hidden_visibility || saved_position.is_some() {
+        let moved = original_position.is_some()
+            && self
+                .control
+                .park_point()
+                .is_some_and(|(x, y)| self.control.move_to(x, y));
+        // Keep the queried pre-capture position even when parking failed:
+        // visibility-only capture still needs the real restore coordinate so
+        // the helper can suppress the restored edge on release.
+        if hidden_visibility || moved {
             self.saved = Some(SavedCursor {
-                original_position: saved_position,
-                position_pending: saved_position.is_some(),
+                original_position,
+                position_pending: moved,
                 visibility_pending: hidden_visibility,
             });
             self.restore_pending = false;
@@ -639,7 +659,7 @@ mod win32 {
 
     fn clear_cursor_hidden_marker() {
         if let Some((state_dir, session)) = cursor_recovery_marker() {
-            clear_recovery_marker(&state_dir, session, CURSOR_HIDDEN_PREFIX);
+            let _ = clear_recovery_marker(&state_dir, session, CURSOR_HIDDEN_PREFIX);
         }
     }
 
@@ -1169,6 +1189,17 @@ mod tests {
         let recovered = recover_session_sentinels(&dir, session, || false, || false);
         assert_eq!(recovered, SentinelRecovery::default());
         assert!(recovery_marker_present(&dir, session, CURSOR_HIDDEN_PREFIX));
+
+        // A restoration whose marker cannot be deleted must not report
+        // success: the next helper startup still needs to retry it.
+        write_recovery_marker(&dir, session, MOUSEKEYS_TEMP_PREFIX).expect("mousekeys marker");
+        let blocker = dir.join("blocked");
+        write_recovery_marker(&blocker, session, MOUSEKEYS_TEMP_PREFIX).expect("nested marker");
+        let nested = blocker.join("mousekeys-temp.session-7");
+        let _ = std::fs::remove_file(&nested);
+        std::fs::create_dir(&nested).expect("directory in place of marker");
+        let recovered = recover_session_sentinels(&blocker, session, || true, || true);
+        assert!(!recovered.mouse_keys);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1307,11 +1338,22 @@ mod tests {
         };
         let mut park = CursorPark::new(cursor);
         assert!(park.begin());
+        assert_eq!(
+            park.restore_target(),
+            Some((10, 20)),
+            "visibility-only capture must retain the queried original position when parking fails"
+        );
         assert_eq!(park.control.move_calls, vec![((50, 60), false)]);
         park.restore();
         assert_eq!(park.control.position, Some((10, 20)));
         assert_eq!(park.control.restore_visibility_calls, 1);
+        assert_eq!(park.restore_target(), Some((10, 20)));
         assert!(!park.is_active());
+        assert_eq!(
+            park.control.move_calls,
+            vec![((50, 60), false)],
+            "a failed park must not trigger a spurious restore move"
+        );
 
         let cursor = FakeCursor {
             position: Some((10, 20)),

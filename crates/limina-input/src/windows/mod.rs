@@ -4,6 +4,7 @@
 //! low-level hook and injection backend is Windows only.
 
 pub mod display;
+mod hook_state;
 pub mod security;
 
 #[cfg(target_os = "windows")]

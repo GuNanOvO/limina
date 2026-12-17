@@ -42,9 +42,10 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 }
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
-/// value rather than interpreting an incompatible request stream. Version 10
-/// is the stabilization cutover: daemon and helper must be upgraded together
-/// so pre-cutover helpers fail version negotiation even where commands overlap.
+/// value rather than interpreting an incompatible request stream. Version 11
+/// adds the remote `LockWorkstation` request; version 10 helpers (and every
+/// older build) fail exact version negotiation and must be upgraded with the
+/// daemon.
 pub const PROTOCOL_VERSION: &str = "11";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum JSON line accepted from either side of the helper protocol.
@@ -939,9 +940,17 @@ mod protocol_version_tests {
 
     #[test]
     fn old_protocol_is_rejected_by_exact_comparison() {
-        let old = format!("protocol=9;package={PACKAGE_VERSION}");
+        let old = format!("protocol=10;package={PACKAGE_VERSION}");
         assert_eq!(PROTOCOL_VERSION, "11");
         assert_ne!(wire_version(), old);
+    }
+
+    #[test]
+    fn lock_workstation_request_round_trips() {
+        let line = serde_json::to_string(&Request::LockWorkstation).unwrap();
+        assert_eq!(line, r#"{"cmd":"lock_workstation"}"#);
+        let decoded: Request = serde_json::from_str(&line).unwrap();
+        assert!(matches!(decoded, Request::LockWorkstation));
     }
 
     #[test]

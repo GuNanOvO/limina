@@ -392,38 +392,33 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
 
 pub(super) async fn helper_capture_ready(runtime: &mut Runtime, generation: u32) {
     let last_logind = runtime.session_state.session.last_logind;
-    if !runtime.session_state.session.ready_capture(
+    let was_blocked = runtime.session_state.session.platform_session == PlatformSession::Blocked;
+    let recovered = runtime.session_state.session.ready_capture(
         generation,
         last_logind.as_ref(),
         runtime.session_state.target_uid,
-    ) {
-        // A normal helper reconnect also starts at generation 1. The gate is
-        // not blocked, so there is nothing to clear, but the helper may have
-        // re-grabbed during `HelperSession::start`; re-apply the desired
-        // capture so `local_capture` and `Status.capture_effective` agree.
-        let desired = runtime
-            .session_state
-            .session
-            .capture_desired(runtime.focus_state.focus, runtime.local);
-        runtime.apply_capture(desired).await;
-        if let Ok(mut status) = runtime.shared_status.lock() {
-            status.capture_effective = runtime.session_state.local_capture;
-        }
-        runtime.refresh_runtime_status();
+    );
+    if !recovered && was_blocked {
+        // A duplicate or stale generation cannot clear the active integrity
+        // block; ignore it instead of re-applying capture while blocked.
         return;
     }
-    tracing::info!(
-        generation,
-        "helper capture ready after an integrity boundary"
-    );
-    runtime.session_state.capture_block_reason = None;
+    if recovered {
+        tracing::info!(
+            generation,
+            "helper capture ready after an integrity boundary"
+        );
+        runtime.session_state.capture_block_reason = None;
+    }
     let desired = runtime
         .session_state
         .session
         .capture_desired(runtime.focus_state.focus, runtime.local);
     runtime.apply_capture(desired).await;
-    if let Ok(mut status) = runtime.shared_status.lock() {
-        status.capture_effective = runtime.session_state.local_capture;
-    }
+    // A normal helper reconnect also starts at generation 1. The gate is not
+    // blocked, but the helper may have re-grabbed during
+    // `HelperSession::start`; `refresh_runtime_status` is the single
+    // authoritative projection for enabled/capture_effective from
+    // `local_capture` and the current session state.
     runtime.refresh_runtime_status();
 }

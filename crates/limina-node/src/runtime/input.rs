@@ -47,7 +47,9 @@ fn lock_chord_trigger(held: Option<&HeldInput>, events: &[InputEvent]) -> bool {
 }
 
 /// Per-source dedup for the remote lock action. Mirrors `sas_armed`: the
-/// chord must be released before another trigger can fire.
+/// chord must be released before another trigger can fire. A complete tap
+/// delivered in one batch has `triggered == true` while `chord_held == false`;
+/// the trigger takes precedence so the lock is not discarded.
 fn remote_lock_should_send(
     target_is_windows: bool,
     session_locked: bool,
@@ -56,24 +58,57 @@ fn remote_lock_should_send(
     triggered: bool,
     chord_held: bool,
 ) -> bool {
+    if triggered && target_is_windows && !session_locked {
+        return lock_armed.insert(source);
+    }
     if !chord_held {
         lock_armed.remove(&source);
-        return false;
     }
-    if !target_is_windows || session_locked || !triggered {
-        return false;
-    }
-    lock_armed.insert(source)
+    false
 }
 
-fn send_sas_after_release(
+async fn send_sas_after_release(
     helper: &Option<HelperHandle>,
     send: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    if let Some(helper) = helper {
-        let _ = helper.critical.send(HelperCommand::ReleaseAll);
+    if !release_all_ordered(helper).await {
+        return Err(std::io::Error::other(
+            "helper did not confirm ReleaseAll before SendSAS",
+        ));
     }
     send()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REMOTE_LOCK_TARGET: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn remote_lock_target_is_windows() -> bool {
+    #[cfg(test)]
+    if let Some(value) = TEST_REMOTE_LOCK_TARGET.with(std::cell::Cell::get) {
+        return value;
+    }
+    cfg!(windows)
+}
+
+#[cfg(test)]
+pub(super) struct RemoteLockTestTarget(Option<bool>);
+
+#[cfg(test)]
+impl RemoteLockTestTarget {
+    pub(super) fn set(value: bool) -> Self {
+        let previous = TEST_REMOTE_LOCK_TARGET.with(|slot| slot.replace(Some(value)));
+        Self(previous)
+    }
+}
+
+#[cfg(test)]
+impl Drop for RemoteLockTestTarget {
+    fn drop(&mut self) {
+        TEST_REMOTE_LOCK_TARGET.with(|slot| slot.set(self.0));
+    }
 }
 
 fn sas_chord_held(keys: impl Iterator<Item = u16>) -> bool {
@@ -235,36 +270,44 @@ fn return_warp_entry(
 
 /// A remote Ctrl+Alt+Del chord transports the SAS intent over the mesh. The
 /// local service can only satisfy it when explicitly enabled and both
-/// enterprise policy switches allow SendSAS.
-pub(super) fn maybe_send_remote_sas_with(
-    runtime: &mut Runtime,
-    source: PeerId,
-    send: impl FnOnce() -> std::io::Result<()>,
-) {
+/// enterprise policy switches allow SendSAS. Arming happens before any await
+/// so duplicate frames cannot fire twice.
+fn prepare_remote_sas(runtime: &mut Runtime, source: PeerId) -> bool {
     let chord = runtime
         .inbound_held
         .get(&source)
         .is_some_and(|held| sas_chord_held(held.keys()));
     if !chord {
         runtime.input_telemetry.sas_armed.remove(&source);
-        return;
+        return false;
     }
     if !runtime.settings.remote_sas
         || !runtime.settings.allow_admin_windows
         || !runtime.input_telemetry.service_mode
     {
+        return false;
+    }
+    runtime.input_telemetry.sas_armed.insert(source)
+}
+
+#[cfg(test)]
+pub(super) async fn maybe_send_remote_sas_with(
+    runtime: &mut Runtime,
+    source: PeerId,
+    send: impl FnOnce() -> std::io::Result<()>,
+) {
+    if !prepare_remote_sas(runtime, source) {
         return;
     }
-    if !runtime.input_telemetry.sas_armed.insert(source) {
-        return;
-    }
-    if let Err(err) = send_sas_after_release(&runtime.helper, send) {
+    if let Err(err) = send_sas_after_release(&runtime.helper, send).await {
         tracing::warn!(%err, "remote Ctrl+Alt+Del was not sent");
     }
 }
 
-fn maybe_send_remote_sas(runtime: &mut Runtime, source: PeerId) {
-    maybe_send_remote_sas_with(runtime, source, crate::platform::send_sas);
+async fn send_default_remote_sas(runtime: &mut Runtime) {
+    if let Err(err) = send_sas_after_release(&runtime.helper, crate::platform::send_sas).await {
+        tracing::warn!(%err, "remote Ctrl+Alt+Del was not sent");
+    }
 }
 
 impl Runtime {
@@ -1023,10 +1066,10 @@ impl Runtime {
             }
             let lock_triggered = lock_chord_trigger(self.inbound_held.get(&source), &events);
             self.observe_inbound_held(source, &events);
-            maybe_send_remote_sas(self, source);
+            let sas_triggered = prepare_remote_sas(self, source);
             let chord_held = self.inbound_held.get(&source).is_some_and(lock_chord_held);
             let send_lock = remote_lock_should_send(
-                cfg!(windows),
+                remote_lock_target_is_windows(),
                 self.session_state.session.platform_session == PlatformSession::Locked,
                 &mut self.input_telemetry.lock_armed,
                 source,
@@ -1037,6 +1080,9 @@ impl Runtime {
             if events.is_empty() {
                 if send_lock {
                     send_helper(&self.helper, HelperCommand::LockWorkstation).await;
+                }
+                if sas_triggered {
+                    send_default_remote_sas(self).await;
                 }
                 return;
             }
@@ -1053,6 +1099,11 @@ impl Runtime {
                 // `send_helper` queues this after the Apply batch; the helper
                 // releases the injected Win/L modifiers and locks.
                 send_helper(&self.helper, HelperCommand::LockWorkstation).await;
+            }
+            if sas_triggered {
+                // Ordered ReleaseAll sits behind the Apply batch above and
+                // SendSAS only runs after the helper acknowledges it.
+                send_default_remote_sas(self).await;
             }
         } else if !events.is_empty() {
             // TCP fallback for pure motion/EV_SYN batches must match the UDP
@@ -1488,7 +1539,6 @@ mod sas_tests {
 mod lock_tests {
     use super::{
         LOCK_KEY_L, LOCK_LEFT_SUPER, LOCK_RIGHT_SUPER, lock_chord_trigger, remote_lock_should_send,
-        send_sas_after_release,
     };
     use crate::helper_bridge::{HelperCommand, HelperHandle};
     use limina_input::HeldInput;
@@ -1574,25 +1624,109 @@ mod lock_tests {
             remote_lock_should_send(true, false, &mut armed, source, true, true),
             "releasing the chord re-arms the source"
         );
+
+        let mut complete = HashSet::new();
+        assert!(
+            remote_lock_should_send(true, false, &mut complete, source, true, false),
+            "a complete Win+L tap in one batch has triggered=true and chord_held=false"
+        );
+        assert!(
+            !remote_lock_should_send(true, false, &mut complete, source, true, false),
+            "the complete tap must still dedup until a non-trigger batch releases it"
+        );
+        assert!(!remote_lock_should_send(
+            true,
+            false,
+            &mut complete,
+            source,
+            false,
+            false
+        ));
+        assert!(complete.is_empty());
     }
 
-    #[test]
-    fn send_sas_queues_release_all_before_triggering_sas() {
-        let (apply, _apply_rx) = tokio::sync::mpsc::channel(4);
-        let (critical, mut critical_rx) = tokio::sync::mpsc::unbounded_channel();
+    #[tokio::test]
+    async fn send_sas_waits_for_acknowledged_release_before_invoking_send() {
+        use super::send_sas_after_release;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::oneshot;
+
+        let (apply, mut apply_rx) = tokio::sync::mpsc::channel(4);
+        let (critical, _critical_rx) = tokio::sync::mpsc::unbounded_channel();
         let (warp, _warp_rx) = tokio::sync::mpsc::channel(1);
         let helper = Some(HelperHandle {
             apply,
             critical,
             warp,
         });
-        let result = send_sas_after_release(&helper, || {
-            assert!(matches!(
-                critical_rx.try_recv(),
-                Ok(HelperCommand::ReleaseAll)
-            ));
-            Ok(())
+        let sent = Arc::new(AtomicBool::new(false));
+        let sent_flag = Arc::clone(&sent);
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let (allow_tx, allow_rx) = oneshot::channel();
+        let receiver = tokio::spawn(async move {
+            let command = apply_rx.recv().await.expect("ReleaseAllAck queued");
+            let HelperCommand::ReleaseAllAck(ack) = command else {
+                panic!("expected ordered ReleaseAllAck");
+            };
+            assert!(
+                !sent_flag.load(Ordering::Acquire),
+                "SendSAS must not run before the helper acknowledges release"
+            );
+            let _ = seen_tx.send(());
+            let _ = allow_rx.await;
+            let _ = ack.send(true);
         });
+        let send_flag = Arc::clone(&sent);
+        let sender = tokio::spawn(async move {
+            send_sas_after_release(&helper, move || {
+                send_flag.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), seen_rx)
+            .await
+            .expect("helper must receive ReleaseAllAck")
+            .expect("seen channel");
+        assert!(!sent.load(Ordering::Acquire));
+        let _ = allow_tx.send(());
+        let result = sender.await.expect("send task");
         assert!(result.is_ok());
+        assert!(sent.load(Ordering::Acquire));
+        receiver.await.expect("helper receiver");
+    }
+
+    #[tokio::test]
+    async fn failed_release_ack_prevents_send_sas() {
+        use super::send_sas_after_release;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (apply, mut apply_rx) = tokio::sync::mpsc::channel(4);
+        let (critical, _critical_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (warp, _warp_rx) = tokio::sync::mpsc::channel(1);
+        let helper = Some(HelperHandle {
+            apply,
+            critical,
+            warp,
+        });
+        let receiver = tokio::spawn(async move {
+            let command = apply_rx.recv().await.expect("ReleaseAllAck queued");
+            let HelperCommand::ReleaseAllAck(ack) = command else {
+                panic!("expected ordered ReleaseAllAck");
+            };
+            let _ = ack.send(false);
+        });
+        let sent = Arc::new(AtomicBool::new(false));
+        let send_flag = Arc::clone(&sent);
+        let result = send_sas_after_release(&helper, move || {
+            send_flag.store(true, Ordering::Release);
+            Ok(())
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!sent.load(Ordering::Acquire));
+        receiver.await.expect("helper receiver");
     }
 }

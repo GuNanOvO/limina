@@ -231,6 +231,13 @@ impl HelperSession {
             }
             HelperCommand::ApplyNow(batch) if !critical => self.apply_now(batch).await,
             command => {
+                // A critical LockWorkstation only exists because the ordered
+                // apply queue was full. Absorb every already-queued Apply
+                // batch before flushing and locking so the action cannot
+                // overtake earlier input (Win+L, held modifiers).
+                if critical && matches!(command, HelperCommand::LockWorkstation) {
+                    self.absorb_queued_applies(commands);
+                }
                 // Everything else flushes locally queued input first so an
                 // apply cannot overtake a release, grab, or shutdown.
                 if !self.apply_pending().await {
@@ -244,6 +251,11 @@ impl HelperSession {
                         } else {
                             Flow::Reconnect
                         }
+                    }
+                    HelperCommand::ReleaseAllAck(ack) => {
+                        let ok = self.client.release_all().await.is_ok();
+                        let _ = ack.send(ok);
+                        if ok { Flow::Continue } else { Flow::Reconnect }
                     }
                     HelperCommand::LockWorkstation => {
                         if let Err(err) = self.client.lock_workstation().await {
@@ -704,6 +716,24 @@ impl HelperSession {
             Flow::Continue
         } else {
             Flow::Reconnect
+        }
+    }
+
+    /// Move already-queued Apply batches into `pending_apply` so the next
+    /// `apply_pending()` flush happens before a critical lock action. The
+    /// first non-Apply command is preserved in the loop's deferred slot so
+    /// its ordering is not lost.
+    fn absorb_queued_applies(&mut self, commands: &mut mpsc::Receiver<HelperCommand>) {
+        while let Ok(next) = commands.try_recv() {
+            match next {
+                HelperCommand::Apply(batch) | HelperCommand::ApplyNow(batch) => {
+                    self.pending_apply.extend(batch.events);
+                }
+                other => {
+                    self.deferred_command = Some(other);
+                    break;
+                }
+            }
         }
     }
 

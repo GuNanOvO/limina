@@ -41,8 +41,8 @@ use crate::control::{ControlMode, serve_control};
 use crate::events::{Event, HelperEdgeCandidate};
 use crate::helper_bridge::{
     HelperCommand, HelperHandle, HelperLoopChannels, HelperLoopConfig, helper_loop,
-    inbound_input_allowed, output_rect, release_local_immediate, release_local_keep_keys_immediate,
-    send_helper, set_local_capture, workspace_geometry,
+    inbound_input_allowed, output_rect, release_all_ordered, release_local_immediate,
+    release_local_keep_keys_immediate, send_helper, set_local_capture, workspace_geometry,
 };
 use crate::pairing::PairingService;
 use crate::platform::libc_getuid;
@@ -2247,6 +2247,97 @@ mod runtime_event_tests {
             runtime.session_state.session.capture_intent,
             CaptureIntent::On
         );
+    }
+
+    #[tokio::test]
+    async fn disabling_remote_sas_settings_clears_lock_and_sas_arming() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let source = PeerId([0x9a; 16]);
+        runtime.input_telemetry.sas_armed.insert(source);
+        runtime.input_telemetry.lock_armed.insert(source);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_update_settings(
+                SettingsPatch {
+                    remote_sas: Some(false),
+                    ..SettingsPatch::default()
+                },
+                reply_tx,
+            )
+            .await;
+        assert!(reply_rx.await.expect("settings reply").ok);
+        assert!(runtime.input_telemetry.sas_armed.is_empty());
+        assert!(
+            runtime.input_telemetry.lock_armed.is_empty(),
+            "settings updates must clear both remote chord arming sets"
+        );
+    }
+
+    #[tokio::test]
+    async fn helper_capture_ready_refreshes_status_for_reconnect_and_recovery() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let target = PeerId([0xaa; 16]);
+        runtime.focus_state.focus = target;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = false;
+
+        // Normal reconnect generation 1: no prior block to clear.
+        dispatch::on_control_event(runtime, Event::HelperCaptureReady { generation: 1 }).await;
+        assert!(runtime.session_state.local_capture);
+        {
+            let status = runtime.shared_status.lock().expect("status mutex");
+            assert!(status.enabled);
+            assert!(status.capture_effective);
+        }
+
+        runtime.session_state.session.last_logind = Some(LogindState {
+            locked: Some(false),
+            active: Some(true),
+            active_uid: Some(0),
+        });
+        runtime.session_state.target_uid = 0;
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperCaptureBlocked {
+                reason: "secure desktop".to_owned(),
+                generation: 1,
+            },
+        )
+        .await;
+        {
+            let status = runtime.shared_status.lock().expect("status mutex");
+            assert!(!status.enabled);
+            assert!(!status.capture_effective);
+        }
+        // Stale ready generation must not clear the active block or claim
+        // effective capture.
+        dispatch::on_control_event(runtime, Event::HelperCaptureReady { generation: 1 }).await;
+        assert_eq!(
+            runtime.session_state.session.platform_session,
+            PlatformSession::Blocked
+        );
+        assert!(!runtime.session_state.local_capture);
+        {
+            let status = runtime.shared_status.lock().expect("status mutex");
+            assert!(!status.enabled);
+            assert!(!status.capture_effective);
+        }
+
+        // The block teardown may return focus locally; re-establish remote
+        // focus before verifying the recovered capture projection.
+        runtime.focus_state.focus = target;
+        dispatch::on_control_event(runtime, Event::HelperCaptureReady { generation: 2 }).await;
+        assert_eq!(
+            runtime.session_state.session.platform_session,
+            PlatformSession::Allowed
+        );
+        assert!(runtime.session_state.local_capture);
+        let status = runtime.shared_status.lock().expect("status mutex");
+        assert!(status.enabled);
+        assert!(status.capture_effective);
     }
 
     #[cfg(windows)]
@@ -7418,6 +7509,60 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn complete_win_l_tap_in_one_batch_triggers_lock_workstation() {
+        let _target = super::input::RemoteLockTestTarget::set(true);
+        let FakeHelper {
+            handle, mut apply, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let local = hex(&runtime.local.0);
+        let peer = PeerId([0xab; 16]);
+        let source = hex(&peer.0);
+        runtime
+            .on_lease_claim(peer, local, source.clone(), 10, None, 0, 0, 0, 0, false)
+            .await;
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        // Complete Super+L tap delivered as one inbound batch.
+        runtime
+            .on_input_message(
+                peer,
+                source.clone(),
+                10,
+                1,
+                vec![key(125, 1), key(38, 1), key(38, 0), key(125, 0)],
+            )
+            .await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("tap batch must still be applied to the helper");
+        };
+        assert_eq!(
+            batch.events,
+            vec![key(125, 1), key(38, 1), key(38, 0), key(125, 0)]
+        );
+        assert!(
+            matches!(apply.try_recv(), Ok(HelperCommand::LockWorkstation)),
+            "a complete Win+L tap batch must trigger LockWorkstation"
+        );
+
+        // A second tap requires a new trigger; the trigger precedence must
+        // not leave the source stuck armed after the complete batch.
+        runtime
+            .on_input_message(peer, source, 10, 2, vec![key(125, 1)])
+            .await;
+        assert!(matches!(apply.try_recv(), Ok(HelperCommand::Apply(_))));
+        assert!(
+            apply.try_recv().is_err(),
+            "a released chord alone must not re-arm the lock"
+        );
+    }
+
+    #[tokio::test]
     async fn blend_departing_source_does_not_leak_shortcut_filter_state() {
         let FakeHelper {
             handle, mut apply, ..
@@ -11283,26 +11428,31 @@ mod runtime_event_tests {
         input::maybe_send_remote_sas_with(runtime, source_a, || {
             sent += 1;
             Ok(())
-        });
+        })
+        .await;
         input::maybe_send_remote_sas_with(runtime, source_a, || {
             sent += 1;
             Ok(())
-        });
+        })
+        .await;
         assert_eq!(sent, 1, "same source chord must only fire once");
         input::maybe_send_remote_sas_with(runtime, source_a, || {
             sent += 1;
             Ok(())
-        });
+        })
+        .await;
         assert_eq!(sent, 1);
         input::maybe_send_remote_sas_with(runtime, source_b, || {
             sent += 1;
             Ok(())
-        });
+        })
+        .await;
         assert_eq!(sent, 2, "second source has independent SAS arming");
         input::maybe_send_remote_sas_with(runtime, source_b, || {
             sent += 1;
             Ok(())
-        });
+        })
+        .await;
         assert_eq!(sent, 2);
 
         // B releasing its chord must not clear A's armed state.
@@ -11310,25 +11460,29 @@ mod runtime_event_tests {
         input::maybe_send_remote_sas_with(runtime, source_b, || {
             sent += 1;
             Ok(())
-        });
+        })
+        .await;
         assert_eq!(sent, 2);
         input::maybe_send_remote_sas_with(runtime, source_a, || {
             sent += 1;
             Ok(())
-        });
+        })
+        .await;
         assert_eq!(sent, 2);
         // A can re-arm after releasing and pressing the chord again.
         runtime.observe_inbound_held(source_a, &[key(111, 0)]);
         input::maybe_send_remote_sas_with(runtime, source_a, || {
             sent += 1;
             Ok(())
-        });
+        })
+        .await;
         assert_eq!(sent, 2);
         runtime.observe_inbound_held(source_a, &[key(111, 1)]);
         input::maybe_send_remote_sas_with(runtime, source_a, || {
             sent += 1;
             Ok(())
-        });
+        })
+        .await;
         assert_eq!(sent, 3);
     }
 

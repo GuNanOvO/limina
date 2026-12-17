@@ -165,6 +165,7 @@ mod tests {
         calls: Vec<&'static str>,
         applied: Vec<InputEvent>,
         fast_applied: Vec<InputEvent>,
+        lock_supported: bool,
     }
 
     impl HelperBackend for FakeBackend {
@@ -196,6 +197,15 @@ mod tests {
         async fn release_all(&mut self) -> Reply {
             self.calls.push("release_all");
             Reply::ok("released all")
+        }
+
+        async fn lock_workstation(&mut self) -> Reply {
+            self.calls.push("lock_workstation");
+            if self.lock_supported {
+                Reply::ok("locked")
+            } else {
+                Reply::error("lock workstation is unsupported on this helper")
+            }
         }
 
         async fn monitor_local(&mut self) -> Reply {
@@ -318,6 +328,28 @@ mod tests {
         );
         assert_eq!(backend.calls, ["apply_fast"]);
         assert_eq!(backend.fast_applied, batch.events);
+    }
+
+    #[tokio::test]
+    async fn lock_workstation_routes_to_the_backend() {
+        let mut unsupported = FakeBackend::default();
+        assert_eq!(
+            handle(Request::LockWorkstation, &mut unsupported).await,
+            Some(Reply::error(
+                "lock workstation is unsupported on this helper"
+            ))
+        );
+        assert_eq!(unsupported.calls, ["lock_workstation"]);
+
+        let mut supported = FakeBackend {
+            lock_supported: true,
+            ..FakeBackend::default()
+        };
+        assert_eq!(
+            handle(Request::LockWorkstation, &mut supported).await,
+            Some(Reply::ok("locked"))
+        );
+        assert_eq!(supported.calls, ["lock_workstation"]);
     }
 
     #[tokio::test]

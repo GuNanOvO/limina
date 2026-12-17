@@ -14,15 +14,15 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use limina_helper::dispatch::{HelperBackend, Reply};
 use limina_helper::session::authorized_client;
-use limina_helper::{EdgeCandidate, MAX_HELPER_LINE_BYTES, WireMessage};
+use limina_helper::{EdgeCandidate, MAX_HELPER_LINE_BYTES, Request, WireMessage};
 use limina_input::windows::display::{self, DisplayEdge, DisplayMonitor};
 use limina_input::windows::local_input_present;
 use limina_input::windows::security;
 use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
 use limina_input::{EV_ABS, EV_REL};
 use limina_ipc::{
-    BoundedLine, ControlConnection, ControlReadHalf, ControlWriteHalf, bind_current_user,
-    bind_system_only, process_is_local_system,
+    BoundedLine, ControlReadHalf, ControlWriteHalf, bind_current_user, bind_system_only,
+    process_is_local_system,
 };
 use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
@@ -83,10 +83,10 @@ fn batch_resets_edge_latch(batch: &InputBatch) -> bool {
 /// Lock actions must release every injected modifier first so Win/L cannot
 /// stick after the desktop locks. Kept as a small ordering seam for tests.
 fn release_before_lock(
-    release: impl FnOnce(),
+    release: impl FnOnce() -> std::io::Result<()>,
     lock: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    release();
+    release()?;
     lock()
 }
 
@@ -392,7 +392,7 @@ fn recover_startup_state(session: Option<u32>) {
     let recovered = display::recover_session_sentinels(
         &state_dir,
         session,
-        || display::restore_cursor_visibility(),
+        display::restore_cursor_visibility,
         || display::set_mouse_keys(false),
     );
     if !cursor_pending {
@@ -409,17 +409,29 @@ fn recover_startup_state(session: Option<u32>) {
     }
 }
 
-fn mark_mouse_keys_temporary() {
-    if let Some(session) = limina_ipc::current_session_id() {
-        let state_dir = display::recovery_state_dir();
-        let _ = display::write_recovery_marker(&state_dir, session, display::MOUSEKEYS_TEMP_PREFIX);
+fn mark_mouse_keys_temporary() -> bool {
+    let Some(session) = limina_ipc::current_session_id() else {
+        tracing::warn!("temporary MouseKeys marker skipped: current session unavailable");
+        return false;
+    };
+    let state_dir = display::recovery_state_dir();
+    match display::write_recovery_marker(&state_dir, session, display::MOUSEKEYS_TEMP_PREFIX) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(%err, "temporary MouseKeys marker write failed; refusing to enable MouseKeys");
+            false
+        }
     }
 }
 
 fn clear_mouse_keys_marker() {
     if let Some(session) = limina_ipc::current_session_id() {
         let state_dir = display::recovery_state_dir();
-        display::clear_recovery_marker(&state_dir, session, display::MOUSEKEYS_TEMP_PREFIX);
+        if let Err(err) =
+            display::clear_recovery_marker(&state_dir, session, display::MOUSEKEYS_TEMP_PREFIX)
+        {
+            tracing::warn!(%err, "temporary MouseKeys marker delete failed");
+        }
     }
 }
 
@@ -510,6 +522,44 @@ fn pipe_matches_session(path: &std::path::Path, session: u32) -> bool {
         .is_none_or(|character| !character.is_ascii_digit())
 }
 
+#[derive(Debug)]
+struct ShutdownSignal {
+    sender: tokio::sync::watch::Sender<bool>,
+}
+
+impl ShutdownSignal {
+    fn new() -> Arc<Self> {
+        let (sender, _) = tokio::sync::watch::channel(false);
+        Arc::new(Self { sender })
+    }
+
+    fn request(&self) {
+        self.sender.send_replace(true);
+    }
+
+    fn is_requested(&self) -> bool {
+        *self.sender.borrow()
+    }
+
+    async fn wait_requested(&self) {
+        let mut receiver = self.sender.subscribe();
+        loop {
+            if *receiver.borrow() {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn first_request_is_shutdown(line: &str) -> bool {
+    matches!(serde_json::from_str::<Request>(line), Ok(Request::Shutdown))
+}
+
 async fn accept_clients(args: Args, embedded: bool) -> Result<(), Box<dyn std::error::Error>> {
     let own_session = limina_ipc::current_session_id();
     if let (Some(expected), Some(own)) = (args.session, own_session) {
@@ -542,16 +592,24 @@ async fn accept_clients(args: Args, embedded: bool) -> Result<(), Box<dyn std::e
     );
     let client_slot = Arc::new(ClientSlot::new());
     let embedded_stop = embedded.then(|| Arc::new(tokio::sync::Notify::new()));
+    let shutdown = ShutdownSignal::new();
     loop {
         let accepted = if let Some(stop) = embedded_stop.as_ref() {
             tokio::select! {
-                connection = listener.accept() => connection,
+                connection = listener.accept() => Some(connection),
                 _ = stop.notified() => return Ok(()),
+                _ = shutdown.wait_requested() => None,
             }
         } else {
-            listener.accept().await
+            tokio::select! {
+                connection = listener.accept() => Some(connection),
+                _ = shutdown.wait_requested() => None,
+            }
         };
-        let mut connection = match accepted {
+        let Some(accepted) = accepted else {
+            break;
+        };
+        let connection = match accepted {
             Ok(connection) => connection,
             Err(err) => {
                 // A connect-then-abort can surface as an accept error; never
@@ -570,36 +628,110 @@ async fn accept_clients(args: Args, embedded: bool) -> Result<(), Box<dyn std::e
             tracing::warn!(peer = ?connection.peer_identity(), "helper client rejected");
             continue;
         }
-        // The hooks and Raw Input registration are process-global. The loser
-        // must never reach `Capture::start`, whose failure cleanup would
-        // unregister the winner's mouse.
-        let Some(slot) = client_slot.try_acquire() else {
-            tracing::warn!("helper client rejected: another capture is active");
-            let _ = connection
-                .write_json_line(&WireMessage::Reply {
-                    ok: false,
-                    message: "helper busy".to_owned(),
-                })
-                .await;
-            continue;
-        };
         let privileged = args.privileged;
         let allow_secure_desktop = args.allow_secure_desktop;
         let embedded_stop = embedded_stop.clone();
+        let slot_handle = Arc::clone(&client_slot);
+        let shutdown = Arc::clone(&shutdown);
         tokio::spawn(async move {
+            let (read, mut write) = connection.into_split();
+            let mut reader = LineReader::spawn(read);
+            let mut line = String::new();
+            let first_line = match tokio::time::timeout(
+                FIRST_REQUEST_TIMEOUT,
+                reader.read_request_line(&mut line),
+            )
+            .await
+            {
+                Ok(Ok(Some(_))) => line.clone(),
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    tracing::debug!(%err, "helper client read failed during admission");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("helper client sent no initial request");
+                    return;
+                }
+            };
+            // An already-authenticated client may request Shutdown even while
+            // the node holds the capture slot. Handle it before acquiring the
+            // slot or starting hooks, and coordinate cleanup with the active
+            // connection instead of rejecting it as "helper busy".
+            if first_request_is_shutdown(&first_line) {
+                let reply = WireMessage::Reply {
+                    ok: true,
+                    message: "shutdown".to_owned(),
+                };
+                let _ = write.write_json_line(&reply).await;
+                shutdown.request();
+                return;
+            }
+            // The hooks and Raw Input registration are process-global. The
+            // loser must never reach `Capture::start`, whose failure cleanup
+            // would unregister the winner's mouse.
+            let Some(slot) = slot_handle.try_acquire() else {
+                tracing::warn!("helper client rejected: another capture is active");
+                let _ = write
+                    .write_json_line(&WireMessage::Reply {
+                        ok: false,
+                        message: "helper busy".to_owned(),
+                    })
+                    .await;
+                return;
+            };
             let _slot = slot;
+            reader.prepend_line(first_line);
             if let Err(err) = handle_client(
-                connection,
+                reader,
+                write,
                 privileged,
                 allow_secure_desktop,
                 embedded,
                 embedded_stop,
+                shutdown,
             )
             .await
             {
                 tracing::debug!(%err, "helper client disconnected");
             }
         });
+    }
+    // Stop accepting new clients, then give the active connection a bounded
+    // chance to run finish() and release hooks/cursor/MouseKeys before the
+    // service's exit grace expires. A standalone active client exits the
+    // process itself after finish(); embedded helpers return to the host.
+    let deadline = Instant::now() + Duration::from_millis(350);
+    while client_slot.is_active() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+/// Apply one temporary MouseKeys transition. Enabling requires a durable
+/// crash sentinel first: if the marker cannot be written, do not touch the
+/// user's setting at all.
+fn apply_mouse_keys_setting(
+    enabled: bool,
+    mark_temporary: impl FnOnce() -> bool,
+    set_enabled: impl FnOnce(bool) -> bool,
+    clear_marker: impl FnOnce(),
+) -> bool {
+    if enabled {
+        if !mark_temporary() {
+            return false;
+        }
+        if set_enabled(true) {
+            true
+        } else {
+            clear_marker();
+            false
+        }
+    } else if set_enabled(false) {
+        clear_marker();
+        true
+    } else {
+        false
     }
 }
 
@@ -626,6 +758,8 @@ struct WindowsState {
     pending_input: VecDeque<InputEvent>,
     pending_frames: PendingFrames,
     input_presence: Option<bool>,
+    security_retry: security::TransientConfirmation,
+    shutdown: Arc<ShutdownSignal>,
 }
 
 impl WindowsState {
@@ -675,6 +809,13 @@ impl WindowsState {
         }
     }
 
+    fn try_release_injected(&mut self) -> std::io::Result<()> {
+        match self.injector.as_mut() {
+            Some(injector) => injector.release_all(),
+            None => Ok(()),
+        }
+    }
+
     fn sync_mouse_keys_for_inbound(&mut self) {
         if self.mouse_keys.temporary {
             return;
@@ -682,19 +823,15 @@ impl WindowsState {
         let mouse_present = display::mouse_present();
         let already_enabled = !mouse_present && display::mouse_keys_enabled();
         if let Some(enabled) = self.mouse_keys.desired(mouse_present, already_enabled) {
-            if enabled {
-                // Persist the crash sentinel before enabling temporary state.
-                mark_mouse_keys_temporary();
-            }
-            if display::set_mouse_keys(enabled) {
+            let applied = apply_mouse_keys_setting(
+                enabled,
+                mark_mouse_keys_temporary,
+                display::set_mouse_keys,
+                clear_mouse_keys_marker,
+            );
+            if applied {
                 self.mouse_keys.set_temporary(enabled);
-                if !enabled {
-                    clear_mouse_keys_marker();
-                }
             } else {
-                if enabled {
-                    clear_mouse_keys_marker();
-                }
                 tracing::warn!(enabled, "Windows MouseKeys update failed");
             }
         }
@@ -753,18 +890,7 @@ impl WindowsState {
         }
     }
 
-    /// Report the current integrity state. `initial` starts a new connection
-    /// at generation 1 and always writes a frame, even when capture is ready;
-    /// the daemon must learn the state immediately instead of waiting for the
-    /// 250 ms security tick or inferring it from silence.
-    async fn update_security(&mut self, initial: bool) {
-        let first = self.evaluate_security();
-        let decision = if first.is_transient() {
-            tokio::time::sleep(SECURITY_RETRY_DELAY).await;
-            security::confirm_transient(first, || self.evaluate_security())
-        } else {
-            first
-        };
+    fn apply_security_decision(&mut self, decision: security::CaptureDecision, initial: bool) {
         let reason = decision.reason();
         if reason.is_some() {
             self.release_injected();
@@ -787,6 +913,55 @@ impl WindowsState {
             None => self.pending_frames.push_back(WireMessage::CaptureReady {
                 generation: self.block_generation,
             }),
+        }
+    }
+
+    fn resolve_due_security(&mut self) -> bool {
+        let now = Instant::now();
+        let Some(first) = self.security_retry.take_due(now) else {
+            return false;
+        };
+        let decision = security::confirm_transient(first, || self.evaluate_security());
+        self.apply_security_decision(decision, false);
+        true
+    }
+
+    /// Report the current integrity state. `initial` starts a new connection
+    /// at generation 1 and always writes a frame, even when capture is ready;
+    /// the daemon must learn the state immediately instead of waiting for the
+    /// 250 ms security tick or inferring it from silence.
+    ///
+    /// A transient first result is stored in `WindowsState` instead of
+    /// sleeping inline. Request handling can cancel `next_event` during the
+    /// retry window; the pending confirmation survives and is resolved by the
+    /// deadline branch on the next loop turn.
+    async fn update_security(&mut self, initial: bool) {
+        if self.security_retry.is_pending() {
+            return;
+        }
+        let first = self.evaluate_security();
+        if let Some(decision) =
+            self.security_retry
+                .begin(first, Instant::now(), SECURITY_RETRY_DELAY)
+        {
+            self.apply_security_decision(decision, initial);
+            return;
+        }
+        if initial {
+            // The startup observation runs before the serve loop, so no
+            // request can cancel it. Resolve it before advertising readiness.
+            if let Some(deadline) = self.security_retry.deadline() {
+                let now = Instant::now();
+                if deadline > now {
+                    tokio::time::sleep(deadline - now).await;
+                }
+            }
+            let deadline = self.security_retry.deadline().unwrap_or_else(Instant::now);
+            let now = Instant::now().max(deadline);
+            if let Some(first) = self.security_retry.take_due(now) {
+                let decision = security::confirm_transient(first, || self.evaluate_security());
+                self.apply_security_decision(decision, initial);
+            }
         }
     }
 
@@ -979,7 +1154,7 @@ impl HelperBackend for WindowsState {
     }
 
     async fn lock_workstation(&mut self) -> Reply {
-        match release_before_lock(|| self.release_injected(), security::lock_workstation) {
+        match release_before_lock(|| self.try_release_injected(), security::lock_workstation) {
             Ok(()) => Reply::ok("locked"),
             Err(err) => Reply::error(err.to_string()),
         }
@@ -1138,6 +1313,18 @@ impl Drop for WindowsState {
 
 impl Session for WindowsState {
     async fn next_event(&mut self) -> std::io::Result<Step> {
+        if self.shutdown.is_requested() && !self.stopping {
+            self.stopping = true;
+            return Ok(Step::Stop);
+        }
+        if self
+            .security_retry
+            .deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            && self.resolve_due_security()
+        {
+            self.flush_pending_frames().await?;
+        }
         if let Some(capture) = self.capture.as_ref() {
             if capture.hook_lost() || capture.hook_thread_exited() {
                 tracing::error!(
@@ -1162,6 +1349,21 @@ impl Session for WindowsState {
             return Ok(Step::Continue);
         }
         tokio::select! {
+            _ = async {
+                match self.security_retry.deadline() {
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if deadline > now {
+                            tokio::time::sleep(deadline - now).await;
+                        }
+                    }
+                    None => std::future::pending().await,
+                }
+            }, if self.security_retry.is_pending() => {
+                if self.resolve_due_security() {
+                    self.flush_pending_frames().await?;
+                }
+            }
             _ = self.display_tick.tick() => {
                 if let Ok(present) = local_input_present()
                     && self.input_presence != Some(present)
@@ -1182,9 +1384,15 @@ impl Session for WindowsState {
                 }
                 self.flush_pending_frames().await?;
             }
-            _ = self.security_tick.tick() => {
+            _ = self.security_tick.tick(), if !self.security_retry.is_pending() => {
                 self.update_security(false).await;
                 self.flush_pending_frames().await?;
+            }
+            _ = self.shutdown.wait_requested() => {
+                if !self.stopping {
+                    self.stopping = true;
+                    return Ok(Step::Stop);
+                }
             }
             _ = self.edge_tick.tick() => {
                 // Injected target-side motion never reaches the local monitor,
@@ -1294,14 +1502,14 @@ fn current_monitors() -> Vec<DisplayMonitor> {
 }
 
 async fn handle_client(
-    connection: ControlConnection,
+    mut read: LineReader,
+    write: ControlWriteHalf,
     privileged: bool,
     allow_secure_desktop: bool,
     embedded: bool,
     embedded_stop: Option<Arc<tokio::sync::Notify>>,
+    shutdown: Arc<ShutdownSignal>,
 ) -> std::io::Result<()> {
-    let (read, write) = connection.into_split();
-    let mut read = LineReader::spawn(read);
     let mut capture = tokio::task::spawn_blocking(Capture::start)
         .await
         .map_err(|error| {
@@ -1356,6 +1564,8 @@ async fn handle_client(
         pending_input: VecDeque::new(),
         pending_frames: PendingFrames::new(),
         input_presence: None,
+        security_retry: security::TransientConfirmation::default(),
+        shutdown,
     };
     state.queue_outputs();
     state.update_security(true).await;
@@ -1382,9 +1592,10 @@ async fn handle_client(
 mod tests {
     use super::{
         EdgeLatch, EdgeTransition, INPUT_BATCH_LIMIT, LOCAL_POINTER_ACTIVITY_INTERVAL,
-        MessageWriter, MouseKeysActivation, Outbox, batch_has_pointer_motion, batch_is_warp,
-        batch_resets_edge_latch, fill_input_batch, local_pointer_activity_due,
-        pipe_matches_session, release_before_lock, restored_edge_key,
+        MessageWriter, MouseKeysActivation, Outbox, apply_mouse_keys_setting,
+        batch_has_pointer_motion, batch_is_warp, batch_resets_edge_latch, fill_input_batch,
+        first_request_is_shutdown, local_pointer_activity_due, pipe_matches_session,
+        release_before_lock, restored_edge_key,
     };
     use limina_helper::WireMessage;
     use limina_input::{EV_ABS, EV_REL};
@@ -1655,7 +1866,10 @@ mod tests {
         let release_order = std::rc::Rc::clone(&order);
         let lock_order = std::rc::Rc::clone(&order);
         let result = release_before_lock(
-            || release_order.borrow_mut().push("release"),
+            || {
+                release_order.borrow_mut().push("release");
+                Ok(())
+            },
             || {
                 lock_order.borrow_mut().push("lock");
                 Ok(())
@@ -1663,6 +1877,76 @@ mod tests {
         );
         assert!(result.is_ok());
         assert_eq!(*order.borrow(), ["release", "lock"]);
+    }
+
+    #[test]
+    fn lock_workstation_aborts_when_releasing_injected_input_fails() {
+        let mut locked = false;
+        let result = release_before_lock(
+            || Err(std::io::Error::other("release failed")),
+            || {
+                locked = true;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!locked, "LockWorkStation must not run after failed release");
+    }
+
+    #[test]
+    fn shutdown_first_request_is_detected_without_capture_startup() {
+        assert!(first_request_is_shutdown(r#""#).eq(&false));
+        assert!(first_request_is_shutdown(r#"{"cmd":"shutdown"}"#).eq(&true));
+        assert!(!first_request_is_shutdown(r#"{"cmd":"version"}"#));
+        assert!(!first_request_is_shutdown("not json"));
+    }
+
+    #[test]
+    fn mouse_keys_enable_fails_closed_when_sentinel_write_fails() {
+        let mut set_calls = 0usize;
+        let mut cleared = 0usize;
+        let applied = apply_mouse_keys_setting(
+            true,
+            || false,
+            |_| {
+                set_calls += 1;
+                true
+            },
+            || cleared += 1,
+        );
+        assert!(!applied);
+        assert_eq!(
+            set_calls, 0,
+            "MouseKeys must not be enabled without sentinel"
+        );
+        assert_eq!(cleared, 0);
+
+        let applied = apply_mouse_keys_setting(
+            true,
+            || true,
+            |enabled| {
+                assert!(enabled);
+                set_calls += 1;
+                true
+            },
+            || cleared += 1,
+        );
+        assert!(applied);
+        assert_eq!(set_calls, 1);
+        assert_eq!(cleared, 0);
+
+        let applied = apply_mouse_keys_setting(
+            true,
+            || true,
+            |_| {
+                set_calls += 1;
+                false
+            },
+            || cleared += 1,
+        );
+        assert!(!applied);
+        assert_eq!(set_calls, 2);
+        assert_eq!(cleared, 1, "failed enable must remove the crash sentinel");
     }
 
     #[test]
