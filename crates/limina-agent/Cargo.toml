@@ -34,6 +34,7 @@ webpki-roots.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+png = "0.18"
 
 [target.'cfg(unix)'.dependencies]
 egui-winit = { workspace = true, features = ["wayland", "x11"] }
@@ -78,7 +79,6 @@ toml.workspace = true
 getrandom.workspace = true
 tempfile.workspace = true
 toml.workspace = true
-png = "0.18"
 
 [lints]
 workspace = true
