@@ -107,11 +107,12 @@ async fn recover_focus_ping_pong(runtime: &mut Runtime, reason: &'static str) {
         runtime.local,
         &runtime.focus_state.focus_generation_path,
     );
-    runtime.edge_state.warp_pending = false;
-    runtime.edge_state.deferred_pointer.clear();
-    runtime.edge_state.early_pointer.clear();
+    runtime.edge_state.clear_transient_input();
+    runtime.cancel_pending_edge();
+    runtime.session_state.local_capture = false;
     runtime.release_all_leases(RejectReason::LocalInput).await;
     runtime.edge_state.clear_entry_edge();
+    runtime.edge_state.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
     runtime.pending_input_ack = None;
     runtime.clear_rejection();
     runtime.shortcut_filter.reset();
@@ -120,6 +121,11 @@ async fn recover_focus_ping_pong(runtime: &mut Runtime, reason: &'static str) {
         .session
         .capture_desired(runtime.focus_state.focus, runtime.local);
     runtime.apply_capture(desired).await;
+    if !desired {
+        send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
+        release_local_immediate(&runtime.helper).await;
+    }
+    runtime.refresh_runtime_status();
     tracing::warn!(
         target: "limina_node::runtime",
         reason,

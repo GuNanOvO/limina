@@ -333,8 +333,7 @@ impl Runtime {
             // keys held on the lock screen.
             self.shortcut_filter.reset();
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-            self.edge_state.deferred_pointer.clear();
-            self.edge_state.warp_pending = false;
+            self.edge_state.clear_transient_input();
         }
         let _ = reply.send(Reply::ok("settings updated", None));
     }

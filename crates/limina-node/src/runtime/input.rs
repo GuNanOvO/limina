@@ -248,16 +248,21 @@ impl Runtime {
             self.edge_state.entry_edges.remove(&source);
         }
         let Some(side) = side else {
+            self.edge_state.clear_warp_state();
             return;
         };
-        let duplicate_warp = self
-            .edge_state
-            .last_warp
-            .as_ref()
-            .is_some_and(|(at, previous)| {
-                previous == side && at.elapsed() < Duration::from_millis(40)
-            });
+        let warp_generation = self.focus_state.generation as u32;
+        let duplicate_warp =
+            self.edge_state
+                .last_warp
+                .as_ref()
+                .is_some_and(|(at, previous, generation)| {
+                    previous == side
+                        && *generation == warp_generation
+                        && at.elapsed() < Duration::from_millis(40)
+                });
         if duplicate_warp {
+            self.edge_state.clear_warp_state();
             self.edge_state.edge_suppressed_until =
                 Some(Instant::now() + Duration::from_millis(80));
             return;
@@ -302,16 +307,16 @@ impl Runtime {
             HelperCommand::Warp {
                 side: side.to_owned(),
                 along,
-                generation: self.focus_state.generation as u32,
+                generation: warp_generation,
                 output,
                 workspace,
                 entry,
             },
         )
         .await;
-        self.edge_state.warp_pending = queued;
+        self.edge_state.arm_warp(warp_generation, queued);
         if queued {
-            self.edge_state.last_warp = Some((Instant::now(), side.to_owned()));
+            self.edge_state.last_warp = Some((Instant::now(), side.to_owned(), warp_generation));
         } else {
             tracing::warn!(target: "limina_node::runtime", "warp not queued; cursor stays on the source edge");
         }
@@ -363,21 +368,22 @@ impl Runtime {
         self.edge_state.deferred_pointer.clear();
         self.edge_state.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
         let side = side.as_str().to_owned();
+        let warp_generation = self.focus_state.generation as u32;
         let queued = send_helper(
             &self.helper,
             HelperCommand::Warp {
                 side: side.clone(),
                 along: along.min(1000),
-                generation: self.focus_state.generation as u32,
+                generation: warp_generation,
                 output,
                 workspace,
                 entry,
             },
         )
         .await;
-        self.edge_state.warp_pending = queued;
+        self.edge_state.arm_warp(warp_generation, queued);
         if queued {
-            self.edge_state.last_warp = Some((Instant::now(), side));
+            self.edge_state.last_warp = Some((Instant::now(), side, warp_generation));
         } else {
             tracing::warn!(target: "limina_node::runtime", "return warp not queued; cursor stays on the source edge");
         }
@@ -483,6 +489,9 @@ impl Runtime {
         epoch: u64,
         reply: oneshot::Sender<Reply>,
     ) {
+        if self.edge_state.handoff_probe == Some((source, epoch, output, side)) {
+            self.edge_state.handoff_probe = None;
+        }
         if self.edge_state.suppress.active() {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EdgeSuppressed,
@@ -594,6 +603,7 @@ impl Runtime {
             // after the initial 80 ms guard has expired.
             self.edge_state.edge_suppressed_until =
                 Some(Instant::now() + Duration::from_millis(80));
+            self.edge_state.refresh_warp_deadline(warp_generation);
         }
     }
 
@@ -706,6 +716,8 @@ impl Runtime {
         if leases.is_empty() {
             return;
         }
+        suppress::clear(self);
+        self.edge_state.clear_warp_state();
         self.edge_state.clear_entry_edge();
         self.inbound_held.clear();
         self.shortcut_filter.reset();
@@ -761,10 +773,17 @@ impl Runtime {
     }
 
     pub(super) async fn on_warp_completed(&mut self, warp_generation: u32) {
-        if warp_generation != self.focus_state.generation as u32 {
+        if !self.edge_state.warp_pending || self.edge_state.warp_generation != Some(warp_generation)
+        {
             return;
         }
         self.edge_state.warp_pending = false;
+        self.edge_state.warp_generation = None;
+        self.edge_state.warp_deadline = None;
+        if warp_generation != self.focus_state.generation as u32 {
+            self.edge_state.deferred_pointer.clear();
+            return;
+        }
         if !self.edge_state.deferred_pointer.is_empty() {
             let events = std::mem::take(&mut self.edge_state.deferred_pointer);
             send_helper(
@@ -802,7 +821,10 @@ impl Runtime {
             _ => {}
         }
         if self.edge_state.suppress.observe_local_monitor(&event) {
-            if self.focus_state.focus == self.local && self.pending_lease.is_none() {
+            let local_toggle = (self.focus_state.focus == self.local
+                || self.conflict_mode == limina_config::ConflictMode::BlendConcurrent)
+                && self.pending_lease.is_none();
+            if local_toggle {
                 suppress::toggle_local(self, false);
             } else {
                 suppress::toggle_remote_target(self).await;

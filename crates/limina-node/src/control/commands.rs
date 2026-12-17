@@ -71,7 +71,9 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
         ),
         // Status and output reporting.
         Command::Status => Outcome::Reply(status(context)),
-        Command::ReportOutputs { outputs } => Outcome::Reply(report_outputs(context, outputs)),
+        Command::ReportOutputs { outputs } => {
+            Outcome::Reply(report_outputs(context, outputs).await)
+        }
 
         // Pairing.
         Command::PairStart { listen, intent } => Outcome::Reply(
@@ -343,44 +345,52 @@ fn status(context: &CommandContext) -> Reply {
     )
 }
 
-fn report_outputs(context: &CommandContext, outputs: Vec<OutputAnnounce>) -> Reply {
-    let mut graph = context.layout.lock().expect("layout mutex");
-    if graph.outputs() == outputs.as_slice() {
-        // KWin can re-report identical geometry on cursor movement.
-        // Do not bump the revision or synchronously rewrite disk.
-        return Reply::ok("outputs unchanged", None);
-    }
-    let output_ids: std::collections::HashSet<u16> =
-        outputs.iter().map(|output| output.id).collect();
-    let old_edge_count = graph.edges().len();
-    let edges: Vec<_> = graph
-        .edges()
-        .iter()
-        .filter(|edge| output_ids.contains(&edge.from_output))
-        .cloned()
-        .collect();
-    let dropped_edges = edges.len() < old_edge_count;
-    match graph.set(outputs, edges) {
-        Ok(()) => {
-            let announcement = graph.announcement();
-            if let Ok(mut status) = context.status.lock() {
-                status.layout_revision = Some(announcement.revision);
-                status.layout = Some(announcement.clone());
-                status.layout_warning = dropped_edges.then(|| {
-                    "display geometry changed and removed one or more layout edges".to_owned()
-                });
-            }
-            let _ = context.events.try_send(Event::OutputsReported {
-                revision: announcement.revision,
-                outputs: announcement.outputs,
-            });
-            Reply::ok("outputs updated", None)
+async fn report_outputs(context: &CommandContext, outputs: Vec<OutputAnnounce>) -> Reply {
+    let announcement = {
+        let mut graph = context.layout.lock().expect("layout mutex");
+        if graph.outputs() == outputs.as_slice() {
+            // KWin can re-report identical geometry on cursor movement.
+            // Do not bump the revision or synchronously rewrite disk.
+            return Reply::ok("outputs unchanged", None);
         }
-        Err(err) => Reply::coded(
-            ReplyCode::OutputsRejected,
-            format!("outputs rejected: {err:?}"),
-        ),
-    }
+        let output_ids: std::collections::HashSet<u16> =
+            outputs.iter().map(|output| output.id).collect();
+        let old_edge_count = graph.edges().len();
+        let edges: Vec<_> = graph
+            .edges()
+            .iter()
+            .filter(|edge| output_ids.contains(&edge.from_output))
+            .cloned()
+            .collect();
+        let dropped_edges = edges.len() < old_edge_count;
+        match graph.set(outputs, edges) {
+            Ok(()) => {
+                let announcement = graph.announcement();
+                if let Ok(mut status) = context.status.lock() {
+                    status.layout_revision = Some(announcement.revision);
+                    status.layout = Some(announcement.clone());
+                    status.layout_warning = dropped_edges.then(|| {
+                        "display geometry changed and removed one or more layout edges".to_owned()
+                    });
+                }
+                announcement
+            }
+            Err(err) => {
+                return Reply::coded(
+                    ReplyCode::OutputsRejected,
+                    format!("outputs rejected: {err:?}"),
+                );
+            }
+        }
+    };
+    let _ = context
+        .events
+        .send(Event::OutputsReported {
+            revision: announcement.revision,
+            outputs: announcement.outputs,
+        })
+        .await;
+    Reply::ok("outputs updated", None)
 }
 
 async fn edge(command: Command, context: &CommandContext) -> Outcome {

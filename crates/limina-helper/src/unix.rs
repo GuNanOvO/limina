@@ -582,6 +582,11 @@ async fn handle_release(state: &mut ClientState) -> Reply {
     // Focus moved away while a prewarm was in flight. Do not create a capture
     // behind the caller's back; the completion will only prepare devices.
     state.grab_requested = false;
+    if let Some(injector) = state.injector.as_mut() {
+        if let Err(err) = injector.release_all() {
+            tracing::warn!(%err, "uinput release during helper release failed");
+        }
+    }
     if let Some(capture) = state.capture.as_mut() {
         let _ = capture.pause().await;
     }
@@ -1023,6 +1028,35 @@ mod tests {
             },
             prewarm_rx,
         )
+    }
+
+    #[tokio::test]
+    async fn release_clears_held_synthetic_keys_before_pause() {
+        let (mut state, _prewarm_rx) = test_state(false, false);
+        let mut injector = Injector::test_default();
+        injector
+            .apply(&[limina_proto::InputEvent {
+                kind: 1,
+                code: 30,
+                value: 1,
+            }])
+            .expect("press key through test injector");
+        assert!(injector.held().keys().next().is_some());
+        state.injector = Some(injector);
+
+        let reply = handle_release(&mut state).await;
+        assert!(reply.ok, "{}", reply.message);
+        assert!(
+            state
+                .injector
+                .as_ref()
+                .expect("injector")
+                .held()
+                .keys()
+                .next()
+                .is_none(),
+            "grace release must never leave synthetic keys held"
+        );
     }
 
     #[tokio::test]

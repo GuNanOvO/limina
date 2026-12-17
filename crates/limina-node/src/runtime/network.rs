@@ -69,6 +69,23 @@ fn apply_remote_network_name(runtime: &mut Runtime, network: &str, name: &str) {
     }
 }
 
+fn peer_is_active_control(runtime: &Runtime, peer: PeerId) -> bool {
+    let now = Runtime::now_ms();
+    runtime
+        .pending_lease
+        .as_ref()
+        .is_some_and(|pending| pending.target == peer)
+        || runtime
+            .leases
+            .outbound()
+            .is_some_and(|lease| lease.target == peer && !lease.is_expired(now))
+        || runtime
+            .leases
+            .inbounds()
+            .iter()
+            .any(|lease| lease.source == peer && !lease.is_expired(now))
+}
+
 async fn prepare_mesh_reconnect(runtime: &mut Runtime) {
     runtime.release_all_leases(RejectReason::Unreachable).await;
     runtime.network.connected.clear();
@@ -293,6 +310,7 @@ async fn on_removed_from_network(runtime: &mut Runtime, by: PeerId, network: Str
         let _ = store.remove_network(&network);
     }
     runtime.network.pairing.cancel_for_network(&network).await;
+    runtime.session_state.local_capture = false;
     runtime.release_all_leases(RejectReason::Unreachable).await;
     runtime.clear_rejection();
     runtime.network.network_presence = NetworkPresence::Left;
@@ -304,7 +322,7 @@ async fn on_removed_from_network(runtime: &mut Runtime, by: PeerId, network: Str
     }
     runtime.shortcut_filter.reset();
     send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
-    send_helper(&runtime.helper, HelperCommand::ReleaseLocal).await;
+    release_local_immediate(&runtime.helper).await;
     runtime.session_state.local_capture = false;
     runtime.focus_state.focus = runtime.local;
     runtime.edge_state.clear_entry_edge();
@@ -329,6 +347,7 @@ async fn on_removed_from_network(runtime: &mut Runtime, by: PeerId, network: Str
         &runtime.network.peer_store,
         &runtime.network.connected,
     );
+    runtime.refresh_runtime_status();
 }
 
 impl Runtime {
@@ -553,6 +572,7 @@ impl Runtime {
             let _ = store.remove_network(&network);
         }
         self.network.pairing.cancel_for_network(&network).await;
+        self.session_state.local_capture = false;
         self.release_all_leases(RejectReason::Unreachable).await;
         self.clear_rejection();
         self.network.network_presence = NetworkPresence::Closed;
@@ -564,7 +584,7 @@ impl Runtime {
         }
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
+        release_local_immediate(&self.helper).await;
         self.session_state.local_capture = false;
         self.focus_state.focus = self.local;
         self.edge_state.clear_entry_edge();
@@ -597,6 +617,7 @@ impl Runtime {
             &self.network.peer_store,
             &self.network.connected,
         );
+        self.refresh_runtime_status();
     }
 
     pub(super) async fn on_topology_message(
@@ -750,6 +771,7 @@ impl Runtime {
             let _ = store.remove_network(&network);
         }
         self.network.pairing.cancel_for_network(&network).await;
+        self.session_state.local_capture = false;
         self.release_all_leases(RejectReason::Unreachable).await;
         // Queued reliable control frames drain ahead of SetNetwork teardown;
         // no fixed sleep is needed for the leave notice to reach live peers.
@@ -775,7 +797,7 @@ impl Runtime {
         }
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
+        release_local_immediate(&self.helper).await;
         self.session_state.local_capture = false;
         self.focus_state.focus = self.local;
         self.edge_state.clear_entry_edge();
@@ -798,6 +820,7 @@ impl Runtime {
             &self.network.peer_store,
             &self.network.connected,
         );
+        self.refresh_runtime_status();
         let _ = reply.send(Reply::ok(format!("left network {network}"), None));
     }
 
@@ -830,7 +853,9 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str()) {
             return;
         }
-        suppress::clear(self);
+        if peer_is_active_control(self, peer) {
+            suppress::clear(self);
+        }
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh disconnected");
         if self
             .pending_lease
@@ -951,8 +976,7 @@ impl Runtime {
             self.pending_input_ack = None;
         }
         self.last_input.remove(&peer);
-        self.edge_state.warp_pending = false;
-        self.edge_state.deferred_pointer.clear();
+        self.edge_state.clear_warp_state();
         self.edge_state
             .early_pointer
             .retain(|(_, source, _, _)| *source != peer);
@@ -996,6 +1020,7 @@ impl Runtime {
         }
         self.network.refresh_discovery_announcement();
 
+        self.session_state.local_capture = false;
         self.release_all_leases(RejectReason::Unreachable).await;
         if let Some(previous) = previous.filter(|previous| previous != id) {
             let epoch = self
@@ -1044,7 +1069,7 @@ impl Runtime {
         }
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
+        release_local_immediate(&self.helper).await;
         self.session_state.local_capture = false;
         self.focus_state.focus = self.local;
         self.edge_state.clear_entry_edge();
@@ -1397,6 +1422,7 @@ impl Runtime {
             let _ = store.remove_network(&network);
         }
         self.network.pairing.cancel_for_network(&network).await;
+        self.session_state.local_capture = false;
         self.release_all_leases(RejectReason::Unreachable).await;
         // Reliable control frames queue ahead of SetNetwork on the mesh
         // command channel and SetNetwork drains the session writer, so no
@@ -1424,7 +1450,7 @@ impl Runtime {
         }
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
+        release_local_immediate(&self.helper).await;
         self.session_state.local_capture = false;
         self.focus_state.focus = self.local;
         self.edge_state.clear_entry_edge();
@@ -1447,6 +1473,7 @@ impl Runtime {
             &self.network.peer_store,
             &self.network.connected,
         );
+        self.refresh_runtime_status();
         let _ = reply.send(Reply::ok(format!("network {network} closed"), None));
     }
 
@@ -2038,7 +2065,7 @@ impl Runtime {
                         Ok(false) => Ok(false),
                         Err(err) => Err(err),
                         Ok(true) => {
-                            let _ = state.set_local_name(&self.network.name);
+                            state.set_local_name(&self.network.name);
                             let _ = state.set_local_presence(local_presence);
                             for (peer_id, record) in incoming_records.iter() {
                                 if topology_nodes
@@ -2213,7 +2240,10 @@ impl Runtime {
                 }
             }
         }
-        suppress::clear(self);
+        if peer_is_active_control(self, peer) {
+            suppress::clear(self);
+        }
+        self.edge_state.clear_warp_state();
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh connected");
         self.network.connected.insert(peer);
         self.last_input.remove(&peer);
@@ -2811,6 +2841,7 @@ impl Runtime {
             let _ = reply.send(Reply::ok("network already away", None));
             return;
         }
+        self.session_state.local_capture = false;
         self.release_all_leases(RejectReason::Away).await;
         self.clear_rejection();
         self.network.network_presence = NetworkPresence::Away;
@@ -2822,7 +2853,7 @@ impl Runtime {
         self.edge_state.clear_entry_edge();
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
+        release_local_immediate(&self.helper).await;
         self.apply_capture(false).await;
         set_focus(
             &self.shared_status,
@@ -2871,6 +2902,7 @@ impl Runtime {
             &self.network.peer_store,
             &self.network.connected,
         );
+        self.refresh_runtime_status();
         let _ = reply.send(Reply::ok("network away", None));
     }
 
@@ -2878,6 +2910,7 @@ impl Runtime {
     /// injected keys and the physical grab, and tell the mesh this was an
     pub(super) async fn reclaim_local_focus(&mut self) {
         suppress::clear(self);
+        self.session_state.local_capture = false;
         self.leases
             .cool_down(Self::now_ms(), self.conflict_cooldown_ms);
         self.release_all_leases(RejectReason::LocalInput).await;
@@ -2888,7 +2921,9 @@ impl Runtime {
         self.clear_rejection();
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        self.apply_capture(false).await;
+        release_local_immediate(&self.helper).await;
+        self.session_state.local_capture = false;
+        self.edge_state.clear_transient_input();
         set_focus(
             &self.shared_status,
             self.local,
@@ -2896,6 +2931,7 @@ impl Runtime {
             self.local,
             &self.focus_state.focus_generation_path,
         );
+        self.refresh_runtime_status();
     }
 
     pub(super) async fn on_member_left(

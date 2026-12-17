@@ -77,7 +77,11 @@ impl Runtime {
             ));
             return;
         }
-        if let Some(lease) = self.leases.outbound() {
+        if let Some(lease) = self
+            .leases
+            .outbound()
+            .filter(|lease| !lease.is_expired(Self::now_ms()))
+        {
             let _ = reply.send(
                 Reply::coded(
                     ReplyCode::CaptureSuspended,
@@ -87,6 +91,7 @@ impl Runtime {
             );
             return;
         }
+        self.edge_state.clear_warp_state();
         let epoch = next_generation(self.focus_state.generation);
         if let Err(reason) = self
             .leases
@@ -141,16 +146,29 @@ impl Runtime {
             self.cancel_pending_lease("manual release").await;
             self.refresh_runtime_status();
             let _ = reply.send(Reply::ok("target release cancelled", None));
-        } else if self.leases.outbound().is_some() {
+        } else if self
+            .leases
+            .outbound()
+            .is_some_and(|lease| !lease.is_expired(Self::now_ms()))
+        {
             self.stop_outbound().await;
             self.refresh_runtime_status();
             let _ = reply.send(Reply::ok("returned to local", None));
         } else {
+            self.leases.clear_outbound();
+            self.focus_state.sync_projection(&self.leases);
             self.refresh_runtime_status();
             let _ = reply.send(Reply::ok("already local", None));
         }
     }
     pub(super) async fn on_take_focus(&mut self, reply: oneshot::Sender<Reply>) {
+        if self.session_state.session.platform_session == PlatformSession::Blocked {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "capture blocked: the session is unavailable",
+            ));
+            return;
+        }
         if self.session_state.session.logind_lockdown {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,

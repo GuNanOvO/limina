@@ -197,6 +197,7 @@ pub(super) fn set_explicit(runtime: &mut Runtime, active: bool, remote: bool) ->
     if active {
         runtime.cancel_pending_edge();
     }
+    runtime.edge_state.clear_transient_input();
     publish_status(runtime);
     tracing::info!(
         target: "limina_node::runtime",
@@ -244,6 +245,7 @@ pub(super) fn toggle_local(runtime: &mut Runtime, remote: bool) -> bool {
 /// watchdog recovery, session block, sleep/lock, reconnect, or emergency.
 pub(super) fn clear(runtime: &mut Runtime) {
     let was_active = runtime.edge_state.suppress.clear();
+    runtime.edge_state.clear_transient_input();
     if was_active {
         tracing::info!(
             target: "limina_node::runtime",

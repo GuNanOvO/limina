@@ -689,7 +689,7 @@ impl Capture {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TestDevice {
     Keyboard,
@@ -697,7 +697,7 @@ enum TestDevice {
     Warp,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy)]
 struct TestFault {
     applied: usize,
@@ -705,14 +705,14 @@ struct TestFault {
     persistent: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct TestSink {
     emissions: Vec<(TestDevice, EvdevEvent)>,
     faults: std::collections::VecDeque<TestFault>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl TestSink {
     fn emit(&mut self, device: TestDevice, events: &[EvdevEvent]) -> io::Result<()> {
         if let Some(fault) = self.faults.front().copied() {
@@ -738,7 +738,7 @@ enum Sink {
         pointer: VirtualDevice,
         warp: Option<VirtualDevice>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Test(TestSink),
 }
 
@@ -746,7 +746,7 @@ impl Sink {
     fn has_warp(&self) -> bool {
         match self {
             Self::Uinput { warp, .. } => warp.is_some(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Test(_) => true,
         }
     }
@@ -754,7 +754,7 @@ impl Sink {
     fn flush_keyboard(&mut self, events: &mut Vec<EvdevEvent>) -> io::Result<()> {
         match self {
             Self::Uinput { keyboard, .. } => flush(keyboard, events),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Test(sink) => flush_test(sink, TestDevice::Keyboard, events),
         }
     }
@@ -762,7 +762,7 @@ impl Sink {
     fn flush_pointer(&mut self, events: &mut Vec<EvdevEvent>) -> io::Result<()> {
         match self {
             Self::Uinput { pointer, .. } => flush(pointer, events),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Test(sink) => flush_test(sink, TestDevice::Pointer, events),
         }
     }
@@ -773,7 +773,7 @@ impl Sink {
                 Some(device) => flush(device, events),
                 None => Ok(()),
             },
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Self::Test(sink) => flush_test(sink, TestDevice::Warp, events),
         }
     }
@@ -808,8 +808,8 @@ impl Injector {
         })
     }
 
-    #[cfg(test)]
-    fn test_default() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_default() -> Self {
         Self {
             sink: Sink::Test(TestSink::default()),
             held: HeldInput::default(),
@@ -972,7 +972,7 @@ fn flush(device: &mut VirtualDevice, events: &mut Vec<EvdevEvent>) -> io::Result
     flush_with(events, |events| device.emit(events))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn flush_test(
     sink: &mut TestSink,
     device: TestDevice,

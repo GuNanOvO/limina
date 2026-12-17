@@ -248,8 +248,11 @@ impl HelperSession {
                     HelperCommand::ReleaseLocal => {
                         self.capture_requested = false;
                         if self.captured {
-                            self.release_deadline =
-                                Some(tokio::time::Instant::now() + CAPTURE_RELEASE_GRACE);
+                            // A second release must not extend the physical
+                            // grace deadline indefinitely.
+                            self.release_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + CAPTURE_RELEASE_GRACE
+                            });
                             Flow::Continue
                         } else {
                             self.release_deadline = None;
@@ -281,8 +284,12 @@ impl HelperSession {
                         Flow::Continue
                     }
                     HelperCommand::GrabLocal => {
-                        self.capture_requested = true;
-                        self.release_deadline = None;
+                        if self.capture_requested {
+                            // Keep any pending release grace intact.
+                        } else {
+                            self.capture_requested = true;
+                            self.release_deadline = None;
+                        }
                         if self.captured {
                             // A quick return crossing landed in the release
                             // grace period; the device grab is still live.

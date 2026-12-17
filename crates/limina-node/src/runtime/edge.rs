@@ -3,6 +3,8 @@
 
 use super::*;
 
+const WARP_PENDING_TIMEOUT: Duration = Duration::from_millis(500);
+
 pub(super) struct EdgeCoordinator {
     /// Transient edge-switching pause state (never persisted, never focus lock).
     pub(super) suppress: suppress::EdgeSuppress,
@@ -14,8 +16,11 @@ pub(super) struct EdgeCoordinator {
     pub(super) last_remote_pointer_source: Option<PeerId>,
     pub(super) pending_handoff_source: Option<PeerId>,
     pub(super) handoff: HandoffState,
-    pub(super) last_warp: Option<(Instant, String)>,
+    pub(super) last_warp: Option<(Instant, String, u32)>,
     pub(super) warp_pending: bool,
+    pub(super) warp_generation: Option<u32>,
+    pub(super) warp_deadline: Option<Instant>,
+    pub(super) handoff_probe: Option<(PeerId, u64, u16, Side)>,
     pub(super) deferred_pointer: Vec<InputEvent>,
     pub(super) early_pointer: Vec<(u32, PeerId, Instant, Vec<InputEvent>)>,
     pub(super) emergency: Option<EmergencyRouter>,
@@ -37,12 +42,46 @@ impl EdgeCoordinator {
             handoff: HandoffState::default(),
             last_warp: None,
             warp_pending: false,
+            warp_generation: None,
+            warp_deadline: None,
+            handoff_probe: None,
             deferred_pointer: Vec::new(),
             early_pointer: Vec::new(),
             emergency,
             pending_edge: None,
             edge_token: 0,
         }
+    }
+
+    pub(super) fn arm_warp(&mut self, generation: u32, queued: bool) {
+        self.warp_pending = queued;
+        if queued {
+            self.warp_generation = Some(generation);
+            self.warp_deadline = Some(Instant::now() + WARP_PENDING_TIMEOUT);
+        } else {
+            self.warp_generation = None;
+            self.warp_deadline = None;
+            self.deferred_pointer.clear();
+        }
+    }
+
+    pub(super) fn refresh_warp_deadline(&mut self, generation: u32) {
+        if self.warp_pending && self.warp_generation == Some(generation) {
+            self.warp_deadline = Some(Instant::now() + WARP_PENDING_TIMEOUT);
+        }
+    }
+
+    pub(super) fn clear_warp_state(&mut self) {
+        self.warp_pending = false;
+        self.warp_generation = None;
+        self.warp_deadline = None;
+        self.deferred_pointer.clear();
+    }
+
+    pub(super) fn clear_transient_input(&mut self) {
+        self.clear_warp_state();
+        self.early_pointer.clear();
+        self.handoff_probe = None;
     }
 
     pub(super) fn active_inbound_lease_for_edge(
@@ -298,6 +337,8 @@ impl Runtime {
         // the session to the neighbouring node on this edge.
         let expired = self.leases.take_expired_inbounds(now);
         if !expired.is_empty() {
+            suppress::clear(self);
+            self.edge_state.clear_warp_state();
             let remaining = self.leases.has_active_inbound(now);
             if !remaining {
                 self.inbound_held.clear();
@@ -340,6 +381,15 @@ impl Runtime {
                         .await;
                 }
                 EdgeDecision::RequestHandoff => {
+                    let key = (lease.source, lease.epoch, output, side);
+                    if self.edge_state.handoff_probe == Some(key) {
+                        let _ = reply.send(Reply::coded(
+                            ReplyCode::EntryEdgeSuppressed,
+                            "a handoff probe is already pending",
+                        ));
+                        return;
+                    }
+                    self.edge_state.handoff_probe = Some(key);
                     // Hold the reply while the same physical motion's
                     // LocalActivity reaches the daemon, then re-check the
                     // attribution, session, target, and connectivity.
@@ -392,7 +442,11 @@ impl Runtime {
             ));
             return;
         }
-        if let Some(lease) = self.leases.outbound() {
+        if let Some(lease) = self
+            .leases
+            .outbound()
+            .filter(|lease| !lease.is_expired(now))
+        {
             let _ = reply.send(
                 Reply::coded(
                     ReplyCode::CaptureSuspended,
@@ -405,18 +459,15 @@ impl Runtime {
         if allow_dwell && self.settings.edge_dwell_ms > 0 {
             self.edge_state.edge_token = self.edge_state.edge_token.wrapping_add(1);
             let token = self.edge_state.edge_token;
-            // The desktop bridge uses a 500ms request timeout. A dwell must
-            // not hold that connection open, so acknowledge now and keep the
-            // actual switch on a receiver-less reply channel.
-            let _ = reply.send(Reply::ok("edge dwell pending", None));
-            let (dummy_reply, _) = oneshot::channel();
+            // The reply is held until the dwell actually claims; a cancel or
+            // superseding edge answers this exact request non-ok.
             if let Some(previous) = self.edge_state.pending_edge.replace(PendingEdge {
                 token,
                 output,
                 side,
                 along,
                 position,
-                reply: dummy_reply,
+                reply,
             }) {
                 let _ = previous.reply.send(Reply::coded(
                     ReplyCode::EdgeDwellCancelled,
@@ -441,8 +492,7 @@ impl Runtime {
         // A new outgoing edge invalidates any warp still in
         // flight for the old direction.
         self.edge_state.pending_edge = None;
-        self.edge_state.warp_pending = false;
-        self.edge_state.deferred_pointer.clear();
+        self.edge_state.clear_warp_state();
         // Input already queued before the handoff belongs to
         // the old local cursor. Forwarding it after warp makes
         // the target overshoot and can immediately re-trigger

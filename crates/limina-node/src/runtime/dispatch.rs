@@ -46,6 +46,19 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             // its first frame as stale from the previous connection.
             set_local_input_presence(runtime, None);
             runtime.session_state.session.on_helper_connected();
+            runtime.edge_state.clear_transient_input();
+            runtime.edge_state.pending_handoff_source = None;
+            runtime
+                .edge_state
+                .handoff
+                .target
+                .reject("helper reconnected");
+            let desired = runtime
+                .session_state
+                .session
+                .capture_desired(runtime.focus_state.focus, runtime.local);
+            runtime.apply_capture(desired).await;
+            runtime.refresh_runtime_status();
         }
         Event::HelperDisconnected => {
             suppress::clear(runtime);
@@ -53,22 +66,71 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             // generation. Drop the high-water mark and re-derive the
             // session instead of staying blocked forever.
             set_local_input_presence(runtime, None);
-            let was_blocked = runtime
+            runtime
                 .session_state
                 .session
                 .on_helper_disconnected(runtime.session_state.target_uid);
             runtime.session_state.capture_block_reason = None;
             runtime.session_state.local_capture = false;
             runtime.pending_input_ack = None;
-            if was_blocked {
-                runtime.pending.clear();
-                runtime.edge_state.deferred_pointer.clear();
+            runtime.pending.clear();
+            runtime.edge_state.clear_transient_input();
+            runtime.edge_state.pending_handoff_source = None;
+            runtime
+                .edge_state
+                .handoff
+                .target
+                .reject("helper disconnected");
+            if let Some(pending) = runtime.pending_lease.take() {
+                runtime
+                    .leases
+                    .clear_outbound_if(pending.target, pending.epoch);
+                runtime
+                    .mesh
+                    .send(
+                        pending.target,
+                        MeshMessage::LeaseRelease {
+                            target: hex(&pending.target.0),
+                            source: hex(&runtime.local.0),
+                            epoch: pending.epoch,
+                        },
+                    )
+                    .await;
+                let _ = pending.reply.send(Reply::coded(
+                    ReplyCode::CaptureSuspended,
+                    "helper disconnected",
+                ));
+                #[cfg(test)]
+                runtime
+                    .released_outbounds
+                    .push((pending.target, pending.epoch));
             }
-            if let Ok(mut status) = runtime.shared_status.lock() {
-                status.enabled = runtime.session_state.session.capture_intent == CaptureIntent::On;
-                status.capture_effective = false;
-                status.capture_block_reason = None;
+            if let Some(lease) = runtime.leases.clear_outbound() {
+                runtime
+                    .mesh
+                    .send(
+                        lease.target,
+                        MeshMessage::LeaseRelease {
+                            target: hex(&lease.target.0),
+                            source: hex(&runtime.local.0),
+                            epoch: lease.epoch,
+                        },
+                    )
+                    .await;
+                #[cfg(test)]
+                runtime.released_outbounds.push((lease.target, lease.epoch));
             }
+            let inbounds = runtime.leases.clear_inbounds();
+            runtime.leases.clear_leases();
+            runtime.inbound_held.clear();
+            runtime.input_telemetry.sas_armed.clear();
+            runtime.shortcut_filter.reset();
+            runtime.edge_state.clear_entry_edge();
+            runtime.focus_state.sync_projection(&runtime.leases);
+            runtime
+                .reject_inbound_leases(inbounds, RejectReason::SessionUnavailable)
+                .await;
+            runtime.refresh_runtime_status();
         }
         Event::HelperCaptureBlocked { reason, generation } => {
             session::helper_capture_blocked(runtime, reason, generation).await;
@@ -314,7 +376,8 @@ async fn on_outputs_reported(runtime: &mut Runtime, revision: u64, outputs: Vec<
     // before broadcasting/reporting the new status so no key or lease can
     // survive the geometry transition.
     runtime.cancel_pending_edge();
-    runtime.edge_state.deferred_pointer.clear();
+    runtime.edge_state.clear_warp_state();
+    runtime.edge_state.early_pointer.clear();
     runtime.edge_state.pending_handoff_source = None;
     runtime
         .edge_state

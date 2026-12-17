@@ -98,7 +98,10 @@ impl Runtime {
                 "off"
             }
             .to_owned();
-            status.capture_effective = self.session_state.local_capture;
+            let capture_enabled = self.session_state.session.capture_intent == CaptureIntent::On
+                && self.session_state.capture_block_reason.is_none();
+            status.enabled = capture_enabled;
+            status.capture_effective = capture_enabled && self.session_state.local_capture;
             status.session = session.to_owned();
             status.capture_block_reason = self.session_state.capture_block_reason.clone();
             status.outbound = outbound;

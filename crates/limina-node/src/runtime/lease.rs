@@ -44,6 +44,34 @@ pub(super) struct HandoffState {
     pub(super) next_id: u64,
 }
 
+async fn reject_claim_for_focus_recovery(
+    runtime: &mut Runtime,
+    peer: PeerId,
+    source: PeerId,
+    epoch: u64,
+) {
+    // Send the explicit reject first so the source never waits on a pending
+    // claim that recovery is about to tear down.
+    runtime
+        .mesh
+        .send(
+            peer,
+            MeshMessage::LeaseReject {
+                target: hex(&runtime.local.0),
+                source: hex(&peer.0),
+                epoch,
+                reason: "FocusRecovery".to_owned(),
+            },
+        )
+        .await;
+    runtime.leases.clear_inbound_if(source, epoch);
+    runtime.edge_state.clear_entry_edge_for(source);
+    runtime.edge_state.clear_warp_state();
+    runtime.edge_state.early_pointer.clear();
+    runtime.focus_state.sync_projection(&runtime.leases);
+    runtime.refresh_runtime_status();
+}
+
 impl Runtime {
     /// The active outbound lease: input may only leave this node after the
     /// target acknowledged the claim.
@@ -86,6 +114,8 @@ impl Runtime {
     /// this node returns to local input immediately.
     pub(super) async fn stop_outbound(&mut self) {
         suppress::clear(self);
+        self.edge_state.clear_warp_state();
+        self.edge_state.early_pointer.clear();
         self.abort_handoff("outbound stopped", false).await;
         self.edge_state.pending_handoff_source = None;
         self.edge_state.handoff.target.reject("outbound stopped");
@@ -112,6 +142,7 @@ impl Runtime {
             .session
             .capture_desired(self.focus_state.focus, self.local);
         self.apply_capture(desired).await;
+        self.refresh_runtime_status();
     }
 
     /// Release every lease that touches this node. Used by emergency
@@ -153,10 +184,12 @@ impl Runtime {
             .session
             .capture_desired(self.focus_state.focus, self.local);
         self.apply_capture(desired).await;
+        self.refresh_runtime_status();
     }
 
     pub(super) async fn cancel_pending_lease(&mut self, message: &str) {
         if let Some(pending) = self.pending_lease.take() {
+            self.edge_state.clear_warp_state();
             self.leases.clear_outbound_if(pending.target, pending.epoch);
             self.focus_state.sync_projection(&self.leases);
             let desired = self
@@ -185,8 +218,7 @@ impl Runtime {
 
     async fn commit_pending_lease(&mut self, pending: PendingLease, elapsed: Duration) {
         self.edge_state.pending_edge = None;
-        self.edge_state.warp_pending = false;
-        self.edge_state.deferred_pointer.clear();
+        self.edge_state.clear_warp_state();
         self.shortcut_filter.reset();
         self.edge_state.entry_edge_armed = false;
         self.pending_lease = None;
@@ -216,6 +248,18 @@ impl Runtime {
         self.clear_rejection();
         self.focus_state.sync_projection(&self.leases);
         if self.focus_state.focus_recovery_pending.is_some() {
+            self.mesh
+                .send(
+                    pending.target,
+                    MeshMessage::LeaseRelease {
+                        target: hex(&pending.target.0),
+                        source: hex(&self.local.0),
+                        epoch: pending.epoch,
+                    },
+                )
+                .await;
+            self.leases.clear_outbound_if(pending.target, pending.epoch);
+            self.focus_state.sync_projection(&self.leases);
             let _ = pending.reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "focus ping-pong recovery",
@@ -241,6 +285,7 @@ impl Runtime {
             ),
         }
         let _ = pending.reply.send(Reply::ok("focus moved", None));
+        self.refresh_runtime_status();
     }
 
     pub(super) async fn return_to_source(
@@ -260,6 +305,7 @@ impl Runtime {
             return;
         };
         self.leases.clear_inbound_if(target, lease.epoch);
+        self.edge_state.clear_warp_state();
         self.edge_state
             .cancel_target_handoff_for_lease(target, lease.epoch);
         let remaining = !self.leases.inbounds().is_empty();
@@ -624,9 +670,7 @@ impl Runtime {
                 self.edge_state.entry_edge_armed = false;
                 self.edge_state.pending_handoff_source = None;
                 self.edge_state.handoff.target.reject("handoff committed");
-                self.edge_state.warp_pending = false;
-                self.edge_state.deferred_pointer.clear();
-                self.edge_state.early_pointer.clear();
+                self.edge_state.clear_warp_state();
                 self.shortcut_filter.reset();
                 self.clear_rejection();
                 self.focus_state.sync_projection(&self.leases);
@@ -951,12 +995,14 @@ impl Runtime {
             );
         }
         if self.focus_state.focus_recovery_pending.is_some() {
+            reject_claim_for_focus_recovery(self, peer, source, epoch).await;
             return;
         }
         if self.focus_state.focus == focus_before && prior_inbound_source != Some(source) {
             self.focus_state.note_focus_transition();
         }
         if self.focus_state.focus_recovery_pending.is_some() {
+            reject_claim_for_focus_recovery(self, peer, source, epoch).await;
             return;
         }
         self.clear_rejection();
@@ -1018,6 +1064,7 @@ impl Runtime {
             );
         }
         tracing::info!(target: "limina_node::runtime", peer = %hex(&peer.0), epoch, side = ?side, along, to_output, global_x, global_y, aligned, "input lease granted");
+        self.refresh_runtime_status();
     }
 
     pub(super) async fn on_lease_ack(
@@ -1116,6 +1163,8 @@ impl Runtime {
         }
         self.leases.clear_outbound_if(peer, epoch);
         suppress::clear(self);
+        self.edge_state.clear_warp_state();
+        self.edge_state.early_pointer.clear();
         self.pending_input_ack = None;
         self.record_rejection_text(peer, epoch, reason.clone());
         self.edge_state.entry_edge_armed = false;
@@ -1127,6 +1176,7 @@ impl Runtime {
             .session
             .capture_desired(self.focus_state.focus, self.local);
         self.apply_capture(desired).await;
+        self.refresh_runtime_status();
         tracing::warn!(target: "limina_node::runtime", peer = %hex(&peer.0), epoch, %reason, "input lease rejected");
         self.mesh
             .send(
@@ -1155,10 +1205,11 @@ impl Runtime {
             return;
         };
         if target == self.local && source == peer {
-            suppress::clear(self);
             let Some(lease) = self.leases.clear_inbound_if(source, epoch) else {
                 return;
             };
+            suppress::clear(self);
+            self.edge_state.clear_warp_state();
             // A release from the source is how a committed retarget reaches
             // this old target. Only now may the held edge reply be accepted;
             // every other inbound teardown answers it non-ok below.
@@ -1204,6 +1255,7 @@ impl Runtime {
                 self.apply_capture(desired).await;
             }
             tracing::info!(target: "limina_node::runtime", peer = %hex(&lease.source.0), epoch, "inbound lease released by source");
+            self.refresh_runtime_status();
             return;
         }
         if source == self.local && target == peer {
@@ -1259,6 +1311,8 @@ impl Runtime {
                 return;
             }
             suppress::clear(self);
+            self.edge_state.clear_warp_state();
+            self.edge_state.early_pointer.clear();
             self.pending_input_ack = None;
             self.edge_state.entry_edge_armed = false;
             self.edge_state.edge_suppressed_until =
@@ -1279,6 +1333,7 @@ impl Runtime {
                     .await;
             }
             tracing::info!(target: "limina_node::runtime", peer = %hex(&peer.0), epoch, "outbound lease released by target");
+            self.refresh_runtime_status();
         }
     }
 
@@ -1321,6 +1376,28 @@ impl Runtime {
             // outcome; a late ack must never commit it.
             self.abort_handoff("handoff candidate rejected input", true)
                 .await;
+            return;
+        }
+        if let Some((target, lease_epoch)) = self
+            .pending_lease
+            .as_ref()
+            .filter(|pending| {
+                pending.target == peer && lease_epoch_matches_wire(pending.epoch, epoch)
+            })
+            .map(|pending| (pending.target, pending.epoch))
+        {
+            self.leases
+                .record_rejection(target, lease_epoch, reason.clone());
+            self.last_input_reject = Some((peer, epoch, reason.clone()));
+            tracing::warn!(target: "limina_node::runtime",
+                peer = %hex(&peer.0),
+                epoch,
+                seq,
+                %reason,
+                "target rejected input during pending claim; cancelling outbound"
+            );
+            self.cancel_pending_lease("target rejected input").await;
+            self.refresh_runtime_status();
             return;
         }
         let Some(lease) = self.outbound_active() else {

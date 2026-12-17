@@ -46,8 +46,7 @@ pub(super) async fn on_logind_state(runtime: &mut Runtime, state: LogindState) {
     ) {
         runtime.shortcut_filter.reset();
         send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
-        runtime.edge_state.deferred_pointer.clear();
-        runtime.edge_state.warp_pending = false;
+        runtime.edge_state.clear_transient_input();
     }
     let policy = logind_policy(&state, runtime.session_state.target_uid);
     runtime.session_state.session.apply_logind_policy(policy);
@@ -99,11 +98,10 @@ pub(super) async fn on_logind_state(runtime: &mut Runtime, state: LogindState) {
 async fn release_for_stop(runtime: &mut Runtime, reason: RejectReason) {
     suppress::clear(runtime);
     runtime.cancel_pending_edge();
+    runtime.session_state.local_capture = false;
     runtime.release_all_leases(reason).await;
     runtime.pending.clear();
-    runtime.edge_state.deferred_pointer.clear();
-    runtime.edge_state.early_pointer.clear();
-    runtime.edge_state.warp_pending = false;
+    runtime.edge_state.clear_transient_input();
     runtime.pending_input_ack = None;
     runtime.edge_state.pending_handoff_source = None;
     runtime.edge_state.handoff.target.reject("capture released");
@@ -111,13 +109,7 @@ async fn release_for_stop(runtime: &mut Runtime, reason: RejectReason) {
     runtime.edge_state.clear_entry_edge();
     runtime.edge_state.reset_emergency_gesture();
     send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
-    if runtime.helper.is_some() {
-        let (ack_tx, ack_rx) = oneshot::channel();
-        send_helper(&runtime.helper, HelperCommand::ReleaseLocalAck(ack_tx)).await;
-        let _ = tokio::time::timeout(Duration::from_millis(250), ack_rx).await;
-    } else {
-        send_helper(&runtime.helper, HelperCommand::ReleaseLocal).await;
-    }
+    release_local_immediate(&runtime.helper).await;
     runtime.session_state.local_capture = false;
     runtime.refresh_runtime_status();
 }
@@ -257,13 +249,12 @@ pub(super) async fn on_windows_power_suspend(runtime: &mut Runtime) {
         status.capture_effective = false;
     }
     runtime.cancel_pending_edge();
+    runtime.session_state.local_capture = false;
     runtime
         .release_all_leases(RejectReason::SessionUnavailable)
         .await;
     runtime.pending.clear();
-    runtime.edge_state.deferred_pointer.clear();
-    runtime.edge_state.early_pointer.clear();
-    runtime.edge_state.warp_pending = false;
+    runtime.edge_state.clear_transient_input();
     runtime.pending_input_ack = None;
     runtime.edge_state.pending_handoff_source = None;
     runtime.edge_state.handoff.target.reject("system suspended");
@@ -271,13 +262,7 @@ pub(super) async fn on_windows_power_suspend(runtime: &mut Runtime) {
     runtime.edge_state.clear_entry_edge();
     runtime.edge_state.reset_emergency_gesture();
     send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
-    if runtime.helper.is_some() {
-        let (ack_tx, ack_rx) = oneshot::channel();
-        send_helper(&runtime.helper, HelperCommand::ReleaseLocalAck(ack_tx)).await;
-        let _ = tokio::time::timeout(Duration::from_millis(250), ack_rx).await;
-    } else {
-        send_helper(&runtime.helper, HelperCommand::ReleaseLocal).await;
-    }
+    release_local_immediate(&runtime.helper).await;
     runtime.session_state.local_capture = false;
     runtime.refresh_runtime_status();
 }
@@ -372,6 +357,7 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
     // A blocked capture must not leave a remote claim alive: the target would
     // keep a dead lease and could take input again the moment the secure
     // desktop closes.
+    runtime.session_state.local_capture = false;
     runtime.stop_outbound().await;
     let inbounds = runtime.leases.clear_inbounds();
     runtime.inbound_held.clear();
@@ -390,26 +376,14 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
         }
     }
     runtime.pending.clear();
-    runtime.edge_state.deferred_pointer.clear();
-    runtime.edge_state.early_pointer.clear();
-    runtime.edge_state.warp_pending = false;
+    runtime.edge_state.clear_transient_input();
     runtime.shortcut_filter.reset();
     send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
-    if runtime.helper.is_some() {
-        let (ack_tx, ack_rx) = oneshot::channel();
-        send_helper(&runtime.helper, HelperCommand::ReleaseLocalAck(ack_tx)).await;
-        let _ = tokio::time::timeout(Duration::from_millis(250), ack_rx).await;
-    } else {
-        send_helper(&runtime.helper, HelperCommand::ReleaseLocal).await;
-    }
+    release_local_immediate(&runtime.helper).await;
     runtime.session_state.local_capture = false;
     runtime.pending_input_ack = None;
     runtime.apply_capture(false).await;
-    if let Ok(mut status) = runtime.shared_status.lock() {
-        status.enabled = false;
-        status.capture_effective = false;
-        status.capture_block_reason = Some(reason);
-    }
+    runtime.refresh_runtime_status();
 }
 
 pub(super) async fn helper_capture_ready(runtime: &mut Runtime, generation: u32) {
@@ -428,11 +402,7 @@ pub(super) async fn helper_capture_ready(runtime: &mut Runtime, generation: u32)
             .session
             .capture_desired(runtime.focus_state.focus, runtime.local);
         runtime.apply_capture(desired).await;
-        if let Ok(mut status) = runtime.shared_status.lock() {
-            status.enabled = runtime.session_state.session.capture_intent == CaptureIntent::On;
-            status.capture_effective = runtime.session_state.local_capture;
-            status.capture_block_reason = None;
-        }
+        runtime.refresh_runtime_status();
         return;
     }
     tracing::info!(
@@ -445,8 +415,5 @@ pub(super) async fn helper_capture_ready(runtime: &mut Runtime, generation: u32)
         .session
         .capture_desired(runtime.focus_state.focus, runtime.local);
     runtime.apply_capture(desired).await;
-    if let Ok(mut status) = runtime.shared_status.lock() {
-        status.enabled = runtime.session_state.session.capture_intent == CaptureIntent::On;
-        status.capture_block_reason = None;
-    }
+    runtime.refresh_runtime_status();
 }

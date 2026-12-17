@@ -375,7 +375,6 @@ pub(crate) async fn helper_loop(config: HelperLoopConfig, channels: HelperLoopCh
 struct HelperLoopState {
     config: HelperLoopConfig,
     channels: HelperLoopChannels,
-    capture_requested: bool,
     pending_input: VecDeque<InputEvent>,
     frame_has_key: bool,
     deferred_command: Option<HelperCommand>,
@@ -386,7 +385,6 @@ impl HelperLoopState {
         Self {
             config,
             channels,
-            capture_requested: false,
             pending_input: VecDeque::new(),
             frame_has_key: false,
             deferred_command: None,
@@ -398,7 +396,7 @@ impl HelperLoopState {
             let Some((helper, active_path)) = self.connect().await else {
                 continue;
             };
-            let mut session = HelperSession::new(helper, self.capture_requested);
+            let mut session = HelperSession::new(helper, false);
             match session.start(&self.channels.node_events).await {
                 Ok(()) => {}
                 Err(StartFailure::Retry) => {
@@ -444,9 +442,8 @@ impl HelperLoopState {
             {
                 return;
             }
-            // A reconnect has to re-establish the monitor before remote edge
-            // attribution becomes trustworthy again.
-            self.capture_requested = session.capture_requested;
+            // A reconnect always begins with capture off; the runtime owns
+            // the authoritative desired state and reconciles on HelperConnected.
             if session.monitor_available {
                 let _ = self
                     .channels
@@ -563,6 +560,26 @@ impl HelperLoopState {
                     Err(mpsc::error::TrySendError::Closed(_)) => return Flow::Exit,
                 }
             }
+            if session
+                .release_deadline
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            {
+                let flow = session.flush_release_deadline().await;
+                match flow {
+                    Flow::Continue => {}
+                    Flow::Reconnect => {
+                        pending_input.clear();
+                        *frame_has_key = false;
+                        return Flow::Reconnect;
+                    }
+                    Flow::Exit => {
+                        pending_input.clear();
+                        let _ = node_events.send(Event::HelperDisconnected).await;
+                        return Flow::Exit;
+                    }
+                }
+                continue;
+            }
             let flow = if let Some(command) = deferred.take() {
                 if matches!(command, HelperCommand::Shutdown) {
                     #[cfg(windows)]
@@ -574,6 +591,14 @@ impl HelperLoopState {
             } else {
                 tokio::select! {
                     biased;
+                    _ = async {
+                        match session.release_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    }, if session.release_deadline.is_some() => {
+                        session.flush_release_deadline().await
+                    }
                     command = warps.recv(), if critical.is_empty() => {
                         session.handle_warp(command, false, true, node_events).await
                     }
@@ -636,14 +661,6 @@ impl HelperLoopState {
                         Some(event) => session.handle_control_event(event, node_events).await,
                         None => Flow::Reconnect,
                     },
-                    _ = async {
-                        match session.release_deadline {
-                            Some(deadline) => tokio::time::sleep_until(deadline).await,
-                            None => std::future::pending().await,
-                        }
-                    }, if session.release_deadline.is_some() => {
-                        session.flush_release_deadline().await
-                    }
                     _ = health.tick() => {
                         if session.is_closed() {
                             tracing::warn!("helper connection closed; reconnecting");
@@ -844,6 +861,16 @@ pub(crate) async fn helper_warp(
             .await?;
     }
     Ok(())
+}
+
+pub(crate) async fn release_local_immediate(helper: &Option<HelperHandle>) {
+    if helper.is_some() {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        send_helper(helper, HelperCommand::ReleaseLocalAck(ack_tx)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), ack_rx).await;
+    } else {
+        send_helper(helper, HelperCommand::ReleaseLocal).await;
+    }
 }
 
 pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) -> bool {
@@ -2251,6 +2278,110 @@ mod helper_loop_ordering_tests {
     }
 
     #[tokio::test]
+    async fn reconnect_starts_with_capture_off_without_auto_grab() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("helper.sock");
+        let listener = UnixListener::bind(&path).expect("bind fake helper socket");
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<&'static str>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept first helper");
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            serve_startup_requests(&mut lines, &mut write).await;
+            let line = lines
+                .next_line()
+                .await
+                .expect("read first grab")
+                .expect("first grab line");
+            let request: Request = serde_json::from_str(&line).expect("parse first grab");
+            assert!(
+                matches!(request, Request::Grab),
+                "expected Grab, got {line}"
+            );
+            reply(&mut write, "").await;
+            drop(lines);
+            drop(write);
+
+            let (stream, _) = listener.accept().await.expect("accept reconnect");
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            serve_startup_requests(&mut lines, &mut write).await;
+            let _ = observed_tx.send("second_started");
+            loop {
+                let Some(line) = lines.next_line().await.expect("read request") else {
+                    break;
+                };
+                let request: Request = serde_json::from_str(&line).expect("parse request");
+                let shutdown = matches!(request, Request::Shutdown);
+                let kind = match request {
+                    Request::Grab => {
+                        let _ = observed_tx.send("second_grab");
+                        "grab"
+                    }
+                    Request::Shutdown => "shutdown",
+                    _ => "other",
+                };
+                let _ = observed_tx.send(kind);
+                reply(&mut write, "").await;
+                if shutdown {
+                    break;
+                }
+            }
+        });
+
+        let (input_tx, _input_rx) = mpsc::channel(8);
+        let (commands, commands_rx) = mpsc::channel(8);
+        let (critical, critical_rx) = mpsc::unbounded_channel();
+        let (_warps, warp_rx) = mpsc::channel(4);
+        let (node_tx, _node_rx) = mpsc::channel(32);
+        let task = tokio::spawn(helper_loop(
+            super::HelperLoopConfig {
+                path,
+                expected_exe: None,
+                pipe_prefix: None,
+                require_signature: false,
+                session_source: super::HelperSessionSource::Active,
+                portable_helper: None,
+            },
+            super::HelperLoopChannels {
+                input_tx,
+                commands: commands_rx,
+                critical: critical_rx,
+                warps: warp_rx,
+                node_events: node_tx,
+            },
+        ));
+        critical
+            .send(HelperCommand::GrabLocal)
+            .expect("request first capture");
+        loop {
+            let item = tokio::time::timeout(WAIT, observed_rx.recv())
+                .await
+                .expect("helper event timeout")
+                .expect("observed channel closed");
+            if item == "second_started" {
+                break;
+            }
+        }
+        // Give a stale auto-grab a chance to appear before runtime sends any
+        // reconnect command. The helper loop must stay in capture-off.
+        if let Ok(Some(item)) =
+            tokio::time::timeout(Duration::from_millis(150), observed_rx.recv()).await
+        {
+            assert_eq!(item, "other", "second connection issued {}", item);
+        }
+        commands
+            .send(HelperCommand::Shutdown)
+            .await
+            .expect("shutdown helper");
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("helper loop did not exit")
+            .expect("helper task");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn reconnect_discards_queued_input_from_lost_helper_connection() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("helper.sock");
@@ -2335,6 +2466,19 @@ mod helper_loop_ordering_tests {
                 value: 1,
             }
         );
+
+        let mut reconnected = false;
+        for _ in 0..16 {
+            if let Event::HelperConnected = next_node_event(&mut node_events).await {
+                reconnected = true;
+                break;
+            }
+        }
+        assert!(reconnected, "helper must reconnect");
+        commands
+            .send(HelperCommand::GrabLocal)
+            .await
+            .expect("request capture after reconnect");
 
         let first_after_reconnect = tokio::time::timeout(WAIT, input_rx.recv())
             .await
