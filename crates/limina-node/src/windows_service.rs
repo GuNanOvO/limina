@@ -351,26 +351,7 @@ fn finish(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct HelperMode {
-    privileged: bool,
-    allow_secure_desktop: bool,
-}
-
-/// The service is the only component that reads local settings for helper
-/// launch policy. The helper itself receives only command-line flags.
-fn current_helper_mode(settings_path: &Path) -> HelperMode {
-    match limina_config::LocalSettings::load(settings_path) {
-        Ok(settings) => HelperMode {
-            privileged: settings.allow_admin_windows,
-            allow_secure_desktop: settings.allow_admin_windows && settings.remote_unlock,
-        },
-        Err(err) => {
-            tracing::warn!(%err, "cannot read local settings for helper mode; using standard helper");
-            HelperMode::default()
-        }
-    }
-}
+use limina_node::helper_mode::{HelperMode, HelperModeTracker};
 
 struct SuperviseHelpers {
     stop: Arc<AtomicBool>,
@@ -417,14 +398,15 @@ fn supervise_helpers(args: SuperviseHelpers) {
     let pipe_prefix = helper_pipe_prefix.as_str();
     let mut helpers: BTreeMap<u32, SessionHelper> = BTreeMap::new();
     let mut retiring: Vec<SessionHelper> = Vec::new();
-    let mut mode = current_helper_mode(&settings_path);
+    let mut mode_tracker = HelperModeTracker::new();
+    let mut mode = mode_tracker.mode();
     let mut mode_shutdown_deadline: Option<Instant> = None;
-    limina_ipc::set_privileged_helper_enabled(mode.privileged);
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let next_mode = current_helper_mode(&settings_path);
+        mode_tracker.poll(&settings_path);
+        let next_mode = mode_tracker.mode();
         if next_mode != mode {
             if !retiring.is_empty() {
                 for old in &retiring {

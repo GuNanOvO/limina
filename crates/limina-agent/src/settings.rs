@@ -1,5 +1,7 @@
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -79,7 +81,7 @@ impl Settings {
             fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        fs::write(path, text)
+        write_atomic(&path, &text)
     }
 
     pub(crate) fn window_size_points(&self) -> [f32; 2] {
@@ -146,12 +148,100 @@ impl Settings {
     }
 }
 
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings.json");
+    let temp = parent.join(format!(
+        ".{name}.tmp.{}.{}",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        rename_with_retry(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    const ATTEMPTS: u32 = 10;
+    #[cfg(not(windows))]
+    const ATTEMPTS: u32 = 1;
+    let mut attempt = 1;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < ATTEMPTS && is_retryable_rename_error(&err) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn is_retryable_rename_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            err.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
     use super::*;
+
+    #[test]
+    fn atomic_write_replaces_content_and_leaves_no_temporary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.json");
+        write_atomic(&path, br#"{"language":"en"}"#).expect("first write");
+        write_atomic(&path, br#"{"language":"zh"}"#).expect("second write");
+        assert_eq!(
+            fs::read(&path).expect("read target"),
+            br#"{"language":"zh"}"#
+        );
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temporaries: {leftovers:?}");
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .expect("read dir")
+                .filter_map(Result::ok)
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn autostart_platform_failure_restores_previous_value_without_saving() {

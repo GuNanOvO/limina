@@ -9,7 +9,6 @@ pub struct Identity {
 
 impl Identity {
     pub fn load_or_create(config_dir: &Path) -> Result<Self, ConfigError> {
-        ensure_private_dir(config_dir)?;
         let _state_lock = lock_config_dir(config_dir)?;
         let path = config_dir.join(IDENTITY_FILE);
         let signing = if path.exists() {
@@ -171,22 +170,24 @@ fn load_or_create_tls(config_dir: &Path, signing: &SigningKey) -> Result<TlsIden
 /// Secure a directory before any private state or logs are created in it.
 /// On Windows this also verifies that an existing tree is not attacker-owned.
 pub fn secure_directory(path: &Path) -> Result<(), ConfigError> {
-    ensure_private_dir(path)
+    ensure_private_dir(path)?;
+    #[cfg(windows)]
+    harden_windows_tree_once(path)?;
+    Ok(())
 }
 
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), ConfigError> {
     #[cfg(windows)]
     {
-        reject_reparse_point(path)?;
-        if path.exists() {
-            ensure_windows_owner_trusted(path)?;
-        }
+        harden_windows_directory_once(path)?;
+        return Ok(());
     }
-    fs::create_dir_all(path)?;
-    set_private_mode(path, 0o700)?;
-    #[cfg(windows)]
-    harden_windows_children(path)?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        fs::create_dir_all(path)?;
+        set_private_mode(path, 0o700)?;
+        Ok(())
+    }
 }
 
 pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
@@ -250,6 +251,25 @@ pub fn lock_config_dir(config_dir: impl AsRef<Path>) -> Result<ConfigStateLock, 
     } else {
         config_dir
     };
+    let canonical_before =
+        fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let lock_key_before = canonical_before.join(STATE_LOCK_FILE);
+    let already_held = HELD_STATE_LOCKS.with(|locks| {
+        let mut locks = locks.borrow_mut();
+        if let Some(count) = locks.get_mut(&lock_key_before) {
+            *count += 1;
+            true
+        } else {
+            false
+        }
+    });
+    if already_held {
+        return Ok(ConfigStateLock {
+            key: Some(lock_key_before),
+            file: None,
+            _not_send: std::marker::PhantomData,
+        });
+    }
     ensure_private_dir(config_dir)?;
     let canonical_dir = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
     let lock_path = canonical_dir.join(STATE_LOCK_FILE);
@@ -269,6 +289,7 @@ pub fn lock_config_dir(config_dir: impl AsRef<Path>) -> Result<ConfigStateLock, 
             _not_send: std::marker::PhantomData,
         });
     }
+    let lock_existed = lock_path.exists();
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -278,7 +299,9 @@ pub fn lock_config_dir(config_dir: impl AsRef<Path>) -> Result<ConfigStateLock, 
     }
     let file = options.open(&lock_path)?;
     file.lock_exclusive()?;
-    set_private_mode(&lock_path, 0o600)?;
+    if !lock_existed {
+        set_private_mode(&lock_path, 0o600)?;
+    }
     HELD_STATE_LOCKS.with(|locks| {
         locks.borrow_mut().insert(lock_path.clone(), 1);
     });
@@ -289,16 +312,18 @@ pub fn lock_config_dir(config_dir: impl AsRef<Path>) -> Result<ConfigStateLock, 
     })
 }
 
-/// Writes through `name.tmp.<pid>` so two processes never share a temporary
-/// path. The PID is part of the wire-visible name on purpose: a second
-/// process writing the same store must not delete or rename our temporary.
+/// Writes through `name.tmp.<pid>.<seq>` so same-process threads and other
+/// processes never share a temporary path. The PID and sequence are part of
+/// the wire-visible name on purpose: a second writer must not delete or rename
+/// our temporary.
 fn write_private_for_process(path: &Path, contents: &[u8], pid: u32) -> Result<(), ConfigError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             ensure_private_dir(parent)?;
         }
     }
-    let temp = temp_path(path, pid);
+    let seq = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = temp_path(path, pid, seq);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -324,16 +349,19 @@ fn write_private_for_process(path: &Path, contents: &[u8], pid: u32) -> Result<(
         let _ = fs::remove_file(&temp);
         return Err(err.into());
     }
+    #[cfg(not(windows))]
     set_private_mode(path, 0o600)?;
     Ok(())
 }
 
-fn temp_path(path: &Path, pid: u32) -> PathBuf {
+static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn temp_path(path: &Path, pid: u32, seq: u64) -> PathBuf {
     let mut name = path
         .file_name()
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| "limina".into());
-    name.push(format!(".tmp.{pid}"));
+    name.push(format!(".tmp.{pid}.{seq}"));
     path.with_file_name(name)
 }
 
@@ -414,27 +442,110 @@ pub(crate) fn set_private_mode(path: &Path, mode: u32) -> io::Result<()> {
 }
 
 /// Replaces the DACL with owner (current user), SYSTEM, and — for
-/// directories — Administrators. The owner is changed first and `/reset`
-/// removes every pre-existing explicit ACE, so an attacker cannot retain
-/// access by owning a pre-created `%ProgramData%\Limina` directory.
+/// directories — Administrators using native Win32 security descriptors.
+/// No subprocesses are spawned, and the protected DACL removes every inherited
+/// or pre-existing explicit ACE.
 #[cfg(windows)]
 fn set_windows_private_acl(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID,
+    };
+
     let is_dir = fs::metadata(path)?.is_dir();
-    let inherit = if is_dir { "(OI)(CI)(F)" } else { "(F)" };
     let owner = current_user_sid().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
             "cannot resolve the process user SID for a private ACL",
         )
     })?;
-    let mut grants = vec![
-        format!("*{owner}:{inherit}"),
-        format!("*S-1-5-18:{inherit}"),
-    ];
+    let inherit = if is_dir { "OICI;" } else { "" };
+    let mut sddl = format!("O:{owner}D:P(A;{inherit}FA;;;{owner})(A;{inherit}FA;;;SY)");
     if is_dir {
-        grants.push(format!("*S-1-5-32-544:{inherit}"));
+        sddl.push_str(&format!("(A;{inherit}FA;;;BA)"));
     }
-    run_icacls(path, owner, &grants)
+    let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `sddl` is NUL-terminated and `descriptor` is writable; the
+    // returned descriptor is released with LocalFree below.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result = (|| -> io::Result<()> {
+        let mut owner_sid: PSID = null_mut();
+        let mut owner_defaulted = 0;
+        // SAFETY: `descriptor` is a live security descriptor and output
+        // pointers are writable.
+        if unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner_sid, &mut owner_defaulted) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut dacl_present = 0;
+        let mut dacl: *mut windows_sys::Win32::Security::ACL = null_mut();
+        let mut dacl_defaulted = 0;
+        // SAFETY: `descriptor` is live; the API writes the DACL pointer into
+        // `dacl` for the lifetime of the descriptor.
+        if unsafe {
+            GetSecurityDescriptorDacl(
+                descriptor,
+                &mut dacl_present,
+                &mut dacl,
+                &mut dacl_defaulted,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if dacl_present == 0 || dacl.is_null() {
+            return Err(io::Error::other("private ACL descriptor had no DACL"));
+        }
+        let name: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let security_info = OWNER_SECURITY_INFORMATION
+            | DACL_SECURITY_INFORMATION
+            | PROTECTED_DACL_SECURITY_INFORMATION;
+        // SAFETY: all pointers reference live buffers for the duration of the
+        // call and the object name is NUL-terminated.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                security_info,
+                owner_sid,
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    })();
+    // SAFETY: ConvertStringSecurityDescriptorToSecurityDescriptorW allocated
+    // this descriptor with LocalAlloc.
+    unsafe { LocalFree(descriptor.cast()) };
+    result
 }
 
 #[cfg(windows)]
@@ -479,18 +590,83 @@ fn ensure_windows_owner_trusted(path: &Path) -> Result<(), ConfigError> {
 }
 
 #[cfg(windows)]
-fn harden_windows_children(path: &Path) -> Result<(), ConfigError> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let child = entry.path();
-        reject_reparse_point(&child)?;
-        ensure_windows_owner_trusted(&child)?;
-        let metadata = entry.metadata()?;
-        if metadata.is_dir() {
-            set_private_mode(&child, 0o700)?;
-            harden_windows_children(&child)?;
-        } else if metadata.is_file() {
-            set_private_mode(&child, 0o600)?;
+fn harden_windows_directory_once(path: &Path) -> Result<(), ConfigError> {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex};
+    static SECURED_DIRECTORIES: LazyLock<Mutex<HashSet<PathBuf>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    if path.exists() {
+        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if SECURED_DIRECTORIES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+        {
+            return Ok(());
+        }
+        reject_reparse_point(path)?;
+        ensure_windows_owner_trusted(path)?;
+        set_private_mode(path, 0o700)?;
+        SECURED_DIRECTORIES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key);
+        return Ok(());
+    }
+    fs::create_dir_all(path)?;
+    reject_reparse_point(path)?;
+    ensure_windows_owner_trusted(path)?;
+    set_private_mode(path, 0o700)?;
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    SECURED_DIRECTORIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key);
+    Ok(())
+}
+
+/// Process-startup validation and ACL repair for an existing private tree.
+/// Uses native Win32 descriptor APIs once per tree, never `icacls.exe` and
+/// never on a hot path.
+#[cfg(windows)]
+fn harden_windows_tree_once(path: &Path) -> Result<(), ConfigError> {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex};
+    static SECURED_TREES: LazyLock<Mutex<HashSet<PathBuf>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if SECURED_TREES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&key)
+    {
+        return Ok(());
+    }
+    let mut visited = HashSet::new();
+    harden_windows_tree(path, &mut visited)?;
+    SECURED_TREES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn harden_windows_tree(
+    path: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) -> Result<(), ConfigError> {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canonical) {
+        return Ok(());
+    }
+    reject_reparse_point(path)?;
+    ensure_windows_owner_trusted(path)?;
+    let is_dir = fs::metadata(path)?.is_dir();
+    set_private_mode(path, if is_dir { 0o700 } else { 0o600 })?;
+    if is_dir {
+        for entry in fs::read_dir(path)? {
+            harden_windows_tree(&entry?.path(), visited)?;
         }
     }
     Ok(())
@@ -564,68 +740,72 @@ unsafe fn wide_pointer_to_string(value: *const u16) -> String {
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(value, len) })
 }
 
-/// Resolves the process token user once.
+/// Resolves the process token user SID once without spawning a subprocess.
 #[cfg(windows)]
 fn current_user_sid() -> Option<&'static str> {
     use std::sync::LazyLock;
-    static SID: LazyLock<Option<String>> = LazyLock::new(|| {
-        let system_root = std::env::var_os("SystemRoot")?;
-        let whoami = Path::new(&system_root).join("System32").join("whoami.exe");
-        let output = std::process::Command::new(whoami)
-            .args(["/user", "/fo", "csv", "/nh"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8(output.stdout).ok()?;
-        let sid = text.rsplit('"').nth(1)?.trim();
-        sid.starts_with("S-1-").then(|| sid.to_owned())
-    });
+    static SID: LazyLock<Option<String>> = LazyLock::new(|| resolve_current_user_sid().ok());
     SID.as_deref()
 }
 
 #[cfg(windows)]
-fn run_icacls(path: &Path, owner: &str, grants: &[String]) -> io::Result<()> {
-    let system_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let icacls = system_root.join("System32").join("icacls.exe");
+fn resolve_current_user_sid() -> io::Result<String> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    let mut set_owner = std::process::Command::new(&icacls);
-    set_owner
-        .arg(path)
-        .arg("/setowner")
-        .arg(format!("*{owner}"));
-    run_icacls_command(set_owner, path)?;
-
-    // `/reset` replaces the DACL with inherited defaults and removes every
-    // pre-existing explicit ACE. The next command then drops those inherited
-    // ACEs and installs only the intended grants.
-    let mut reset = std::process::Command::new(&icacls);
-    reset.arg(path).arg("/reset");
-    run_icacls_command(reset, path)?;
-
-    let mut protect = std::process::Command::new(&icacls);
-    protect.arg(path).arg("/inheritance:r");
-    for grant in grants {
-        protect.arg("/grant:r").arg(grant);
+    let mut token = null_mut();
+    // SAFETY: `token` is a writable out pointer and the process handle is a
+    // pseudo-handle valid for the current process.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
     }
-    run_icacls_command(protect, path)
-}
-
-#[cfg(windows)]
-fn run_icacls_command(mut command: std::process::Command, path: &Path) -> io::Result<()> {
-    let output = command.output()?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let detail = String::from_utf8_lossy(&output.stderr);
-    Err(io::Error::other(format!(
-        "icacls could not protect {}: {}",
-        path.display(),
-        detail.trim()
-    )))
+    let result = (|| -> io::Result<String> {
+        let mut needed = 0u32;
+        // SAFETY: the first call with a null buffer queries the required size.
+        let _ = unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed) };
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+        // SAFETY: `buffer` is aligned and has at least `needed` writable bytes.
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: GetTokenInformation wrote a TOKEN_USER into the aligned
+        // buffer above and it remains live while borrowed here.
+        let user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+        let mut string: *mut u16 = null_mut();
+        // SAFETY: `user.User.Sid` points into the live token buffer.
+        if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut string) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let text = if string.is_null() {
+            Err(io::Error::other("user SID conversion returned no string"))
+        } else {
+            // SAFETY: ConvertSidToStringSidW returned a NUL-terminated string.
+            Ok(unsafe { wide_pointer_to_string(string) })
+        };
+        if !string.is_null() {
+            // SAFETY: ConvertSidToStringSidW allocated this string.
+            unsafe { LocalFree(string.cast()) };
+        }
+        text
+    })();
+    // SAFETY: `token` was opened by OpenProcessToken above.
+    unsafe { CloseHandle(token) };
+    result
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
@@ -668,29 +848,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn temp_path_is_unique_per_process_and_target() {
-        let first = temp_path(Path::new("/cfg/identity.key"), 42);
-        let second = temp_path(Path::new("/cfg/identity.key"), 43);
-        let other = temp_path(Path::new("/cfg/peers.toml"), 42);
+    fn config_lock_is_reentrant_across_directory_and_state_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peers = dir.path().join("peers.toml");
+        let outer = lock_config_dir(dir.path()).expect("outer directory lock");
+        let nested_dir = lock_config_dir(dir.path()).expect("nested directory lock");
+        let nested_file = lock_config_state(&peers).expect("nested state file lock");
+        drop(nested_file);
+        drop(nested_dir);
+        drop(outer);
+        let reacquired = lock_config_dir(dir.path()).expect("lock after full release");
+        drop(reacquired);
+    }
+
+    #[test]
+    fn temp_path_is_unique_per_process_sequence_and_target() {
+        let first = temp_path(Path::new("/cfg/identity.key"), 42, 1);
+        let second = temp_path(Path::new("/cfg/identity.key"), 43, 1);
+        let third = temp_path(Path::new("/cfg/identity.key"), 42, 2);
+        let other = temp_path(Path::new("/cfg/peers.toml"), 42, 1);
         assert_ne!(first, second);
+        assert_ne!(first, third);
         assert_ne!(first, other);
-        assert_eq!(first, temp_path(Path::new("/cfg/identity.key"), 42));
         assert_eq!(
             first.file_name().and_then(|name| name.to_str()),
-            Some("identity.key.tmp.42")
+            Some("identity.key.tmp.42.1")
         );
         assert_eq!(first.parent(), Some(Path::new("/cfg")));
     }
 
     #[test]
-    fn write_private_reclaims_a_stale_temp_for_the_same_pid() {
+    fn concurrent_private_writes_use_unique_temporaries() {
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("identity.key");
-        let stale = temp_path(&target, std::process::id());
-        fs::write(&stale, b"stale").expect("stale temp");
-        write_private(&target, b"fresh").expect("write");
-        assert_eq!(fs::read(&target).expect("target"), b"fresh");
-        assert!(!stale.exists());
+        let handles: Vec<_> = (0..8u32)
+            .map(|index| {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    write_private(&target, format!("value-{index}").as_bytes())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("writer thread").expect("write");
+        }
+        let contents = fs::read_to_string(&target).expect("target");
+        assert!(contents.starts_with("value-"), "{contents}");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temporaries: {leftovers:?}");
     }
 
     #[test]
@@ -700,7 +910,12 @@ mod tests {
         write_private_for_process(&target, b"one", 1001).expect("first write");
         write_private_for_process(&target, b"two", 1002).expect("second write");
         assert_eq!(fs::read(&target).expect("target"), b"two");
-        assert!(!temp_path(&target, 1001).exists());
-        assert!(!temp_path(&target, 1002).exists());
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temporaries: {leftovers:?}");
     }
 }

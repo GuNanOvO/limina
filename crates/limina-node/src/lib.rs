@@ -7,6 +7,7 @@
 
 pub mod emergency;
 pub mod focus;
+pub mod helper_mode;
 pub mod input_state;
 pub mod naming;
 pub mod network;

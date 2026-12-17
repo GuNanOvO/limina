@@ -477,14 +477,7 @@ pub(super) fn set_visible(model: &Arc<Mutex<Model>>, visible: bool) {
 
 pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
     #[cfg(windows)]
-    {
-        let service_installed = crate::platform::limina_service_installed();
-        let public_network = crate::platform::public_network_active();
-        if let Ok(mut model) = model.lock() {
-            model.windows_service_installed = service_installed;
-            model.public_network = public_network;
-        }
-    }
+    refresh_windows_probes(model).await;
     match control_with_backend(socket, &Command::Status).await {
         Ok((reply, backend)) => {
             if let Ok(mut model) = model.lock() {
@@ -504,6 +497,58 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                 model.server.status.connected = false;
             }
         }
+    }
+}
+
+/// Cached result of synchronous Windows SCM/COM probes.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct WindowsProbeCache {
+    at: std::time::Instant,
+    service_installed: bool,
+    public_network: bool,
+}
+
+#[cfg(windows)]
+async fn refresh_windows_probes(model: &Arc<Mutex<Model>>) {
+    use std::sync::{LazyLock, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+
+    const PROBE_TTL: Duration = Duration::from_secs(2);
+    static CACHE: LazyLock<StdMutex<Option<WindowsProbeCache>>> =
+        LazyLock::new(|| StdMutex::new(None));
+
+    let cached = CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| *cache)
+        .filter(|cache| cache.at.elapsed() < PROBE_TTL);
+    let (service_installed, public_network) = match cached {
+        Some(cache) => (cache.service_installed, cache.public_network),
+        None => {
+            let Ok((service_installed, public_network)) = tokio::task::spawn_blocking(|| {
+                (
+                    crate::platform::limina_service_installed(),
+                    crate::platform::public_network_active(),
+                )
+            })
+            .await
+            else {
+                return;
+            };
+            if let Ok(mut cache) = CACHE.lock() {
+                *cache = Some(WindowsProbeCache {
+                    at: Instant::now(),
+                    service_installed,
+                    public_network,
+                });
+            }
+            (service_installed, public_network)
+        }
+    };
+    if let Ok(mut model) = model.lock() {
+        model.windows_service_installed = service_installed;
+        model.public_network = public_network;
     }
 }
 
