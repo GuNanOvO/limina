@@ -240,12 +240,30 @@ jobs:
             @sign
           if (-not (Test-Path $msi -PathType Leaf)) { throw "Windows MSI missing: $msi" }
           Write-Output "windows package signed: $($sign.Count -gt 0)"
+          $signed = if ($sign.Count -gt 0) { "true" } else { "false" }
+          "LIMINA_WINDOWS_SIGNED=$signed" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Smoke-test Windows MSI
         shell: pwsh
         run: |
           $msi = Get-ChildItem dist/windows/*-windows-x86_64*.msi | Select-Object -First 1
           if (-not $msi) { throw "Windows MSI missing for smoke test" }
           ./packaging/windows/acceptance/msi-smoke.ps1 -MsiPath $msi.FullName
+      - name: Render Scoop and winget manifests
+        if: env.LIMINA_WINDOWS_SIGNED == 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          $version = "$env:VERSION".TrimStart("v")
+          $zip = "dist/windows/limina-$version-windows-x86_64.zip"
+          if (-not (Test-Path $zip -PathType Leaf)) {
+            throw "signed Windows ZIP missing for manifest rendering: $zip"
+          }
+          python packaging/windows/render-manifests.py `
+            --version $version `
+            --zip $zip `
+            --output-dir dist/windows/manifests
       - name: Upload Windows packages
         uses: actions/upload-artifact@v4
         with:
@@ -262,6 +280,19 @@ jobs:
             dist/windows/*.msi
           fail_on_unmatched_files: true
           generate_release_notes: true
+      - name: Upload package manifests
+        if: env.LIMINA_WINDOWS_SIGNED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: limina-windows-manifests
+          path: dist/windows/manifests/*
+          if-no-files-found: error
+      - name: Publish package manifests
+        if: env.LIMINA_WINDOWS_SIGNED == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/windows/manifests/*
+          fail_on_unmatched_files: true
 
   publish-repo:
     name: Publish static APT/RPM repositories
