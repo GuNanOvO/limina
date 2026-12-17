@@ -185,7 +185,7 @@ pub(crate) fn topology_canvas_with_reset(
 
     let outcome = drag_nodes(
         ui,
-        &nodes,
+        topology,
         &shapes,
         &mut positions,
         (&idle_viewport, &viewport),
@@ -312,6 +312,23 @@ mod canvas_tests {
     }
 
     #[test]
+    fn device_resolution_hides_on_short_or_narrow_cards() {
+        let resolution = egui::vec2(70.0, 14.0);
+        assert!(super::paint::show_card_resolution(
+            54.0, 120.0, resolution, 24.0, 36.0
+        ));
+        assert!(!super::paint::show_card_resolution(
+            53.0, 120.0, resolution, 24.0, 36.0
+        ));
+        assert!(!super::paint::show_card_resolution(
+            120.0, 75.0, resolution, 24.0, 36.0
+        ));
+        assert!(!super::paint::show_card_resolution(
+            120.0, 120.0, resolution, 32.0, 33.0
+        ));
+    }
+
+    #[test]
     fn overlapping_cards_are_pushed_apart() {
         let a = [1u8; 16];
         let b = [2u8; 16];
@@ -344,6 +361,7 @@ mod canvas_drag_tests {
     use super::state::{CanvasPending, CanvasState, CanvasUndo, observe_topology};
     use super::*;
     use crate::ui::AgentApp;
+    use crate::ui::views::layout::peer_hex;
     use limina_ipc::PeerOutputs;
     use limina_proto::{OutputAnnounce, PeerId};
     use tokio::sync::mpsc::unbounded_channel;
@@ -358,6 +376,78 @@ mod canvas_drag_tests {
             scale_milli: 1000,
             seat: "seat0".to_owned(),
         }
+    }
+
+    #[test]
+    fn multi_device_canvas_text_stays_inside_card_inner_clip_at_minimum_width() {
+        let local = PeerId([1; 16]);
+        let names = [
+            "客厅超长中文工作站名称用于验证省略号",
+            "Portrait workstation with a very long descriptive name",
+            "书房",
+            "会议室显示屏",
+        ];
+        let mut topology = limina_layout::Topology::empty(local, names[0]);
+        let peers = [local, PeerId([2; 16]), PeerId([3; 16]), PeerId([4; 16])];
+        for (peer, name) in peers.iter().zip(names).skip(1) {
+            topology.upsert_node(*peer, name).expect("remote node");
+        }
+        topology
+            .set_edge(local, local, limina_proto::Side::Right, peers[1])
+            .expect("edge");
+        let peer_outputs = vec![
+            PeerOutputs {
+                peer_id: peer_hex(local),
+                revision: 1,
+                outputs: vec![output(0, 1920, 1080)],
+            },
+            PeerOutputs {
+                peer_id: peer_hex(peers[1]),
+                revision: 1,
+                outputs: vec![output(0, 1067, 1707)],
+            },
+            PeerOutputs {
+                peer_id: peer_hex(peers[2]),
+                revision: 1,
+                outputs: vec![output(0, 2560, 1440)],
+            },
+            PeerOutputs {
+                peer_id: peer_hex(peers[3]),
+                revision: 1,
+                outputs: vec![output(0, 3840, 2160)],
+            },
+        ];
+        let (actions, _received) = unbounded_channel();
+        let mut error = None;
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(540.0, 560.0));
+        let mut output = None;
+        for _ in 0..2 {
+            output = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(500.0);
+                        topology_canvas(
+                            ui,
+                            &topology,
+                            "net",
+                            &peer_outputs,
+                            Some(local),
+                            &actions,
+                            &mut error,
+                        );
+                    });
+                },
+            ));
+        }
+        assert!(error.is_none(), "canvas error: {error:?}");
+        let output = output.expect("canvas frame");
+        crate::ui::assert_text_fits_horizontally(&output, "four-device canvas");
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub(super) struct DragOutcome {
 
 pub(super) fn drag_nodes(
     ui: &mut egui::Ui,
-    nodes: &[limina_proto::TopologyNode],
+    topology: &limina_layout::Topology,
     shapes: &BTreeMap<[u8; 16], DeviceShape>,
     positions: &mut BTreeMap<[u8; 16], egui::Pos2>,
     (idle_viewport, viewport): (&CanvasViewport, &CanvasViewport),
@@ -27,8 +27,9 @@ pub(super) fn drag_nodes(
     let mut guide_y: Option<f32> = None;
     let mut released = false;
     let mut hovered = None;
+    let names = crate::model::DeviceDirectory::from_topology(topology);
 
-    for node in nodes {
+    for node in topology.nodes() {
         let Some(shape) = shapes.get(&node.peer.0) else {
             continue;
         };
@@ -87,7 +88,7 @@ pub(super) fn drag_nodes(
                     let mut best_dy = snap + 1.0;
                     let mut best_x_line = raw.x;
                     let mut best_y_line = raw.y;
-                    for other in nodes {
+                    for other in topology.nodes() {
                         if other.peer == node.peer {
                             continue;
                         }
@@ -145,6 +146,17 @@ pub(super) fn drag_nodes(
         }
         if response.drag_stopped() && drag.as_ref().is_some_and(|drag| drag.peer == node.peer.0) {
             released = true;
+        }
+        if response.hovered() {
+            let full_name = names.label(&crate::ui::views::layout::peer_hex(node.peer));
+            let resolution = format!("{}×{}", shape.width, shape.height);
+            let _ = response.on_hover_ui(|ui| {
+                ui.label(crate::ui::theme::semibold(
+                    full_name,
+                    crate::ui::theme::BODY_SIZE,
+                ));
+                ui.label(crate::ui::theme::secondary(resolution));
+            });
         }
     }
 

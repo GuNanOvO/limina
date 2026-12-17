@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
-use crate::model::{Action, topology_edit_action};
+use crate::model::{Action, DeviceDirectory, topology_edit_action};
 
 use super::super::theme::*;
-use super::super::views::layout::topology_name;
+use super::super::views::layout::peer_hex;
 use super::geometry::{CanvasViewport, DeviceShape};
 use super::state::{CanvasDrag, CanvasPending, CanvasUndo};
 
@@ -15,7 +15,7 @@ pub(super) fn paint_background(painter: &egui::Painter, rect: egui::Rect) {
     painter.rect_stroke(
         rect,
         0.0,
-        egui::Stroke::new(1.0_f32, ink()),
+        egui::Stroke::new(1.0_f32, border()),
         egui::StrokeKind::Inside,
     );
 }
@@ -75,6 +75,7 @@ pub(super) fn paint_nodes(
 ) {
     let mut order: Vec<usize> = (0..nodes.len()).collect();
     order.sort_by_key(|index| active_peer == Some(nodes[*index].peer.0));
+    let names = DeviceDirectory::from_topology(topology);
     for index in order {
         let node = &nodes[index];
         let Some(shape) = shapes.get(&node.peer.0) else {
@@ -84,6 +85,8 @@ pub(super) fn paint_nodes(
             continue;
         };
         let card = viewport.card_rect(position, shape);
+        let inner = card.shrink(6.0);
+        let card_painter = painter.with_clip_rect(inner);
         let active = local == Some(node.peer);
         let dragging = active_peer == Some(node.peer.0);
         let hovered = hovered_peer == Some(node.peer.0);
@@ -138,14 +141,10 @@ pub(super) fn paint_nodes(
                 egui::StrokeKind::Inside,
             );
         }
-        let label_band_height = (card.height() - 8.0).clamp(0.0, 24.0);
-        let label_band_width = (card.width() - 8.0).max(0.0);
-        if label_band_width > 0.0 && label_band_height > 0.0 {
-            painter.rect_filled(
-                egui::Rect::from_min_size(
-                    card.min + egui::vec2(4.0, 4.0),
-                    egui::vec2(label_band_width, label_band_height),
-                ),
+        let label_band_height = inner.height().clamp(0.0, 24.0);
+        if inner.width() > 0.0 && label_band_height > 0.0 {
+            card_painter.rect_filled(
+                egui::Rect::from_min_size(inner.min, egui::vec2(inner.width(), label_band_height)),
                 1.0,
                 if dimmed { disabled_bg() } else { card_bg() },
             );
@@ -175,7 +174,7 @@ pub(super) fn paint_nodes(
         };
         painter.rect_stroke(card, 2.0, border, egui::StrokeKind::Inside);
         paint_grip_dots(
-            painter,
+            &card_painter,
             card,
             if dragging || hovered {
                 accent()
@@ -183,21 +182,56 @@ pub(super) fn paint_nodes(
                 muted_tone()
             },
         );
-        painter.text(
-            node_label_origin(card),
-            egui::Align2::LEFT_TOP,
-            topology_name(topology, node.peer),
+        let label_origin = node_label_origin(card);
+        let name_color = if dimmed { muted_tone() } else { ink() };
+        let name_max_width = (inner.right() - label_origin.x - 2.0).max(0.0);
+        let full_name = names.label(&peer_hex(node.peer));
+        let name_galley = ellipsize_galley(
+            &card_painter,
+            &full_name,
             egui::FontId::new(BODY_SIZE, semibold_family()),
-            if dimmed { muted_tone() } else { ink() },
+            name_color,
+            name_max_width,
         );
-        painter.text(
-            card.left_bottom() + egui::vec2(5.0, -13.0),
-            egui::Align2::LEFT_TOP,
-            format!("{}×{}", shape.width, shape.height),
-            egui::FontId::new(SECONDARY_SIZE, egui::FontFamily::Monospace),
-            muted_tone(),
+        if !name_galley.text().is_empty() {
+            card_painter.galley(label_origin, name_galley.clone(), name_color);
+        }
+        let name_bottom = label_origin.y + name_galley.size().y;
+        let resolution = format!("{}×{}", shape.width, shape.height);
+        let resolution_font = egui::FontId::new(SECONDARY_SIZE, egui::FontFamily::Monospace);
+        let resolution_galley =
+            card_painter.layout_no_wrap(resolution.clone(), resolution_font.clone(), muted_tone());
+        let resolution_anchor = inner.left_bottom() + egui::vec2(4.0, -2.0);
+        let resolution_top = resolution_anchor.y - resolution_galley.size().y;
+        let show_resolution = show_card_resolution(
+            card.height(),
+            inner.width(),
+            resolution_galley.size(),
+            name_bottom,
+            resolution_top,
         );
+        if show_resolution {
+            card_painter.text(
+                resolution_anchor,
+                egui::Align2::LEFT_BOTTOM,
+                resolution,
+                resolution_font,
+                muted_tone(),
+            );
+        }
     }
+}
+
+pub(super) fn show_card_resolution(
+    card_height: f32,
+    inner_width: f32,
+    resolution_size: egui::Vec2,
+    name_bottom: f32,
+    resolution_top: f32,
+) -> bool {
+    card_height >= 54.0
+        && resolution_size.x + 8.0 <= inner_width
+        && resolution_top >= name_bottom + 2.0
 }
 
 pub(super) fn seam_edges(

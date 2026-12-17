@@ -6,8 +6,8 @@ use crate::model::{Action, Model, View};
 use super::AgentApp;
 use super::theme::{
     BODY_SIZE, LABEL_SIZE, SECONDARY_SIZE, VERSION, accent, accent_dark, accent_soft, canvas,
-    card_bg, display_family, divider, focus_ring, ink, muted_tone, on_accent, paint_focus_ring,
-    semibold_family, topbar,
+    card_bg, card_frame, display_family, divider, ellipsize_galley, focus_ring, ink, muted_tone,
+    on_accent, paint_focus_ring, semibold_family, topbar,
 };
 
 impl AgentApp {
@@ -50,10 +50,8 @@ impl AgentApp {
             egui::Sense::click_and_drag(),
         );
         ui.painter().rect_filled(rect, 0.0, topbar());
-        ui.painter().text(
-            egui::pos2(rect.left() + 2.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            "LIMINA",
+        let brand_galley = ui.painter().layout_no_wrap(
+            "LIMINA".to_owned(),
             egui::FontId::new(LABEL_SIZE, display_family()),
             ink(),
         );
@@ -64,24 +62,60 @@ impl AgentApp {
         } else {
             t(Key::TitleSessionActive)
         };
-        ui.painter().text(
-            egui::pos2(rect.left() + 64.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            mode,
-            egui::FontId::new(LABEL_SIZE, semibold_family()),
-            muted_tone(),
+        let has_minimize = !native_wayland && model.tray_available;
+        let button = 36.0;
+        let controls_width = button * if has_minimize { 2.0 } else { 1.0 };
+        let brand_left = rect.left() + 2.0;
+        ui.painter().galley(
+            egui::pos2(brand_left, rect.center().y - brand_galley.size().y / 2.0),
+            brand_galley.clone(),
+            ink(),
         );
+        let mode_left = brand_left + brand_galley.size().x + 12.0;
+        let version_text = i18n::format(Key::AppVersion, &[("version", VERSION)]);
+        let version_font = egui::FontId::new(SECONDARY_SIZE, semibold_family());
+        let version_full =
+            ui.painter()
+                .layout_no_wrap(version_text.clone(), version_font.clone(), muted_tone());
+        let controls_left = rect.right() - controls_width;
+        let version_right = controls_left - 8.0;
+        let version_left = version_right - version_full.size().x;
+        let show_version = version_left >= mode_left + 16.0;
+        if show_version {
+            ui.painter().galley(
+                egui::pos2(version_left, rect.center().y - version_full.size().y / 2.0),
+                version_full,
+                muted_tone(),
+            );
+        }
+        let mode_available = ((if show_version {
+            version_left
+        } else {
+            version_right
+        }) - 8.0
+            - mode_left)
+            .max(0.0);
+        if mode_available >= 8.0 {
+            let mode_galley = ellipsize_galley(
+                ui.painter(),
+                mode,
+                egui::FontId::new(LABEL_SIZE, semibold_family()),
+                muted_tone(),
+                mode_available,
+            );
+            let mode_painter = ui.painter().with_clip_rect(egui::Rect::from_min_max(
+                egui::pos2(mode_left, rect.top()),
+                egui::pos2(mode_left + mode_available, rect.bottom()),
+            ));
+            mode_painter.galley(
+                egui::pos2(mode_left, rect.center().y - mode_galley.size().y / 2.0),
+                mode_galley,
+                muted_tone(),
+            );
+        }
         if response.drag_started() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        ui.painter().text(
-            egui::pos2(rect.right() - 118.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            i18n::format(Key::AppVersion, &[("version", VERSION)]),
-            egui::FontId::new(SECONDARY_SIZE, semibold_family()),
-            muted_tone(),
-        );
-        let button = 36.0;
         let close_rect = egui::Rect::from_min_size(
             egui::pos2(rect.right() - button, rect.top()),
             egui::vec2(button, button),
@@ -92,7 +126,7 @@ impl AgentApp {
             egui::Id::new("window-close"),
             egui::Sense::click(),
         );
-        let minimize = (!native_wayland && model.tray_available).then(|| {
+        let minimize = has_minimize.then(|| {
             ui.interact(
                 min_rect,
                 egui::Id::new("window-minimize"),
@@ -148,16 +182,16 @@ impl AgentApp {
             let m = min_rect.center();
             ui.painter().line_segment(
                 [egui::pos2(m.x - 5.0, m.y), egui::pos2(m.x + 5.0, m.y)],
-                egui::Stroke::new(1.5_f32, if minimize.hovered() { canvas() } else { ink() }),
+                egui::Stroke::new(
+                    1.5_f32,
+                    if minimize.hovered() || minimize.has_focus() {
+                        canvas()
+                    } else {
+                        ink()
+                    },
+                ),
             );
         }
-        ui.painter().line_segment(
-            [
-                egui::pos2(rect.left(), rect.bottom()),
-                egui::pos2(rect.right(), rect.bottom()),
-            ],
-            egui::Stroke::new(1.0_f32, divider()),
-        );
         if close.clicked() {
             let _ = actions.send(Action::RequestQuit);
         }
@@ -179,11 +213,7 @@ impl AgentApp {
         }
     }
     pub(crate) fn card() -> egui::Frame {
-        egui::Frame::new()
-            .fill(card_bg())
-            .stroke(egui::Stroke::new(1.0_f32, divider()))
-            .corner_radius(0)
-            .inner_margin(egui::Margin::symmetric(18, 16))
+        card_frame().inner_margin(egui::Margin::symmetric(18, 16))
     }
 
     pub(crate) fn primary_button(
@@ -363,10 +393,10 @@ impl AgentApp {
 
     pub(crate) fn checkbox(ui: &mut egui::Ui, checked: &mut bool, text: &str) -> egui::Response {
         let font = egui::FontId::proportional(BODY_SIZE);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), ink());
         let width = ui.available_width();
+        let wrap_width = (width - 34.0).max(1.0);
+        let job = egui::text::LayoutJob::simple(text.to_owned(), font, ink(), wrap_width);
+        let galley = ui.painter().layout_job(job);
         let height = (galley.size().y + 12.0).max(32.0);
         let (rect, mut response) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
@@ -470,69 +500,72 @@ impl AgentApp {
         response
     }
 
-    fn glyph_ems(ch: char) -> f32 {
-        match ch as u32 {
-            0x0300..=0x036F => 0.0,
-            0x1100..=0x115F
-            | 0x2E80..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1FAFF
-            | 0x20000..=0x3FFFD => 1.0,
-            _ => 0.58,
-        }
-    }
-
-    fn estimated_width(text: &str, size: f32) -> f32 {
-        text.chars().map(|ch| Self::glyph_ems(ch) * size).sum()
-    }
-
-    fn truncate_width(text: &str, max_width: f32, size: f32) -> String {
-        if Self::estimated_width(text, size) <= max_width {
-            return text.to_owned();
-        }
-        let ellipsis_width = size;
-        let budget = (max_width - ellipsis_width).max(0.0);
-        let mut out = String::new();
-        let mut width = 0.0;
-        for ch in text.chars() {
-            let glyph_width = Self::glyph_ems(ch) * size;
-            if width + glyph_width > budget {
-                break;
-            }
-            out.push(ch);
-            width += glyph_width;
-        }
-        out.push('…');
-        out
-    }
-
     pub(crate) fn status_row(ui: &mut egui::Ui, label_text: &str, value: &str, accent: bool) {
-        let width = ui.available_width();
+        let width = ui.available_width().max(1.0);
+        let label_font = egui::FontId::new(LABEL_SIZE, semibold_family());
+        let value_font = egui::FontId::new(BODY_SIZE, semibold_family());
+        let value_color = if accent { accent_dark() } else { ink() };
+        let gap = 12.0;
+        let label_natural =
+            ui.painter()
+                .layout_no_wrap(label_text.to_owned(), label_font.clone(), muted_tone());
+        let value_natural =
+            ui.painter()
+                .layout_no_wrap(value.to_owned(), value_font.clone(), value_color);
+        let min_value = value_natural.size().x.min(96.0);
+        let stacked =
+            width < 150.0 || label_natural.size().x + gap + min_value > width && width < 300.0;
+        if stacked {
+            let label_galley =
+                ellipsize_galley(ui.painter(), label_text, label_font, muted_tone(), width);
+            let value_galley =
+                ellipsize_galley(ui.painter(), value, value_font, value_color, width);
+            let height = (label_galley.size().y + 4.0 + value_galley.size().y + 10.0).max(34.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            let label_y = rect.top() + 2.0;
+            let label_size = label_galley.size();
+            painter.galley(egui::pos2(rect.left(), label_y), label_galley, muted_tone());
+            painter.galley(
+                egui::pos2(rect.left(), label_y + label_size.y + 2.0),
+                value_galley,
+                value_color,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left(), rect.bottom()),
+                    egui::pos2(rect.right(), rect.bottom()),
+                ],
+                egui::Stroke::new(1.0_f32, divider()),
+            );
+            return;
+        }
+        let label_budget = (width * 0.42).max(LABEL_SIZE * 4.0).min(width - gap);
+        let label_galley = ellipsize_galley(
+            ui.painter(),
+            label_text,
+            label_font,
+            muted_tone(),
+            label_budget,
+        );
+        let label_width = label_galley.size().x;
+        let value_budget = (width - label_width - gap).max(0.0);
+        let value_galley =
+            ellipsize_galley(ui.painter(), value, value_font, value_color, value_budget);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        let label_budget = (width * 0.42).max(LABEL_SIZE * 4.0);
-        let label_text = Self::truncate_width(label_text, label_budget, LABEL_SIZE);
-        let label_width = Self::estimated_width(&label_text, LABEL_SIZE) + 12.0;
-        let value_budget = (width - label_width).max(BODY_SIZE * 4.0);
-        let value = Self::truncate_width(value, value_budget, BODY_SIZE);
-        painter.text(
-            egui::pos2(rect.left(), rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            label_text,
-            egui::FontId::new(LABEL_SIZE, semibold_family()),
+        painter.galley(
+            egui::pos2(rect.left(), rect.center().y - label_galley.size().y / 2.0),
+            label_galley,
             muted_tone(),
         );
-        painter.text(
-            egui::pos2(rect.right(), rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            value,
-            egui::FontId::new(BODY_SIZE, semibold_family()),
-            if accent { accent_dark() } else { ink() },
+        painter.galley(
+            egui::pos2(
+                rect.right() - value_galley.size().x,
+                rect.center().y - value_galley.size().y / 2.0,
+            ),
+            value_galley,
+            value_color,
         );
         painter.line_segment(
             [
@@ -756,16 +789,59 @@ mod tests {
     }
 
     #[test]
-    fn status_width_estimation_counts_full_width_cjk_as_two_half_width_cells() {
-        let half = AgentApp::estimated_width("abcd", 10.0);
-        let full = AgentApp::estimated_width("中文", 10.0);
-        assert!((half - 23.2).abs() < 0.01);
-        assert!((full - 20.0).abs() < 0.01);
-        let truncated = AgentApp::truncate_width("中文中文中文", 30.0, 10.0);
-        assert!(truncated.ends_with('…'));
-        assert!(AgentApp::estimated_width(&truncated, 10.0) <= 30.0 + 0.01);
-        let mixed = AgentApp::truncate_width("ab中文cd", 35.0, 10.0);
-        assert!(AgentApp::estimated_width(&mixed, 10.0) <= 35.0 + 0.01);
+    fn checkbox_wraps_long_labels_and_grows_its_row() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let long = "这是一个很长的复选选项文字，用来确认窄宽度下会自动换行而不会伸出窗口边界";
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(240.0, 240.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(200.0);
+                    let mut checked = false;
+                    let response = AgentApp::checkbox(ui, &mut checked, long);
+                    assert!(
+                        response.rect.height() > 32.0,
+                        "wrapped checkbox row should grow vertically: {:?}",
+                        response.rect
+                    );
+                });
+            },
+        );
+        crate::ui::assert_text_fits_horizontally(&output, "wrapped checkbox");
+    }
+
+    #[test]
+    fn status_row_stacks_when_narrow_and_clips_measured_text() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(160.0, 220.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(140.0);
+                    AgentApp::status_row(
+                        ui,
+                        "A very long status row label that should wrap",
+                        "A very long device value that should never overflow",
+                        true,
+                    );
+                });
+            },
+        );
+        crate::ui::assert_text_fits_horizontally(&output, "narrow status row");
     }
 
     #[test]

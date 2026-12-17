@@ -4,7 +4,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
 use crate::model::{
-    Action, DeviceDirectory, Model, PAIRING_CODE_TTL_MS, PairingMode, grouped_code,
+    Action, DeviceDirectory, Model, PAIRING_CODE_TTL_MS, PairingMode, PairingStage, grouped_code,
     normalize_pairing_address, pairing_peer_address, peer_hex,
 };
 
@@ -285,10 +285,8 @@ impl AgentApp {
                 model.pairing_expired || pairing_code_expired(pairing.expires_at_unix_ms, now_ms);
             expired_state = expired;
             if expired {
-                egui::Frame::new()
-                    .fill(card_bg())
+                card_frame()
                     .stroke(egui::Stroke::new(1.5_f32, error_tone()))
-                    .corner_radius(0)
                     .inner_margin(egui::Margin::same(24))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -301,6 +299,7 @@ impl AgentApp {
             } else {
                 egui::Frame::new()
                     .fill(accent())
+                    .shadow(card_shadow())
                     .corner_radius(0)
                     .inner_margin(egui::Margin::same(24))
                     .show(ui, |ui| {
@@ -455,7 +454,7 @@ impl AgentApp {
         ui.add_space(4.0);
         egui::Frame::new()
             .fill(canvas())
-            .stroke(egui::Stroke::new(1.5_f32, ink()))
+            .stroke(egui::Stroke::new(1.0_f32, border()))
             .corner_radius(0)
             .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
@@ -476,6 +475,12 @@ impl AgentApp {
         let normalized_address = normalize_pairing_address(&model.address);
         let requirement = pairing_requirement(&normalized_address, &model.code, model.busy);
         let ready = requirement.is_none();
+        let stage_key = match model.pairing_stage {
+            PairingStage::Verifying => Some(Key::PairingStageVerifying),
+            PairingStage::Syncing => Some(Key::PairingStageSyncing),
+            PairingStage::Connecting => Some(Key::PairingStageConnecting),
+            PairingStage::None => model.busy.then_some(Key::PairingStageConnecting),
+        };
         ui.horizontal_wrapped(|ui| {
             if Self::primary_button_enabled(ui, t(Key::PairingConnect), 120.0, ready).clicked() {
                 model.address = normalized_address.clone();
@@ -486,9 +491,16 @@ impl AgentApp {
                 });
             }
             if model.busy {
+                if Self::secondary_button(ui, t(Key::CommonCancel), 100.0).clicked() {
+                    let _ = actions.send(Action::PairingBack);
+                }
                 ui.spinner();
             }
         });
+        if let Some(stage_key) = stage_key {
+            ui.add_space(4.0);
+            ui.label(secondary(t(stage_key)));
+        }
         if let Some(requirement) = requirement {
             ui.add_space(4.0);
             ui.label(secondary(t(pairing_requirement_key(requirement))));
@@ -502,7 +514,7 @@ impl AgentApp {
                 ui.add_space(4.0);
                 egui::Frame::new()
                     .fill(canvas())
-                    .stroke(egui::Stroke::new(1.5_f32, ink()))
+                    .stroke(egui::Stroke::new(1.0_f32, border()))
                     .corner_radius(0)
                     .inner_margin(egui::Margin::symmetric(10, 7))
                     .show(ui, |ui| {
@@ -981,5 +993,101 @@ mod tests {
             Action::Submit { ref address, ref code }
                 if address == "192.0.2.10:7382" && code == "02218588"
         ));
+    }
+
+    #[test]
+    fn join_page_shows_connect_stages_and_cancels_with_pairing_back() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1100.0));
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = Model {
+            pairing_mode: PairingMode::JoinDevice,
+            busy: true,
+            address: "192.0.2.20:7382".to_owned(),
+            code: "12345678".to_owned(),
+            ..Default::default()
+        };
+        for (stage, key) in [
+            (PairingStage::Connecting, Key::PairingStageConnecting),
+            (PairingStage::Verifying, Key::PairingStageVerifying),
+            (PairingStage::Syncing, Key::PairingStageSyncing),
+        ] {
+            model.pairing_stage = stage;
+            let mut output = None;
+            for _ in 0..2 {
+                output = Some(pairing_frame_to(
+                    &ctx,
+                    screen,
+                    &mut model,
+                    &actions,
+                    Vec::new(),
+                ));
+            }
+            let mut texts = Vec::new();
+            for clipped in &output.expect("pairing frame").shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            assert!(
+                texts.iter().any(|text| text == t(key)),
+                "missing stage {}: {texts:?}",
+                t(key)
+            );
+            assert!(
+                texts.iter().any(|text| text == t(Key::CommonCancel)),
+                "cancel control missing while busy: {texts:?}"
+            );
+        }
+        let output = pairing_frame_to(&ctx, screen, &mut model, &actions, Vec::new());
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_centers(&clipped.shape, &mut centers);
+        }
+        let cancel = t(Key::CommonCancel);
+        let pos = centers
+            .iter()
+            .filter(|(text, _)| text == cancel)
+            .map(|(_, pos)| *pos)
+            .next()
+            .expect("Cancel control missing");
+        let modifiers = egui::Modifiers::default();
+        let _ = pairing_frame_to(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        let _ = pairing_frame_to(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+        );
+        let _ = pairing_frame_to(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+        );
+        assert!(
+            received
+                .try_recv()
+                .is_ok_and(|action| matches!(action, Action::PairingBack)),
+            "Cancel during connect should send PairingBack"
+        );
     }
 }

@@ -12,10 +12,7 @@ pub(super) fn section(
     actions: &UnboundedSender<Action>,
 ) -> bool {
     let mut changed = false;
-    egui::Frame::new()
-        .fill(card_bg())
-        .stroke(egui::Stroke::new(1.0_f32, divider()))
-        .corner_radius(0)
+    card_frame()
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

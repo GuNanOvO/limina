@@ -85,7 +85,7 @@ pub(crate) fn about_view(
                     ui.label(label(t(Key::AboutUpdateNotes)));
                     egui::Frame::new()
                         .fill(canvas())
-                        .stroke(egui::Stroke::new(1.0_f32, muted_tone()))
+                        .stroke(egui::Stroke::new(1.0_f32, border()))
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()

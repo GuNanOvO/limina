@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
@@ -9,6 +11,7 @@ use crate::model::{
 
 use super::super::AgentApp;
 use super::super::theme::*;
+use super::layout::peer_hex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureBlockCode {
@@ -66,6 +69,96 @@ pub(crate) fn capture_block_message(reason: &str) -> &'static str {
     CaptureBlockCode::from_reason(reason).message()
 }
 
+pub(crate) fn capture_blocking_reason(status: &limina_ipc::Status) -> Option<&str> {
+    status
+        .capture_block_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+}
+
+pub(crate) fn capture_block_status_text(status: &limina_ipc::Status) -> Option<String> {
+    if let Some(reason) = capture_blocking_reason(status) {
+        Some(capture_block_message(reason).to_owned())
+    } else if status.session == "blocked" {
+        Some(t(Key::StatusBlockedDetail).to_owned())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn capture_enabled_but_inactive(status: &limina_ipc::Status) -> bool {
+    status.capture == "on" && !status.capture_effective
+}
+
+pub(crate) fn device_online_counts(status: &limina_ipc::Status) -> (usize, usize) {
+    let local = status.local_peer_id.trim().to_ascii_lowercase();
+    let mut all = BTreeSet::new();
+    let mut online = BTreeSet::new();
+    let mut insert = |peer_id: &str| {
+        let key = peer_id.trim().to_ascii_lowercase();
+        if !key.is_empty() && key != local {
+            all.insert(key);
+        }
+    };
+    for peer in &status.peers {
+        insert(&peer.peer_id);
+        if peer.connected {
+            let key = peer.peer_id.trim().to_ascii_lowercase();
+            if !key.is_empty() && key != local {
+                online.insert(key);
+            }
+        }
+    }
+    if let Some(topology) = &status.topology {
+        for node in &topology.nodes {
+            insert(&peer_hex(node.peer));
+        }
+    }
+    for network in &status.networks {
+        for member in &network.members {
+            insert(&member.peer_id);
+        }
+    }
+    let total = paired_device_count(status);
+    let online = online.into_iter().filter(|id| all.contains(id)).count();
+    (online.min(total), total)
+}
+
+pub(crate) fn sync_error_reason_label(code: &str) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "validation" => t(Key::StatusSyncErrorValidation),
+        "sender" => t(Key::StatusSyncErrorSender),
+        "membership" => t(Key::StatusSyncErrorMembership),
+        "member" => t(Key::StatusSyncErrorMember),
+        "certificate" => t(Key::StatusSyncErrorCertificate),
+        "topology" => t(Key::StatusSyncErrorTopology),
+        _ => t(Key::StatusSyncErrorUnknown),
+    }
+}
+
+pub(crate) fn sync_error_label(
+    error: &limina_ipc::NetworkSyncError,
+    names: &DeviceDirectory,
+) -> String {
+    let reason = sync_error_reason_label(&error.code).to_owned();
+    match error
+        .peer_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(peer_id) => {
+            let device = names.label(peer_id);
+            i18n::format(
+                Key::StatusSyncErrorFrom,
+                &[("device", &device), ("reason", &reason)],
+            )
+        }
+        None => reason,
+    }
+}
+
 fn offline_detail_key_for(windows: bool, service_installed: bool) -> Key {
     if windows && service_installed {
         Key::StatusDaemonOfflineDetailWindowsService
@@ -91,11 +184,14 @@ fn offline_primary_label_for(windows: bool, service_installed: bool) -> Key {
 }
 
 fn multi_focus_title(model: &Model) -> Key {
-    if model.server.status.session == "blocked" {
+    let status = &model.server.status;
+    if status.session == "blocked" {
         Key::StatusTitleBlocked
-    } else if model.server.status.capture != "on" {
+    } else if status.capture != "on" {
         Key::StatusTitleCaptureOff
-    } else if model.server.status.peer.is_some() {
+    } else if capture_enabled_but_inactive(status) {
+        Key::StatusTitleNotSharing
+    } else if status.peer.is_some() {
         Key::StatusTitleRemote
     } else {
         Key::StatusTitleThisScreen
@@ -103,11 +199,14 @@ fn multi_focus_title(model: &Model) -> Key {
 }
 
 fn multi_focus_detail(model: &Model) -> Key {
-    if model.server.status.session == "blocked" {
+    let status = &model.server.status;
+    if status.session == "blocked" {
         Key::StatusBlockedDetail
-    } else if model.server.status.capture != "on" {
+    } else if status.capture != "on" {
         Key::StatusDetailCaptureOff
-    } else if model.server.status.peer.is_some() {
+    } else if capture_enabled_but_inactive(status) {
+        Key::StatusDetailNotSharing
+    } else if status.peer.is_some() {
         Key::StatusDetailRemote
     } else {
         Key::StatusDetailThisScreen
@@ -162,9 +261,20 @@ fn status_sentence(model: &Model) -> String {
         StatusHomeState::MultiDevice => {
             let local = local_device_label(status);
             if status.session == "blocked" {
-                i18n::format(Key::StatusSentenceBlocked, &[("device", &local)])
+                match capture_blocking_reason(status) {
+                    Some(reason) => i18n::format(
+                        Key::StatusBlockedOnDevice,
+                        &[
+                            ("device", &local),
+                            ("reason", capture_block_message(reason)),
+                        ],
+                    ),
+                    None => i18n::format(Key::StatusSentenceBlocked, &[("device", &local)]),
+                }
             } else if status.capture != "on" {
                 i18n::format(Key::StatusSentenceCaptureOff, &[("device", &local)])
+            } else if capture_enabled_but_inactive(status) {
+                i18n::format(Key::StatusSentenceNotSharing, &[("device", &local)])
             } else if let Some(peer) = status.peer.as_deref() {
                 let names = DeviceDirectory::from_status(status);
                 let device = names.label(peer);
@@ -419,6 +529,27 @@ pub(crate) fn lock_access_label(status: &limina_ipc::Status) -> &'static str {
     }
 }
 
+const STATUS_DIAGNOSTICS_BUTTON_WIDTH: f32 = 96.0;
+
+fn status_header_inline_fits(available_width: f32, title_width: f32) -> bool {
+    title_width + 8.0 + STATUS_DIAGNOSTICS_BUTTON_WIDTH <= available_width
+}
+
+fn diagnostics_button(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
+    if AgentApp::secondary_button(
+        ui,
+        t(Key::StatusDiagnostics),
+        STATUS_DIAGNOSTICS_BUTTON_WIDTH,
+    )
+    .clicked()
+    {
+        model.diagnostics_open = true;
+        model.node_log_tail = None;
+        model.node_log_loading = true;
+        let _ = actions.send(Action::LoadNodeLog);
+    }
+}
+
 fn status_header(
     ui: &mut egui::Ui,
     model: &mut Model,
@@ -427,17 +558,26 @@ fn status_header(
     actions: &UnboundedSender<Action>,
 ) {
     ui.add_space(20.0);
-    ui.horizontal(|ui| {
-        ui.label(display(title, 29.0));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if AgentApp::secondary_button(ui, t(Key::StatusDiagnostics), 96.0).clicked() {
-                model.diagnostics_open = true;
-                model.node_log_tail = None;
-                model.node_log_loading = true;
-                let _ = actions.send(Action::LoadNodeLog);
-            }
+    let available = ui.available_width();
+    let title_galley = ui.painter().layout_no_wrap(
+        title.to_owned(),
+        egui::FontId::new(29.0, display_family()),
+        ink(),
+    );
+    if status_header_inline_fits(available, title_galley.size().x) {
+        ui.horizontal(|ui| {
+            ui.label(display(title, 29.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                diagnostics_button(ui, model, actions);
+            });
         });
-    });
+    } else {
+        ui.label(display(title, 29.0));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            diagnostics_button(ui, model, actions);
+        });
+    }
     ui.add_space(6.0);
     ui.label(body(detail));
 }
@@ -523,6 +663,7 @@ fn layout_warning_banner(ui: &mut egui::Ui) {
     egui::Frame::new()
         .fill(card_bg())
         .stroke(egui::Stroke::new(1.5_f32, accent()))
+        .shadow(card_shadow())
         .corner_radius(0)
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
@@ -533,6 +674,61 @@ fn layout_warning_banner(ui: &mut egui::Ui) {
                     .color(ink()),
             );
         });
+}
+
+fn status_notice_banner(ui: &mut egui::Ui, text: &str, urgent: bool) {
+    let tone = if urgent { error_tone() } else { accent() };
+    egui::Frame::new()
+        .fill(card_bg())
+        .stroke(egui::Stroke::new(1.0_f32, tone))
+        .shadow(card_shadow())
+        .corner_radius(0)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(egui::RichText::new(text).size(BODY_SIZE).color(ink())).wrap());
+        });
+}
+
+fn capture_state_banners(ui: &mut egui::Ui, model: &Model) {
+    let status = &model.server.status;
+    if let Some(reason) = capture_block_status_text(status) {
+        status_notice_banner(ui, &reason, true);
+        ui.add_space(10.0);
+    }
+    if capture_enabled_but_inactive(status) {
+        status_notice_banner(ui, t(Key::StatusDetailNotSharing), true);
+        ui.add_space(10.0);
+    }
+}
+
+fn connection_issue_banner(ui: &mut egui::Ui, model: &Model) {
+    let status = &model.server.status;
+    let names = DeviceDirectory::from_status(status);
+    let mut lines = Vec::new();
+    if let Some(error) = status.last_peer_error.as_ref() {
+        lines.push(i18n::format(
+            Key::StatusConnectionIssueLine,
+            &[
+                ("label", t(Key::DiagnosticsLastPeerError)),
+                ("detail", &peer_error_label(error)),
+            ],
+        ));
+    }
+    if let Some(error) = status.network_sync_error.as_ref() {
+        lines.push(i18n::format(
+            Key::StatusConnectionIssueLine,
+            &[
+                ("label", t(Key::DiagnosticsSyncError)),
+                ("detail", &sync_error_label(error, &names)),
+            ],
+        ));
+    }
+    if lines.is_empty() {
+        return;
+    }
+    status_notice_banner(ui, &lines.join("\n"), true);
+    ui.add_space(10.0);
 }
 
 fn emergency_footer(ui: &mut egui::Ui, model: &Model) {
@@ -672,6 +868,14 @@ fn single_device_status_view(
             capture_label(&model.server.status.capture),
             model.server.status.capture == "on",
         );
+        if model.server.status.capture == "on" {
+            AgentApp::status_row(
+                ui,
+                t(Key::StatusCaptureEffective),
+                effective_label(model.server.status.capture_effective),
+                model.server.status.capture_effective,
+            );
+        }
         if model.server.status.edge_suppressed {
             AgentApp::status_row(
                 ui,
@@ -706,16 +910,11 @@ fn multi_device_status_view(
         &status_sentence(model),
         actions,
     );
-    if model.server.status.session == "blocked" {
-        if let Some(reason) = model.server.status.capture_block_reason.as_deref() {
-            ui.add_space(4.0);
-            ui.label(body(capture_block_message(reason)));
-        }
-    }
     ui.add_space(12.0);
     AgentApp::focus_map(ui, model);
     ui.add_space(14.0);
     let count = paired_device_count(&model.server.status).to_string();
+    let (online, total) = device_online_counts(&model.server.status);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         AgentApp::status_row(
@@ -738,11 +937,31 @@ fn multi_device_status_view(
             capture_label(&model.server.status.capture),
             model.server.status.capture == "on",
         );
+        if model.server.status.capture == "on" {
+            AgentApp::status_row(
+                ui,
+                t(Key::StatusCaptureEffective),
+                effective_label(model.server.status.capture_effective),
+                model.server.status.capture_effective,
+            );
+        }
         AgentApp::status_row(
             ui,
             t(Key::StatusMachines),
             &i18n::format(Key::CommonPaired, &[("count", count.as_str())]),
             false,
+        );
+        AgentApp::status_row(
+            ui,
+            t(Key::StatusOnlineDevices),
+            &i18n::format(
+                Key::StatusOnlineCount,
+                &[
+                    ("online", &online.to_string()),
+                    ("total", &total.to_string()),
+                ],
+            ),
+            online == total && total > 0,
         );
     });
     ui.add_space(14.0);
@@ -772,15 +991,17 @@ impl AgentApp {
                 .first()
                 .map(|peer| peer.peer_id.as_str())
         });
-        let node_w = ((width - 112.0) / 2.0).clamp(120.0, 176.0);
+        let inset = if width < 300.0 { 8.0 } else { 24.0 };
+        let gap = 24.0;
+        let node_w = ((width - inset * 2.0 - gap) / 2.0).clamp(64.0, 176.0);
         let node_h = 58.0;
         let y = rect.center().y - 2.0;
         let local = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 24.0, y - node_h / 2.0),
+            egui::pos2(rect.left() + inset, y - node_h / 2.0),
             egui::vec2(node_w, node_h),
         );
         let remote = egui::Rect::from_min_size(
-            egui::pos2(rect.right() - 24.0 - node_w, y - node_h / 2.0),
+            egui::pos2(rect.right() - inset - node_w, y - node_h / 2.0),
             egui::vec2(node_w, node_h),
         );
         let start = local.right_center();
@@ -835,12 +1056,21 @@ impl AgentApp {
         } else {
             Key::StatusInputLocal
         };
-        painter.text(
-            egui::pos2(rect.left() + 24.0, rect.top() + 16.0),
-            egui::Align2::LEFT_TOP,
+        let caption_color = muted_tone();
+        let caption_font = egui::FontId::new(LABEL_SIZE, semibold_family());
+        let caption_max = (width - inset * 2.0).max(0.0);
+        let caption_galley = ellipsize_galley(
+            &painter,
             t(caption),
-            egui::FontId::new(LABEL_SIZE, semibold_family()),
-            muted_tone(),
+            caption_font,
+            caption_color,
+            caption_max,
+        );
+        let caption_painter = painter.with_clip_rect(rect.shrink(4.0));
+        caption_painter.galley(
+            egui::pos2(rect.left() + inset, rect.top() + 14.0),
+            caption_galley,
+            caption_color,
         );
         // Keep the active node visibly alive without a decorative glow.
         let active = if remote_focus { remote } else { local };
@@ -869,20 +1099,30 @@ impl AgentApp {
             egui::Stroke::new(1.5_f32, if active { accent() } else { ink() }),
             egui::StrokeKind::Inside,
         );
-        painter.text(
-            egui::pos2(rect.left() + 10.0, rect.top() + 9.0),
-            egui::Align2::LEFT_TOP,
+        let inner = rect.shrink(6.0);
+        let node_painter = painter.with_clip_rect(inner);
+        let eyebrow_color = if active { ink() } else { muted_tone() };
+        let eyebrow_galley = ellipsize_galley(
+            &node_painter,
             eyebrow,
             egui::FontId::new(LABEL_SIZE, semibold_family()),
-            if active { ink() } else { muted_tone() },
+            eyebrow_color,
+            inner.width(),
         );
-        painter.text(
-            egui::pos2(rect.left() + 10.0, rect.top() + 28.0),
-            egui::Align2::LEFT_TOP,
+        let eyebrow_pos = egui::pos2(inner.left(), inner.top() + 1.0);
+        let eyebrow_height = eyebrow_galley.size().y;
+        node_painter.galley(eyebrow_pos, eyebrow_galley, eyebrow_color);
+        let value_galley = ellipsize_galley(
+            &node_painter,
             value,
             egui::FontId::new(DEVICE_NAME_SIZE, semibold_family()),
             text,
+            inner.width(),
         );
+        let value_y = (eyebrow_pos.y + eyebrow_height + 3.0)
+            .min(inner.bottom() - value_galley.size().y)
+            .max(inner.top());
+        node_painter.galley(egui::pos2(inner.left(), value_y), value_galley, text);
     }
 
     pub(crate) fn status_view(
@@ -904,6 +1144,8 @@ impl AgentApp {
             layout_warning_banner(ui);
             ui.add_space(12.0);
         }
+        capture_state_banners(ui, model);
+        connection_issue_banner(ui, model);
         match status_home_state(model) {
             StatusHomeState::Offline => offline_status_view(ui, model, actions),
             StatusHomeState::Welcome => welcome_status_view(ui, model, actions),
@@ -1406,6 +1648,184 @@ mod tests {
             topology: None,
         }];
         assert!(status_sentence(&single).contains("Home"));
+    }
+
+    #[test]
+    fn capture_block_reason_uses_the_actual_reason_on_single_and_multi_views() {
+        set_lang(Lang::En);
+        let mut multi = online_multi_model();
+        multi.server.status.session = "blocked".to_owned();
+        multi.server.status.capture_block_reason =
+            Some("foreground window is inaccessible or protected".to_owned());
+        let reason = capture_block_message("foreground window is inaccessible or protected");
+        assert!(reason.contains("protected window"));
+        assert!(!reason.contains("administrator window"));
+        let sentence = status_sentence(&multi);
+        assert!(sentence.contains("Studio"), "sentence: {sentence}");
+        assert!(sentence.contains(reason), "sentence: {sentence}");
+
+        let mut single = online_multi_model();
+        single.server.status.peers.clear();
+        single.server.status.topology = None;
+        single.server.status.session = "blocked".to_owned();
+        single.server.status.capture_block_reason = Some("secure desktop: Winlogon".to_owned());
+        let secure = capture_block_message("secure desktop: Winlogon");
+        assert!(secure.contains("lock screen") || secure.contains("secure"));
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let output = status_frame(&ctx, screen, &mut single, &actions, Vec::new());
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_centers(&clipped.shape, &mut centers);
+        }
+        assert!(
+            centers.iter().any(|(text, _)| text == secure),
+            "single-device status must surface the real block reason: {centers:?}"
+        );
+    }
+
+    #[test]
+    fn capture_on_but_not_effective_is_rendered_as_not_sharing() {
+        set_lang(Lang::En);
+        let mut multi = online_multi_model();
+        multi.server.status.capture = "on".to_owned();
+        multi.server.status.capture_effective = false;
+        assert_eq!(focus_title(&multi), Key::StatusTitleNotSharing);
+        assert_eq!(focus_detail(&multi), Key::StatusDetailNotSharing);
+        let sentence = status_sentence(&multi);
+        assert!(sentence.contains("Sharing is turned on"), "{sentence}");
+        assert!(!sentence.contains("is using the keyboard"));
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let output = status_frame(&ctx, screen, &mut multi, &actions, Vec::new());
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_centers(&clipped.shape, &mut centers);
+        }
+        assert!(
+            centers
+                .iter()
+                .any(|(text, _)| text == t(Key::StatusDetailNotSharing)),
+            "inactive sharing notice missing: {centers:?}"
+        );
+        assert!(
+            centers
+                .iter()
+                .any(|(text, _)| text == t(Key::StatusEffectiveOff)),
+            "effective sharing state missing: {centers:?}"
+        );
+    }
+
+    #[test]
+    fn online_device_count_tracks_connected_remote_devices() {
+        let mut model = online_multi_model();
+        model.server.status.peers.push(limina_ipc::PeerView {
+            peer_id: "03".repeat(16),
+            name: "Tablet".to_owned(),
+            address: None,
+            connected: false,
+        });
+        assert_eq!(device_online_counts(&model.server.status), (1, 2));
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let output = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_centers(&clipped.shape, &mut centers);
+        }
+        let expected = i18n::format(Key::StatusOnlineCount, &[("online", "1"), ("total", "2")]);
+        assert!(
+            centers.iter().any(|(text, _)| text == &expected),
+            "online device count missing: {centers:?}"
+        );
+    }
+
+    #[test]
+    fn peer_and_sync_errors_are_visible_even_without_peer_id() {
+        set_lang(Lang::En);
+        let mut model = online_multi_model();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64);
+        model.server.status.last_peer_error = Some(limina_proto::LastPeerError {
+            code: limina_proto::PeerErrorCode::VersionMismatch,
+            peer_id: None,
+            peer_version: Some("0.3.0".to_owned()),
+            local_version: "0.4.0".to_owned(),
+            timestamp_ms: now_ms,
+        });
+        model.server.status.network_sync_error = Some(limina_ipc::NetworkSyncError {
+            code: "membership".to_owned(),
+            peer_id: None,
+            epoch: None,
+            detail: "raw internal detail".to_owned(),
+            timestamp_ms: now_ms,
+        });
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1200.0));
+        let output = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_centers(&clipped.shape, &mut centers);
+        }
+        let all_text = centers
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_text.contains("Connection version mismatch"),
+            "{all_text}"
+        );
+        assert!(all_text.contains("0.3.0"), "{all_text}");
+        assert!(
+            all_text.contains(sync_error_reason_label("membership")),
+            "{all_text}"
+        );
+        assert!(
+            !all_text.contains("raw internal detail"),
+            "sync error must use localized copy: {all_text}"
+        );
+    }
+
+    #[test]
+    fn narrow_status_header_and_focus_map_stay_within_bounds() {
+        set_lang(Lang::En);
+        assert!(!status_header_inline_fits(220.0, 180.0));
+        assert!(status_header_inline_fits(520.0, 180.0));
+        let mut model = online_multi_model();
+        model.server.status.local_name =
+            Some("Studio workstation with an extremely long descriptive name".to_owned());
+        model.server.status.peers[0].name =
+            "Laptop with another very long descriptive device name".to_owned();
+        model.server.status.peer = Some("02".repeat(16));
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(240.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(220.0);
+                    AgentApp::status_view(ui, &mut model, &actions);
+                });
+            },
+        );
+        crate::ui::assert_text_fits_horizontally(&output, "narrow status header and focus map");
     }
 
     #[test]

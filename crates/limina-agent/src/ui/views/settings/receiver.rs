@@ -71,10 +71,7 @@ pub(super) fn conflict_and_watchdog_section(
     actions: &UnboundedSender<Action>,
     online: bool,
 ) {
-    egui::Frame::new()
-        .fill(card_bg())
-        .stroke(egui::Stroke::new(1.0_f32, divider()))
-        .corner_radius(0)
+    card_frame()
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -234,10 +231,7 @@ pub(super) fn security_section(
     actions: &UnboundedSender<Action>,
     online: bool,
 ) {
-    egui::Frame::new()
-        .fill(card_bg())
-        .stroke(egui::Stroke::new(1.0_f32, divider()))
-        .corner_radius(0)
+    card_frame()
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -330,10 +324,7 @@ pub(super) fn sharing_shortcuts_section(
     shortcuts_modal_open: &mut bool,
     shortcut_snapshot: &mut Option<ReceiverSettings>,
 ) {
-    egui::Frame::new()
-        .fill(card_bg())
-        .stroke(egui::Stroke::new(1.0_f32, divider()))
-        .corner_radius(0)
+    card_frame()
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -386,10 +377,7 @@ pub(super) fn advanced_boundary_section(
     actions: &UnboundedSender<Action>,
     online: bool,
 ) {
-    egui::Frame::new()
-        .fill(card_bg())
-        .stroke(egui::Stroke::new(1.0_f32, divider()))
-        .corner_radius(0)
+    card_frame()
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

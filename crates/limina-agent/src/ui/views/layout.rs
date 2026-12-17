@@ -255,6 +255,7 @@ fn topology_neighbour(
         .map(|edge| edge.to)
 }
 
+#[cfg(test)]
 pub(crate) fn topology_name(
     topology: &limina_layout::Topology,
     peer: limina_proto::PeerId,
@@ -274,6 +275,42 @@ fn side_display(side: limina_proto::Side) -> Key {
         limina_proto::Side::Top => Key::CommonSideTop,
         limina_proto::Side::Bottom => Key::CommonSideBottom,
     }
+}
+
+const RENAME_REQUEST_GUARD_SECS: f64 = 0.75;
+
+fn rename_guard_id(scope: &str, target: &str) -> egui::Id {
+    egui::Id::new(("rename-request-guard", scope, target))
+}
+
+fn clear_rename_guard(ui: &egui::Ui, scope: &str, target: &str) {
+    ui.ctx()
+        .data_mut(|data| data.remove_temp::<(String, f64)>(rename_guard_id(scope, target)));
+}
+
+fn rename_request_allowed(
+    ui: &egui::Ui,
+    scope: &str,
+    target: &str,
+    name: &str,
+    busy: bool,
+    has_error: bool,
+) -> bool {
+    if busy {
+        return false;
+    }
+    let id = rename_guard_id(scope, target);
+    let now = ui.input(|input| input.time);
+    if let Some((last_name, last_time)) = ui.ctx().data(|data| data.get_temp::<(String, f64)>(id))
+        && last_name == name
+        && !has_error
+        && now - last_time < RENAME_REQUEST_GUARD_SECS
+    {
+        return false;
+    }
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(id, (name.to_owned(), now)));
+    true
 }
 pub(crate) fn network_name_control(
     ui: &mut egui::Ui,
@@ -321,9 +358,18 @@ pub(crate) fn network_name_control(
         if submit {
             match normalized_network_name(&draft) {
                 Ok(name) => {
-                    model.draft.network_name_draft = Some(draft);
-                    model.busy = true;
-                    let _ = actions.send(Action::NetworkRename(name));
+                    if rename_request_allowed(
+                        ui,
+                        "network",
+                        &network.id,
+                        &name,
+                        model.busy,
+                        model.error.is_some(),
+                    ) {
+                        model.draft.network_name_draft = Some(draft);
+                        model.busy = true;
+                        let _ = actions.send(Action::NetworkRename(name));
+                    }
                 }
                 Err(error) => {
                     model.draft.network_name_draft = Some(draft);
@@ -331,11 +377,13 @@ pub(crate) fn network_name_control(
                 }
             }
         } else if cancel {
+            clear_rename_guard(ui, "network", &network.id);
             model.draft.network_name_draft = None;
             model.draft.network_name_target = None;
             model.error = None;
         }
     } else {
+        clear_rename_guard(ui, "network", &network.id);
         ui.horizontal_wrapped(|ui| {
             ui.label(label(t(label_key)));
             if !model.busy && AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
@@ -403,14 +451,9 @@ fn edge_edit_action(
 pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
     ui.add_space(16.0);
     ui.label(display(t(Key::LayoutTitle), 29.0));
-    ui.add_space(8.0);
-    layout_legend(ui);
     ui.add_space(12.0);
     let Some(active) = model.server.status.active_network.clone() else {
-        egui::Frame::new()
-            .fill(card_bg())
-            .stroke(egui::Stroke::new(1.0_f32, divider()))
-            .corner_radius(0)
+        card_frame()
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
                 ui.label(semibold(t(Key::LayoutNoActiveNetwork), 16.0));
@@ -558,6 +601,8 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             );
         }
     } else {
+        layout_legend(ui);
+        ui.add_space(6.0);
         let reset_network = model.topology_reset_network.clone();
         let reset_target = reset_network
             .as_deref()
@@ -589,7 +634,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 && node.presence == limina_proto::NodePresence::Active;
             let available = node.presence == limina_proto::NodePresence::Active;
             let full_id = peer_hex(node.peer);
-            egui::Frame::new()
+            let frame = card_frame()
                 .fill(if !available {
                     disabled_bg()
                 } else if is_local {
@@ -598,167 +643,161 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                     card_bg()
                 })
                 .stroke(egui::Stroke::new(
-                    if is_local { 2.0_f32 } else { 1.2_f32 },
-                    if is_local { accent() } else { ink() },
+                    if is_local { 1.5_f32 } else { 1.0_f32 },
+                    if is_local { accent() } else { border() },
                 ))
-                .corner_radius(0)
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        let name = names.label(&full_id);
-                        ui.label(semibold(name, DEVICE_NAME_SIZE));
-                        if copy_id_button(ui, &full_id) {
-                            copied_id = Some(full_id.clone());
-                        }
-                        if is_local {
-                            ui.label(label(t(Key::CommonThisNode)));
-                        }
-                        let status = if connected {
-                            t(Key::CommonOnline)
-                        } else {
-                            t(Key::CommonOffline)
-                        };
-                        ui.label(secondary(status));
-                    });
-                    if !is_local {
-                        if let Some(error) = model
-                            .server
-                            .status
-                            .last_peer_error
-                            .as_ref()
-                            .filter(|error| error.peer_id.as_deref() == Some(full_id.as_str()))
-                        {
-                            ui.add_space(4.0);
-                            ui.label(secondary(peer_error_label(error)).color(error_tone()));
-                        }
+                .inner_margin(egui::Margin::same(14));
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let name = names.label(&full_id);
+                    ui.label(semibold(name, DEVICE_NAME_SIZE));
+                    if copy_id_button(ui, &full_id) {
+                        copied_id = Some(full_id.clone());
                     }
-                    ui.add_space(6.0);
-                    let available = ui.available_width();
-                    let compact = available < 560.0;
-                    let mut side_combo = |ui: &mut egui::Ui,
-                                          side: limina_proto::Side,
-                                          width: f32| {
-                        let current = topology_neighbour(&topology, node.peer, side);
-                        let current_label = current
-                            .map(|peer| names.label(&peer_hex(peer)))
-                            .unwrap_or_else(|| t(Key::CommonUnassigned).to_owned());
-                        ui.scope(|ui| {
-                            AgentApp::style_combo(ui);
-                            egui::ComboBox::from_id_salt(("device-side", node.peer.0, side as u8))
-                                .selected_text(current_label.clone())
-                                .width(width)
-                                .show_ui(ui, |ui| {
-                                    AgentApp::style_combo(ui);
+                    if is_local {
+                        ui.label(label(t(Key::CommonThisNode)));
+                    }
+                    let status = if connected {
+                        t(Key::CommonOnline)
+                    } else {
+                        t(Key::CommonOffline)
+                    };
+                    ui.label(secondary(status));
+                });
+                if !is_local {
+                    if let Some(error) = model
+                        .server
+                        .status
+                        .last_peer_error
+                        .as_ref()
+                        .filter(|error| error.peer_id.as_deref() == Some(full_id.as_str()))
+                    {
+                        ui.add_space(4.0);
+                        ui.label(secondary(peer_error_label(error)).color(error_tone()));
+                    }
+                }
+                ui.add_space(6.0);
+                let available = ui.available_width();
+                let compact = available < 560.0;
+                let mut side_combo = |ui: &mut egui::Ui, side: limina_proto::Side, width: f32| {
+                    let current = topology_neighbour(&topology, node.peer, side);
+                    let current_label = current
+                        .map(|peer| names.label(&peer_hex(peer)))
+                        .unwrap_or_else(|| t(Key::CommonUnassigned).to_owned());
+                    ui.scope(|ui| {
+                        AgentApp::style_combo(ui);
+                        egui::ComboBox::from_id_salt(("device-side", node.peer.0, side as u8))
+                            .selected_text(current_label.clone())
+                            .width(width)
+                            .show_ui(ui, |ui| {
+                                AgentApp::style_combo(ui);
+                                if ui
+                                    .selectable_label(current.is_none(), t(Key::CommonUnassigned))
+                                    .clicked()
+                                {
+                                    edit = Some((node.peer, side, None));
+                                }
+                                for other in &nodes {
+                                    if other.peer == node.peer {
+                                        continue;
+                                    }
                                     if ui
                                         .selectable_label(
-                                            current.is_none(),
-                                            t(Key::CommonUnassigned),
+                                            current == Some(other.peer),
+                                            names.label(&peer_hex(other.peer)),
                                         )
                                         .clicked()
                                     {
-                                        edit = Some((node.peer, side, None));
+                                        edit = Some((node.peer, side, Some(other.peer)));
                                     }
-                                    for other in &nodes {
-                                        if other.peer == node.peer {
-                                            continue;
-                                        }
-                                        if ui
-                                            .selectable_label(
-                                                current == Some(other.peer),
-                                                names.label(&peer_hex(other.peer)),
-                                            )
-                                            .clicked()
-                                        {
-                                            edit = Some((node.peer, side, Some(other.peer)));
-                                        }
-                                    }
-                                });
-                        });
-                    };
-                    if compact {
-                        for side in [
-                            limina_proto::Side::Left,
-                            limina_proto::Side::Right,
-                            limina_proto::Side::Top,
-                            limina_proto::Side::Bottom,
-                        ] {
-                            ui.horizontal(|ui| {
-                                ui.label(label(t(side_display(side))));
-                                let width = (ui.available_width() - 8.0).max(120.0);
-                                side_combo(ui, side, width);
-                            });
-                        }
-                    } else {
-                        egui::Grid::new(("device-sides", node.peer.0))
-                            .num_columns(4)
-                            .spacing(egui::vec2(8.0, 8.0))
-                            .show(ui, |ui| {
-                                for pair in [
-                                    [limina_proto::Side::Left, limina_proto::Side::Right],
-                                    [limina_proto::Side::Top, limina_proto::Side::Bottom],
-                                ] {
-                                    for side in pair {
-                                        ui.label(label(t(side_display(side))));
-                                        side_combo(ui, side, 175.0);
-                                    }
-                                    ui.end_row();
                                 }
                             });
+                    });
+                };
+                if compact {
+                    for side in [
+                        limina_proto::Side::Left,
+                        limina_proto::Side::Right,
+                        limina_proto::Side::Top,
+                        limina_proto::Side::Bottom,
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(label(t(side_display(side))));
+                            let width = (ui.available_width() - 8.0).max(120.0);
+                            side_combo(ui, side, width);
+                        });
                     }
-                    if connected || is_local {
-                        ui.add_space(8.0);
-                        if AgentApp::secondary_button_enabled(
-                            ui,
-                            t(Key::LayoutIdentifyScreen),
-                            150.0,
-                            connected || is_local,
-                        )
-                        .clicked()
-                        {
-                            let _ = actions.send(Action::IdentifyScreen {
-                                peer: full_id.clone(),
-                                output: 0,
-                            });
-                        }
+                } else {
+                    egui::Grid::new(("device-sides", node.peer.0))
+                        .num_columns(4)
+                        .spacing(egui::vec2(8.0, 8.0))
+                        .show(ui, |ui| {
+                            for pair in [
+                                [limina_proto::Side::Left, limina_proto::Side::Right],
+                                [limina_proto::Side::Top, limina_proto::Side::Bottom],
+                            ] {
+                                for side in pair {
+                                    ui.label(label(t(side_display(side))));
+                                    side_combo(ui, side, 175.0);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                }
+                if connected || is_local {
+                    ui.add_space(8.0);
+                    if AgentApp::secondary_button_enabled(
+                        ui,
+                        t(Key::LayoutIdentifyScreen),
+                        150.0,
+                        connected || is_local,
+                    )
+                    .clicked()
+                    {
+                        let _ = actions.send(Action::IdentifyScreen {
+                            peer: full_id.clone(),
+                            output: 0,
+                        });
                     }
-                    if let Some(action) = manual_control_action(
-                        is_local,
-                        connected,
-                        model
-                            .server
-                            .status
-                            .outbound
-                            .as_ref()
-                            .map(|lease| lease.target.as_str()),
-                        &full_id,
-                    ) {
-                        ui.add_space(8.0);
-                        let label = if matches!(action, Action::ReleaseTarget) {
-                            t(Key::CommonReturnLocal)
-                        } else {
-                            t(Key::CommonControlDevice)
-                        };
-                        let enabled = action_enabled(model, &action);
-                        if AgentApp::secondary_button_enabled(ui, label, 168.0, enabled).clicked() {
-                            let _ = actions.send(action);
-                        }
-                        if !enabled {
-                            pending_indicator(ui);
-                        }
+                }
+                if let Some(action) = manual_control_action(
+                    is_local,
+                    connected,
+                    model
+                        .server
+                        .status
+                        .outbound
+                        .as_ref()
+                        .map(|lease| lease.target.as_str()),
+                    &full_id,
+                ) {
+                    ui.add_space(8.0);
+                    let label = if matches!(action, Action::ReleaseTarget) {
+                        t(Key::CommonReturnLocal)
+                    } else {
+                        t(Key::CommonControlDevice)
+                    };
+                    let enabled = action_enabled(model, &action);
+                    if AgentApp::secondary_button_enabled(ui, label, 168.0, enabled).clicked() {
+                        let _ = actions.send(action);
                     }
-                    if !is_local {
-                        ui.add_space(6.0);
-                        if danger_button(ui, t(Key::CommonRemoveFromNetwork), 150.0).clicked() {
-                            remove_member = Some((
-                                network.id.clone(),
-                                network_label.clone(),
-                                full_id.clone(),
-                                names.label(&full_id),
-                            ));
-                        }
+                    if !enabled {
+                        pending_indicator(ui);
                     }
-                });
+                }
+                if !is_local {
+                    ui.add_space(6.0);
+                    if danger_button(ui, t(Key::CommonRemoveFromNetwork), 150.0).clicked() {
+                        remove_member = Some((
+                            network.id.clone(),
+                            network_label.clone(),
+                            full_id.clone(),
+                            names.label(&full_id),
+                        ));
+                    }
+                }
+            });
             ui.add_space(8.0);
         }
     }
@@ -1676,5 +1715,124 @@ mod tests {
             i18n::text(i18n::Lang::En, Key::CommonReturnLocal),
             i18n::text(i18n::Lang::Zh, Key::CommonReturnLocal)
         );
+    }
+
+    #[test]
+    fn legend_only_renders_above_a_multi_device_canvas() {
+        let legend_labels: Vec<String> = [Key::LayoutLegendConnected, Key::LayoutLegendUnplaced]
+            .into_iter()
+            .flat_map(|key| {
+                [
+                    i18n::text(i18n::Lang::En, key).to_owned(),
+                    i18n::text(i18n::Lang::Zh, key).to_owned(),
+                ]
+            })
+            .collect();
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+
+        let (mut no_network, _) = single_device_model();
+        no_network.server.status.active_network = None;
+        let texts = render_layout_texts(&mut no_network, &actions);
+        assert!(
+            !texts.iter().any(|text| legend_labels.contains(text)),
+            "no-network layout must not render the topology legend: {texts:?}"
+        );
+
+        let (mut single, _) = single_device_model();
+        let texts = render_layout_texts(&mut single, &actions);
+        assert!(
+            !texts.iter().any(|text| legend_labels.contains(text)),
+            "single-device layout must not render the topology legend: {texts:?}"
+        );
+
+        let mut multi = multi_device_model();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1200.0));
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut multi, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let devices_label = [
+            i18n::text(i18n::Lang::En, Key::LayoutDevices),
+            i18n::text(i18n::Lang::Zh, Key::LayoutDevices),
+        ];
+        let devices_y = centers
+            .iter()
+            .find(|(text, _)| devices_label.contains(&text.as_str()))
+            .map(|(_, pos)| pos.y)
+            .unwrap_or(f32::NAN);
+        for label in &legend_labels {
+            if let Some((_, pos)) = centers.iter().find(|(text, _)| text == label) {
+                assert!(
+                    pos.y.is_finite() && pos.y > devices_y,
+                    "legend {label:?} should sit below the device-list header, above the canvas"
+                );
+                return;
+            }
+        }
+        panic!("multi-device layout did not render the topology legend: {centers:?}");
+    }
+
+    #[test]
+    fn rapid_network_rename_submit_is_suppressed_until_an_error_allows_retry() {
+        let (mut model, _) = single_device_model();
+        model.draft.network_name_draft = Some("Home 2".to_owned());
+        model.draft.network_name_target = Some("net-1".to_owned());
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let save = [
+            i18n::text(i18n::Lang::En, Key::CommonSave),
+            i18n::text(i18n::Lang::Zh, Key::CommonSave),
+        ];
+        let find_save =
+            |ctx: &egui::Context, model: &mut Model, actions: &UnboundedSender<Action>| {
+                let mut centers = Vec::new();
+                for _ in 0..2 {
+                    let output = layout_frame(ctx, screen, model, actions, Vec::new());
+                    centers = output_text_centers(&output);
+                }
+                centers
+                    .iter()
+                    .filter(|(text, _)| save.contains(&text.as_str()))
+                    .map(|(_, center)| *center)
+                    .next()
+                    .expect("network Save control missing")
+            };
+        let save_pos = find_save(&ctx, &mut model, &actions);
+        let _ = click_at(&ctx, screen, &mut model, &actions, save_pos);
+        let mut renaming = 0usize;
+        while let Ok(action) = received.try_recv() {
+            if matches!(&action, Action::NetworkRename(name) if name == "Home 2") {
+                renaming += 1;
+            }
+        }
+        assert_eq!(renaming, 1, "first save should send one rename");
+        // Simulate the worker not having published busy yet; a second fast
+        // click must not dispatch the same rename again.
+        model.busy = false;
+        let save_pos = find_save(&ctx, &mut model, &actions);
+        let _ = click_at(&ctx, screen, &mut model, &actions, save_pos);
+        while let Ok(action) = received.try_recv() {
+            if matches!(action, Action::NetworkRename(_)) {
+                renaming += 1;
+            }
+        }
+        assert_eq!(renaming, 1, "rapid duplicate save was not suppressed");
+        // After the daemon reports an error, retrying is allowed immediately.
+        model.error = Some("rename failed".to_owned());
+        model.busy = false;
+        let save_pos = find_save(&ctx, &mut model, &actions);
+        let _ = click_at(&ctx, screen, &mut model, &actions, save_pos);
+        let mut retried = false;
+        while let Ok(action) = received.try_recv() {
+            if matches!(&action, Action::NetworkRename(name) if name == "Home 2") {
+                retried = true;
+            }
+        }
+        assert!(retried, "retry after an error should dispatch again");
     }
 }

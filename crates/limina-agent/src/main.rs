@@ -19,7 +19,7 @@ use clap::{Parser, ValueEnum};
 use egui_winit::winit::{
     application::ApplicationHandler,
     dpi::PhysicalPosition,
-    event::{ElementState, MouseButton, WindowEvent},
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     window::{Window, WindowId},
 };
@@ -53,9 +53,12 @@ struct Args {
     /// Force the X11/XWayland backend; useful when a Wayland GL surface is black.
     #[arg(long)]
     x11: bool,
-    /// Use the GPU OpenGL context instead of the software fallback.
-    #[arg(long)]
+    /// Use the GPU OpenGL context (default; retained for compatibility).
+    #[arg(long, conflicts_with = "software_gl")]
     hardware_gl: bool,
+    /// Use software OpenGL rendering; also honors LIBGL_ALWAYS_SOFTWARE=1.
+    #[arg(long)]
+    software_gl: bool,
     /// Start hidden in the tray. Used by the login autostart entry; a plain
     /// launch opens the window on Windows.
     #[arg(long, alias = "autostart")]
@@ -164,6 +167,119 @@ fn select_backend(unix: bool, x11: bool, has_wayland: bool) -> BackendSelection 
         use_x11,
         native_wayland,
     }
+}
+
+const LINE_SCROLL_SPEED: f32 = 40.0;
+const TARGET_WHEEL_PIXELS: f32 = 110.0;
+const WINDOWS_DEFAULT_WHEEL_LINES: u32 = 3;
+const WINDOWS_MAX_WHEEL_LINES: u32 = 20;
+const WAYLAND_STEP_PIXELS: f32 = 15.0;
+const WAYLAND_STANDARD_STEP_MIN: f32 = 10.0;
+const WAYLAND_STANDARD_STEP_MAX: f32 = 40.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollPlatform {
+    Windows,
+    Wayland,
+    Other,
+}
+
+fn effective_wheel_lines(lines: u32) -> u32 {
+    if (1..=WINDOWS_MAX_WHEEL_LINES).contains(&lines) {
+        lines
+    } else {
+        WINDOWS_DEFAULT_WHEEL_LINES
+    }
+}
+
+/// Normalize wheel deltas before egui_winit converts them to UI points.
+///
+/// A normal mouse-wheel notch should move roughly 100-120 logical pixels:
+/// - Windows reports one notch as `LineDelta(1.0)`; multiplying by the
+///   system `SPI_GETWHEELSCROLLLINES` (default 3) yields ~120 px with egui's
+///   40 px/line speed.
+/// - X11/Wayland `LineDelta(1.0)` is scaled to ~110 px.
+/// - Wayland with sctk 0.19 emits `PixelDelta` micro-steps (~15 pt/notch)
+///   instead of discrete lines. Standard one-axis steps are converted to the
+///   equivalent line delta so a notch moves ~110 px (~7.3× on a 15 pt step,
+///   since 4-5× still fell short of the native 100-120 px target); small or
+///   multi-axis touchpad streams pass through untouched so smooth scrolling is
+///   preserved.
+fn normalize_scroll_delta(
+    delta: MouseScrollDelta,
+    platform: ScrollPlatform,
+    pixels_per_point: f32,
+    wheel_lines: u32,
+) -> MouseScrollDelta {
+    let ppp = pixels_per_point.max(0.01);
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => match platform {
+            ScrollPlatform::Windows => {
+                let factor = effective_wheel_lines(wheel_lines) as f32;
+                MouseScrollDelta::LineDelta(x * factor, y * factor)
+            }
+            ScrollPlatform::Wayland | ScrollPlatform::Other => {
+                let factor = TARGET_WHEEL_PIXELS / LINE_SCROLL_SPEED;
+                MouseScrollDelta::LineDelta(x * factor, y * factor)
+            }
+        },
+        MouseScrollDelta::PixelDelta(position) => {
+            if platform != ScrollPlatform::Wayland {
+                return MouseScrollDelta::PixelDelta(position);
+            }
+            let logical_x = position.x as f32 / ppp;
+            let logical_y = position.y as f32 / ppp;
+            let magnitude = logical_x.abs().max(logical_y.abs());
+            let minor = logical_x.abs().min(logical_y.abs());
+            let is_standard_step = (WAYLAND_STANDARD_STEP_MIN..=WAYLAND_STANDARD_STEP_MAX)
+                .contains(&magnitude)
+                && minor <= magnitude * 0.35;
+            if !is_standard_step {
+                return MouseScrollDelta::PixelDelta(position);
+            }
+            let scale = (TARGET_WHEEL_PIXELS / LINE_SCROLL_SPEED) / WAYLAND_STEP_PIXELS;
+            MouseScrollDelta::LineDelta(logical_x * scale, logical_y * scale)
+        }
+    }
+}
+
+#[cfg(test)]
+fn scroll_delta_logical_points(delta: MouseScrollDelta, pixels_per_point: f32) -> (f32, f32) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => (x * LINE_SCROLL_SPEED, y * LINE_SCROLL_SPEED),
+        MouseScrollDelta::PixelDelta(position) => (
+            position.x as f32 / pixels_per_point.max(0.01),
+            position.y as f32 / pixels_per_point.max(0.01),
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn system_wheel_scroll_lines() -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+    };
+    let mut lines: u32 = 0;
+    // SAFETY: SPI_GETWHEELSCROLLLINES writes one u32 through pvparam and does
+    // not retain the pointer.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            (&mut lines as *mut u32).cast(),
+            0,
+        )
+    };
+    if ok != 0 {
+        effective_wheel_lines(lines)
+    } else {
+        WINDOWS_DEFAULT_WHEEL_LINES
+    }
+}
+
+#[cfg(not(windows))]
+fn system_wheel_scroll_lines() -> u32 {
+    WINDOWS_DEFAULT_WHEEL_LINES
 }
 
 impl WinitApp {
@@ -427,7 +543,8 @@ impl WinitApp {
         let clipped_primitives = self.egui_ctx.tessellate(shapes, pixels_per_point);
         let screen_size: [u32; 2] = window.inner_size().into();
         if let Some(gl) = self.gl.as_mut() {
-            gl.painter.clear(screen_size, [1.0, 1.0, 1.0, 1.0]);
+            gl.painter
+                .clear(screen_size, crate::ui::canvas_clear_color());
             gl.painter.paint_and_update_textures(
                 screen_size,
                 pixels_per_point,
@@ -593,6 +710,27 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
             return;
         }
         if let Err(err) = self.initialize(event_loop) {
+            #[cfg(unix)]
+            if self.app.is_native_wayland() && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() {
+                tracing::warn!(
+                    %err,
+                    "hardware OpenGL initialization failed; retrying with software rendering"
+                );
+                // SAFETY: initialization failed before a usable GUI context
+                // was installed; the retry runs on the same GUI thread and
+                // Mesa reads this before creating the replacement display.
+                unsafe {
+                    std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+                }
+                if let Err(retry_err) = self.initialize(event_loop) {
+                    tracing::error!(
+                        %retry_err,
+                        "limina-agent software OpenGL initialization failed"
+                    );
+                    event_loop.exit();
+                }
+                return;
+            }
             tracing::error!(%err, "limina-agent window initialization failed");
             event_loop.exit();
         }
@@ -609,7 +747,7 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
         &mut self,
         _event_loop: &ActiveEventLoop,
         window_id: WindowId,
-        event: WindowEvent,
+        mut event: WindowEvent,
     ) {
         let Some(window) = self.window.as_ref().cloned() else {
             return;
@@ -687,6 +825,22 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
                 ..
             } if self.handle_resize_press(&window) => return,
             _ => {}
+        }
+        if let WindowEvent::MouseWheel { delta, .. } = &mut event {
+            let platform = if cfg!(windows) {
+                ScrollPlatform::Windows
+            } else if self.app.is_native_wayland() {
+                ScrollPlatform::Wayland
+            } else {
+                ScrollPlatform::Other
+            };
+            let pixels_per_point = window.scale_factor() as f32 * self.egui_ctx.zoom_factor();
+            let wheel_lines = if cfg!(windows) {
+                system_wheel_scroll_lines()
+            } else {
+                WINDOWS_DEFAULT_WHEEL_LINES
+            };
+            *delta = normalize_scroll_delta(*delta, platform, pixels_per_point, wheel_lines);
         }
         if let Some(state) = self.egui_state.as_mut() {
             let response = state.on_window_event(&window, &event);
@@ -788,15 +942,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     #[cfg(unix)]
-    if native_wayland && !args.hardware_gl && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() {
-        // Some Mesa/KMS combinations create a GL config successfully but
-        // paint a black window; the small egui surface does not need the GPU.
-        // This must happen before winit/glow initialises.
+    if args.hardware_gl && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_some() {
+        // SAFETY: this runs before any GUI thread is started.
+        unsafe {
+            std::env::remove_var("LIBGL_ALWAYS_SOFTWARE");
+        }
+    }
+    #[cfg(unix)]
+    if args.software_gl && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() {
+        // Explicit opt-in to software rendering; hardware GL is the default
+        // and initialize() retries with software rendering on failure.
         // SAFETY: no GUI or rendering thread has started yet.
         unsafe {
             std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
         }
     }
+    let software_gl = if args.hardware_gl {
+        false
+    } else {
+        args.software_gl || std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_some()
+    };
     tracing::info!(
         version = env!("LIMINA_VERSION_DISPLAY"),
         log = %log.display(),
@@ -804,7 +969,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         wayland = ?std::env::var_os("WAYLAND_DISPLAY"),
         display = ?std::env::var_os("DISPLAY"),
         backend = if use_x11 { "x11" } else if native_wayland { "wayland" } else { "native" },
-        software_gl = native_wayland && !args.hardware_gl,
+        software_gl,
         "limina-agent starting"
     );
     let Some(socket) = args.control_socket.or_else(default_socket) else {
@@ -884,6 +1049,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     AgentApp::install_style(&egui_ctx);
+    egui_ctx.options_mut(|options| {
+        options.input_options.line_scroll_speed = LINE_SCROLL_SPEED;
+    });
     let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(Some(egui_ctx.clone())));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -977,8 +1145,61 @@ fn enable_per_monitor_v2() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, BackendSelection, hidden_window_should_show, select_backend};
+    use super::{
+        Args, BackendSelection, LINE_SCROLL_SPEED, MouseScrollDelta, PhysicalPosition,
+        ScrollPlatform, WINDOWS_DEFAULT_WHEEL_LINES, effective_wheel_lines,
+        hidden_window_should_show, normalize_scroll_delta, scroll_delta_logical_points,
+        select_backend,
+    };
     use clap::Parser;
+
+    #[test]
+    fn wheel_line_delta_moves_about_110_to_120_logical_pixels() {
+        assert_eq!(LINE_SCROLL_SPEED, 40.0);
+        let notch = MouseScrollDelta::LineDelta(0.0, 1.0);
+        let wayland = normalize_scroll_delta(notch, ScrollPlatform::Wayland, 1.0, 3);
+        let (_, wayland_y) = scroll_delta_logical_points(wayland, 1.0);
+        assert!(
+            (100.0..=120.0).contains(&wayland_y),
+            "Wayland line notch moved {wayland_y}px"
+        );
+        let windows = normalize_scroll_delta(notch, ScrollPlatform::Windows, 1.0, 3);
+        let (_, windows_y) = scroll_delta_logical_points(windows, 1.0);
+        assert!(
+            (100.0..=120.0).contains(&windows_y),
+            "Windows 3-line notch moved {windows_y}px"
+        );
+        let windows_five = normalize_scroll_delta(notch, ScrollPlatform::Windows, 1.0, 5);
+        let (_, windows_five_y) = scroll_delta_logical_points(windows_five, 1.0);
+        assert_eq!(windows_five_y, 200.0);
+        assert_eq!(effective_wheel_lines(0), WINDOWS_DEFAULT_WHEEL_LINES);
+        assert_eq!(effective_wheel_lines(u32::MAX), WINDOWS_DEFAULT_WHEEL_LINES);
+    }
+
+    #[test]
+    fn wayland_pixel_steps_are_compensated_without_accelerating_touchpads() {
+        for ppp in [1.0_f32, 1.25, 1.5] {
+            let physical = 15.0 * f64::from(ppp);
+            let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -physical));
+            let normalized = normalize_scroll_delta(delta, ScrollPlatform::Wayland, ppp, 3);
+            let (_, y) = scroll_delta_logical_points(normalized, ppp);
+            assert!(
+                (100.0..=120.0).contains(&y.abs()),
+                "Wayland pixel notch at {ppp}× moved {y}px"
+            );
+        }
+        let fine = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.5, -2.0));
+        let normalized = normalize_scroll_delta(fine, ScrollPlatform::Wayland, 1.0, 3);
+        assert_eq!(normalized, fine, "fine touchpad stream must pass through");
+        assert_eq!(
+            normalize_scroll_delta(fine, ScrollPlatform::Other, 1.0, 3),
+            fine
+        );
+        assert_eq!(
+            normalize_scroll_delta(fine, ScrollPlatform::Windows, 1.0, 3),
+            fine
+        );
+    }
 
     #[test]
     fn hidden_window_reveals_only_when_the_model_is_visible() {
@@ -1025,6 +1246,8 @@ mod tests {
         let args = Args::try_parse_from(["limina-agent"]).expect("default args");
         assert!(!args.x11);
         assert!(Args::try_parse_from(["limina-agent", "--x11"]).is_ok());
+        assert!(Args::try_parse_from(["limina-agent", "--software-gl"]).is_ok());
+        assert!(Args::try_parse_from(["limina-agent", "--software-gl", "--hardware-gl"]).is_err());
         assert!(
             Args::try_parse_from(["limina-agent", "--wayland"]).is_err(),
             "the removed --wayland flag must not parse"

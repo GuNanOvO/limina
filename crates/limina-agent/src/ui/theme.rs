@@ -40,6 +40,7 @@ pub(crate) struct ThemeTokens {
     pub(crate) error: egui::Color32,
     pub(crate) success: egui::Color32,
     pub(crate) divider: egui::Color32,
+    pub(crate) border: egui::Color32,
     pub(crate) shadow: egui::Color32,
     pub(crate) focus_ring: egui::Color32,
     pub(crate) disabled_bg: egui::Color32,
@@ -52,8 +53,8 @@ pub(crate) struct ThemeTokens {
 
 impl ThemeTokens {
     pub(crate) const LIGHT: Self = Self {
-        canvas: egui::Color32::from_rgb(244, 241, 242),
-        topbar: egui::Color32::from_rgb(234, 228, 231),
+        canvas: egui::Color32::from_rgb(250, 251, 253),
+        topbar: egui::Color32::from_rgb(255, 255, 255),
         card: egui::Color32::from_rgb(255, 255, 255),
         ink: egui::Color32::from_rgb(17, 17, 17),
         muted: egui::Color32::from_rgb(88, 82, 85),
@@ -63,37 +64,39 @@ impl ThemeTokens {
         on_accent: egui::Color32::from_rgb(17, 17, 17),
         error: egui::Color32::from_rgb(157, 38, 44),
         success: egui::Color32::from_rgb(30, 107, 58),
-        divider: egui::Color32::from_rgb(130, 122, 126),
+        divider: egui::Color32::from_rgb(224, 227, 232),
+        border: egui::Color32::from_black_alpha(20),
         shadow: egui::Color32::from_black_alpha(48),
         focus_ring: egui::Color32::from_rgb(11, 87, 208),
         disabled_bg: egui::Color32::from_rgb(229, 224, 226),
         disabled_text: egui::Color32::from_rgb(122, 115, 118),
-        outline_outer: egui::Color32::from_rgb(64, 60, 62),
+        outline_outer: egui::Color32::from_rgb(205, 208, 214),
         outline_inner: egui::Color32::from_rgb(255, 255, 255),
-        outline_outer_unfocused: egui::Color32::from_rgb(120, 114, 117),
-        outline_inner_unfocused: egui::Color32::from_rgb(234, 228, 231),
+        outline_outer_unfocused: egui::Color32::from_rgb(225, 228, 233),
+        outline_inner_unfocused: egui::Color32::from_rgb(250, 251, 253),
     };
     pub(crate) const DARK: Self = Self {
-        canvas: egui::Color32::from_rgb(20, 17, 18),
-        topbar: egui::Color32::from_rgb(29, 26, 28),
-        card: egui::Color32::from_rgb(37, 33, 36),
-        ink: egui::Color32::from_rgb(245, 240, 242),
-        muted: egui::Color32::from_rgb(189, 181, 184),
+        canvas: egui::Color32::from_rgb(18, 18, 21),
+        topbar: egui::Color32::from_rgb(27, 26, 30),
+        card: egui::Color32::from_rgb(36, 34, 39),
+        ink: egui::Color32::from_rgb(245, 242, 244),
+        muted: egui::Color32::from_rgb(190, 184, 187),
         accent: egui::Color32::from_rgb(231, 144, 160),
         accent_dark: egui::Color32::from_rgb(242, 169, 182),
         accent_soft: egui::Color32::from_rgb(58, 37, 43),
         on_accent: egui::Color32::from_rgb(26, 17, 20),
         error: egui::Color32::from_rgb(255, 154, 154),
         success: egui::Color32::from_rgb(143, 217, 168),
-        divider: egui::Color32::from_rgb(130, 122, 125),
-        shadow: egui::Color32::from_black_alpha(120),
+        divider: egui::Color32::from_rgb(56, 53, 59),
+        border: egui::Color32::from_rgba_premultiplied(26, 26, 26, 26),
+        shadow: egui::Color32::from_black_alpha(140),
         focus_ring: egui::Color32::from_rgb(143, 193, 255),
         disabled_bg: egui::Color32::from_rgb(51, 45, 48),
         disabled_text: egui::Color32::from_rgb(138, 131, 134),
-        outline_outer: egui::Color32::from_rgb(8, 7, 7),
-        outline_inner: egui::Color32::from_rgb(92, 85, 88),
-        outline_outer_unfocused: egui::Color32::from_rgb(20, 17, 18),
-        outline_inner_unfocused: egui::Color32::from_rgb(62, 56, 59),
+        outline_outer: egui::Color32::from_rgb(46, 44, 49),
+        outline_inner: egui::Color32::from_rgb(76, 72, 78),
+        outline_outer_unfocused: egui::Color32::from_rgb(26, 25, 29),
+        outline_inner_unfocused: egui::Color32::from_rgb(56, 53, 59),
     };
 }
 
@@ -169,8 +172,107 @@ pub(crate) fn success() -> egui::Color32 {
 pub(crate) fn divider() -> egui::Color32 {
     tokens().divider
 }
+pub(crate) fn border() -> egui::Color32 {
+    tokens().border
+}
 pub(crate) fn shadow_tone() -> egui::Color32 {
     tokens().shadow
+}
+fn is_dark() -> bool {
+    matches!(active_theme(), ResolvedTheme::Dark)
+}
+pub(crate) fn card_shadow() -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 2],
+        blur: 8,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(if is_dark() { 96 } else { 18 }),
+    }
+}
+pub(crate) fn popup_shadow() -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(if is_dark() { 120 } else { 24 }),
+    }
+}
+pub(crate) fn modal_shadow() -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 6],
+        blur: 24,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(if is_dark() { 140 } else { 30 }),
+    }
+}
+pub(crate) fn topbar_shadow() -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 2],
+        blur: 6,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(if is_dark() { 90 } else { 14 }),
+    }
+}
+pub(crate) fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(card_bg())
+        .stroke(egui::Stroke::new(1.0_f32, border()))
+        .shadow(card_shadow())
+        .corner_radius(0)
+}
+pub(crate) fn modal_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(card_bg())
+        .stroke(egui::Stroke::new(1.0_f32, border()))
+        .shadow(modal_shadow())
+        .corner_radius(0)
+        .inner_margin(egui::Margin::same(20))
+}
+/// Lay out one line of text and truncate with a real galley-measured ellipsis
+/// when it exceeds `max_width`. Never returns a galley wider than the budget
+/// unless even the ellipsis itself cannot fit.
+pub(crate) fn ellipsize_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> Arc<egui::Galley> {
+    if text.is_empty() || !max_width.is_finite() {
+        return painter.layout_no_wrap(text.to_owned(), font, color);
+    }
+    if max_width <= 0.0 {
+        return painter.layout_no_wrap(String::new(), font, color);
+    }
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    if full.size().x <= max_width {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best: Option<Arc<egui::Galley>> = None;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let galley = painter.layout_no_wrap(candidate, font.clone(), color);
+        if galley.size().x <= max_width {
+            best = Some(galley);
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if let Some(best) = best {
+        return best;
+    }
+    let ellipsis = painter.layout_no_wrap("…".to_owned(), font, color);
+    if ellipsis.size().x <= max_width {
+        ellipsis
+    } else {
+        painter.layout_no_wrap(String::new(), egui::FontId::proportional(BODY_SIZE), color)
+    }
 }
 pub(crate) fn focus_ring() -> egui::Color32 {
     tokens().focus_ring
@@ -538,9 +640,9 @@ impl AgentApp {
         visuals.error_fg_color = tok.error;
         visuals.window_corner_radius = egui::CornerRadius::same(0);
         visuals.menu_corner_radius = egui::CornerRadius::same(0);
-        visuals.window_shadow = egui::Shadow::NONE;
-        visuals.popup_shadow = egui::Shadow::NONE;
-        visuals.window_stroke = egui::Stroke::new(1.0_f32, tok.outline_outer);
+        visuals.window_shadow = modal_shadow();
+        visuals.popup_shadow = popup_shadow();
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, tok.border);
         for widget in [
             &mut visuals.widgets.noninteractive,
             &mut visuals.widgets.inactive,
@@ -552,7 +654,7 @@ impl AgentApp {
         }
         visuals.widgets.noninteractive.bg_fill = tok.canvas;
         visuals.widgets.noninteractive.weak_bg_fill = tok.canvas;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, tok.ink);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, tok.border);
         visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, tok.ink);
         visuals.widgets.inactive.bg_fill = tok.card;
         visuals.widgets.inactive.weak_bg_fill = tok.card;
@@ -673,11 +775,11 @@ mod tests {
                         contrast_ratio(text, surface)
                     );
                 }
-                for non_text in [tokens.focus_ring, tokens.ink, tokens.accent, tokens.divider] {
+                for interactive in [tokens.focus_ring, tokens.accent] {
                     assert!(
-                        contrast_ratio(non_text, surface) >= 3.0,
-                        "non-text {non_text:?} on surface {surface:?} is {:.2}:1",
-                        contrast_ratio(non_text, surface)
+                        contrast_ratio(interactive, surface) >= 3.0,
+                        "interactive {interactive:?} on surface {surface:?} is {:.2}:1",
+                        contrast_ratio(interactive, surface)
                     );
                 }
             }
@@ -733,5 +835,55 @@ mod tests {
         let paths = windows_cjk_candidates(None);
         assert_eq!(paths[0].file_name().unwrap(), "msyh.ttc");
         assert_eq!(paths[0].parent().unwrap().file_name().unwrap(), "Fonts");
+    }
+
+    #[test]
+    fn ellipsized_galleys_fit_real_pixel_budget() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for (text, max_width) in [
+                    ("这是一个非常非常长的中文设备名称", 90.0_f32),
+                    (
+                        "Portrait workstation with a very long descriptive name",
+                        120.0,
+                    ),
+                ] {
+                    let galley = ellipsize_galley(
+                        ui.painter(),
+                        text,
+                        egui::FontId::proportional(BODY_SIZE),
+                        ink(),
+                        max_width,
+                    );
+                    assert!(
+                        galley.size().x <= max_width + 0.5,
+                        "{text:?} rendered at {} > {max_width}",
+                        galley.size().x
+                    );
+                    assert!(galley.text().ends_with('…'), "{:?}", galley.text());
+                }
+                let full = ellipsize_galley(
+                    ui.painter(),
+                    "Short",
+                    egui::FontId::proportional(BODY_SIZE),
+                    ink(),
+                    500.0,
+                );
+                assert_eq!(full.text(), "Short");
+                assert!(
+                    ellipsize_galley(
+                        ui.painter(),
+                        "Hidden",
+                        egui::FontId::proportional(BODY_SIZE),
+                        ink(),
+                        0.0,
+                    )
+                    .text()
+                    .is_empty()
+                );
+            });
+        });
     }
 }

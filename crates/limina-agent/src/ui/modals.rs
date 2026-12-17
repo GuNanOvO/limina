@@ -11,9 +11,9 @@ use super::views::status::{
 
 use super::AgentApp;
 use super::theme::{
-    BODY_SIZE, SECONDARY_SIZE, VERSION, body, canvas, card_bg, display, error_tone, focus_ring,
-    ink, label, modal_content_width, paint_focus_ring, request_initial_focus, reset_initial_focus,
-    secondary, semibold, semibold_family, set_modal_focus_trap, shadow_tone,
+    BODY_SIZE, SECONDARY_SIZE, VERSION, body, border, canvas, card_bg, display, error_tone,
+    focus_ring, label, modal_content_width, modal_frame, paint_focus_ring, request_initial_focus,
+    reset_initial_focus, secondary, semibold, semibold_family, set_modal_focus_trap, shadow_tone,
 };
 
 pub(crate) fn danger_button(
@@ -67,12 +67,7 @@ impl AgentApp {
         let width = modal_content_width(ctx, 360.0);
         let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let modal = egui::Modal::new(egui::Id::new("close-limina-modal"))
-            .frame(
-                egui::Frame::new()
-                    .fill(card_bg())
-                    .stroke(egui::Stroke::new(1.5_f32, ink()))
-                    .inner_margin(egui::Margin::same(20)),
-            )
+            .frame(modal_frame())
             .backdrop_color(shadow_tone())
             .show(ctx, |ui| {
                 ui.set_width(width);
@@ -257,12 +252,7 @@ pub(crate) fn diagnostics_dialog(
     let mut first_focus = None;
     let mut last_focus = None;
     let modal = egui::Modal::new(egui::Id::new("limina-diagnostics-modal"))
-        .frame(
-            egui::Frame::new()
-                .fill(card_bg())
-                .stroke(egui::Stroke::new(1.5_f32, ink()))
-                .inner_margin(egui::Margin::same(20)),
-        )
+        .frame(modal_frame())
         .backdrop_color(shadow_tone())
         .show(ctx, |ui| {
             ui.set_width(width);
@@ -292,7 +282,7 @@ pub(crate) fn diagnostics_dialog(
                     ui.add_space(4.0);
                     egui::Frame::new()
                         .fill(canvas())
-                        .stroke(egui::Stroke::new(1.0_f32, ink()))
+                        .stroke(egui::Stroke::new(1.0_f32, border()))
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
@@ -322,7 +312,7 @@ pub(crate) fn diagnostics_dialog(
                     ui.add_space(4.0);
                     egui::Frame::new()
                         .fill(canvas())
-                        .stroke(egui::Stroke::new(1.0_f32, ink()))
+                        .stroke(egui::Stroke::new(1.0_f32, border()))
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
@@ -430,12 +420,7 @@ pub(crate) fn network_switcher_modal(
     let mut first_focus = None;
     let mut last_focus = None;
     let modal = egui::Modal::new(egui::Id::new("network-switcher-modal"))
-        .frame(
-            egui::Frame::new()
-                .fill(card_bg())
-                .stroke(egui::Stroke::new(1.5_f32, ink()))
-                .inner_margin(egui::Margin::same(20)),
-        )
+        .frame(modal_frame())
         .backdrop_color(shadow_tone())
         .show(ctx, |ui| {
             ui.set_width(width);
@@ -597,12 +582,7 @@ pub(crate) fn network_confirm_dialog(
     let mut first_focus = None;
     let mut last_focus = None;
     let modal = egui::Modal::new(egui::Id::new("network-confirm-modal"))
-        .frame(
-            egui::Frame::new()
-                .fill(card_bg())
-                .stroke(egui::Stroke::new(1.5_f32, ink()))
-                .inner_margin(egui::Margin::same(20)),
-        )
+        .frame(modal_frame())
         .backdrop_color(shadow_tone())
         .show(ctx, |ui| {
             ui.set_width(width);

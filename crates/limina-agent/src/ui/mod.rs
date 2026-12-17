@@ -13,7 +13,7 @@ use crate::i18n::{Key, t};
 use crate::model::{Action, Model, ReceiverSettings, View};
 use crate::settings::Settings;
 
-use theme::{BODY_SIZE, CONTENT_MAX_WIDTH, canvas, divider, ink, semibold, shadow_tone};
+use theme::{BODY_SIZE, CONTENT_MAX_WIDTH, canvas, ink, semibold, shadow_tone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShortcutSettingsTab {
@@ -53,7 +53,18 @@ pub struct AgentApp {
     last_error: Option<String>,
     last_notice: Option<String>,
     last_edge_suppress_notice: Option<u64>,
+    last_view: View,
     scroll_offset_y: f32,
+}
+
+pub(crate) fn canvas_clear_color() -> [f32; 4] {
+    let color = theme::canvas();
+    [
+        f32::from(color.r()) / 255.0,
+        f32::from(color.g()) / 255.0,
+        f32::from(color.b()) / 255.0,
+        1.0,
+    ]
 }
 
 impl AgentApp {
@@ -64,6 +75,7 @@ impl AgentApp {
         initially_visible: bool,
         native_wayland: bool,
     ) -> Self {
+        let last_view = model.lock().map(|model| model.view).unwrap_or(View::Status);
         Self {
             model,
             actions,
@@ -81,8 +93,13 @@ impl AgentApp {
             last_error: None,
             last_notice: None,
             last_edge_suppress_notice: None,
+            last_view,
             scroll_offset_y: 0.0,
         }
+    }
+
+    pub(crate) fn is_native_wayland(&self) -> bool {
+        self.native_wayland
     }
 
     fn sync_toasts(&mut self, ctx: &egui::Context, model: &mut Model) {
@@ -135,7 +152,7 @@ impl AgentApp {
             .retain(|toast| toast.expires_at.is_none_or(|expires| expires > now));
     }
 
-    fn render_toasts(&mut self, ctx: &egui::Context, below_nav: bool) {
+    fn render_toasts(&mut self, ctx: &egui::Context, below_nav: bool, model: &mut Model) {
         if self.toasts.is_empty() {
             return;
         }
@@ -169,7 +186,8 @@ impl AgentApp {
                     };
                     egui::Frame::new()
                         .fill(fill)
-                        .stroke(egui::Stroke::new(1.5_f32, stroke))
+                        .stroke(egui::Stroke::new(1.0_f32, stroke))
+                        .shadow(theme::popup_shadow())
                         .corner_radius(0)
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
@@ -199,9 +217,7 @@ impl AgentApp {
                 }
             });
         if let Some(index) = dismiss {
-            if index < self.toasts.len() {
-                self.toasts.remove(index);
-            }
+            self.dismiss_toast(index, model);
         }
         let next_expiry = self
             .toasts
@@ -215,14 +231,42 @@ impl AgentApp {
         }
     }
 
+    fn dismiss_toast(&mut self, index: usize, model: &mut Model) {
+        if index >= self.toasts.len() {
+            return;
+        }
+        let toast = self.toasts.remove(index);
+        if toast.kind == ToastKind::Error {
+            self.last_error = None;
+            if model.error.as_deref().map(str::trim) == Some(toast.text.as_str()) {
+                model.error = None;
+            }
+        }
+    }
+
+    fn close_shortcuts_modal(&mut self, ctx: &egui::Context, model: &mut Model) {
+        let was_open = self.shortcuts_modal_open || self.shortcut_snapshot.is_some();
+        self.shortcuts_modal_open = false;
+        self.shortcut_snapshot = None;
+        model.shortcut_capture = None;
+        model.emergency_capture = None;
+        if let Ok(mut shared) = self.model.lock() {
+            shared.shortcut_capture = None;
+            shared.emergency_capture = None;
+        }
+        if was_open {
+            theme::reset_initial_focus(ctx, "shortcut-settings-modal");
+        }
+    }
+
     fn paint_scroll_shadow(ui: &egui::Ui, rect: egui::Rect) {
         let painter = ui.painter();
         let base = shadow_tone();
-        let height = 24.0;
-        let bands = 12;
+        let height = 16.0;
+        let bands = 4;
         for index in 0..bands {
             let t = index as f32 / bands as f32;
-            let alpha = (base.a() as f32 * (1.0 - t)).round().max(1.0) as u8;
+            let alpha = (base.a() as f32 * 0.55 * (1.0 - t)).round().max(1.0) as u8;
             let color = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
             let band = egui::Rect::from_min_size(
                 egui::pos2(rect.left(), rect.top() + t * height),
@@ -230,13 +274,6 @@ impl AgentApp {
             );
             painter.rect_filled(band, 0.0, color);
         }
-        painter.line_segment(
-            [
-                egui::pos2(rect.left(), rect.top()),
-                egui::pos2(rect.right(), rect.top()),
-            ],
-            egui::Stroke::new(1.0_f32, divider()),
-        );
     }
 
     fn paint_window_frame(ctx: &egui::Context, focused: bool) {
@@ -356,6 +393,11 @@ fn merge_receiver_changes(
         &after.allow_admin_windows,
     );
     merge_changed(
+        &mut real.visual_cues,
+        &before.visual_cues,
+        &after.visual_cues,
+    );
+    merge_changed(
         &mut real.remote_unlock,
         &before.remote_unlock,
         &after.remote_unlock,
@@ -393,31 +435,26 @@ fn merge_receiver_changes(
 }
 
 fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) {
-    if real.draft.receiver_version == before.draft.receiver_version {
-        merge_receiver_changes(
-            &mut real.draft.receiver,
-            &before.draft.receiver,
-            &after.draft.receiver,
-        );
-    }
-    if real.draft.device_name_version == before.draft.device_name_version {
-        merge_changed(
-            &mut real.draft.device_name_draft,
-            &before.draft.device_name_draft,
-            &after.draft.device_name_draft,
-        );
-    }
-    if real.draft.network_name_version == before.draft.network_name_version {
-        merge_changed(
-            &mut real.draft.network_name_draft,
-            &before.draft.network_name_draft,
-            &after.draft.network_name_draft,
-        );
-        merge_changed(
-            &mut real.draft.network_name_target,
-            &before.draft.network_name_target,
-            &after.draft.network_name_target,
-        );
+    // Merge per field instead of dropping the whole draft on a background
+    // version bump: worker-synced fields win (real != before), while untouched
+    // fields keep same-frame user edits or rollbacks.
+    merge_receiver_changes(
+        &mut real.draft.receiver,
+        &before.draft.receiver,
+        &after.draft.receiver,
+    );
+    merge_changed(
+        &mut real.draft.device_name_draft,
+        &before.draft.device_name_draft,
+        &after.draft.device_name_draft,
+    );
+    let network_name_unchanged = real.draft.network_name_draft == before.draft.network_name_draft
+        && real.draft.network_name_target == before.draft.network_name_target;
+    let network_name_edited = after.draft.network_name_draft != before.draft.network_name_draft
+        || after.draft.network_name_target != before.draft.network_name_target;
+    if network_name_unchanged && network_name_edited {
+        real.draft.network_name_draft = after.draft.network_name_draft.clone();
+        real.draft.network_name_target = after.draft.network_name_target.clone();
     }
     merge_changed(&mut real.visible, &before.visible, &after.visible);
     merge_changed(&mut real.view, &before.view, &after.view);
@@ -623,6 +660,12 @@ impl AgentApp {
             }
             guard.clone()
         };
+        if model.view != self.last_view {
+            self.last_view = model.view;
+            self.close_shortcuts_modal(ctx, &mut model);
+        } else if self.shortcuts_modal_open && model.view != View::Settings {
+            self.close_shortcuts_modal(ctx, &mut model);
+        }
         let before = model.clone();
         if model.visible != self.was_visible {
             if model.visible {
@@ -650,12 +693,19 @@ impl AgentApp {
         self.sync_toasts(ctx, &mut model);
 
         let show_nav = !matches!(model.view, View::Pairing);
+        let titlebar_shadow = if show_nav {
+            egui::Shadow::NONE
+        } else {
+            theme::topbar_shadow()
+        };
         egui::TopBottomPanel::top("limina-titlebar")
             .exact_height(36.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(theme::topbar())
-                    .inner_margin(egui::Margin::same(0)),
+                    .inner_margin(egui::Margin::same(0))
+                    .shadow(titlebar_shadow),
             )
             .show(ctx, |ui| {
                 Self::title_bar(ui, ctx, &model, &self.actions, self.native_wayland);
@@ -663,10 +713,12 @@ impl AgentApp {
         if show_nav {
             egui::TopBottomPanel::top("limina-nav")
                 .exact_height(44.0)
+                .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
                         .fill(theme::topbar())
-                        .inner_margin(egui::Margin::same(0)),
+                        .inner_margin(egui::Margin::same(0))
+                        .shadow(theme::topbar_shadow()),
                 )
                 .show(ctx, |ui| {
                     Self::nav_bar(ui, &model, &self.actions);
@@ -762,12 +814,7 @@ impl AgentApp {
             let width = (ctx.screen_rect().width() - 32.0).clamp(240.0, 300.0);
             egui::Modal::new(egui::Id::new("quitting-modal"))
                 .backdrop_color(shadow_tone())
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::card_bg())
-                        .stroke(egui::Stroke::new(1.5_f32, ink()))
-                        .inner_margin(egui::Margin::same(20)),
-                )
+                .frame(theme::modal_frame())
                 .show(ctx, |ui| {
                     ui.set_width(width);
                     ui.horizontal(|ui| {
@@ -777,7 +824,7 @@ impl AgentApp {
                 });
         }
         Self::paint_window_frame(ctx, focused);
-        self.render_toasts(ctx, show_nav);
+        self.render_toasts(ctx, show_nav, &mut model);
         if self.close_prompt {
             self.close_dialog(ctx);
         }
@@ -847,15 +894,178 @@ mod tests {
     }
 
     #[test]
-    fn merge_does_not_restore_draft_values_after_worker_sync() {
+    fn merge_preserves_worker_sync_and_unconflicted_same_frame_edits() {
         let before = Model::default();
         let mut after = before.clone();
         after.draft.receiver.conflict_mode = "blend".to_owned();
+        after.draft.receiver.corner_deadzone_px = 10;
         let mut real = before.clone();
-        real.draft.receiver.conflict_mode = "exclusive".to_owned();
-        real.draft.receiver_version = 1;
+        real.draft.receiver_version = 7;
+        real.draft.receiver.visual_cues = true;
+        real.draft.receiver.corner_deadzone_px = 5;
         merge_ui_changes(&mut real, &before, &after);
-        assert_eq!(real.draft.receiver.conflict_mode, "exclusive");
+        assert_eq!(
+            real.draft.receiver.conflict_mode, "blend",
+            "unconflicted user edit must survive a background version bump"
+        );
+        assert!(
+            real.draft.receiver.visual_cues,
+            "worker-synced visual_cues must be preserved"
+        );
+        assert_eq!(
+            real.draft.receiver.corner_deadzone_px, 5,
+            "conflicting worker field must win over the stale local clone"
+        );
+    }
+
+    #[test]
+    fn rolled_back_shortcut_fields_survive_a_receiver_version_bump() {
+        let mut before = Model::default();
+        before.draft.receiver.emergency_shortcut =
+            crate::model::ShortcutRow::from_chord("Ctrl+Alt+F11");
+        before.draft.receiver.visual_cues = true;
+        let mut after = before.clone();
+        after.draft.receiver.emergency_shortcut = ReceiverSettings::default().emergency_shortcut;
+        let mut real = before.clone();
+        real.draft.receiver_version = 9;
+        merge_ui_changes(&mut real, &before, &after);
+        assert_eq!(
+            real.draft.receiver.emergency_shortcut.chord(),
+            ReceiverSettings::default().emergency_shortcut.chord(),
+            "cancel rollback should apply even when receiver_version changed"
+        );
+        assert!(real.draft.receiver.visual_cues);
+    }
+
+    #[test]
+    fn shortcut_modal_resets_when_the_page_changes() {
+        let model = Arc::new(Mutex::new(Model {
+            visible: true,
+            view: View::Settings,
+            ..Default::default()
+        }));
+        let (actions, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = AgentApp::new(
+            Arc::clone(&model),
+            actions,
+            std::path::PathBuf::from("limina-test.log"),
+            true,
+            false,
+        );
+        app.shortcuts_modal_open = true;
+        app.shortcut_snapshot = Some(ReceiverSettings::default());
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut settings = Settings::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(540.0, 560.0),
+            )),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |ctx| {
+            app.update_with_focus(ctx, &mut settings, 0, true, false);
+        });
+        assert!(app.shortcuts_modal_open, "modal stays open on Settings");
+        if let Ok(mut model) = model.lock() {
+            model.view = View::Layout;
+        }
+        let _ = ctx.run(input, |ctx| {
+            app.update_with_focus(ctx, &mut settings, 0, true, false);
+        });
+        assert!(
+            !app.shortcuts_modal_open,
+            "page change (including tray-driven view changes) must close the modal"
+        );
+        assert!(app.shortcut_snapshot.is_none());
+    }
+
+    #[test]
+    fn clear_color_tracks_the_active_theme_canvas() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        AgentApp::apply_resolved_theme(&ctx, theme::ResolvedTheme::Light);
+        let light = theme::canvas();
+        assert_eq!(
+            canvas_clear_color(),
+            [
+                f32::from(light.r()) / 255.0,
+                f32::from(light.g()) / 255.0,
+                f32::from(light.b()) / 255.0,
+                1.0
+            ]
+        );
+        AgentApp::apply_resolved_theme(&ctx, theme::ResolvedTheme::Dark);
+        let dark = theme::canvas();
+        assert_eq!(
+            canvas_clear_color(),
+            [
+                f32::from(dark.r()) / 255.0,
+                f32::from(dark.g()) / 255.0,
+                f32::from(dark.b()) / 255.0,
+                1.0
+            ]
+        );
+        assert_ne!(light, dark);
+        AgentApp::apply_resolved_theme(&ctx, theme::ResolvedTheme::Light);
+    }
+
+    #[test]
+    fn dismissing_an_error_toast_allows_the_same_error_to_toast_again() {
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = AgentApp::new(
+            Arc::clone(&model),
+            actions,
+            std::path::PathBuf::from("limina-test.log"),
+            true,
+            false,
+        );
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        {
+            let mut model = model.lock().expect("model");
+            model.error = Some("Could not save".to_owned());
+        }
+        let run = |when: f64, model: &Arc<Mutex<Model>>, app: &mut AgentApp| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(540.0, 560.0),
+                )),
+                time: Some(when),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let mut model = model.lock().expect("model");
+                app.sync_toasts(ctx, &mut model);
+            });
+        };
+        run(1.0, &model, &mut app);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].kind, ToastKind::Error);
+        {
+            let mut model = model.lock().expect("model");
+            app.dismiss_toast(0, &mut model);
+            assert!(model.error.is_none(), "dismissed error should clear state");
+        }
+        assert!(app.toasts.is_empty());
+        assert!(app.last_error.is_none());
+        run(1.1, &model, &mut app);
+        assert!(app.toasts.is_empty(), "dismissed error must stay dismissed");
+        {
+            let mut model = model.lock().expect("model");
+            model.error = Some("Could not save".to_owned());
+        }
+        run(1.2, &model, &mut app);
+        assert_eq!(
+            app.toasts.len(),
+            1,
+            "retrying the same error must toast again"
+        );
+        assert_eq!(app.toasts[0].kind, ToastKind::Error);
     }
 
     fn run_view(ctx: &egui::Context, draw: impl FnOnce(&mut egui::Ui)) -> egui::FullOutput {
@@ -1209,6 +1419,61 @@ mod tests {
             root["status"]["sentence_single"].as_str(),
             Some("「{network}」中目前只有本机。")
         );
+    }
+
+    #[test]
+    fn chinese_away_terminology_is_unified() {
+        let zh_text = include_str!("../../locales/zh-CN.toml");
+        let root: toml::Value = toml::from_str(zh_text).expect("parse Chinese locale");
+        assert_eq!(root["status"]["away"].as_str(), Some("暂时离开网络"));
+        assert_eq!(root["status"]["resume_network"].as_str(), Some("回到网络"));
+        assert_eq!(
+            root["status"]["participating_away"].as_str(),
+            Some("暂时离开网络")
+        );
+        assert_eq!(root["tray"]["pause_network"].as_str(), Some("暂时离开网络"));
+        assert_eq!(root["tray"]["resume_network"].as_str(), Some("回到网络"));
+        assert_eq!(root["networks"]["away"].as_str(), Some("暂时离开网络"));
+        assert_eq!(
+            root["notice"]["network_paused"].as_str(),
+            Some("已暂时离开网络")
+        );
+        assert!(
+            !zh_text.contains("暂停网络")
+                && !zh_text.contains("暂离网络")
+                && !zh_text.contains("恢复网络"),
+            "Away wording drifted in zh-CN.toml"
+        );
+    }
+
+    #[test]
+    fn title_bar_fits_narrow_widths_without_collisions() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let (actions, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = Model {
+            tray_available: true,
+            ..Default::default()
+        };
+        model.server.status.local_peer_id = "01".repeat(16);
+        model.server.status.capture = "on".to_owned();
+        model.server.status.capture_effective = true;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(260.0, 80.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(260.0);
+                    AgentApp::title_bar(ui, ctx, &model, &actions, false);
+                });
+            },
+        );
+        assert_text_fits_horizontally(&output, "narrow title bar");
     }
 
     #[test]
