@@ -65,8 +65,8 @@ pairwise mesh.
 
 | Action | Local effect | Remote effect |
 |---|---|---|
-| Capture off (`capture off`; deprecated `suspend` alias; *Pause capture*) | Release captured devices and injected keys/buttons; stop forwarding local physical input; keep local input local. Inbound injection and the return edge stay available. | None. The node remains connected and can still be a target. |
-| Capture on (`capture on`; deprecated top-level `resume` alias) | Permit local physical input to cross to a target once a link is accepted. It does not create a link by itself. | None. |
+| Capture off (`capture off`; *Pause capture*) | Release captured devices and injected keys/buttons; stop forwarding local physical input; keep local input local. Inbound injection and the return edge stay available. | None. The node remains connected and can still be a target. |
+| Capture on (`capture on`) | Permit local physical input to cross to a target once a link is accepted. It does not create a link by itself. | None. |
 | Away (`away`, `network pause`; return with `resume-network` or `network resume`; *Away from network*) | End links touching this node; stop capture; keep local input local. Membership and mesh sessions remain. | Existing links end; peers see this node as away and it is neither a target nor a source. |
 | Leave network | Remove the active network's local memberships and topology; stop capture; end links; drop sessions; no active network. | Live members receive `NetworkMemberLeft`, remove the peer, record a removal tombstone in `removed_members`, and end links to it. Offline members learn nothing until they reconnect. |
 | Remove member (`NetworkRemoveMember`) | Any member may remove another member of the active network (equal-member authority). The local daemon records the target in `removed_members`, bumps the membership epoch, drops the peer pin and topology node (bridging surviving edges), broadcasts a higher-epoch `NetworkSnapshot`, and disconnects the target. | Connected members apply the higher-epoch snapshot, remove the peer and pin, remember the removed member, and disconnect. The removed target receives the snapshot that omits it, exits the network, drops its pins, and must be added again; offline members converge on reconnect. Stale same/older-epoch snapshots cannot resurrect a tombstoned member. |
@@ -212,11 +212,11 @@ topology value.
    that network is no longer active. Snapshot pins are insert-only; membership
    removal propagates only through higher membership epochs and persisted
    `removed_members` tombstones.
-10. `MESH_VERSION` is 8; a peer with another wire version is rejected at the Hello instead of
+10. `MESH_VERSION` is 9; a peer with another wire version is rejected at the Hello instead of
     repeatedly failing on unknown network messages. `Hello` carries optional
     `app_version`, `min_mesh_version`, and `capabilities` (`edge-suppress`,
     `visual-cue`) fields; additive visual/suppression controls are sent only to
-    peers advertising support so compatible Mesh-8 peers keep their sessions. A version, network, identity, or
+    peers advertising support. A version, network, identity, or
     fatal framing failure is reported through a structured `LastPeerError`
     (code, peer version, local version, timestamp) in the node `Status`, the
     `limina diag` report, and the app diagnostics. The refusing side also sends
@@ -228,10 +228,10 @@ topology value.
 
 | Local | Peer | Result |
 |---|---|---|
-| Mesh 8 (current) | Mesh 8 (current) | Full session. Both sides exchange app versions and can report structured refusals. |
-| Mesh 8 (current) | Mesh 7 or older | Local side rejects at `Hello` with `version_mismatch`, then sends a best-effort `Reject`. The old side may only log a wire failure because it predates both fields. |
-| Mesh 7 or older | Mesh 8 (current) | The old side rejects the newer `Hello`; the new side records the refusal if it receives `Reject`/`Hello`, otherwise it records no application-level reason. Upgrade both ends for full diagnostics. |
-| Mesh 8 (current) | Mesh 8 with a higher `min_mesh_version` | Rejected as `version_mismatch`; upgrade the local side. |
+| Mesh 9 (current) | Mesh 9 (current) | Full session. Both sides exchange app versions and can report structured refusals. |
+| Mesh 9 (current) | Mesh 8 or older | Local side rejects at `Hello` with `version_mismatch`, then sends a best-effort `Reject`. The old side may only log a wire failure because it predates both fields. |
+| Mesh 8 or older | Mesh 9 (current) | The old side rejects the newer `Hello`; the new side records the refusal if it receives `Reject`/`Hello`, otherwise it records no application-level reason. Upgrade both ends for full diagnostics. |
+| Mesh 9 (current) | Mesh 9 with a higher `min_mesh_version` | Rejected as `version_mismatch`; upgrade the local side. |
 | Any | Wrong network id in `Hello` | Rejected as `network_mismatch`; both upgraded sides display the peer and local versions. |
 | Any | Certificate not pinned/trusted, or TLS handshake failure | Rejected during TLS or immediately after it. A TLS failure cannot carry a `Reject` frame; the local side still records `certificate_mismatch`/`tls_handshake`/`unauthenticated`. |
 | Any | Unknown/invalid frame | Session closes; the receiver records `unknown_frame` and attempts `Reject`. |

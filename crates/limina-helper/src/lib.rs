@@ -42,7 +42,9 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 }
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
-/// value rather than interpreting an incompatible request stream.
+/// value rather than interpreting an incompatible request stream. Version 10
+/// is the stabilization cutover: daemon and helper must be upgraded together
+/// so pre-cutover helpers fail version negotiation even where commands overlap.
 pub const PROTOCOL_VERSION: &str = "10";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum JSON line accepted from either side of the helper protocol.

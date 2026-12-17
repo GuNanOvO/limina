@@ -196,11 +196,6 @@ impl LocalSettings {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        #[derive(Deserialize, Default)]
-        struct SchemaProbe {
-            #[serde(default)]
-            schema_version: Option<u32>,
-        }
         let path = path.as_ref();
         let parent_exists = path
             .parent()
@@ -215,15 +210,7 @@ impl LocalSettings {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(ConfigError::Io(err)),
         };
-        let probe: SchemaProbe = toml::from_str(&text)?;
-        if probe.schema_version != Some(CONFIG_SCHEMA_VERSION) {
-            return Err(ConfigError::UnsupportedSchemaVersion {
-                path: path.to_path_buf(),
-                found: probe.schema_version,
-                expected: CONFIG_SCHEMA_VERSION,
-            });
-        }
-        let settings: Self = toml::from_str(&text)?;
+        let settings: Self = parse_config_toml(path, &text)?;
         settings.validate()?;
         Ok(settings)
     }
@@ -231,7 +218,7 @@ impl LocalSettings {
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
         let path = path.as_ref();
         self.validate()?;
-        let mut text = toml::to_string_pretty(self)?;
+        let mut text = encode_config_toml(path, self)?;
         text = format!("schema_version = {CONFIG_SCHEMA_VERSION}\n{text}");
         let _lock = lock_config_state(path)?;
         write_private(path, text.as_bytes())?;

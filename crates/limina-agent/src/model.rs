@@ -7,9 +7,7 @@ use limina_ipc::{Command, PairingInfo, Reply, ReplyCode, SettingsPatch, Status};
 use limina_proto::PeerId;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use limina_input::shortcuts::{
-    Shortcut, is_modifier_key, is_safe_single_key, parse_shortcut, shortcuts_conflict,
-};
+use limina_input::shortcuts::{Shortcut, is_safe_single_key, parse_shortcut, shortcuts_conflict};
 
 use crate::i18n::{self, Key, t};
 use crate::platform::setup::SetupError;
@@ -267,25 +265,11 @@ pub fn emergency_shortcut_label(status: &Status) -> String {
         .join(" + ")
 }
 
-fn is_single_modifier_shortcut(input: &str) -> bool {
-    parse_shortcut(input)
-        .map(|shortcut| shortcut.keys.len() == 1 && is_modifier_key(shortcut.key))
-        .unwrap_or(false)
-}
-
 pub fn effective_emergency_trigger_mode(status: &Status) -> &'static str {
     match status.emergency_trigger_mode.as_str() {
-        "press" => "press",
         "hold" => "hold",
         "multi_tap" => "multi_tap",
-        _ => {
-            let input = effective_emergency_shortcut_input(status);
-            if status.emergency_single_key || is_single_modifier_shortcut(&input) {
-                "hold"
-            } else {
-                "press"
-            }
-        }
+        _ => "press",
     }
 }
 
@@ -1422,12 +1406,7 @@ impl DeviceDirectory {
 
 fn clean_device_name(raw: Option<&str>) -> Option<String> {
     let name = raw?.trim();
-    if name.is_empty()
-        || name.eq_ignore_ascii_case("Unnamed device")
-        || ["paired", "node", "limina"]
-            .iter()
-            .any(|placeholder| name.eq_ignore_ascii_case(placeholder))
-    {
+    if name.is_empty() || name.eq_ignore_ascii_case("Unnamed device") {
         return None;
     }
     Some(name.to_owned())
@@ -1835,13 +1814,7 @@ pub fn tray_status_text(model: &Model) -> String {
 
 pub fn device_name_error(raw: &str) -> Option<String> {
     let name = raw.trim();
-    if name.is_empty()
-        || name.len() > 128
-        || name.chars().any(char::is_control)
-        || ["paired", "node", "limina"]
-            .iter()
-            .any(|placeholder| name.eq_ignore_ascii_case(placeholder))
-    {
+    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
         Some(t(Key::ErrorDeviceNameInvalid).to_owned())
     } else {
         None
@@ -3087,7 +3060,7 @@ mod tests {
                 },
                 limina_ipc::PeerView {
                     peer_id: unnamed.clone(),
-                    name: "node".to_owned(),
+                    name: "Unnamed device".to_owned(),
                     address: None,
                     connected: false,
                 },
@@ -3146,11 +3119,18 @@ mod tests {
     #[test]
     fn device_name_validation_matches_daemon_rules() {
         set_lang(Lang::En);
-        for invalid in ["", "   ", "node", "Paired", "limina", "bad\nname"] {
+        for invalid in ["", "   ", "bad\nname"] {
             assert!(device_name_error(invalid).is_some(), "accepted {invalid:?}");
         }
         assert!(device_name_error(&"a".repeat(129)).is_some());
         assert!(device_name_error(" Studio ").is_none());
+        for valid in ["node", "Paired", "limina"] {
+            assert!(
+                device_name_error(valid).is_none(),
+                "ordinary word {valid:?} should be a valid device name"
+            );
+            assert_eq!(clean_device_name(Some(valid)), Some(valid.to_owned()));
+        }
         assert_eq!(
             normalized_device_name(" Studio ").expect("valid device name"),
             "Studio"
@@ -3223,7 +3203,7 @@ mod tests {
 
         let invalid = Arc::new(Mutex::new(Model {
             draft: UiDraftState {
-                device_name_draft: Some("node".to_owned()),
+                device_name_draft: Some("bad\nname".to_owned()),
                 ..Default::default()
             },
             ..Default::default()
@@ -3231,7 +3211,7 @@ mod tests {
         set_device_name(
             Path::new("/nonexistent/limina-agent-test.sock"),
             &invalid,
-            "node".to_owned(),
+            "bad\nname".to_owned(),
         )
         .await;
         let invalid = invalid.lock().expect("model mutex");
@@ -3239,7 +3219,10 @@ mod tests {
             invalid.error.as_deref(),
             Some(t(Key::ErrorDeviceNameInvalid))
         );
-        assert_eq!(invalid.draft.device_name_draft.as_deref(), Some("node"));
+        assert_eq!(
+            invalid.draft.device_name_draft.as_deref(),
+            Some("bad\nname")
+        );
         assert!(!invalid.busy);
     }
 
@@ -4068,7 +4051,7 @@ mod tests {
             ..Status::default()
         };
         assert_eq!(emergency_shortcut_label(&f12), "F12");
-        assert_eq!(emergency_trigger_label(&f12), "Hold for 800 ms");
+        assert_eq!(emergency_trigger_label(&f12), "Press once");
 
         let rshift = Status {
             emergency_shortcut: "RShift".to_owned(),

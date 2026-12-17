@@ -172,7 +172,7 @@ The GNOME Shell extension files are replaced by the package and load at the
 next login.
 
 X11 sessions use the same bridge binary; it switches to root-pointer polling
-automatically when `XDG_SESSION_TYPE=x11` (or with `--x11`). KDE Plasma uses
+automatically when `XDG_SESSION_TYPE=x11`. KDE Plasma uses
 the KWin D-Bus script. Known layer-shell compositors (Hyprland, Sway, Wayfire,
 River, Labwc, COSMIC, Niri, Treeland, and similar) select the pure-Rust
 layer-shell backend. GNOME Wayland uses the bundled `limina@limina.dev`

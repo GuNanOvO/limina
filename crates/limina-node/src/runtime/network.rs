@@ -1163,7 +1163,7 @@ impl Runtime {
         let Some(name) = limina_node::naming::normalize_name(&requested) else {
             let _ = reply.send(Reply::coded(
                 ReplyCode::InvalidSettings,
-                "device name must be 1..=128 visible characters and not a legacy placeholder",
+                "device name must be 1..=128 visible characters without control characters",
             ));
             return;
         };
@@ -2208,13 +2208,32 @@ impl Runtime {
                 target,
                 source,
                 epoch,
+            } => {
+                self.on_lease_release(peer, target, source, epoch, None)
+                    .await
+            }
+            MeshMessage::LeaseReturn {
+                target,
+                source,
+                epoch,
                 side,
                 along,
                 global_x,
                 global_y,
             } => {
-                self.on_lease_release(peer, target, source, epoch, side, along, global_x, global_y)
-                    .await
+                self.on_lease_release(
+                    peer,
+                    target,
+                    source,
+                    epoch,
+                    Some(limina_mesh::LeaseExit {
+                        side,
+                        along,
+                        global_x,
+                        global_y,
+                    }),
+                )
+                .await
             }
             MeshMessage::LeaseHandoff {
                 owner,

@@ -148,20 +148,7 @@ impl PeerStore {
             });
         }
         let text = fs::read_to_string(&path)?;
-        #[derive(Deserialize, Default)]
-        struct SchemaProbe {
-            #[serde(default)]
-            schema_version: Option<u32>,
-        }
-        let probe: SchemaProbe = toml::from_str(&text)?;
-        if probe.schema_version != Some(CONFIG_SCHEMA_VERSION) {
-            return Err(ConfigError::UnsupportedSchemaVersion {
-                path: path.clone(),
-                found: probe.schema_version,
-                expected: CONFIG_SCHEMA_VERSION,
-            });
-        }
-        let file: StoreFile = toml::from_str(&text)?;
+        let file: StoreFile = parse_config_toml(&path, &text)?;
         let mut peers = Vec::with_capacity(file.peers.len());
         for stored in file.peers {
             let bytes = hex_decode(&stored.peer_id)?;
@@ -323,7 +310,7 @@ impl PeerStore {
                 })
                 .collect(),
         };
-        let text = toml::to_string_pretty(&file)?;
+        let text = encode_config_toml(&self.path, &file)?;
         write_private(&self.path, text.as_bytes())
     }
 }
@@ -453,20 +440,7 @@ impl NetworkStore {
             });
         }
         let text = fs::read_to_string(&path)?;
-        #[derive(Deserialize, Default)]
-        struct SchemaProbe {
-            #[serde(default)]
-            schema_version: Option<u32>,
-        }
-        let probe: SchemaProbe = toml::from_str(&text)?;
-        if probe.schema_version != Some(CONFIG_SCHEMA_VERSION) {
-            return Err(ConfigError::UnsupportedSchemaVersion {
-                path: path.clone(),
-                found: probe.schema_version,
-                expected: CONFIG_SCHEMA_VERSION,
-            });
-        }
-        let file: NetworksFile = toml::from_str(&text)?;
+        let file: NetworksFile = parse_config_toml(&path, &text)?;
         let mut store = Self {
             path,
             active: file.active,
@@ -629,7 +603,7 @@ impl NetworkStore {
             active: self.active.clone(),
             networks: networks.into_iter().cloned().collect(),
         };
-        let text = toml::to_string_pretty(&file)?;
+        let text = encode_config_toml(&self.path, &file)?;
         write_private(&self.path, text.as_bytes())
     }
 }

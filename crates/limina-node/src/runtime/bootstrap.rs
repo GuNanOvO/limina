@@ -111,43 +111,9 @@ pub(super) async fn run_inner(
     let emergency_rule = parse_shortcut(&emergency_text).ok();
     let suppress_rule =
         normalize_edge_suppress_shortcut(&mut settings, &settings_path, emergency_rule.as_ref());
-    let mut shortcut_rules: Vec<Shortcut> = Vec::with_capacity(settings.blocked_shortcuts.len());
-    for shortcut in &settings.blocked_shortcuts {
-        match parse_shortcut(shortcut) {
-            Ok(rule) => {
-                if let Some(reason) = rule.reserved_reason() {
-                    tracing::warn!(target: "limina_node::runtime", %shortcut, reason, "ignoring reserved blocked shortcut");
-                    continue;
-                }
-                if rule.keys.len() == 1 && !is_safe_single_key(&rule) {
-                    tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring forbidden single-key blocked shortcut");
-                    continue;
-                }
-                if emergency_rule
-                    .as_ref()
-                    .is_some_and(|emergency| shortcuts_conflict(&rule, emergency))
-                {
-                    tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring blocked shortcut that conflicts with emergency shortcut");
-                    continue;
-                }
-                if shortcuts_conflict(&rule, &suppress_rule) {
-                    tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring blocked shortcut that conflicts with edge suppress shortcut");
-                    continue;
-                }
-                if shortcut_rules
-                    .iter()
-                    .any(|existing| existing.same_chord(&rule))
-                {
-                    tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring duplicate blocked shortcut");
-                    continue;
-                }
-                shortcut_rules.push(rule);
-            }
-            Err(err) => {
-                tracing::warn!(target: "limina_node::runtime", %err, "ignoring invalid blocked shortcut")
-            }
-        }
-    }
+    let (settings, shortcut_rules) =
+        super::settings::apply_settings_patch(settings, &SettingsPatch::default())
+            .map_err(|err| format!("invalid local settings: {err}"))?;
     let mut pointer_scaler = PointerScaler::default();
     if !pointer_scaler.set_scale(settings.pointer_scale) {
         tracing::warn!(target: "limina_node::runtime", "invalid pointer_scale in local settings; using 1.0");

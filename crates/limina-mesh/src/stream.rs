@@ -52,6 +52,7 @@ pub(crate) fn reliable_message(message: &MeshMessage) -> bool {
         | MeshMessage::LeaseAck { .. }
         | MeshMessage::LeaseReject { .. }
         | MeshMessage::LeaseRelease { .. }
+        | MeshMessage::LeaseReturn { .. }
         | MeshMessage::LeaseHandoff { .. }
         | MeshMessage::LeaseHandoffReject { .. } => true,
         MeshMessage::InputApplied { .. } | MeshMessage::Heartbeat { .. } => false,

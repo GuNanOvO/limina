@@ -29,8 +29,14 @@ const MAX_PEER_ADDRESS: usize = 256;
 #[derive(Debug)]
 pub enum ConfigError {
     Io(io::Error),
-    TomlDe(toml::de::Error),
-    TomlSer(toml::ser::Error),
+    TomlDe {
+        path: PathBuf,
+        err: toml::de::Error,
+    },
+    TomlSer {
+        path: PathBuf,
+        err: toml::ser::Error,
+    },
     Random,
     InvalidHex,
     InvalidKey,
@@ -50,7 +56,7 @@ pub enum ConfigError {
     InvalidSettings(String),
     UnsupportedSchemaVersion {
         path: PathBuf,
-        found: Option<u32>,
+        found: Option<String>,
         expected: u32,
     },
 }
@@ -59,8 +65,12 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "io error: {err}"),
-            Self::TomlDe(err) => write!(f, "peer store parse error: {err}"),
-            Self::TomlSer(err) => write!(f, "peer store encode error: {err}"),
+            Self::TomlDe { path, err } => {
+                write!(f, "invalid TOML in {}: {err}", path.display())
+            }
+            Self::TomlSer { path, err } => {
+                write!(f, "cannot encode TOML for {}: {err}", path.display())
+            }
             Self::Random => f.write_str("could not obtain randomness"),
             Self::InvalidHex => f.write_str("invalid hexadecimal data"),
             Self::InvalidKey => f.write_str("identity key must be 32 bytes"),
@@ -109,8 +119,8 @@ impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::TomlDe(err) => Some(err),
-            Self::TomlSer(err) => Some(err),
+            Self::TomlDe { err, .. } => Some(err),
+            Self::TomlSer { err, .. } => Some(err),
             Self::Tls(err) => Some(err),
             _ => None,
         }
@@ -131,22 +141,63 @@ impl From<io::Error> for ConfigError {
     }
 }
 
-impl From<toml::de::Error> for ConfigError {
-    fn from(value: toml::de::Error) -> Self {
-        Self::TomlDe(value)
-    }
-}
-
-impl From<toml::ser::Error> for ConfigError {
-    fn from(value: toml::ser::Error) -> Self {
-        Self::TomlSer(value)
-    }
-}
-
 impl From<limina_tls::TlsError> for ConfigError {
     fn from(value: limina_tls::TlsError) -> Self {
         Self::Tls(value)
     }
+}
+
+fn schema_value_text(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(text) => format!("{text:?}"),
+        toml::Value::Integer(value) => value.to_string(),
+        toml::Value::Float(value) => value.to_string(),
+        toml::Value::Boolean(value) => value.to_string(),
+        toml::Value::Datetime(value) => value.to_string(),
+        toml::Value::Array(_) => "array".to_owned(),
+        toml::Value::Table(_) => "table".to_owned(),
+    }
+}
+
+pub(crate) fn parse_config_toml<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    text: &str,
+) -> Result<T, ConfigError> {
+    #[derive(Deserialize, Default)]
+    struct SchemaProbe {
+        #[serde(default)]
+        schema_version: Option<toml::Value>,
+    }
+    let probe: SchemaProbe = toml::from_str(text).map_err(|err| ConfigError::TomlDe {
+        path: path.to_path_buf(),
+        err,
+    })?;
+    let current = probe
+        .schema_version
+        .as_ref()
+        .and_then(toml::Value::as_integer)
+        == Some(i64::from(CONFIG_SCHEMA_VERSION));
+    if !current {
+        return Err(ConfigError::UnsupportedSchemaVersion {
+            path: path.to_path_buf(),
+            found: probe.schema_version.as_ref().map(schema_value_text),
+            expected: CONFIG_SCHEMA_VERSION,
+        });
+    }
+    toml::from_str(text).map_err(|err| ConfigError::TomlDe {
+        path: path.to_path_buf(),
+        err,
+    })
+}
+
+pub(crate) fn encode_config_toml<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<String, ConfigError> {
+    toml::to_string_pretty(value).map_err(|err| ConfigError::TomlSer {
+        path: path.to_path_buf(),
+        err,
+    })
 }
 
 mod identity;
@@ -456,12 +507,18 @@ mod tests {
             .with_network("one")
             .expect("network");
         store.upsert(explicit).expect("explicit");
+        let before = fs::read(&path).expect("read store before gossip");
         let gossip = PeerRecord::new_with_cert(peer, "evil", cert)
             .expect("record")
             .with_network("one")
             .expect("network");
         assert!(!store.insert_if_absent(gossip).expect("gossip"));
         assert_eq!(store.get_in("one", peer).expect("record").name, "trusted");
+        assert_eq!(
+            fs::read(&path).expect("read store after gossip"),
+            before,
+            "insert_if_absent must not rewrite an existing pin"
+        );
     }
 
     #[test]
@@ -864,7 +921,15 @@ mod tests {
     #[test]
     fn schema_version_must_match_exact_current_version() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let assert_rejected = |name: &str, path: &Path, old_content: &str, err: ConfigError| {
+        fn assert_rejected(
+            name: &str,
+            path: &Path,
+            content: &str,
+            load: impl Fn(&Path) -> Result<(), ConfigError>,
+            expected: Option<&str>,
+        ) {
+            fs::write(path, content).expect("write config");
+            let err = load(path).expect_err("invalid schema must be rejected");
             let text = err.to_string();
             assert!(text.contains("schema_version"), "{name}: {text}");
             assert!(
@@ -872,52 +937,69 @@ mod tests {
                 "{name}: missing path in {text}"
             );
             assert!(text.contains("limina reset"), "{name}: {text}");
-            assert_eq!(fs::read_to_string(path).expect("read"), old_content);
-        };
-
-        let peers_path = dir.path().join("peers.toml");
-        let old_peers = "schema_version = 1\npeers = []\n";
-        fs::write(&peers_path, old_peers).expect("write old peers");
-        let err = PeerStore::load(&peers_path)
-            .map(|_| ())
-            .expect_err("old peers schema must be rejected");
-        assert!(err.to_string().contains("schema_version 1"), "{err}");
-        assert_rejected("peers", &peers_path, old_peers, err);
-
-        let networks_path = dir.path().join("networks.toml");
-        let old_networks = "schema_version = 1\nnetworks = []\n";
-        fs::write(&networks_path, old_networks).expect("write old networks");
-        let err = NetworkStore::load(&networks_path)
-            .map(|_| ())
-            .expect_err("old networks schema must be rejected");
-        assert!(err.to_string().contains("schema_version 1"), "{err}");
-        assert_rejected("networks", &networks_path, old_networks, err);
-
-        let settings_path = dir.path().join("settings.toml");
-        let old_settings = "schema_version = 1\nremote_unlock = true\n";
-        fs::write(&settings_path, old_settings).expect("write old settings");
-        let err = LocalSettings::load(&settings_path)
-            .map(|_| ())
-            .expect_err("old settings schema must be rejected");
-        assert!(err.to_string().contains("schema_version 1"), "{err}");
-        assert_rejected("settings", &settings_path, old_settings, err);
-
-        let missing_path = dir.path().join("peers-missing.toml");
-        let missing = "peers = []\n";
-        fs::write(&missing_path, missing).expect("write missing schema");
-        let err = PeerStore::load(&missing_path)
-            .map(|_| ())
-            .expect_err("missing schema must be rejected");
-        assert_rejected("missing", &missing_path, missing, err);
-
-        let future_path = dir.path().join("networks-99.toml");
-        let future = "schema_version = 99\nnetworks = []\n";
-        fs::write(&future_path, future).expect("write future schema");
-        let err = NetworkStore::load(&future_path)
-            .map(|_| ())
-            .expect_err("future schema must be rejected");
-        assert!(err.to_string().contains("schema_version 99"), "{err}");
-        assert_rejected("future", &future_path, future, err);
+            if let Some(expected) = expected {
+                assert!(
+                    text.contains(expected),
+                    "{name}: expected {expected} in {text}"
+                );
+            }
+            assert_eq!(fs::read_to_string(path).expect("read"), content);
+            assert!(!matches!(err, ConfigError::Io(_)), "{name}: {text}");
+        }
+        fn check_store(dir: &Path, name: &str, load: impl Fn(&Path) -> Result<(), ConfigError>) {
+            let old_path = dir.join(format!("{name}-old.toml"));
+            assert_rejected(
+                &format!("{name} old"),
+                &old_path,
+                "schema_version = 1\n",
+                &load,
+                Some("schema_version 1"),
+            );
+            let missing_path = dir.join(format!("{name}-missing.toml"));
+            assert_rejected(&format!("{name} missing"), &missing_path, "", &load, None);
+            let future_path = dir.join(format!("{name}-future.toml"));
+            assert_rejected(
+                &format!("{name} future"),
+                &future_path,
+                "schema_version = 99\n",
+                &load,
+                Some("schema_version 99"),
+            );
+            let string_path = dir.join(format!("{name}-string.toml"));
+            assert_rejected(
+                &format!("{name} non-u32 string"),
+                &string_path,
+                "schema_version = \"2\"\n",
+                &load,
+                Some("schema_version \"2\""),
+            );
+            let float_path = dir.join(format!("{name}-float.toml"));
+            assert_rejected(
+                &format!("{name} non-u32 float"),
+                &float_path,
+                "schema_version = 2.0\n",
+                &load,
+                Some("schema_version 2"),
+            );
+            let malformed_path = dir.join(format!("{name}-malformed.toml"));
+            fs::write(&malformed_path, "schema_version = [\n").expect("write malformed");
+            let err = load(&malformed_path).expect_err("malformed TOML must fail");
+            let text = err.to_string();
+            assert!(
+                text.contains("invalid TOML in")
+                    && text.contains(&malformed_path.display().to_string()),
+                "{name} malformed TOML diagnostic lacks path: {text}"
+            );
+        }
+        check_store(dir.path(), "peers", |path| {
+            PeerStore::load(path).map(|_| ())
+        });
+        check_store(dir.path(), "networks", |path| {
+            NetworkStore::load(path).map(|_| ())
+        });
+        check_store(dir.path(), "settings", |path| {
+            LocalSettings::load(path).map(|_| ())
+        });
     }
 
     #[test]
@@ -1040,6 +1122,24 @@ mod tests {
         let err = store
             .upsert(non_ed25519.with_network("office").expect("network"))
             .expect_err("non-Ed25519 cert insert must fail");
+        assert!(matches!(err, ConfigError::InvalidCertificate), "{err}");
+
+        let mut mismatched_absent = test_record(0x68, "peer");
+        mismatched_absent.peer_id = other_peer;
+        let err = store
+            .insert_if_absent(mismatched_absent.with_network("office").expect("network"))
+            .expect_err("mismatched cert insert_if_absent must fail");
+        assert!(matches!(err, ConfigError::InvalidCertificate), "{err}");
+
+        let mut non_ed25519_reloading = test_record(0x69, "peer");
+        non_ed25519_reloading.cert = vec![1, 2, 3];
+        let err = store
+            .upsert_reloading(
+                non_ed25519_reloading
+                    .with_network("office")
+                    .expect("network"),
+            )
+            .expect_err("non-Ed25519 cert reloading upsert must fail");
         assert!(matches!(err, ConfigError::InvalidCertificate), "{err}");
         assert_eq!(store.iter().count(), 0);
     }

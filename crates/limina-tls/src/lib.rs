@@ -28,7 +28,6 @@ pub enum TlsError {
     Rustls(rustls::Error),
     Rcgen(rcgen::Error),
     InvalidName,
-    NoPeerCertificate,
     InvalidKey,
     InvalidCertificate,
 }
@@ -40,7 +39,6 @@ impl fmt::Display for TlsError {
             Self::Rustls(err) => write!(f, "TLS error: {err}"),
             Self::Rcgen(err) => write!(f, "certificate generation error: {err}"),
             Self::InvalidName => f.write_str("invalid TLS server name"),
-            Self::NoPeerCertificate => f.write_str("peer did not present a certificate"),
             Self::InvalidKey => f.write_str("Ed25519 identity key must be 32 bytes"),
             Self::InvalidCertificate => f.write_str("invalid self-signed Ed25519 certificate"),
         }
@@ -552,15 +550,6 @@ pub fn server_udp_key<S>(
     Ok(key)
 }
 
-pub fn client_peer_certificate<S>(stream: &tokio_rustls::client::TlsStream<S>) -> Option<Vec<u8>> {
-    stream
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(|certs| certs.first())
-        .map(|cert| cert.as_ref().to_vec())
-}
-
 pub fn server_peer_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> Option<Vec<u8>> {
     stream
         .get_ref()
@@ -568,22 +557,6 @@ pub fn server_peer_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -
         .peer_certificates()
         .and_then(|certs| certs.first())
         .map(|cert| cert.as_ref().to_vec())
-}
-
-pub fn client_peer_fingerprint<S>(
-    stream: &tokio_rustls::client::TlsStream<S>,
-) -> Result<[u8; 32], TlsError> {
-    client_peer_certificate(stream)
-        .map(|cert| fingerprint(&cert))
-        .ok_or(TlsError::NoPeerCertificate)
-}
-
-pub fn server_peer_fingerprint<S>(
-    stream: &tokio_rustls::server::TlsStream<S>,
-) -> Result<[u8; 32], TlsError> {
-    server_peer_certificate(stream)
-        .map(|cert| fingerprint(&cert))
-        .ok_or(TlsError::NoPeerCertificate)
 }
 
 #[cfg(test)]
@@ -612,7 +585,7 @@ mod tests {
         let client_id = identity(2);
         let server_peer = peer_id_of(&server_id);
         let client_peer = peer_id_of(&client_id);
-        let server_fingerprint = server_id.fingerprint();
+        let client_fingerprint = client_id.fingerprint();
         let server_config =
             Arc::new(server_config(&server_id, &[client_peer]).expect("server config"));
         let client_config =
@@ -621,6 +594,8 @@ mod tests {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
             let mut stream = accept(server_io, server_config).await.expect("accept");
+            let client_cert = server_peer_certificate(&stream).expect("client certificate");
+            assert_eq!(fingerprint(&client_cert), client_fingerprint);
             let mut buffer = [0u8; 4];
             stream.read_exact(&mut buffer).await.expect("read");
             assert_eq!(&buffer, b"ping");
@@ -631,10 +606,6 @@ mod tests {
         let mut buffer = [0u8; 4];
         stream.read_exact(&mut buffer).await.expect("read");
         assert_eq!(&buffer, b"pong");
-        assert_eq!(
-            client_peer_fingerprint(&stream).expect("server fingerprint"),
-            server_fingerprint
-        );
         server.await.expect("server join");
     }
 

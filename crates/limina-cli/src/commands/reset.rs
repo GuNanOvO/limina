@@ -13,6 +13,7 @@ const STALE_STATE_FILES: &[&str] = &[
     "tls.cert",
     "tls.key",
     "peers.lock",
+    "state.lock",
     "focus.generation",
 ];
 
@@ -23,6 +24,7 @@ pub(crate) fn reset_command(
     yes: bool,
     keep_identity: bool,
 ) -> ExitCode {
+    let explicit = config_dir.is_some();
     let config_dir = match config_dir {
         Some(dir) => dir,
         None => match limina_config::default_config_dir() {
@@ -30,7 +32,14 @@ pub(crate) fn reset_command(
             Err(err) => return fail(err),
         },
     };
-    let target = format!("Limina configuration in {}", config_dir.display());
+    let target = if explicit {
+        format!("Limina configuration in {}", config_dir.display())
+    } else {
+        format!(
+            "Limina configuration in {} (pass --config-dir with the service's directory, such as /var/lib/limina, to target service state)",
+            config_dir.display()
+        )
+    };
     let consequence = if keep_identity {
         "This removes stored networks, peers, settings, certificates, and layout state, but keeps identity.key."
     } else {

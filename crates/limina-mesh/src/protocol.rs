@@ -9,6 +9,15 @@ use limina_proto::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Required exit coordinates carried by a return-edge `LeaseReturn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseExit {
+    pub side: String,
+    pub along: u16,
+    pub global_x: i32,
+    pub global_y: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemberInfo {
     pub peer_id: String,
@@ -99,15 +108,19 @@ pub enum MeshMessage {
         target: String,
         source: String,
         epoch: u64,
+    },
+    /// The source returns control through a physical edge with exact exit
+    /// coordinates. All fields are required under the current mesh version.
+    LeaseReturn {
+        target: String,
+        source: String,
+        epoch: u64,
         /// The target-side edge the pointer crossed when returning control.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        side: Option<String>,
+        side: String,
         /// Normalized 0..=1000 position along the return edge.
         along: u16,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        global_x: Option<i32>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        global_y: Option<i32>,
+        global_x: i32,
+        global_y: i32,
     },
     /// The current target asks the source to retarget its session to `to`.
     LeaseHandoff {
@@ -387,41 +400,44 @@ mod wire_golden_tests {
     }
 
     #[test]
-    fn lease_release_json_matches_golden_with_coordinates() {
+    fn lease_release_json_matches_golden() {
         round_trip_json(
             &MeshMessage::LeaseRelease {
                 target: peer(3),
                 source: peer(2),
                 epoch: 7,
-                side: Some("left".to_owned()),
-                along: 500,
-                global_x: None,
-                global_y: None,
             },
             concat!(
                 r#"{"cmd":"lease_release","target":"03030303030303030303030303030303","#,
-                r#""source":"02020202020202020202020202020202","epoch":7,"side":"left","along":500}"#,
+                r#""source":"02020202020202020202020202020202","epoch":7}"#,
             ),
         );
     }
 
     #[test]
-    fn lease_release_global_exit_coordinates_round_trip() {
+    fn lease_return_global_exit_coordinates_round_trip() {
         round_trip_json(
-            &MeshMessage::LeaseRelease {
+            &MeshMessage::LeaseReturn {
                 target: peer(3),
                 source: peer(2),
                 epoch: 7,
-                side: Some("left".to_owned()),
+                side: "left".to_owned(),
                 along: 500,
-                global_x: Some(960),
-                global_y: Some(540),
+                global_x: 960,
+                global_y: 540,
             },
             concat!(
-                r#"{"cmd":"lease_release","target":"03030303030303030303030303030303","#,
+                r#"{"cmd":"lease_return","target":"03030303030303030303030303030303","#,
                 r#""source":"02020202020202020202020202020202","epoch":7,"side":"left","along":500,"#,
                 r#""global_x":960,"global_y":540}"#,
             ),
+        );
+        assert!(
+            serde_json::from_str::<MeshMessage>(
+                r#"{"cmd":"lease_return","target":"03030303030303030303030303030303","source":"02020202020202020202020202020202","epoch":7,"side":"left","along":500}"#
+            )
+            .is_err(),
+            "return releases must include exact global coordinates"
         );
     }
 

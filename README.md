@@ -24,7 +24,7 @@ link, not a routing authority.
 - SPAKE2 one-time-code pairing with pinned Ed25519 identities and mutual TLS;
 - network objects with member snapshots and full-mesh peer sessions; a node may
   store several networks but only one is active; mesh wire
-  `MESH_VERSION = 8` rejects mismatched peers at `Hello` with structured
+  `MESH_VERSION = 9` rejects mismatched peers at `Hello` with structured
   diagnostics;
 - per-target accepted leases; a source sends input only to its active outbound
   target, and the target validates each claim and release;
@@ -109,7 +109,7 @@ then open the tray:
 - **Networks**: a node can keep multiple networks, but only one is active.
   *Pause capture* stops local capture and forwarding but keeps inbound input and
   the return edge available. *Away from network* ends links touching this node
-  and suspends participation without dropping membership. *Leave network*
+  and temporarily pauses this node's participation without dropping membership. *Leave network*
   removes this node's membership.
   *Remove device* lets any member remove another member from the active network
   (equal-member authority). The removal is tombstoned, propagates through a

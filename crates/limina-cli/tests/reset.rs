@@ -10,6 +10,7 @@ const STATE_FILES: &[&str] = &[
     "tls.cert",
     "tls.key",
     "peers.lock",
+    "state.lock",
     "focus.generation",
     "identity.key",
 ];
@@ -86,4 +87,18 @@ fn reset_requires_confirmation_in_noninteractive_mode_without_yes() {
     for name in STATE_FILES {
         assert!(dir.path().join(name).exists(), "{name} should remain");
     }
+}
+
+#[test]
+fn reset_help_mentions_service_config_directory() {
+    let output = Command::new(env!("CARGO_BIN_EXE_limina"))
+        .args(["reset", "--help"])
+        .output()
+        .expect("run limina reset --help");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("service's --config-dir"),
+        "help missing service config-dir hint: {stdout}"
+    );
 }

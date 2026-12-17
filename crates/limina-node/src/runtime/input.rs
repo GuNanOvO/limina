@@ -319,15 +319,14 @@ impl Runtime {
     }
 
     /// Reposition the local cursor when a target returns control through a
-    /// real edge. New peers send the global exit coordinate so the cursor can
-    /// land on the actual overlapping segment; older peers only send `along`.
+    /// real edge using its required exit coordinates.
     pub(super) async fn warp_local_return(
         &mut self,
         target: PeerId,
         side: Side,
         along: u16,
-        global_x: Option<i32>,
-        global_y: Option<i32>,
+        global_x: i32,
+        global_y: i32,
     ) {
         let source_side = side.opposite();
         let selected = {
@@ -350,8 +349,8 @@ impl Runtime {
             .as_ref()
             .map(|output| (output.x, output.y, output.width, output.height))
             .unwrap_or(workspace);
-        let entry = match (source_output.as_ref(), global_x, global_y) {
-            (Some(source_output), Some(global_x), Some(global_y)) => return_warp_entry(
+        let entry = source_output.as_ref().and_then(|source_output| {
+            return_warp_entry(
                 self,
                 target,
                 source_output,
@@ -359,9 +358,8 @@ impl Runtime {
                 side,
                 global_x,
                 global_y,
-            ),
-            _ => None,
-        };
+            )
+        });
         self.edge_state.deferred_pointer.clear();
         self.edge_state.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
         let side = side.as_str().to_owned();

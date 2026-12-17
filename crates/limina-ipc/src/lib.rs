@@ -402,8 +402,6 @@ pub enum ReplyCode {
     InvalidCommand,
     VersionMismatch,
     OutputsRejected,
-    LayoutNotPersisted,
-    LayoutRejected,
     DaemonStopped,
     InvalidEdgeHint,
     PairingInvalidAddress,
@@ -541,7 +539,6 @@ pub struct HelperMetrics {
     pub open_fds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_handles: Option<u32>,
-    #[serde(default)]
     pub collected_at_ms: u64,
 }
 
@@ -551,7 +548,6 @@ pub struct EdgeSuppressNotice {
     pub sequence: u64,
     pub enabled: bool,
     /// Milliseconds remaining at the time this snapshot was produced.
-    #[serde(default)]
     pub remaining_ms: u32,
     /// True when the toggle came from remote input on a target node.
     #[serde(default, skip_serializing_if = "is_false")]

@@ -94,8 +94,6 @@ pub fn error_text(code: ReplyCode, params: &BTreeMap<String, String>) -> String 
         ReplyCode::InvalidCommand => Key::ErrorCodeInvalidCommand,
         ReplyCode::VersionMismatch => Key::ErrorCodeVersionMismatch,
         ReplyCode::OutputsRejected => Key::ErrorCodeOutputsRejected,
-        ReplyCode::LayoutNotPersisted => Key::ErrorCodeLayoutNotPersisted,
-        ReplyCode::LayoutRejected => Key::ErrorCodeLayoutRejected,
         ReplyCode::DaemonStopped => Key::ErrorCodeDaemonStopped,
         ReplyCode::InvalidEdgeHint => Key::ErrorCodeInvalidEdgeHint,
         ReplyCode::PairingInvalidAddress => Key::ErrorCodePairingInvalidAddress,

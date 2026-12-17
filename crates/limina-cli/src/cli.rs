@@ -176,7 +176,8 @@ pub(crate) enum CommandLine {
         /// Keep identity.key while clearing stored state.
         #[arg(long)]
         keep_identity: bool,
-        /// Configuration directory to clear (defaults to the user config directory).
+        /// Configuration directory to clear (defaults to the user config directory;
+        /// pass the service's --config-dir, such as /var/lib/limina, to clear service state).
         #[arg(long, value_name = "DIR")]
         config_dir: Option<PathBuf>,
     },
