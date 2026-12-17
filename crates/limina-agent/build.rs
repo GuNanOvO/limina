@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     emit_build_info();
-    embed_windows_resources("Limina 桌面应用", "limina-agent");
+    embed_windows_resources("Limina Desktop", "Limina 桌面应用", "limina-agent");
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("out dir"));
     write_tray_icon_data(&manifest, &out_dir);

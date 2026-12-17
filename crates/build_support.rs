@@ -99,7 +99,7 @@ fn manifest_version(version: &str) -> String {
 ///
 /// The manifest is generated into OUT_DIR from the template so changing
 /// `Cargo.toml` cannot leave a stale hardcoded assembly version embedded.
-fn embed_windows_resources(description: &str, internal: &str) {
+fn embed_windows_resources(description_en: &str, description_zh: &str, internal: &str) {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -126,7 +126,14 @@ fn embed_windows_resources(description: &str, internal: &str) {
     let rc = out_dir.join("limina.rc");
     std::fs::write(
         &rc,
-        resource_script(&icon, &manifest_path, &version, description, internal),
+        resource_script(
+            &icon,
+            &manifest_path,
+            &version,
+            description_en,
+            description_zh,
+            internal,
+        ),
     )
     .expect("write resource script");
     embed_resource::compile(&rc, embed_resource::NONE)
@@ -138,10 +145,31 @@ fn resource_script(
     icon: &std::path::Path,
     manifest: &std::path::Path,
     version: &str,
-    description: &str,
+    description_en: &str,
+    description_zh: &str,
     internal: &str,
 ) -> String {
     use std::fmt::Write as _;
+    fn write_strings(
+        rc: &mut String,
+        language: &str,
+        description: &str,
+        version: &str,
+        internal: &str,
+    ) {
+        let _ = writeln!(rc, "    BLOCK \"{language}\"");
+        rc.push_str("    BEGIN\n");
+        rc.push_str("      VALUE \"CompanyName\", \"Limina\"\n");
+        let _ = writeln!(rc, "      VALUE \"FileDescription\", \"{description}\"");
+        let _ = writeln!(rc, "      VALUE \"FileVersion\", \"{version}\"");
+        let _ = writeln!(rc, "      VALUE \"InternalName\", \"{internal}\"");
+        rc.push_str("      VALUE \"LegalCopyright\", \"MIT OR Apache-2.0\"\n");
+        let _ = writeln!(rc, "      VALUE \"OriginalFilename\", \"{internal}.exe\"");
+        rc.push_str("      VALUE \"ProductName\", \"Limina\"\n");
+        let _ = writeln!(rc, "      VALUE \"ProductVersion\", \"{version}\"");
+        rc.push_str("    END\n");
+    }
+
     let (major, minor, patch, build) = numeric_version(version);
     let numeric = format!("{major},{minor},{patch},{build}");
     let escape = |path: &std::path::Path| path.display().to_string().replace('\\', "\\\\");
@@ -158,15 +186,21 @@ fn resource_script(
     rc.push_str("FILEOS 0x40004L\n");
     rc.push_str("FILETYPE 0x1L\n");
     rc.push_str("FILESUBTYPE 0x0L\n");
-    rc.push_str("BEGIN\n  BLOCK \"StringFileInfo\"\n  BEGIN\n    BLOCK \"040904b0\"\n    BEGIN\n");
-    let _ = writeln!(rc, "      VALUE \"CompanyName\", \"Limina\"");
-    let _ = writeln!(rc, "      VALUE \"FileDescription\", \"{description}\"");
-    let _ = writeln!(rc, "      VALUE \"FileVersion\", \"{version}\"");
-    let _ = writeln!(rc, "      VALUE \"InternalName\", \"{internal}\"");
-    rc.push_str("      VALUE \"LegalCopyright\", \"MIT OR Apache-2.0\"\n");
-    let _ = writeln!(rc, "      VALUE \"OriginalFilename\", \"{internal}.exe\"");
-    rc.push_str("      VALUE \"ProductName\", \"Limina\"\n");
-    let _ = writeln!(rc, "      VALUE \"ProductVersion\", \"{version}\"");
-    rc.push_str("    END\n  END\n  BLOCK \"VarFileInfo\"\n  BEGIN\n    VALUE \"Translation\", 0x409, 1200\n  END\nEND\n");
+    rc.push_str("BEGIN\n  BLOCK \"StringFileInfo\"\n  BEGIN\n");
+    write_strings(
+        &mut rc,
+        "040904b0",
+        description_en,
+        version,
+        internal,
+    );
+    write_strings(
+        &mut rc,
+        "080404b0",
+        description_zh,
+        version,
+        internal,
+    );
+    rc.push_str("  END\n  BLOCK \"VarFileInfo\"\n  BEGIN\n    VALUE \"Translation\", 0x0409, 1200, 0x0804, 1200\n  END\nEND\n");
     rc
 }
