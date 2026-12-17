@@ -2339,20 +2339,28 @@ impl Runtime {
                     self.network.network_presence = NetworkPresence::Active;
                     self.refresh_runtime_status();
                 }
+                let mut reconnected = false;
                 if self.mesh.network() != network {
                     self.mesh.set_network(network.clone());
                     self.mesh.reconnect();
+                    reconnected = true;
                 }
-                if let Some(snapshot) = build_snapshot(
-                    &self.network.network_state,
-                    &self.network.peer_store,
-                    self.local,
-                    &self.network.name,
-                    self.network.identity.tls().cert_der(),
-                    self.network.pairing.session_port,
-                ) {
-                    self.mesh.broadcast(snapshot.clone()).await;
-                    self.mesh.send(peer, snapshot).await;
+                // A snapshot sent before the peer's handshake is dropped by
+                // the mesh; `on_connected` sends the authoritative snapshot.
+                // Broadcast only to already-connected peers when no reconnect
+                // just drained every session.
+                if !reconnected
+                    && !self.network.connected.is_empty()
+                    && let Some(snapshot) = build_snapshot(
+                        &self.network.network_state,
+                        &self.network.peer_store,
+                        self.local,
+                        &self.network.name,
+                        self.network.identity.tls().cert_der(),
+                        self.network.pairing.session_port,
+                    )
+                {
+                    self.mesh.broadcast(snapshot).await;
                 }
             }
         } else {
@@ -2363,6 +2371,7 @@ impl Runtime {
                 .expect("network state mutex")
                 .active()
                 .map(ToOwned::to_owned);
+            let mut reconnected = false;
             if active.as_deref() != Some(network.as_str())
                 || matches!(
                     self.network.network_presence,
@@ -2377,22 +2386,27 @@ impl Runtime {
                     tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, %err, "paired network could not be activated");
                     return;
                 }
+                reconnected = true;
             } else if self.mesh.network() != network {
                 self.mesh.set_network(network.clone());
                 self.mesh.reconnect();
+                reconnected = true;
             }
-            if let Some(snapshot) = build_snapshot(
-                &self.network.network_state,
-                &self.network.peer_store,
-                self.local,
-                &self.network.name,
-                self.network.identity.tls().cert_der(),
-                self.network.pairing.session_port,
-            ) {
-                self.mesh.broadcast(snapshot.clone()).await;
-                self.mesh.send(peer, snapshot).await;
+            if !reconnected
+                && !self.network.connected.is_empty()
+                && let Some(snapshot) = build_snapshot(
+                    &self.network.network_state,
+                    &self.network.peer_store,
+                    self.local,
+                    &self.network.name,
+                    self.network.identity.tls().cert_der(),
+                    self.network.pairing.session_port,
+                )
+            {
+                self.mesh.broadcast(snapshot).await;
             }
         }
+        self.mesh.reload();
         self.network.refresh_discovery_announcement();
         refresh_network_status(
             &self.shared_status,

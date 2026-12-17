@@ -11,7 +11,7 @@ use limina_tls::{
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::MESH_VERSION;
 use crate::handle::{Command, MeshHandle};
@@ -1086,6 +1086,7 @@ pub async fn start(
         });
     }
 
+    let dial_notify = Arc::new(Notify::new());
     {
         let sessions = sessions.clone();
         let events = events.clone();
@@ -1095,10 +1096,14 @@ pub async fn start(
         let in_flight = in_flight.clone();
         let local_name = local_name.clone();
         let network = network.clone();
+        let dial_notify_loop = dial_notify.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = dial_notify_loop.notified() => {}
+                }
                 let active = network.lock().expect("mesh network mutex").clone();
                 let targets: Vec<(PeerId, String, String)> = {
                     let store = store.lock().expect("peer store mutex");
@@ -1161,6 +1166,7 @@ pub async fn start(
     }
 
     let command_network = network.clone();
+    let command_dial_notify = dial_notify;
     tokio::spawn(async move {
         while let Some(command) = command_rx.recv().await {
             match command {
@@ -1219,7 +1225,9 @@ pub async fn start(
                         }
                     }
                 }
-                Command::Reload => {}
+                Command::Reload => {
+                    command_dial_notify.notify_one();
+                }
                 Command::SetNetwork(next) => {
                     if next.trim().is_empty() {
                         tracing::warn!("ignoring empty mesh network id");
@@ -1235,6 +1243,7 @@ pub async fn start(
                     for (_, stop) in dropped {
                         let _ = stop.send(());
                     }
+                    command_dial_notify.notify_one();
                 }
                 Command::Reconnect => {
                     let dropped: Vec<_> = sessions
@@ -1246,6 +1255,7 @@ pub async fn start(
                     for (_, stop) in dropped {
                         let _ = stop.send(());
                     }
+                    command_dial_notify.notify_one();
                 }
                 Command::Disconnect(target) => {
                     let stopped = sessions
@@ -1578,6 +1588,94 @@ mod session_tests {
         })
         .await
         .expect("mesh connection timeout")
+    }
+
+    #[tokio::test]
+    async fn reload_wakes_dialer_for_new_peer_within_100ms() {
+        let local_dir = tempfile::tempdir().expect("local tempdir");
+        let remote_dir = tempfile::tempdir().expect("remote tempdir");
+        let local_identity =
+            Arc::new(Identity::load_or_create(local_dir.path()).expect("local identity"));
+        let remote_identity =
+            Arc::new(Identity::load_or_create(remote_dir.path()).expect("remote identity"));
+        let local_peer = local_identity.peer_id();
+        let remote_peer = remote_identity.peer_id();
+        let remote_listen = free_loopback_addr();
+
+        let remote_store = Arc::new(Mutex::new(
+            PeerStore::load(remote_dir.path().join("peers.toml")).expect("remote store"),
+        ));
+        remote_store
+            .lock()
+            .expect("remote store")
+            .upsert(
+                PeerRecord::new_with_cert(
+                    local_peer,
+                    "local",
+                    local_identity.tls().cert_der().to_vec(),
+                )
+                .expect("local record")
+                .with_network("net")
+                .expect("network"),
+            )
+            .expect("store local");
+        let (remote_tx, mut _remote_events) = mpsc::channel(16);
+        let _remote_mesh = start(
+            remote_identity.clone(),
+            "remote".to_owned(),
+            "net".to_owned(),
+            remote_store,
+            remote_listen,
+            0,
+            None,
+            remote_tx,
+        )
+        .await
+        .expect("remote mesh starts");
+
+        let local_store = Arc::new(Mutex::new(
+            PeerStore::load(local_dir.path().join("peers.toml")).expect("local store"),
+        ));
+        let (local_tx, mut local_events) = mpsc::channel(16);
+        let handle = start(
+            local_identity.clone(),
+            "local".to_owned(),
+            "net".to_owned(),
+            local_store.clone(),
+            free_loopback_addr(),
+            0,
+            None,
+            local_tx,
+        )
+        .await
+        .expect("local mesh starts");
+
+        local_store
+            .lock()
+            .expect("local store")
+            .upsert(
+                PeerRecord::new_with_cert(
+                    remote_peer,
+                    "remote",
+                    remote_identity.tls().cert_der().to_vec(),
+                )
+                .expect("remote record")
+                .with_address(remote_listen.to_string())
+                .expect("remote address")
+                .with_network("net")
+                .expect("network"),
+            )
+            .expect("store remote");
+
+        let started = Instant::now();
+        handle.reload();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            next_connected(&mut local_events, remote_peer),
+        )
+        .await
+        .expect("reload should wake the dialer well before the 1s tick");
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[tokio::test]

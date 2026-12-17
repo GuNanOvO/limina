@@ -86,9 +86,23 @@ fn spawn_discovery_round(
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        let result = limina_discovery::discover(Duration::from_secs(2), None)
-            .await
-            .map_err(|err| i18n::format(Key::ErrorDiscoveryFailed, &[("error", &err.to_string())]));
+        let stream_tx = actions_tx.clone();
+        let result = limina_discovery::discover_stream_with(
+            limina_discovery::DiscoverOptions {
+                timeout: Duration::from_secs(2),
+                target: None,
+                filter: limina_discovery::InterfaceFilter::from_env(),
+            },
+            move |peer| {
+                let _ = stream_tx.send(Action::DiscoveryPeer {
+                    token,
+                    peer: Box::new(peer.clone()),
+                });
+                limina_discovery::DiscoveryControl::Continue
+            },
+        )
+        .await
+        .map_err(|err| i18n::format(Key::ErrorDiscoveryFailed, &[("error", &err.to_string())]));
         let _ = actions_tx.send(Action::Discovered { token, result });
     });
 }
@@ -956,6 +970,17 @@ pub async fn worker(
                 }
                 wake(&repaint, true);
                 spawn_discovery_round(&actions_tx, token, Duration::ZERO);
+            }
+            Action::DiscoveryPeer { token, peer } => {
+                if token == discovery_token
+                    && let Ok(mut model) = model.lock()
+                    && model.view == View::Pairing
+                    && model.pairing_mode == PairingMode::JoinDevice
+                {
+                    crate::model::merge_pairing_discovered(&mut model, *peer);
+                    model.error = None;
+                    wake(&repaint, true);
+                }
             }
             Action::Discovered { token, result } => {
                 let mut reschedule = None;

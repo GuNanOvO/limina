@@ -271,39 +271,46 @@ async fn resolve_pair_join_or_discover(
     })
 }
 
+fn pairing_candidate(peer: &Discovered) -> Option<PairingCandidate> {
+    let announcement = &peer.announcement;
+    if !announcement.pairing_active
+        || announcement.pair_port == 0
+        || announcement.pairing_expires_in_secs == Some(0)
+    {
+        return None;
+    }
+    let peer_id = announcement.peer_id;
+    let peer_hex = hex(&peer_id.0);
+    let name = announcement.name.trim();
+    Some(PairingCandidate {
+        peer_id,
+        pairing_session_id: announcement.pairing_session_id.clone(),
+        network_id: announcement
+            .network_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+        name: if name.is_empty() {
+            short_id(&peer_hex).to_owned()
+        } else {
+            name.to_owned()
+        },
+        address: SocketAddr::new(peer.address.ip(), announcement.pair_port),
+    })
+}
+
 fn pairing_candidates(peers: &[Discovered]) -> Vec<PairingCandidate> {
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for peer in peers {
-        let announcement = &peer.announcement;
-        if !announcement.pairing_active
-            || announcement.pair_port == 0
-            || announcement.pairing_expires_in_secs == Some(0)
-        {
+        let Some(candidate) = pairing_candidate(peer) else {
             continue;
+        };
+        let peer_hex = hex(&candidate.peer_id.0);
+        if seen.insert(peer_hex) {
+            candidates.push(candidate);
         }
-        let peer_id = announcement.peer_id;
-        let peer_hex = hex(&peer_id.0);
-        if !seen.insert(peer_hex.clone()) {
-            continue;
-        }
-        let name = announcement.name.trim();
-        candidates.push(PairingCandidate {
-            peer_id,
-            pairing_session_id: announcement.pairing_session_id.clone(),
-            network_id: announcement
-                .network_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned),
-            name: if name.is_empty() {
-                short_id(&peer_hex).to_owned()
-            } else {
-                name.to_owned()
-            },
-            address: SocketAddr::new(peer.address.ip(), announcement.pair_port),
-        });
     }
     candidates
 }
@@ -359,11 +366,20 @@ fn choose_pairing_candidate<'a>(
 }
 
 async fn discover_pairing_candidate(json: bool) -> Result<PairingCandidate, String> {
-    let peers = limina_discovery::discover_with(DiscoverOptions {
-        timeout: PAIR_DISCOVERY_TIMEOUT,
-        target: None,
-        filter: InterfaceFilter::from_env(),
-    })
+    let peers = limina_discovery::discover_stream_with(
+        DiscoverOptions {
+            timeout: PAIR_DISCOVERY_TIMEOUT,
+            target: None,
+            filter: InterfaceFilter::from_env(),
+        },
+        |peer| {
+            if pairing_candidate(peer).is_some() {
+                limina_discovery::DiscoveryControl::Stop
+            } else {
+                limina_discovery::DiscoveryControl::Continue
+            }
+        },
+    )
     .await
     .map_err(|err| format!("pairing discovery failed: {err}"))?;
     let candidates = pairing_candidates(&peers);
@@ -765,20 +781,19 @@ fn detect_local_lan_ip(address: &str) -> Option<IpAddr> {
 
 #[cfg(not(target_os = "windows"))]
 fn local_interface_addresses(ipv6: bool) -> Vec<IpAddr> {
-    let family = if ipv6 { "-6" } else { "-4" };
-    let output = match std::process::Command::new("ip")
-        .args(["-o", family, "addr", "show"])
-        .output()
-    {
-        Ok(output) if output.status.success() => output,
-        _ => return Vec::new(),
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
     let filter = limina_discovery::InterfaceFilter::from_env();
     if ipv6 {
+        let output = match std::process::Command::new("ip")
+            .args(["-o", "-6", "addr", "show"])
+            .output()
+        {
+            Ok(output) if output.status.success() => output,
+            _ => return Vec::new(),
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
         parse_ipv6_interface_addresses(&text, &filter)
     } else {
-        limina_discovery::parse_ip_addr_output(&text)
+        limina_discovery::interface_addresses()
             .into_iter()
             .filter(|interface| {
                 filter.allows_any(

@@ -1095,6 +1095,10 @@ pub enum Action {
         result: Result<crate::update::UpdateOutcome, String>,
     },
     Discover,
+    DiscoveryPeer {
+        token: u64,
+        peer: Box<limina_discovery::Discovered>,
+    },
     Discovered {
         token: u64,
         result: Result<Vec<limina_discovery::Discovered>, String>,
@@ -1222,6 +1226,20 @@ pub(crate) fn update_pairing_discovered(
     model: &mut Model,
     peers: Vec<limina_discovery::Discovered>,
 ) {
+    update_pairing_discovered_with(model, peers, true);
+}
+
+pub(crate) fn merge_pairing_discovered(model: &mut Model, peer: limina_discovery::Discovered) {
+    let mut peers = model.discovered.clone();
+    peers.push(peer);
+    update_pairing_discovered_with(model, peers, false);
+}
+
+fn update_pairing_discovered_with(
+    model: &mut Model,
+    peers: Vec<limina_discovery::Discovered>,
+    completed: bool,
+) {
     let local = model
         .server
         .status
@@ -1252,7 +1270,7 @@ pub(crate) fn update_pairing_discovered(
     let mut seen = BTreeSet::new();
     filtered.retain(|peer| seen.insert(peer_hex(peer.announcement.peer_id)));
     model.discovered = filtered;
-    model.discovery_completed = true;
+    model.discovery_completed = completed;
     model.discovery_busy = true;
     match model.discovered.as_slice() {
         [only] => {
@@ -3744,6 +3762,31 @@ mod tests {
         assert_eq!(model.discovered.len(), 2);
         assert!(model.address.is_empty());
         assert!(model.pairing_auto_address.is_none());
+    }
+
+    #[test]
+    fn pairing_incremental_discovery_merges_without_completing_round() {
+        let mut model = Model {
+            discovery_completed: true,
+            ..Default::default()
+        };
+        merge_pairing_discovered(
+            &mut model,
+            test_discovered_peer(3, "ThinkPad", [192, 0, 2, 10], 7382, None, true, Some(60)),
+        );
+        assert_eq!(model.discovered.len(), 1);
+        assert!(!model.discovery_completed);
+        assert_eq!(model.address, "192.0.2.10:7382");
+        merge_pairing_discovered(
+            &mut model,
+            test_discovered_peer(4, "Laptop", [192, 0, 2, 20], 7382, None, true, Some(60)),
+        );
+        assert_eq!(model.discovered.len(), 2);
+        assert!(!model.discovery_completed);
+        assert!(model.address.is_empty());
+        let discovered = model.discovered.clone();
+        update_pairing_discovered(&mut model, discovered);
+        assert!(model.discovery_completed);
     }
 
     #[test]

@@ -5,8 +5,6 @@
 #![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
 use std::net::{Ipv4Addr, SocketAddr};
-#[cfg(not(target_os = "windows"))]
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +40,13 @@ const DEFAULT_EXCLUDES: &[&str] = &[
     "tun*",
     "tap*",
     "zt*",
+    "vethernet*",
+    "*wsl*",
+    "*hyper-v*",
+    "*vmware*",
+    "*virtualbox*",
+    "*bluetooth*",
+    "*loopback*",
 ];
 
 #[derive(Debug)]
@@ -243,10 +248,38 @@ fn pattern_matches(pattern: &str, name: &str) -> bool {
     if pattern.is_empty() {
         return false;
     }
-    match pattern.strip_suffix('*') {
-        Some(prefix) => name.starts_with(prefix),
-        None => name == pattern,
+    let name = name.to_ascii_lowercase();
+    if !pattern.contains('*') {
+        return name == pattern;
     }
+    wildcard_match(pattern.as_bytes(), name.as_bytes())
+}
+
+fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
+    let mut pattern_index = 0usize;
+    let mut name_index = 0usize;
+    let mut star = None;
+    let mut star_name = 0usize;
+    while name_index < name.len() {
+        if pattern_index < pattern.len() && pattern[pattern_index] == name[name_index] {
+            pattern_index += 1;
+            name_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star = Some(pattern_index);
+            pattern_index += 1;
+            star_name = name_index;
+        } else if let Some(star_index) = star {
+            pattern_index = star_index + 1;
+            star_name += 1;
+            name_index = star_name;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
 fn is_default_excluded(name: &str) -> bool {
@@ -363,16 +396,77 @@ pub fn broadcast_targets_for(
     targets
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
+mod unix_interfaces {
+    use super::InterfaceAddress;
+    use nix::ifaddrs::getifaddrs;
+
+    pub(super) fn interface_addresses() -> Vec<InterfaceAddress> {
+        let Ok(addresses) = getifaddrs() else {
+            return Vec::new();
+        };
+        let mut interfaces = Vec::new();
+        for interface in addresses {
+            let Some(address) = interface
+                .address
+                .as_ref()
+                .and_then(|address| address.as_sockaddr_in())
+                .map(|address| address.ip())
+            else {
+                continue;
+            };
+            if address.is_loopback() || address.is_unspecified() {
+                continue;
+            }
+            let prefix_len = interface
+                .netmask
+                .as_ref()
+                .and_then(|mask| mask.as_sockaddr_in())
+                .map(|mask| u32::from(mask.ip()).leading_ones() as u8)
+                .unwrap_or(32);
+            let broadcast = interface
+                .broadcast
+                .as_ref()
+                .and_then(|broadcast| broadcast.as_sockaddr_in())
+                .map(|broadcast| broadcast.ip())
+                .or_else(|| super::subnet_broadcast(address, prefix_len));
+            interfaces.push(InterfaceAddress {
+                name: interface.interface_name,
+                aliases: Vec::new(),
+                address,
+                prefix_len,
+                broadcast,
+            });
+        }
+        interfaces
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), not(unix)))]
+fn broadcast_targets(_filter: &InterfaceFilter) -> Vec<SocketAddr> {
+    Vec::new()
+}
+
+#[cfg(unix)]
 fn broadcast_targets(filter: &InterfaceFilter) -> Vec<SocketAddr> {
-    let interfaces = Command::new("ip")
-        .args(["-o", "-4", "addr", "show"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| parse_ip_addr_output(&String::from_utf8_lossy(&output.stdout)))
-        .unwrap_or_default();
+    let interfaces = unix_interfaces::interface_addresses();
     broadcast_targets_for(&interfaces, filter)
+}
+
+/// Enumerate active IPv4 interface addresses without spawning platform tools.
+pub fn interface_addresses() -> Vec<InterfaceAddress> {
+    #[cfg(unix)]
+    {
+        unix_interfaces::interface_addresses()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::interface_addresses(&windows::adapters())
+    }
+    #[cfg(all(not(target_os = "windows"), not(unix)))]
+    {
+        Vec::new()
+    }
 }
 
 /// Windows has no `ip` command in PATH under Session 0, and `ip` from a WSL2 or
@@ -495,10 +589,27 @@ fn validate_discovery_target(target: Option<SocketAddr>) -> std::io::Result<Opti
     Ok(target)
 }
 
+/// Whether a streaming discovery callback wants more results or wants to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryControl {
+    Continue,
+    Stop,
+}
+
 /// Run one discovery attempt with explicit options. Queries are repeated
 /// every [`DISCOVERY_RETRY_INTERVAL`] while the timeout window is open so a
 /// lost Wi-Fi broadcast does not leave the scan empty.
 pub async fn discover_with(options: DiscoverOptions) -> std::io::Result<Vec<Discovered>> {
+    discover_stream_with(options, |_| DiscoveryControl::Continue).await
+}
+
+/// Like [`discover_with`], but invokes `on_peer` as soon as each new peer is
+/// accepted. Returning [`DiscoveryControl::Stop`] ends the scan early and
+/// returns the peers collected so far.
+pub async fn discover_stream_with(
+    options: DiscoverOptions,
+    mut on_peer: impl FnMut(&Discovered) -> DiscoveryControl,
+) -> std::io::Result<Vec<Discovered>> {
     let target = validate_discovery_target(options.target.or_else(target_from_env))?;
     let socket = bind_udp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
     socket.set_broadcast(true)?;
@@ -527,8 +638,13 @@ pub async fn discover_with(options: DiscoverOptions) -> std::io::Result<Vec<Disc
                     Err(err) if is_transient_recv_error(&err) => continue,
                     Err(_) => break,
                 };
-                if let Ok(announcement) = serde_json::from_slice::<Announcement>(&buffer[..len]) {
-                    push_discovered(&mut peers, announcement, source);
+                if let Ok(announcement) = serde_json::from_slice::<Announcement>(&buffer[..len])
+                    && push_discovered(&mut peers, announcement, source)
+                {
+                    let discovered = peers.last().expect("just pushed discovered peer");
+                    if on_peer(discovered) == DiscoveryControl::Stop {
+                        break;
+                    }
                 }
             }
             _ = tokio::time::sleep(wait) => {
@@ -545,21 +661,27 @@ pub async fn discover_with(options: DiscoverOptions) -> std::io::Result<Vec<Disc
     Ok(peers)
 }
 
-fn push_discovered(peers: &mut Vec<Discovered>, announcement: Announcement, source: SocketAddr) {
+fn push_discovered(
+    peers: &mut Vec<Discovered>,
+    announcement: Announcement,
+    source: SocketAddr,
+) -> bool {
     if !announcement.valid() {
-        return;
+        return false;
     }
     let duplicate = peers.iter().any(|peer| {
         peer.announcement.peer_id == announcement.peer_id
             && peer.address.ip() == source.ip()
             && peer.announcement.pair_port == announcement.pair_port
     });
-    if !duplicate {
-        peers.push(Discovered {
-            announcement,
-            address: source,
-        });
+    if duplicate {
+        return false;
     }
+    peers.push(Discovered {
+        announcement,
+        address: source,
+    });
+    true
 }
 
 /// Broadcast a short pulse of the current announcement when the local
@@ -1004,6 +1126,63 @@ mod tests {
         assert!(broadcast_targets_for(&[], &filter(&[], &["eth0"])).is_empty());
         let interfaces = vec![interface("eth0", "192.0.2.20", 32)];
         assert!(broadcast_targets_for(&interfaces, &filter(&["wg*"], &[])).is_empty());
+    }
+
+    #[test]
+    fn wildcard_filters_exclude_windows_virtual_adapters_by_default() {
+        let defaults = InterfaceFilter::default();
+        for name in [
+            "vEthernet (WSL)",
+            "Hyper-V Virtual Ethernet Adapter",
+            "VMware Network Adapter VMnet8",
+            "VirtualBox Host-Only Ethernet Adapter",
+            "Bluetooth Device (Personal Area Network)",
+            "Loopback Pseudo-Interface 1",
+            "vEthernet (Default Switch)",
+        ] {
+            assert!(
+                !defaults.allows(name),
+                "{name} should be excluded by default"
+            );
+        }
+        assert!(filter(&["*wsl*"], &[]).allows("vEthernet (WSL)"));
+        assert!(filter(&["*vmnet*"], &[]).allows("VMware Network Adapter VMnet8"));
+        assert!(filter(&["eth0"], &["*WSL*"]).allows("eth0"));
+    }
+
+    #[test]
+    fn streaming_discovery_can_stop_after_first_peer() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let socket = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind");
+            let address = socket.local_addr().expect("addr");
+            let announcement = Announcement::new(PeerId([8; 16]), "stream-peer", 7381);
+            let task = tokio::spawn(serve(socket, announcement.clone()));
+            let started = std::time::Instant::now();
+            let mut seen = 0usize;
+            let peers = discover_stream_with(
+                DiscoverOptions {
+                    timeout: Duration::from_secs(2),
+                    target: Some(address),
+                    filter: InterfaceFilter::default(),
+                },
+                |_peer| {
+                    seen += 1;
+                    DiscoveryControl::Stop
+                },
+            )
+            .await
+            .expect("stream discovery");
+            assert_eq!(seen, 1);
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].announcement, announcement);
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "stream discovery waited for timeout: {:?}",
+                started.elapsed()
+            );
+            task.abort();
+        });
     }
 
     #[tokio::test]

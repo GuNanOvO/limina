@@ -98,7 +98,11 @@ async fn update_discovery_pairing(
         announcement.pair_port = port;
         announcement.clone()
     };
-    let _ = limina_discovery::pulse_announcement(&snapshot).await;
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = limina_discovery::pulse_announcement(&snapshot).await;
+        });
+    }
 }
 
 pub(crate) struct PairingService {
