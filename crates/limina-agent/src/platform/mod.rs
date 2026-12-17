@@ -10,6 +10,8 @@ mod unix;
 mod windows;
 #[cfg(any(test, windows))]
 mod windows_clipboard;
+#[cfg(windows)]
+mod windows_overlay;
 
 #[cfg(unix)]
 pub(crate) use unix::{
@@ -24,6 +26,8 @@ pub(crate) use windows::{
 };
 #[cfg(windows)]
 pub(crate) use windows_clipboard::run as run_clipboard;
+#[cfg(windows)]
+pub(crate) use windows_overlay::notify as notify_visual_cue;
 
 pub(crate) const SHORTCUT_MODIFIER_NAMES: [&str; 8] = [
     "leftctrl",

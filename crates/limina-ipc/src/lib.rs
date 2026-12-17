@@ -39,6 +39,7 @@ pub fn set_privileged_helper_enabled(enabled: bool) {
 
 mod capabilities;
 mod transport;
+mod visual;
 
 pub use capabilities::{CAPABILITY_MATRIX, CapabilityRow, Platform, Support, capability_matrix};
 pub use transport::{
@@ -56,6 +57,11 @@ pub use transport::{
 };
 #[cfg(windows)]
 pub use transport::{connect_privileged, connect_user, verify_authenticode};
+pub use visual::{
+    VISUAL_EDGE_FLASH_MS, VISUAL_EDGE_THICKNESS, VISUAL_RING_MS, VISUAL_RING_RADIUS,
+    VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect, cue_alpha, edge_flash_rect,
+    edge_point, ring_radius,
+};
 
 /// Resolve the daemon control endpoint. `LIMINA_CONTROL_SOCKET` overrides
 /// everything. On Unix a root-owned system daemon uses
@@ -280,6 +286,13 @@ pub enum Command {
     ReadNodeLog {
         max_lines: u16,
     },
+    /// Ask passive local overlays to identify one output screen.
+    IdentifyScreen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default)]
+        output: u16,
+    },
 }
 
 /// Receiver-local preference changes. This is deliberately separate from
@@ -310,6 +323,9 @@ pub struct SettingsPatch {
     /// Allow the Windows service to launch its privileged helper. Local-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_admin_windows: Option<bool>,
+    /// Enable passive visual edge/entry cues. Local-only and off by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_cues: Option<bool>,
     /// Let a remote Ctrl+Alt+Del chord invoke SendSAS. Local-only and gated by
     /// the enterprise SoftwareSASGeneration policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -604,6 +620,12 @@ pub struct Status {
     /// Most recent version, identity, network, or TLS handshake failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_peer_error: Option<LastPeerError>,
+    /// Whether local passive visual cues are enabled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub visual_cues: bool,
+    /// Most recent passive visual cue for local overlay renderers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_cue: Option<VisualCue>,
     /// Latest helper-process descriptors/handles sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_metrics: Option<HelperMetrics>,
@@ -1045,6 +1067,7 @@ mod tests {
                 remote_unlock_keep_after_unlock: true,
                 remote_unlock_grace_ms: 60_000,
                 allow_admin_windows: true,
+                visual_cues: true,
                 require_arm: true,
                 seat: "seat0".to_owned(),
                 local_input_present: Some(false),
@@ -1055,6 +1078,7 @@ mod tests {
                     connected: true,
                 }],
                 last_peer_error: None,
+                visual_cue: None,
                 helper_metrics: None,
                 input_latency_p50_ms: None,
                 input_latency_p99_ms: None,
@@ -1315,6 +1339,7 @@ mod tests {
                 remote_unlock_grace_ms: Some(60_000),
                 remote_unlock_keep_after_unlock: Some(true),
                 allow_admin_windows: Some(false),
+                visual_cues: None,
                 remote_sas: None,
                 emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
                 emergency_single_key: Some(false),

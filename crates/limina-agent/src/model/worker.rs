@@ -666,6 +666,26 @@ pub async fn worker(
             Action::SetDeviceName(name) => {
                 set_device_name(&socket, &model, name).await;
             }
+            Action::IdentifyScreen { peer, output } => {
+                let result = control(
+                    &socket,
+                    &Command::IdentifyScreen {
+                        target: Some(peer),
+                        output,
+                    },
+                )
+                .await;
+                if let Ok(mut model) = model.lock() {
+                    match result {
+                        Ok(reply) if reply.ok => {
+                            model.error = None;
+                            model.notice = Some(reply.message);
+                        }
+                        Ok(reply) => model.error = Some(reply.message),
+                        Err(err) => model.error = Some(err),
+                    }
+                }
+            }
             Action::UpdateSettings(patch) => {
                 update_settings(&socket, &model, patch).await;
             }
@@ -1035,6 +1055,11 @@ pub async fn worker(
                 }
             }
             Action::StatusUpdate { status, backend } => {
+                #[cfg(windows)]
+                let visual_cue = status
+                    .visual_cues
+                    .then(|| status.visual_cue.clone())
+                    .flatten();
                 let retry_resume = model
                     .lock()
                     .map(|mut model| {
@@ -1045,6 +1070,8 @@ pub async fn worker(
                             && !model.server.status.role.is_empty()
                     })
                     .unwrap_or(false);
+                #[cfg(windows)]
+                crate::platform::notify_visual_cue(visual_cue.as_ref());
                 if retry_resume {
                     attempt_resume(&socket, &model).await;
                 }

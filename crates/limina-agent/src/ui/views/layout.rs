@@ -713,6 +713,22 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                                 }
                             });
                     }
+                    if connected || is_local {
+                        ui.add_space(8.0);
+                        if AgentApp::secondary_button_enabled(
+                            ui,
+                            t(Key::LayoutIdentifyScreen),
+                            150.0,
+                            connected || is_local,
+                        )
+                        .clicked()
+                        {
+                            let _ = actions.send(Action::IdentifyScreen {
+                                peer: full_id.clone(),
+                                output: 0,
+                            });
+                        }
+                    }
                     if let Some(action) = manual_control_action(
                         is_local,
                         connected,

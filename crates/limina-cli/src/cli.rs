@@ -44,6 +44,7 @@ SETTINGS
   limina block add|remove|list       Manage shortcuts from other devices
   limina admin-windows on|off        Allow lock-screen and admin-window control
   limina remote-sas on|off           Allow remote Ctrl+Alt+Del on gated Windows hosts
+  limina visual-cues on|off          Enable passive edge and cursor visual cues
   limina shutdown [--yes]            Stop capture and exit Limina cleanly
 
 EXAMPLES
@@ -53,6 +54,7 @@ EXAMPLES
   limina topology move desk --x 1920 --y 0
   limina remote-unlock on --grace-ms 60000
   limina remote-sas on
+  limina visual-cues on
   limina capture off
 "
 )]
@@ -231,6 +233,15 @@ pub(crate) enum CommandLine {
     /// Requires `admin-windows on` and enterprise DisableCAD/SoftwareSASGeneration policy.
     RemoteSas {
         /// Accept (`on`) or refuse (`off`) remote SAS.
+        #[arg(value_enum)]
+        action: ToggleAction,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable passive edge flashes and cursor-entry visual cues.
+    VisualCues {
+        /// Enable (`on`) or disable (`off`) visual cues.
         #[arg(value_enum)]
         action: ToggleAction,
         /// Emit machine-readable JSON.
@@ -745,6 +756,7 @@ impl CommandLine {
             | Self::RemoteUnlock { json, .. }
             | Self::AdminWindows { json, .. }
             | Self::RemoteSas { json, .. }
+            | Self::VisualCues { json, .. }
             | Self::Lock { json }
             | Self::Unlock { json }
             | Self::Diag { json }

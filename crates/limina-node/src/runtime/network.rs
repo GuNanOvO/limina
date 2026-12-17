@@ -2190,6 +2190,11 @@ impl Runtime {
                 self.on_input_rejected(peer, source, epoch, seq, reason)
                     .await
             }
+            MeshMessage::IdentifyScreen { target, output } => {
+                if target.eq_ignore_ascii_case(&hex(&self.local.0)) {
+                    visual::identify_local(self, output);
+                }
+            }
             MeshMessage::LeaseClaim {
                 target,
                 source,

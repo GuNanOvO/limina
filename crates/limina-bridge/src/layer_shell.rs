@@ -31,7 +31,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
     LayerSurfaceConfigure,
 };
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
+    compositor::{CompositorHandler, CompositorState, Region},
     delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
     delegate_seat, delegate_shm,
     output::{OutputHandler, OutputInfo, OutputState},
@@ -46,6 +46,12 @@ use wayland_client::{
     protocol::{wl_buffer, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
 };
 
+use limina_ipc::{
+    VISUAL_EDGE_THICKNESS, VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect, cue_alpha,
+    edge_flash_rect, ring_radius,
+};
+use limina_proto::Side as CueSide;
+
 use crate::control::{ControlLink, StatusConnection, read_status};
 use crate::x11::{EdgeGate, EdgeHit};
 use crate::{edge_cancel_payload, edge_payload, screens_payload};
@@ -59,9 +65,34 @@ const REPORT_RETRY: Duration = Duration::from_millis(1000);
 const EDGE_REQUEST_TIMEOUT: Duration = Duration::from_millis(1_500);
 const STATUS_MISS_LIMIT: u8 = 2;
 const NAMESPACE: &str = "limina-edge";
+const VISUAL_NAMESPACE: &str = "limina-visual";
+
+/// Keep a single passive overlay buffer bounded so a malformed or huge output
+/// cannot force an unbounded shared-memory allocation.
+const VISUAL_MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const VISUAL_PINK_RED: u32 = 255;
+const VISUAL_PINK_GREEN: u32 = 120;
+const VISUAL_PINK_BLUE: u32 = 180;
+const VISUAL_SIDES: [CueSide; 4] = [CueSide::Left, CueSide::Right, CueSide::Top, CueSide::Bottom];
 
 /// Edges may be reported one logical pixel off due to fractional scaling.
 const SEAM_TOLERANCE: i32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerMode {
+    Edges,
+    VisualOnly,
+}
+
+impl LayerMode {
+    fn visual_only(self) -> bool {
+        matches!(self, Self::VisualOnly)
+    }
+
+    fn handles_edges(self) -> bool {
+        !self.visual_only()
+    }
+}
 
 /// Typed failure from the layer-shell backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +326,14 @@ pub fn generate_bars(outputs: &[OutputGeometry]) -> Vec<Bar> {
     bars
 }
 
+fn bars_for_mode(mode: LayerMode, outputs: &[OutputGeometry]) -> Vec<Bar> {
+    if mode.handles_edges() {
+        generate_bars(outputs)
+    } else {
+        Vec::new()
+    }
+}
+
 fn span(output: &OutputGeometry, side: Side) -> (i32, i32) {
     match side {
         Side::Left | Side::Right => (output.y, output.bottom()),
@@ -408,6 +447,292 @@ pub fn report_outputs_payload(outputs: &[OutputGeometry]) -> serde_json::Value {
     screens_payload(serde_json::Value::Array(outputs))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisualSurfaceConfig {
+    layer: Layer,
+    anchor: Anchor,
+    keyboard_interactivity: KeyboardInteractivity,
+    exclusive_zone: i32,
+    empty_input_region: bool,
+}
+
+/// Overlay configuration for passive cue surfaces: full-output Overlay layer
+/// with an explicitly empty input region and no keyboard focus.
+fn visual_surface_config() -> VisualSurfaceConfig {
+    VisualSurfaceConfig {
+        layer: Layer::Overlay,
+        anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+        keyboard_interactivity: KeyboardInteractivity::None,
+        exclusive_zone: -1,
+        empty_input_region: true,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisualSurfacePlan {
+    output: u16,
+    width: i32,
+    height: i32,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveVisualCue {
+    cue: VisualCue,
+    started: Instant,
+}
+
+#[derive(Debug, Default)]
+struct VisualCueState {
+    last_sequence: Option<u64>,
+    active: Option<ActiveVisualCue>,
+}
+
+impl VisualCueState {
+    /// Observe one successful status snapshot. Disabled settings or a missing
+    /// cue cancel an active overlay immediately; repeated sequences are
+    /// ignored between status polls.
+    fn observe(&mut self, enabled: bool, cue: Option<VisualCue>, now: Instant) {
+        if !enabled {
+            self.last_sequence = None;
+            self.active = None;
+            return;
+        }
+        let Some(cue) = cue else {
+            self.last_sequence = None;
+            self.active = None;
+            return;
+        };
+        if self.last_sequence == Some(cue.sequence) {
+            return;
+        }
+        self.last_sequence = Some(cue.sequence);
+        self.active = if cue.valid() {
+            Some(ActiveVisualCue { cue, started: now })
+        } else {
+            None
+        };
+    }
+
+    fn frame(&mut self, now: Instant) -> Option<CueFrame> {
+        let active = self.active.as_ref()?;
+        let elapsed_ms = u32::try_from(now.saturating_duration_since(active.started).as_millis())
+            .unwrap_or(u32::MAX);
+        if elapsed_ms >= active.cue.duration_ms {
+            self.active = None;
+            return None;
+        }
+        Some(CueFrame {
+            cue: active.cue.clone(),
+            elapsed_ms,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CueFrame {
+    cue: VisualCue,
+    elapsed_ms: u32,
+}
+
+fn visual_buffer_layout(width: i32, height: i32) -> Option<(i32, usize)> {
+    let rect = VisualRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    if !rect.is_valid() {
+        return None;
+    }
+    let stride = width.checked_mul(4)?;
+    let bytes = usize::try_from(stride)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    if bytes == 0 || bytes > VISUAL_MAX_BUFFER_BYTES || i32::try_from(bytes).is_err() {
+        return None;
+    }
+    Some((stride, bytes))
+}
+
+fn visual_plan_for_output(index: usize, output: &OutputGeometry) -> Option<VisualSurfacePlan> {
+    let id = output_id(index)?;
+    visual_buffer_layout(output.width, output.height)?;
+    Some(VisualSurfacePlan {
+        output: id,
+        width: output.width,
+        height: output.height,
+    })
+}
+
+/// Pick the outputs that need an overlay for a cue. IdentifyScreen covers every
+/// output; EdgeFlash/Enter cover only the cue's target output.
+fn plan_visual_surfaces(cue: &VisualCue, outputs: &[OutputGeometry]) -> Vec<VisualSurfacePlan> {
+    if !cue.valid() {
+        return Vec::new();
+    }
+    match cue.kind {
+        VisualCueKind::IdentifyScreen => outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, output)| visual_plan_for_output(index, output))
+            .collect(),
+        VisualCueKind::EdgeFlash | VisualCueKind::Enter => {
+            let index = usize::from(cue.output);
+            outputs
+                .get(index)
+                .and_then(|output| visual_plan_for_output(index, output))
+                .into_iter()
+                .collect()
+        }
+    }
+}
+
+fn blend_premul_pixel(pixels: &mut [u8], width: i32, x: i32, y: i32, alpha: u8) {
+    if alpha == 0 || width <= 0 || x < 0 || y < 0 {
+        return;
+    }
+    let offset = ((y as usize) * (width as usize) + x as usize) * 4;
+    let Some(pixel) = pixels.get_mut(offset..offset + 4) else {
+        return;
+    };
+    let source_alpha = u32::from(alpha);
+    let inverse = 255 - source_alpha;
+    let source_red = (VISUAL_PINK_RED * source_alpha + 127) / 255;
+    let source_green = (VISUAL_PINK_GREEN * source_alpha + 127) / 255;
+    let source_blue = (VISUAL_PINK_BLUE * source_alpha + 127) / 255;
+
+    let destination = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+    let destination_alpha = (destination >> 24) & 0xff;
+    let destination_red = (destination >> 16) & 0xff;
+    let destination_green = (destination >> 8) & 0xff;
+    let destination_blue = destination & 0xff;
+
+    let out_alpha = (source_alpha + (destination_alpha * inverse + 127) / 255).min(255);
+    let out_red = (source_red + (destination_red * inverse + 127) / 255).min(255);
+    let out_green = (source_green + (destination_green * inverse + 127) / 255).min(255);
+    let out_blue = (source_blue + (destination_blue * inverse + 127) / 255).min(255);
+    let out = (out_alpha << 24) | (out_red << 16) | (out_green << 8) | out_blue;
+    pixel.copy_from_slice(&out.to_ne_bytes());
+}
+
+fn fill_visual_rect(pixels: &mut [u8], width: i32, height: i32, rect: VisualRect, alpha: u8) {
+    let x_start = rect.x.max(0);
+    let y_start = rect.y.max(0);
+    let x_end = rect.x.saturating_add(rect.width).min(width);
+    let y_end = rect.y.saturating_add(rect.height).min(height);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            blend_premul_pixel(pixels, width, x, y, alpha);
+        }
+    }
+}
+
+fn draw_edge_band(pixels: &mut [u8], width: i32, height: i32, side: CueSide, alpha: u8) {
+    let rect = VisualRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    if let Some(band) = edge_flash_rect(rect, side, VISUAL_EDGE_THICKNESS) {
+        fill_visual_rect(pixels, width, height, band, alpha);
+    }
+}
+
+fn draw_visual_ring(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    center: (i32, i32),
+    radius: i32,
+    stroke: i32,
+    alpha: u8,
+) {
+    let (center_x, center_y) = center;
+    if radius <= 0 || stroke <= 0 || alpha == 0 {
+        return;
+    }
+    let outer = radius as f32 + stroke as f32 / 2.0 + 1.0;
+    let min_x = ((center_x as f32) - outer).floor().max(0.0) as i32;
+    let min_y = ((center_y as f32) - outer).floor().max(0.0) as i32;
+    let max_x = (((center_x as f32) + outer).ceil().min(width as f32)) as i32;
+    let max_y = (((center_y as f32) + outer).ceil().min(height as f32)) as i32;
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+    let half_stroke = stroke as f32 / 2.0;
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let dx = x as f32 + 0.5 - center_x as f32;
+            let dy = y as f32 + 0.5 - center_y as f32;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let distance_from_ring = (distance - radius as f32).abs();
+            let coverage = (half_stroke + 0.5 - distance_from_ring).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                let pixel_alpha = (f32::from(alpha) * coverage).round().clamp(0.0, 255.0) as u8;
+                if pixel_alpha > 0 {
+                    blend_premul_pixel(pixels, width, x, y, pixel_alpha);
+                }
+            }
+        }
+    }
+}
+
+/// Draw one cue frame into a bounded output-local ARGB8888 buffer.
+fn render_visual_cue(pixels: &mut [u8], width: i32, height: i32, cue: &VisualCue, elapsed_ms: u32) {
+    let Some((_, bytes)) = visual_buffer_layout(width, height) else {
+        return;
+    };
+    if pixels.len() < bytes {
+        return;
+    }
+    let pixels = &mut pixels[..bytes];
+    pixels.fill(0);
+    if !cue.valid() {
+        return;
+    }
+    let alpha = cue_alpha(elapsed_ms, cue.duration_ms);
+    if alpha <= 0.0 {
+        return;
+    }
+    let base_alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if base_alpha == 0 {
+        return;
+    }
+    match cue.kind {
+        VisualCueKind::EdgeFlash => {
+            if let Some(side) = cue.side {
+                draw_edge_band(pixels, width, height, side, base_alpha);
+            }
+        }
+        VisualCueKind::Enter => {
+            if let Some(side) = cue.side {
+                draw_edge_band(pixels, width, height, side, base_alpha);
+            }
+            if let (Some(x), Some(y)) = (cue.x, cue.y) {
+                let phase = (elapsed_ms as f32 / cue.duration_ms as f32).clamp(0.0, 1.0);
+                draw_visual_ring(
+                    pixels,
+                    width,
+                    height,
+                    (x, y),
+                    ring_radius(phase),
+                    VISUAL_RING_STROKE,
+                    base_alpha,
+                );
+            }
+        }
+        VisualCueKind::IdentifyScreen => {
+            for side in VISUAL_SIDES {
+                draw_edge_band(pixels, width, height, side, base_alpha);
+            }
+        }
+    }
+}
+
 struct TrackedOutput {
     output: wl_output::WlOutput,
     geometry: OutputGeometry,
@@ -444,6 +769,31 @@ impl Drop for BarSurface {
     }
 }
 
+struct VisualBuffer {
+    buffer: wl_buffer::WlBuffer,
+    pool: RawPool,
+}
+
+impl Drop for VisualBuffer {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        // The pool is destroyed when RawPool drops after the buffer.
+    }
+}
+
+struct VisualSurface {
+    // Field order ensures the layer role/surface is destroyed before the
+    // buffer and its pool, and the input region is destroyed last.
+    layer: LayerSurface,
+    buffer: VisualBuffer,
+    _region: Region,
+    output: u16,
+    width: i32,
+    height: i32,
+    configured: bool,
+    busy: bool,
+}
+
 struct LayerShellState {
     conn: Connection,
     registry_state: RegistryState,
@@ -453,8 +803,11 @@ struct LayerShellState {
     compositor: CompositorState,
     layer_shell: LayerShell,
     viewporter: Option<wp_viewporter::WpViewporter>,
-    transparent: wl_buffer::WlBuffer,
+    transparent: Option<wl_buffer::WlBuffer>,
+    mode: LayerMode,
     bars: Vec<BarSurface>,
+    visual: VisualCueState,
+    visual_surfaces: Vec<VisualSurface>,
     tracked: Vec<TrackedOutput>,
     geometry: Vec<OutputGeometry>,
     outputs_dirty: bool,
@@ -516,18 +869,21 @@ impl LayerShellState {
             if !self.force_rebuild && same_geometry(&current, &self.geometry) {
                 self.outputs_dirty = false;
             } else if self.force_rebuild
-                || self.bars.is_empty()
+                || (self.mode.handles_edges() && self.bars.is_empty())
                 || now.duration_since(self.last_rebuild) >= REBUILD_THROTTLE
             {
                 self.apply_outputs(current, qh)?;
             }
         }
-        if self.pointer_bar.is_some() {
-            self.attempt_edge(Instant::now(), false);
-        }
-        self.reconcile_cursor();
-        if now >= self.report_retry_at {
-            self.report_outputs(now);
+        self.sync_visual_cue(qh)?;
+        if self.mode.handles_edges() {
+            if self.pointer_bar.is_some() {
+                self.attempt_edge(Instant::now(), false);
+            }
+            self.reconcile_cursor();
+            if now >= self.report_retry_at {
+                self.report_outputs(now);
+            }
         }
         Ok(())
     }
@@ -537,10 +893,19 @@ impl LayerShellState {
         tracked: Vec<TrackedOutput>,
         qh: &QueueHandle<Self>,
     ) -> Result<(), LayerShellError> {
-        self.leave_bar();
-        self.reconcile_cursor();
-        self.bars.clear();
-        self.geometry = tracked.iter().map(|entry| entry.geometry.clone()).collect();
+        if self.mode.handles_edges() {
+            self.leave_bar();
+            self.reconcile_cursor();
+            self.bars.clear();
+        }
+        let next_geometry = tracked
+            .iter()
+            .map(|entry| entry.geometry.clone())
+            .collect::<Vec<_>>();
+        if next_geometry != self.geometry {
+            self.clear_visual_surfaces();
+        }
+        self.geometry = next_geometry;
         self.tracked = tracked;
         self.rebuild_bars(qh)?;
         self.last_rebuild = Instant::now();
@@ -549,8 +914,193 @@ impl LayerShellState {
         Ok(())
     }
 
+    fn clear_visual_surfaces(&mut self) {
+        if self.visual_surfaces.is_empty() {
+            return;
+        }
+        self.visual_surfaces.clear();
+        let _ = self.conn.flush();
+    }
+
+    fn visual_surface_matches(
+        output: u16,
+        width: i32,
+        height: i32,
+        surface: &VisualSurface,
+    ) -> bool {
+        surface.output == output && surface.width == width && surface.height == height
+    }
+
+    fn visual_surfaces_match_cue(&self, cue: &VisualCue) -> bool {
+        if !cue.valid() {
+            return self.visual_surfaces.is_empty();
+        }
+        match cue.kind {
+            VisualCueKind::IdentifyScreen => {
+                let mut surface_index = 0usize;
+                for (output_index, output) in self.geometry.iter().enumerate() {
+                    let Some(plan) = visual_plan_for_output(output_index, output) else {
+                        continue;
+                    };
+                    let Some(surface) = self.visual_surfaces.get(surface_index) else {
+                        return false;
+                    };
+                    if !Self::visual_surface_matches(plan.output, plan.width, plan.height, surface)
+                    {
+                        return false;
+                    }
+                    surface_index += 1;
+                }
+                surface_index == self.visual_surfaces.len()
+            }
+            VisualCueKind::EdgeFlash | VisualCueKind::Enter => {
+                let output_index = usize::from(cue.output);
+                let Some(plan) = self
+                    .geometry
+                    .get(output_index)
+                    .and_then(|output| visual_plan_for_output(output_index, output))
+                else {
+                    return self.visual_surfaces.is_empty();
+                };
+                self.visual_surfaces.len() == 1
+                    && Self::visual_surface_matches(
+                        plan.output,
+                        plan.width,
+                        plan.height,
+                        &self.visual_surfaces[0],
+                    )
+            }
+        }
+    }
+
+    fn sync_visual_cue(&mut self, qh: &QueueHandle<Self>) -> Result<(), LayerShellError> {
+        let frame = self.visual.frame(Instant::now());
+        let Some(frame) = frame else {
+            self.clear_visual_surfaces();
+            return Ok(());
+        };
+        if !self.visual_surfaces_match_cue(&frame.cue) {
+            let plans = plan_visual_surfaces(&frame.cue, &self.geometry);
+            self.clear_visual_surfaces();
+            for plan in &plans {
+                match self.create_visual_surface(plan, qh) {
+                    Ok(surface) => self.visual_surfaces.push(surface),
+                    Err(err) => {
+                        self.clear_visual_surfaces();
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        for index in 0..self.visual_surfaces.len() {
+            self.present_visual_surface(index, &frame);
+        }
+        Ok(())
+    }
+
+    fn create_visual_surface(
+        &mut self,
+        plan: &VisualSurfacePlan,
+        qh: &QueueHandle<Self>,
+    ) -> Result<VisualSurface, LayerShellError> {
+        let Some(tracked) = self.tracked.get(usize::from(plan.output)) else {
+            return Err(LayerShellError::Runtime(format!(
+                "visual cue output {} is unavailable",
+                plan.output
+            )));
+        };
+        let Some((stride, bytes)) = visual_buffer_layout(plan.width, plan.height) else {
+            return Err(LayerShellError::Runtime(
+                "visual cue buffer is out of bounds".to_owned(),
+            ));
+        };
+        let mut pool = RawPool::new(bytes, &self.shm).map_err(|err| {
+            LayerShellError::Runtime(format!("cannot allocate visual cue buffer: {err}"))
+        })?;
+        pool.mmap()[..bytes].fill(0);
+        let buffer = pool.create_buffer(
+            0,
+            plan.width,
+            plan.height,
+            stride,
+            wl_shm::Format::Argb8888,
+            (),
+            qh,
+        );
+        let region = Region::new(&self.compositor).map_err(|err| {
+            LayerShellError::Runtime(format!("cannot create empty input region: {err}"))
+        })?;
+        let surface = self.compositor.create_surface(qh);
+        let config = visual_surface_config();
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            config.layer,
+            Some(VISUAL_NAMESPACE),
+            Some(&tracked.output),
+        );
+        layer.set_anchor(config.anchor);
+        layer.set_size(
+            u32::try_from(plan.width).unwrap_or(1),
+            u32::try_from(plan.height).unwrap_or(1),
+        );
+        layer.set_exclusive_zone(config.exclusive_zone);
+        layer.set_keyboard_interactivity(config.keyboard_interactivity);
+        if config.empty_input_region {
+            layer.set_input_region(Some(region.wl_region()));
+        }
+        // Layer-shell requires a buffer-less initial commit; the first frame
+        // is attached from configure once the role is ready.
+        layer.commit();
+        Ok(VisualSurface {
+            layer,
+            buffer: VisualBuffer { buffer, pool },
+            _region: region,
+            output: plan.output,
+            width: plan.width,
+            height: plan.height,
+            configured: false,
+            busy: false,
+        })
+    }
+
+    fn present_visual_surface(&mut self, index: usize, frame: &CueFrame) {
+        let Some(surface) = self.visual_surfaces.get_mut(index) else {
+            return;
+        };
+        if !surface.configured || surface.busy {
+            return;
+        }
+        let width = surface.width;
+        let height = surface.height;
+        let Some((_, bytes)) = visual_buffer_layout(width, height) else {
+            return;
+        };
+        {
+            let mmap = surface.buffer.pool.mmap();
+            if mmap.len() < bytes {
+                return;
+            }
+            render_visual_cue(
+                &mut mmap[..bytes],
+                width,
+                height,
+                &frame.cue,
+                frame.elapsed_ms,
+            );
+        }
+        surface.layer.wl_surface().damage(0, 0, width, height);
+        surface.layer.attach(Some(&surface.buffer.buffer), 0, 0);
+        surface.layer.commit();
+        surface.busy = true;
+    }
+
     fn rebuild_bars(&mut self, qh: &QueueHandle<Self>) -> Result<(), LayerShellError> {
-        let bars = generate_bars(&self.geometry);
+        let bars = bars_for_mode(self.mode, &self.geometry);
+        if bars.is_empty() {
+            self.bars.clear();
+            return Ok(());
+        }
         let use_viewporter = self.viewporter.is_some();
         let mut fallback_buffers = Vec::new();
         if !use_viewporter && !bars.is_empty() {
@@ -618,7 +1168,9 @@ impl LayerShellState {
             // would only capture a single pixel, so fall back to equally
             // transparent bar-sized shm buffers.
             let buffer = if use_viewporter {
-                self.transparent.clone()
+                self.transparent.clone().ok_or_else(|| {
+                    LayerShellError::Runtime("missing transparent edge buffer".to_owned())
+                })?
             } else {
                 fallback_buffers.get(index).cloned().ok_or_else(|| {
                     LayerShellError::Runtime("missing transparent edge buffer".to_owned())
@@ -668,17 +1220,24 @@ impl LayerShellState {
     }
 
     fn poll_status(&mut self) {
-        let remote = read_status(&self.socket, &mut self.status_connection)
-            .map(|status| status.enabled && status.peer.is_some());
-        match remote {
-            Some(remote) => {
-                self.remote_focus = Some(remote);
-                self.status_misses = 0;
+        let now = Instant::now();
+        let status = read_status(&self.socket, &mut self.status_connection);
+        match status {
+            Some(status) => {
+                if self.mode.handles_edges() {
+                    let remote = status.enabled && status.peer.is_some();
+                    self.remote_focus = Some(remote);
+                    self.status_misses = 0;
+                }
+                self.visual
+                    .observe(status.visual_cues, status.visual_cue, now);
             }
             None => {
-                self.status_misses = self.status_misses.saturating_add(1);
-                if self.status_misses >= STATUS_MISS_LIMIT {
-                    self.remote_focus = None;
+                if self.mode.handles_edges() {
+                    self.status_misses = self.status_misses.saturating_add(1);
+                    if self.status_misses >= STATUS_MISS_LIMIT {
+                        self.remote_focus = None;
+                    }
                 }
             }
         }
@@ -835,8 +1394,11 @@ impl LayerShellState {
     }
 
     fn shutdown(&mut self) {
-        self.leave_bar();
-        self.reconcile_cursor();
+        if self.mode.handles_edges() {
+            self.leave_bar();
+            self.reconcile_cursor();
+        }
+        self.visual_surfaces.clear();
         self.bars.clear();
         let _ = self.conn.flush();
     }
@@ -845,10 +1407,13 @@ impl LayerShellState {
 impl Drop for LayerShellState {
     fn drop(&mut self) {
         // Error paths (Wayland disconnect, protocol failure) drop the state
-        // without calling shutdown. Destroy every bar and restore the cursor
-        // before the pointer and seat objects disappear.
-        self.leave_bar();
-        self.show_cursor();
+        // without calling shutdown. Destroy every overlay/bar and restore the
+        // cursor before the pointer and seat objects disappear.
+        if self.mode.handles_edges() {
+            self.leave_bar();
+            self.show_cursor();
+        }
+        self.visual_surfaces.clear();
         self.bars.clear();
         let _ = self.conn.flush();
     }
@@ -906,11 +1471,47 @@ fn bind_viewporter(
     }
 }
 
+pub(crate) struct VisualOverlay {
+    stop: Arc<AtomicBool>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl VisualOverlay {
+    pub(crate) fn spawn(socket: PathBuf) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            if let Err(err) = run_loop(socket, Duration::ZERO, worker_stop, LayerMode::VisualOnly) {
+                eprintln!("limina-bridge: visual cue overlay unavailable: {err}");
+            }
+        });
+        Self {
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    pub(crate) async fn shutdown(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), worker).await;
+        }
+    }
+}
+
+impl Drop for VisualOverlay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Run the layer-shell backend until a shutdown signal arrives.
 pub async fn run(socket: PathBuf, repeat: Duration) -> Result<(), LayerShellError> {
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = stop.clone();
-    let mut worker = tokio::task::spawn_blocking(move || run_loop(socket, repeat, worker_stop));
+    let mut worker = tokio::task::spawn_blocking(move || {
+        run_loop(socket, repeat, worker_stop, LayerMode::Edges)
+    });
     let signal = tokio::select! {
         result = &mut worker => {
             let outcome = result.map_err(|err| {
@@ -940,6 +1541,7 @@ fn run_loop(
     socket: PathBuf,
     repeat: Duration,
     stop: Arc<AtomicBool>,
+    mode: LayerMode,
 ) -> Result<(), LayerShellError> {
     let conn = Connection::connect_to_env().map_err(|err| {
         LayerShellError::Unavailable(format!("cannot connect to the Wayland display: {err}"))
@@ -958,14 +1560,21 @@ fn run_loop(
     })?;
     let shm = Shm::bind(&globals, &qh)
         .map_err(|err| LayerShellError::Unavailable(format!("wl_shm is unavailable: {err}")))?;
-    let viewporter = bind_viewporter(&globals, &qh);
+    let viewporter = if mode.handles_edges() {
+        bind_viewporter(&globals, &qh)
+    } else {
+        None
+    };
 
-    let mut transparent_pool = RawPool::new(4, &shm).map_err(|err| {
-        LayerShellError::Runtime(format!("cannot allocate transparent buffer: {err}"))
-    })?;
-    transparent_pool.mmap()[..4].fill(0);
-    let transparent = transparent_pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, (), &qh);
-    drop(transparent_pool);
+    let transparent = if mode.handles_edges() {
+        let mut pool = RawPool::new(4, &shm).map_err(|err| {
+            LayerShellError::Runtime(format!("cannot allocate transparent buffer: {err}"))
+        })?;
+        pool.mmap()[..4].fill(0);
+        Some(pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, (), &qh))
+    } else {
+        None
+    };
 
     let mut state = LayerShellState {
         conn: conn.clone(),
@@ -977,7 +1586,10 @@ fn run_loop(
         layer_shell,
         viewporter,
         transparent,
+        mode,
         bars: Vec::new(),
+        visual: VisualCueState::default(),
+        visual_surfaces: Vec::new(),
         tracked: Vec::new(),
         geometry: Vec::new(),
         outputs_dirty: false,
@@ -1097,6 +1709,8 @@ impl OutputHandler for LayerShellState {
         _output: wl_output::WlOutput,
     ) {
         self.outputs_dirty = true;
+        self.force_rebuild = true;
+        self.clear_visual_surfaces();
     }
 }
 
@@ -1120,7 +1734,10 @@ impl SeatHandler for LayerShellState {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if capability != Capability::Pointer || self.seat_pointer.is_some() {
+        if !self.mode.handles_edges()
+            || capability != Capability::Pointer
+            || self.seat_pointer.is_some()
+        {
             return;
         }
         let surface = self.compositor.create_surface(qh);
@@ -1155,6 +1772,9 @@ impl SeatHandler for LayerShellState {
 
 impl LayerShellState {
     fn release_pointer(&mut self) {
+        if !self.mode.handles_edges() {
+            return;
+        }
         self.leave_bar();
         self.show_cursor();
         self.seat_pointer = None;
@@ -1165,7 +1785,16 @@ impl LayerShellState {
 }
 
 impl LayerShellHandler for LayerShellState {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+    fn closed(&mut self, conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        if let Some(index) = self
+            .visual_surfaces
+            .iter()
+            .position(|entry| entry.layer == *layer)
+        {
+            self.visual_surfaces.remove(index);
+            let _ = conn.flush();
+            return;
+        }
         let Some(index) = self.bars.iter().position(|entry| entry.layer == *layer) else {
             return;
         };
@@ -1194,6 +1823,19 @@ impl LayerShellHandler for LayerShellState {
         _configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        if let Some(index) = self
+            .visual_surfaces
+            .iter()
+            .position(|entry| entry.layer == *layer)
+        {
+            if !self.visual_surfaces[index].configured {
+                self.visual_surfaces[index].configured = true;
+                if let Some(frame) = self.visual.frame(Instant::now()) {
+                    self.present_visual_surface(index, &frame);
+                }
+            }
+            return;
+        }
         let Some(entry) = self.bars.iter_mut().find(|entry| entry.layer == *layer) else {
             return;
         };
@@ -1217,6 +1859,9 @@ impl PointerHandler for LayerShellState {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        if !self.mode.handles_edges() {
+            return;
+        }
         let mut changed = false;
         for event in events {
             match event.kind {
@@ -1262,15 +1907,25 @@ impl ProvidesRegistryState for LayerShellState {
 
 impl Dispatch<wl_buffer::WlBuffer, (), LayerShellState> for LayerShellState {
     fn event(
-        _state: &mut Self,
-        _buffer: &wl_buffer::WlBuffer,
-        _event: wl_buffer::Event,
+        state: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        // The buffers are never modified or reused, so wl_buffer.release is
-        // informational only.
+        // Edge buffers are never modified; visual overlay buffers are rewritten
+        // only after the compositor releases them.
+        if matches!(event, wl_buffer::Event::Release) {
+            let id = buffer.id();
+            if let Some(surface) = state
+                .visual_surfaces
+                .iter_mut()
+                .find(|surface| surface.buffer.buffer.id() == id)
+            {
+                surface.busy = false;
+            }
+        }
     }
 }
 
@@ -1728,5 +2383,199 @@ mod tests {
         };
         assert_eq!(bottom.anchor(), Anchor::BOTTOM | Anchor::LEFT);
         assert_eq!(bottom.margins(), (0, 0, 0, 300));
+    }
+
+    fn pixel(pixels: &[u8], width: i32, x: i32, y: i32) -> u32 {
+        let offset = ((y * width + x) * 4) as usize;
+        u32::from_ne_bytes([
+            pixels[offset],
+            pixels[offset + 1],
+            pixels[offset + 2],
+            pixels[offset + 3],
+        ])
+    }
+
+    fn premultiplied_pink(pixel: u32) -> bool {
+        let alpha = (pixel >> 24) & 0xff;
+        let red = (pixel >> 16) & 0xff;
+        let green = (pixel >> 8) & 0xff;
+        let blue = pixel & 0xff;
+        alpha > 0 && red <= alpha && green <= alpha && blue <= alpha && red >= blue && blue >= green
+    }
+
+    #[test]
+    fn visual_cue_plans_select_target_or_all_outputs() {
+        let outputs = [
+            output("DP-1", 0, 0, 1920, 1080),
+            output("DP-2", 1920, 0, 1280, 720),
+        ];
+        let edge = VisualCue::edge_flash(1, 1, CueSide::Right);
+        assert_eq!(
+            plan_visual_surfaces(&edge, &outputs),
+            [VisualSurfacePlan {
+                output: 1,
+                width: 1280,
+                height: 720,
+            }]
+        );
+        let enter = VisualCue::enter(2, 0, CueSide::Left, 4, 20);
+        assert_eq!(
+            plan_visual_surfaces(&enter, &outputs),
+            [VisualSurfacePlan {
+                output: 0,
+                width: 1920,
+                height: 1080,
+            }]
+        );
+        let identify = VisualCue::identify_screen(3, 0);
+        assert_eq!(
+            plan_visual_surfaces(&identify, &outputs),
+            [
+                VisualSurfacePlan {
+                    output: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                VisualSurfacePlan {
+                    output: 1,
+                    width: 1280,
+                    height: 720,
+                },
+            ]
+        );
+        let missing = VisualCue::edge_flash(4, 7, CueSide::Left);
+        assert!(plan_visual_surfaces(&missing, &outputs).is_empty());
+        let mut invalid = edge;
+        invalid.duration_ms = 0;
+        assert!(plan_visual_surfaces(&invalid, &outputs).is_empty());
+    }
+
+    #[test]
+    fn visual_buffers_are_bounded() {
+        assert!(visual_buffer_layout(1920, 1080).is_some());
+        assert!(visual_buffer_layout(3840, 2160).is_some());
+        assert!(visual_buffer_layout(8000, 5000).is_none());
+        assert!(visual_buffer_layout(0, 100).is_none());
+        assert!(visual_buffer_layout(-1, 100).is_none());
+        let oversized = [output("DP-1", 0, 0, 8000, 5000)];
+        assert!(plan_visual_surfaces(&VisualCue::identify_screen(1, 0), &oversized).is_empty());
+    }
+
+    #[test]
+    fn visual_cue_state_ignores_duplicates_and_stops_when_disabled_or_missing() {
+        let now = Instant::now();
+        let cue = VisualCue::edge_flash(7, 0, CueSide::Left);
+        let mut state = VisualCueState::default();
+
+        state.observe(false, Some(cue.clone()), now);
+        assert!(state.frame(now).is_none());
+        assert!(state.active.is_none());
+        assert_eq!(state.last_sequence, None);
+
+        state.observe(true, Some(cue.clone()), now);
+        assert!(state.frame(now + Duration::from_millis(10)).is_some());
+        let started = state.active.as_ref().expect("active cue").started;
+        state.observe(true, Some(cue.clone()), now + Duration::from_millis(30));
+        assert_eq!(state.active.as_ref().expect("active cue").started, started);
+
+        assert!(
+            state
+                .frame(now + Duration::from_millis(u64::from(cue.duration_ms)))
+                .is_none()
+        );
+        state.observe(true, None, now + Duration::from_millis(400));
+        assert!(state.active.is_none());
+        state.observe(true, Some(cue.clone()), now + Duration::from_millis(410));
+        assert!(state.frame(now + Duration::from_millis(420)).is_some());
+
+        state.observe(true, None, now + Duration::from_millis(430));
+        assert!(state.frame(now + Duration::from_millis(440)).is_none());
+        state.observe(true, Some(cue.clone()), now + Duration::from_millis(450));
+        assert!(state.frame(now + Duration::from_millis(460)).is_some());
+        state.observe(false, Some(cue), now + Duration::from_millis(470));
+        assert!(state.frame(now + Duration::from_millis(480)).is_none());
+        assert_eq!(state.last_sequence, None);
+    }
+
+    #[test]
+    fn edge_flash_draws_six_pixel_premultiplied_band_and_fades() {
+        let width = 100;
+        let height = 80;
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let cue = VisualCue::edge_flash(1, 0, CueSide::Left);
+
+        render_visual_cue(&mut pixels, width, height, &cue, 0);
+        assert!(pixels.iter().all(|byte| *byte == 0));
+
+        render_visual_cue(&mut pixels, width, height, &cue, 50);
+        let early = pixel(&pixels, width, 0, 40);
+        assert!(premultiplied_pink(early));
+        assert!(premultiplied_pink(pixel(&pixels, width, 5, 0)));
+        assert_eq!(pixel(&pixels, width, 6, 40), 0);
+        assert_eq!(pixel(&pixels, width, 90, 40), 0);
+
+        render_visual_cue(&mut pixels, width, height, &cue, 250);
+        let late = pixel(&pixels, width, 0, 40);
+        assert!(premultiplied_pink(late));
+        assert!(late >> 24 < early >> 24);
+
+        render_visual_cue(&mut pixels, width, height, &cue, cue.duration_ms);
+        assert!(pixels.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn enter_draws_both_edge_band_and_expanding_ring() {
+        let width = 120;
+        let height = 90;
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let cue = VisualCue::enter(2, 0, CueSide::Right, 60, 45);
+
+        render_visual_cue(&mut pixels, width, height, &cue, 150);
+        for y in 0..height {
+            assert!(premultiplied_pink(pixel(&pixels, width, 119, y)));
+        }
+        assert_eq!(pixel(&pixels, width, 10, 10), 0);
+        let ring_pixels = (0..114)
+            .flat_map(|x| (0..height).map(move |y| (x, y)))
+            .filter(|&(x, y)| premultiplied_pink(pixel(&pixels, width, x, y)))
+            .count();
+        assert!(ring_pixels > 0);
+    }
+
+    #[test]
+    fn identify_screen_draws_all_four_edge_bands() {
+        let width = 100;
+        let height = 80;
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let cue = VisualCue::identify_screen(3, 0);
+
+        render_visual_cue(&mut pixels, width, height, &cue, 100);
+        assert!(premultiplied_pink(pixel(&pixels, width, 0, 40)));
+        assert!(premultiplied_pink(pixel(&pixels, width, 99, 40)));
+        assert!(premultiplied_pink(pixel(&pixels, width, 40, 0)));
+        assert!(premultiplied_pink(pixel(&pixels, width, 40, 79)));
+        assert_eq!(pixel(&pixels, width, 40, 40), 0);
+    }
+
+    #[test]
+    fn visual_only_mode_creates_no_edge_bars_or_pointer_handling() {
+        let outputs = [output("DP-1", 0, 0, 1920, 1080)];
+        assert!(bars_for_mode(LayerMode::VisualOnly, &outputs).is_empty());
+        assert!(!LayerMode::VisualOnly.handles_edges());
+        assert_eq!(bars_for_mode(LayerMode::Edges, &outputs).len(), 4);
+        assert!(LayerMode::Edges.handles_edges());
+    }
+
+    #[test]
+    fn visual_overlay_config_is_passive_with_empty_input_region() {
+        let config = visual_surface_config();
+        assert_eq!(config.layer, Layer::Overlay);
+        assert_eq!(
+            config.anchor,
+            Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT
+        );
+        assert_eq!(config.keyboard_interactivity, KeyboardInteractivity::None);
+        assert_eq!(config.exclusive_zone, -1);
+        assert!(config.empty_input_region);
     }
 }

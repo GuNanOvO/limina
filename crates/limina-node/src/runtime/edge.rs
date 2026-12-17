@@ -485,6 +485,7 @@ impl Runtime {
             reply,
         };
         self.pending_lease = Some(pending);
+        visual::publish(self, limina_ipc::VisualCue::edge_flash(0, output, side));
         self.mesh
             .send(
                 target,

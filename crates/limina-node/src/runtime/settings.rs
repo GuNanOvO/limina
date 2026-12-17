@@ -54,6 +54,9 @@ pub(super) fn apply_settings_patch_for(
             settings.remote_sas = false;
         }
     }
+    if let Some(visual_cues) = patch.visual_cues {
+        settings.visual_cues = visual_cues;
+    }
     if let Some(remote_sas) = patch.remote_sas {
         if remote_sas && windows && !settings.allow_admin_windows {
             return Err("remote_sas requires allow_admin_windows on Windows".to_owned());
@@ -262,6 +265,15 @@ impl Runtime {
         if !settings.remote_sas {
             self.input_telemetry.sas_armed = false;
         }
+        if !settings.visual_cues {
+            if let Ok(mut status) = self.shared_status.lock() {
+                status.visual_cue = None;
+            }
+        }
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.visual_cues = settings.visual_cues;
+        }
+        self.shared_status.mark_dirty();
         self.pending_input_ack = None;
         self.edge_state.emergency = Some(emergency);
         self.focus_state.focus_watchdog.configure(

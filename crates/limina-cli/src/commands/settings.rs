@@ -168,6 +168,19 @@ pub(crate) fn update_remote_unlock(
     send_reply(socket, &Command::UpdateSettings { patch }, json)
 }
 
+pub(crate) fn update_visual_cues(socket: &Path, enabled: bool, json: bool) -> ExitCode {
+    send_reply(
+        socket,
+        &Command::UpdateSettings {
+            patch: SettingsPatch {
+                visual_cues: Some(enabled),
+                ..SettingsPatch::default()
+            },
+        },
+        json,
+    )
+}
+
 pub(crate) fn update_remote_sas(socket: &Path, enabled: bool, json: bool) -> ExitCode {
     send_reply(
         socket,

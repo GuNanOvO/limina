@@ -8,6 +8,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
+import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -21,6 +22,13 @@ const INTERFACE_NAME = 'org.limina.GnomeShell.Bridge';
 // Re-arm a barrier even if Mutter fails to deliver its "left" signal (for
 // example when a barrier is torn down while the pointer is held on it).
 const LATCH_TIMEOUT_MS = 1500;
+
+const VISUAL_EDGE_THICKNESS = 6;
+const VISUAL_RING_RADIUS = 28;
+const VISUAL_RING_STROKE = 4;
+const VISUAL_CUE_COLOR = '#ff8fb8';
+const VISUAL_TICK_MS = 16;
+const VISUAL_SIDES = ['left', 'right', 'top', 'bottom'];
 
 const INTERFACE_XML = `
 <node>
@@ -40,6 +48,15 @@ const INTERFACE_XML = `
     <method name="SetCursorHidden">
       <arg name="hidden" type="b" direction="in"/>
     </method>
+    <method name="ShowVisualCue">
+      <arg name="kind" type="s" direction="in"/>
+      <arg name="output" type="q" direction="in"/>
+      <arg name="side" type="s" direction="in"/>
+      <arg name="x" type="i" direction="in"/>
+      <arg name="y" type="i" direction="in"/>
+      <arg name="duration_ms" type="u" direction="in"/>
+    </method>
+    <method name="ClearVisualCue"/>
     <method name="Ping">
       <arg name="result" type="u" direction="out"/>
     </method>
@@ -58,6 +75,9 @@ export default class LiminaEdgeBridgeExtension extends Extension {
     _dbusConnection = null;
     _busOwnerId = 0;
     _cursorHidden = false;
+    _visualOverlay = null;
+    _visualCue = null;
+    _visualTimeoutId = 0;
 
     enable() {
         this._teardown();
@@ -84,6 +104,14 @@ export default class LiminaEdgeBridgeExtension extends Extension {
         this._applyCursor(Boolean(hidden));
     }
 
+    ShowVisualCue(kind, output, side, x, y, durationMs) {
+        this._showVisualCue(kind, output, side, x, y, durationMs);
+    }
+
+    ClearVisualCue() {
+        this._clearVisualCue();
+    }
+
     Ping() {
         // The session bridge subscribes to Outputs before it pings. Replaying
         // the current geometry here lets a bridge that starts after the
@@ -95,6 +123,7 @@ export default class LiminaEdgeBridgeExtension extends Extension {
     _teardown() {
         this._disconnectMonitors();
         this._destroyBarriers();
+        this._clearVisualCue();
         this._unexportDbus();
         this._restoreCursor();
     }
@@ -112,6 +141,7 @@ export default class LiminaEdgeBridgeExtension extends Extension {
 
     _rebuild() {
         this._destroyBarriers();
+        this._clearVisualCue();
 
         let outputs = [];
         try {
@@ -359,6 +389,156 @@ export default class LiminaEdgeBridgeExtension extends Extension {
         }
     }
 
+    _showVisualCue(kind, output, side, x, y, durationMs) {
+        this._clearVisualCue();
+
+        const geometry = this._outputById.get(output);
+        if (!geometry)
+            return;
+        const duration = Number(durationMs);
+        if (!Number.isFinite(duration) || duration <= 0)
+            return;
+        const effectiveDuration = Math.round(Math.min(5000, Math.max(1, duration)));
+        const width = Math.round(geometry.width);
+        const height = Math.round(geometry.height);
+        if (width < 1 || height < 1)
+            return;
+
+        const bands = [];
+        let hasRing = false;
+        let ringX = 0;
+        let ringY = 0;
+        if (kind === 'edge_flash') {
+            const band = edgeBand(side, width, height);
+            if (!band)
+                return;
+            bands.push(band);
+        } else if (kind === 'identify_screen') {
+            for (const candidate of VISUAL_SIDES) {
+                const band = edgeBand(candidate, width, height);
+                if (band)
+                    bands.push(band);
+            }
+        } else if (kind === 'enter') {
+            const band = edgeBand(side, width, height);
+            if (!band)
+                return;
+            bands.push(band);
+            ringX = Number(x);
+            ringY = Number(y);
+            if (!Number.isFinite(ringX) || !Number.isFinite(ringY))
+                return;
+            hasRing = true;
+        } else {
+            return;
+        }
+
+        const overlay = new St.Widget({
+            reactive: false,
+            can_focus: false,
+            track_hover: false,
+        });
+        overlay.set_position(Math.round(geometry.x), Math.round(geometry.y));
+        overlay.set_size(width, height);
+        overlay.opacity = 0;
+
+        for (const band of bands) {
+            const widget = new St.Widget({
+                reactive: false,
+                can_focus: false,
+                track_hover: false,
+                style: `background-color: ${VISUAL_CUE_COLOR};`,
+            });
+            widget.set_position(band.x, band.y);
+            widget.set_size(band.width, band.height);
+            overlay.add_child(widget);
+        }
+
+        let ring = null;
+        if (hasRing) {
+            ring = new St.Widget({
+                reactive: false,
+                can_focus: false,
+                track_hover: false,
+                style: `border: ${VISUAL_RING_STROKE}px solid ${VISUAL_CUE_COLOR}; ` +
+                    'border-radius: 999px; background-color: transparent;',
+            });
+            const radius = ringRadius(0);
+            ring.set_position(Math.round(ringX - radius), Math.round(ringY - radius));
+            ring.set_size(radius * 2, radius * 2);
+            overlay.add_child(ring);
+        }
+
+        try {
+            Main.layoutManager.uiGroup.add_child(overlay);
+        } catch (error) {
+            logError(error, 'Limina: cannot add the visual cue overlay');
+            try {
+                overlay.destroy();
+            } catch (destroyError) {
+                // The actor was never parented.
+            }
+            return;
+        }
+
+        this._visualOverlay = overlay;
+        this._visualCue = {
+            startedUs: GLib.get_monotonic_time(),
+            durationMs: effectiveDuration,
+            ring,
+            x: ringX,
+            y: ringY,
+        };
+        this._visualTimeoutId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, VISUAL_TICK_MS, () => this._onVisualTick());
+    }
+
+    _onVisualTick() {
+        const cue = this._visualCue;
+        const overlay = this._visualOverlay;
+        if (!cue || !overlay) {
+            this._visualTimeoutId = 0;
+            this._clearVisualCue();
+            return GLib.SOURCE_REMOVE;
+        }
+        const elapsed = Math.max(0, Math.round(
+            (GLib.get_monotonic_time() - cue.startedUs) / 1000));
+        if (elapsed >= cue.durationMs) {
+            this._visualTimeoutId = 0;
+            this._clearVisualCue();
+            return GLib.SOURCE_REMOVE;
+        }
+        const phase = elapsed / cue.durationMs;
+        overlay.opacity = Math.round(cueAlpha(elapsed, cue.durationMs) * 255);
+        if (cue.ring) {
+            const radius = ringRadius(phase);
+            cue.ring.set_position(
+                Math.round(cue.x - radius), Math.round(cue.y - radius));
+            cue.ring.set_size(radius * 2, radius * 2);
+        }
+        return GLib.SOURCE_CONTINUE;
+    }
+
+    _clearVisualCue() {
+        if (this._visualTimeoutId !== 0) {
+            try {
+                GLib.source_remove(this._visualTimeoutId);
+            } catch (error) {
+                // The source already ran.
+            }
+            this._visualTimeoutId = 0;
+        }
+        if (this._visualOverlay) {
+            try {
+                this._visualOverlay.destroy();
+            } catch (error) {
+                logError(error, 'Limina: cannot destroy the visual cue overlay');
+            }
+            this._visualOverlay = null;
+        }
+        this._visualCue = null;
+    }
+
     _restoreCursor() {
         this._applyCursor(false);
     }
@@ -432,5 +612,37 @@ export default class LiminaEdgeBridgeExtension extends Extension {
         } catch (error) {
             logError(error, 'Limina: cannot change the cursor');
         }
+    }
+}
+
+function cueAlpha(elapsedMs, durationMs) {
+    if (durationMs <= 0 || elapsedMs >= durationMs)
+        return 0;
+    const t = elapsedMs / durationMs;
+    const fadeIn = Math.min(t / 0.12, 1);
+    const fadeOut = Math.pow(1 - t, 1.6);
+    return Math.max(0, Math.min(1, fadeIn * fadeOut));
+}
+
+function ringRadius(phase) {
+    const clamped = Math.max(0, Math.min(1, phase));
+    return Math.round(VISUAL_RING_RADIUS * (0.55 + 0.65 * clamped));
+}
+
+function edgeBand(side, width, height) {
+    if (width < 1 || height < 1)
+        return null;
+    const thickness = Math.min(VISUAL_EDGE_THICKNESS, width, height);
+    switch (side) {
+    case 'left':
+        return {x: 0, y: 0, width: thickness, height};
+    case 'right':
+        return {x: width - thickness, y: 0, width: thickness, height};
+    case 'top':
+        return {x: 0, y: 0, width, height: thickness};
+    case 'bottom':
+        return {x: 0, y: height - thickness, width, height: thickness};
+    default:
+        return null;
     }
 }

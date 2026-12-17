@@ -57,6 +57,14 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             version_mismatch_reply(Some(ipc_version))
         }),
         Command::StatusSubscribe => Outcome::StatusSubscription,
+        Command::IdentifyScreen { target, output } => Outcome::Reply(
+            request(&context.events, |reply| Event::IdentifyScreen {
+                target,
+                output,
+                reply,
+            })
+            .await,
+        ),
         // Status and layout reporting.
         Command::Status => Outcome::Reply(status(context)),
         Command::ReportOutputs { outputs } => Outcome::Reply(report_outputs(context, outputs)),

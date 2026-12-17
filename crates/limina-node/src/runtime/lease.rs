@@ -1027,6 +1027,24 @@ impl Runtime {
             )
             .await;
         self.flush_early_pointer(peer, epoch).await;
+        let entry_side = side
+            .as_deref()
+            .and_then(Side::parse)
+            .unwrap_or(Side::Left)
+            .opposite();
+        if let Some((x, y, width, height)) = output_rect(&self.network.layout, to_output) {
+            let rect = limina_ipc::VisualRect {
+                x,
+                y,
+                width: i32::from(width),
+                height: i32::from(height),
+            };
+            let (px, py) = limina_ipc::edge_point(rect, entry_side, along);
+            visual::publish(
+                self,
+                limina_ipc::VisualCue::enter(0, to_output, entry_side, px - x, py - y),
+            );
+        }
         tracing::info!(target: "limina_node::runtime", peer = %hex(&peer.0), epoch, side = ?side, along, to_output, global_x, global_y, aligned, "input lease granted");
     }
 

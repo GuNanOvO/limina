@@ -701,6 +701,7 @@ mod tests {
             remote_unlock_grace_ms: 60_000,
             remote_unlock_keep_after_unlock: true,
             allow_admin_windows: true,
+            visual_cues: false,
             remote_sas: true,
             emergency_shortcut: "Ctrl+Alt+Shift+F12".to_owned(),
             emergency_single_key: false,

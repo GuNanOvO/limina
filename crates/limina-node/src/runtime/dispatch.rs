@@ -110,6 +110,11 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 tracing::info!(available, "local input monitor health changed");
             }
         }
+        Event::IdentifyScreen {
+            target,
+            output,
+            reply,
+        } => visual::identify_target(runtime, target, output, reply).await,
         Event::HelperMetrics(metrics) => {
             if let Ok(mut status) = runtime.shared_status.lock() {
                 status.helper_metrics = Some(metrics);

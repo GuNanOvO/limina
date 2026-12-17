@@ -396,6 +396,7 @@ pub struct ReceiverSettings {
     pub pointer_scale_milli: u16,
     pub focus_lock: bool,
     pub allow_admin_windows: bool,
+    pub visual_cues: bool,
     pub remote_unlock: bool,
     pub remote_unlock_keep_after_unlock: bool,
     pub remote_unlock_grace_ms: u64,
@@ -497,6 +498,7 @@ impl Default for ReceiverSettings {
             pointer_scale_milli: 1000,
             focus_lock: false,
             allow_admin_windows: false,
+            visual_cues: false,
             remote_unlock: false,
             remote_unlock_keep_after_unlock: false,
             remote_unlock_grace_ms: 60_000,
@@ -544,6 +546,7 @@ impl ReceiverSettings {
             pointer_scale_milli: status.pointer_scale_milli,
             focus_lock: status.focus_lock,
             allow_admin_windows: status.allow_admin_windows,
+            visual_cues: status.visual_cues,
             remote_unlock: status.remote_unlock,
             remote_unlock_keep_after_unlock: status.remote_unlock_keep_after_unlock,
             remote_unlock_grace_ms: status.remote_unlock_grace_ms,
@@ -755,6 +758,12 @@ impl ReceiverSettings {
             self.allow_admin_windows = fresh.allow_admin_windows;
         }
         if patch
+            .visual_cues
+            .is_some_and(|value| self.visual_cues == value)
+        {
+            self.visual_cues = fresh.visual_cues;
+        }
+        if patch
             .remote_unlock
             .is_some_and(|value| self.remote_unlock == value)
         {
@@ -847,6 +856,7 @@ impl ReceiverSettings {
         sync!(pointer_scale_milli);
         sync!(focus_lock);
         sync!(allow_admin_windows);
+        sync!(visual_cues);
         sync!(remote_unlock);
         sync!(remote_unlock_keep_after_unlock);
         sync!(remote_unlock_grace_ms);
@@ -1041,6 +1051,10 @@ pub enum Action {
     ShowAbout,
     SetDeviceName(String),
     UpdateSettings(SettingsPatch),
+    IdentifyScreen {
+        peer: String,
+        output: u16,
+    },
     SetTopology {
         topology: limina_proto::TopologyAnnounce,
         expected_network_id: Option<String>,

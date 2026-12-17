@@ -207,6 +207,20 @@ pub(super) fn conflict_and_watchdog_section(
                     send_conflict_watchdog_patch(model, actions);
                 }
             });
+            ui.add_space(10.0);
+            let mut visual_cues = model.draft.receiver.visual_cues;
+            let visual_changed = ui
+                .add_enabled_ui(online, |ui| {
+                    AgentApp::checkbox(ui, &mut visual_cues, t(Key::SettingsVisualCues)).changed()
+                })
+                .inner;
+            if visual_changed {
+                model.draft.receiver.visual_cues = visual_cues;
+                let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                    visual_cues: Some(visual_cues),
+                    ..Default::default()
+                }));
+            }
             if !online {
                 ui.add_space(6.0);
                 ui.label(muted(t(Key::SettingsReceiverOffline), SECONDARY_SIZE));

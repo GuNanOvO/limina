@@ -9,11 +9,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use limina_ipc::{
+    VISUAL_EDGE_THICKNESS, VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect, cue_alpha,
+    edge_flash_rect, ring_radius,
+};
+use limina_proto::Side;
 use serde_json::{Value, json};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::shape::SK;
 use x11rb::protocol::xfixes::ConnectionExt as _;
-use x11rb::protocol::xproto::{ConnectionExt as _, Window};
+use x11rb::protocol::xproto::{
+    CapStyle, ChangeGCAux, Colormap, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
+    CreateGCAux, CreateWindowAux, EventMask, Gcontext, JoinStyle, Rectangle, Screen, Segment,
+    StackMode, VisualClass, Window, WindowClass,
+};
 
 use crate::control::{ControlLink, StatusConnection, read_status};
 use crate::{edge_cancel_payload, edge_payload, screens_payload};
@@ -22,6 +32,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const SCREEN_POLL: Duration = Duration::from_millis(250);
 const STATUS_POLL: Duration = Duration::from_millis(50);
 const REPORT_RETRY: Duration = Duration::from_millis(1000);
+/// Soft pink used by the passive visual-cue overlay.
+const VISUAL_CUE_RGB: (u8, u8, u8) = (255, 143, 184);
+const VISUAL_CUE_MAX_ALPHA: u8 = 220;
+const RING_SEGMENTS: usize = 48;
+/// XFixes 2.0 introduced `SetWindowShapeRegion` with `ShapeInput`.
+const XFIXES_SHAPE_MAJOR: u32 = 2;
 
 /// Pixels of pointer travel that still count as resting on an edge.
 const EDGE_TOLERANCE: i32 = 1;
@@ -341,6 +357,483 @@ fn query_monitors<C: Connection>(
     Ok(monitors)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingShape {
+    pub cx: i32,
+    pub cy: i32,
+    pub radius: i32,
+    pub stroke: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CueFrame {
+    pub window: VisualRect,
+    pub alpha: u8,
+    pub bands: [VisualRect; 4],
+    pub band_count: usize,
+    pub ring: Option<RingShape>,
+}
+
+fn empty_rect() -> VisualRect {
+    VisualRect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    }
+}
+
+fn push_band(frame: &mut CueFrame, output: VisualRect, side: Side) -> Option<()> {
+    let band = edge_flash_rect(output, side, VISUAL_EDGE_THICKNESS)?;
+    if frame.band_count >= frame.bands.len() {
+        return None;
+    }
+    frame.bands[frame.band_count] = band;
+    frame.band_count += 1;
+    Some(())
+}
+
+/// Compute the root-coordinate shapes for one animation frame of a cue.
+/// Enter cues draw both the edge band on the entry side and the expanding ring.
+pub fn cue_frame(cue: &VisualCue, output: VisualRect, elapsed_ms: u32) -> Option<CueFrame> {
+    if !cue.valid() || !output.is_valid() || elapsed_ms >= cue.duration_ms {
+        return None;
+    }
+    let envelope = cue_alpha(elapsed_ms, cue.duration_ms);
+    if envelope <= 0.0 {
+        return None;
+    }
+    let alpha = (envelope * f32::from(VISUAL_CUE_MAX_ALPHA))
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    if alpha == 0 {
+        return None;
+    }
+    let mut frame = CueFrame {
+        window: output,
+        alpha,
+        bands: [empty_rect(); 4],
+        band_count: 0,
+        ring: None,
+    };
+    match cue.kind {
+        VisualCueKind::EdgeFlash => {
+            push_band(&mut frame, output, cue.side?)?;
+        }
+        VisualCueKind::IdentifyScreen => {
+            for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+                push_band(&mut frame, output, side)?;
+            }
+        }
+        VisualCueKind::Enter => {
+            push_band(&mut frame, output, cue.side?)?;
+            let x = cue.x?;
+            let y = cue.y?;
+            let phase = elapsed_ms as f32 / cue.duration_ms as f32;
+            frame.ring = Some(RingShape {
+                cx: output.x + x,
+                cy: output.y + y,
+                radius: ring_radius(phase),
+                stroke: VISUAL_RING_STROKE,
+            });
+        }
+    }
+    Some(frame)
+}
+
+#[derive(Debug, Default)]
+pub struct VisualCueState {
+    last_sequence: Option<u64>,
+    active: Option<ActiveCue>,
+}
+
+#[derive(Debug)]
+struct ActiveCue {
+    cue: VisualCue,
+    started: Instant,
+}
+
+impl VisualCueState {
+    /// Consume one successful status poll. `enabled` mirrors
+    /// `Status.visual_cues`; when disabled or absent any active cue stops
+    /// immediately and the sequence baseline resets so a later re-enable is
+    /// accepted.
+    pub fn observe(&mut self, enabled: bool, cue: Option<&VisualCue>, now: Instant) {
+        let cue = if enabled { cue } else { None };
+        let Some(cue) = cue else {
+            self.active = None;
+            self.last_sequence = None;
+            return;
+        };
+        if !cue.valid() {
+            return;
+        }
+        if self.last_sequence.is_some_and(|last| cue.sequence <= last) {
+            return;
+        }
+        self.last_sequence = Some(cue.sequence);
+        self.active = Some(ActiveCue {
+            cue: cue.clone(),
+            started: now,
+        });
+    }
+
+    pub fn frame(&mut self, monitors: &[Monitor], now: Instant) -> Option<CueFrame> {
+        let elapsed = {
+            let active = self.active.as_ref()?;
+            let elapsed = now.saturating_duration_since(active.started);
+            if elapsed >= Duration::from_millis(u64::from(active.cue.duration_ms)) {
+                self.active = None;
+                return None;
+            }
+            elapsed
+        };
+        let active = self.active.as_ref()?;
+        let monitor = monitors.get(usize::from(active.cue.output))?;
+        let output = VisualRect {
+            x: monitor.x,
+            y: monitor.y,
+            width: monitor.width,
+            height: monitor.height,
+        };
+        let elapsed_ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
+        cue_frame(&active.cue, output, elapsed_ms)
+    }
+
+    #[cfg(test)]
+    pub fn active_sequence(&self) -> Option<u64> {
+        self.active.as_ref().map(|active| active.cue.sequence)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArgbVisual {
+    visual_id: u32,
+    red_mask: u32,
+    green_mask: u32,
+    blue_mask: u32,
+}
+
+fn rgb_masks_supported(red: u32, green: u32, blue: u32) -> bool {
+    let combined = red | green | blue;
+    red != 0
+        && green != 0
+        && blue != 0
+        && (combined & 0xff00_0000) == 0
+        && (red & green) == 0
+        && (red & blue) == 0
+        && (green & blue) == 0
+}
+
+fn select_argb_visual(screen: &Screen) -> Option<ArgbVisual> {
+    screen
+        .allowed_depths
+        .iter()
+        .filter(|depth| depth.depth == 32)
+        .flat_map(|depth| depth.visuals.iter())
+        .find(|visual| {
+            visual.class == VisualClass::TRUE_COLOR
+                && rgb_masks_supported(visual.red_mask, visual.green_mask, visual.blue_mask)
+        })
+        .map(|visual| ArgbVisual {
+            visual_id: visual.visual_id,
+            red_mask: visual.red_mask,
+            green_mask: visual.green_mask,
+            blue_mask: visual.blue_mask,
+        })
+}
+
+fn scale_channel(value: u8, mask: u32) -> u32 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max = mask >> shift;
+    let scaled = (u32::from(value) * max + 127) / 255;
+    (scaled << shift) & mask
+}
+
+fn argb_pixel(visual: ArgbVisual, alpha: u8) -> u32 {
+    let (red, green, blue) = VISUAL_CUE_RGB;
+    scale_channel(red, visual.red_mask)
+        | scale_channel(green, visual.green_mask)
+        | scale_channel(blue, visual.blue_mask)
+        | (u32::from(alpha) << 24)
+}
+
+fn compositor_available<C: Connection + ?Sized>(
+    connection: &C,
+    screen_num: usize,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let name = format!("_NET_WM_CM_S{screen_num}");
+    let atom = connection
+        .intern_atom(false, name.as_bytes())?
+        .reply()?
+        .atom;
+    let owner = connection.get_selection_owner(atom)?.reply()?.owner;
+    Ok(owner != 0)
+}
+
+fn x11_window_geometry(rect: VisualRect) -> Option<(i16, i16, u16, u16)> {
+    if !rect.is_valid() {
+        return None;
+    }
+    Some((
+        i16::try_from(rect.x).ok()?,
+        i16::try_from(rect.y).ok()?,
+        u16::try_from(rect.width).ok()?,
+        u16::try_from(rect.height).ok()?,
+    ))
+}
+
+fn local_rect(rect: VisualRect, window: VisualRect) -> Option<Rectangle> {
+    Some(Rectangle {
+        x: i16::try_from(rect.x.checked_sub(window.x)?).ok()?,
+        y: i16::try_from(rect.y.checked_sub(window.y)?).ok()?,
+        width: u16::try_from(rect.width).ok()?,
+        height: u16::try_from(rect.height).ok()?,
+    })
+}
+
+fn ring_segments(ring: RingShape, window: VisualRect) -> Option<[Segment; RING_SEGMENTS]> {
+    let cx = f32::from(i16::try_from(ring.cx.checked_sub(window.x)?).ok()?);
+    let cy = f32::from(i16::try_from(ring.cy.checked_sub(window.y)?).ok()?);
+    let radius = ring.radius as f32;
+    let step = std::f32::consts::TAU / RING_SEGMENTS as f32;
+    let mut segments = [Segment::default(); RING_SEGMENTS];
+    for (index, segment) in segments.iter_mut().enumerate() {
+        let start = step * index as f32;
+        let end = start + step;
+        let point = |angle: f32| -> Option<(i16, i16)> {
+            let x = i16::try_from((cx + radius * angle.cos()).round() as i32).ok()?;
+            let y = i16::try_from((cy + radius * angle.sin()).round() as i32).ok()?;
+            Some((x, y))
+        };
+        let (x1, y1) = point(start)?;
+        let (x2, y2) = point(end)?;
+        *segment = Segment { x1, y1, x2, y2 };
+    }
+    Some(segments)
+}
+
+struct VisualOverlay<'a, C: Connection + ?Sized> {
+    connection: &'a C,
+    window: Window,
+    region: u32,
+    colormap: Colormap,
+    clear_gc: Gcontext,
+    draw_gc: Gcontext,
+    rect: VisualRect,
+    visual: ArgbVisual,
+}
+
+impl<'a, C: Connection + ?Sized> VisualOverlay<'a, C> {
+    fn create(
+        connection: &'a C,
+        root: Window,
+        visual: ArgbVisual,
+        rect: VisualRect,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let (x, y, width, height) =
+            x11_window_geometry(rect).ok_or("visual cue geometry out of range")?;
+        let window = connection
+            .generate_id()
+            .map_err(|err| format!("visual cue window id allocation failed: {err}"))?;
+        let colormap = connection
+            .generate_id()
+            .map_err(|err| format!("visual cue colormap id allocation failed: {err}"))?;
+        let clear_gc = connection
+            .generate_id()
+            .map_err(|err| format!("visual cue GC id allocation failed: {err}"))?;
+        let draw_gc = connection
+            .generate_id()
+            .map_err(|err| format!("visual cue GC id allocation failed: {err}"))?;
+
+        let mut region = 0u32;
+        let mut colormap_created = false;
+        let mut window_created = false;
+        let mut region_created = false;
+        let mut clear_gc_created = false;
+        let mut draw_gc_created = false;
+        let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = (|| {
+            connection
+                .create_colormap(ColormapAlloc::NONE, colormap, root, visual.visual_id)?
+                .check()?;
+            colormap_created = true;
+
+            let aux = CreateWindowAux::new()
+                .background_pixel(0u32)
+                .border_pixel(0u32)
+                .override_redirect(1u32)
+                .event_mask(EventMask::NO_EVENT)
+                .do_not_propogate_mask(EventMask::NO_EVENT)
+                .colormap(colormap);
+            connection
+                .create_window(
+                    32,
+                    window,
+                    root,
+                    x,
+                    y,
+                    width,
+                    height,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    visual.visual_id,
+                    &aux,
+                )?
+                .check()?;
+            window_created = true;
+
+            // Create an explicit EMPTY region resource. Passing 0/None to
+            // XFixesSetWindowShapeRegion clears the input shape, which restores
+            // the full window rectangle and would block pointer input.
+            region = connection
+                .generate_id()
+                .map_err(|err| format!("visual cue input region id allocation failed: {err}"))?;
+            connection.xfixes_create_region(region, &[])?.check()?;
+            region_created = true;
+            connection
+                .xfixes_set_window_shape_region(window, SK::INPUT, 0, 0, region)?
+                .check()?;
+
+            let clear_aux = CreateGCAux::new().foreground(0u32).plane_mask(u32::MAX);
+            connection
+                .create_gc(clear_gc, window, &clear_aux)?
+                .check()?;
+            clear_gc_created = true;
+
+            let draw_aux = CreateGCAux::new()
+                .foreground(0u32)
+                .plane_mask(u32::MAX)
+                .line_width(VISUAL_RING_STROKE.max(1) as u32)
+                .cap_style(CapStyle::ROUND)
+                .join_style(JoinStyle::ROUND);
+            connection.create_gc(draw_gc, window, &draw_aux)?.check()?;
+            draw_gc_created = true;
+
+            connection.map_window(window)?.check()?;
+            connection
+                .configure_window(
+                    window,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )?
+                .check()?;
+            connection.flush()?;
+            Ok(())
+        })();
+
+        if let Err(err) = result {
+            if draw_gc_created {
+                let _ = connection.free_gc(draw_gc);
+            }
+            if clear_gc_created {
+                let _ = connection.free_gc(clear_gc);
+            }
+            if window_created {
+                let _ = connection.destroy_window(window);
+            }
+            if region_created {
+                let _ = connection.xfixes_destroy_region(region);
+            }
+            if colormap_created {
+                let _ = connection.free_colormap(colormap);
+            }
+            let _ = connection.flush();
+            return Err(err);
+        }
+
+        Ok(Self {
+            connection,
+            window,
+            region,
+            colormap,
+            clear_gc,
+            draw_gc,
+            rect,
+            visual,
+        })
+    }
+
+    fn reconfigure(
+        &mut self,
+        rect: VisualRect,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (x, y, width, height) =
+            x11_window_geometry(rect).ok_or("visual cue geometry out of range")?;
+        let aux = ConfigureWindowAux::new()
+            .x(i32::from(x))
+            .y(i32::from(y))
+            .width(u32::from(width))
+            .height(u32::from(height))
+            .stack_mode(StackMode::ABOVE);
+        self.connection
+            .configure_window(self.window, &aux)?
+            .check()?;
+        self.connection.flush()?;
+        self.rect = rect;
+        Ok(())
+    }
+
+    fn draw(&self, frame: &CueFrame) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let width = u16::try_from(self.rect.width)?;
+        let height = u16::try_from(self.rect.height)?;
+        let full = Rectangle {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        self.connection
+            .poly_fill_rectangle(self.window, self.clear_gc, &[full])?;
+
+        let pixel = argb_pixel(self.visual, frame.alpha);
+        let mut gc_aux = ChangeGCAux::new().foreground(pixel);
+        if let Some(ring) = frame.ring {
+            gc_aux = gc_aux.line_width(u32::try_from(ring.stroke.max(1)).unwrap_or(1));
+        }
+        self.connection.change_gc(self.draw_gc, &gc_aux)?;
+
+        let mut rects = [Rectangle {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }; 4];
+        let mut count = 0;
+        for band in frame.bands.iter().take(frame.band_count) {
+            if let Some(rect) = local_rect(*band, frame.window) {
+                rects[count] = rect;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.connection
+                .poly_fill_rectangle(self.window, self.draw_gc, &rects[..count])?;
+        }
+
+        if let Some(ring) = frame.ring {
+            if let Some(segments) = ring_segments(ring, frame.window) {
+                self.connection
+                    .poly_segment(self.window, self.draw_gc, &segments)?;
+            }
+        }
+        self.connection.flush()?;
+        Ok(())
+    }
+}
+
+impl<C: Connection + ?Sized> Drop for VisualOverlay<'_, C> {
+    fn drop(&mut self) {
+        let _ = self.connection.destroy_window(self.window);
+        let _ = self.connection.xfixes_destroy_region(self.region);
+        let _ = self.connection.free_gc(self.clear_gc);
+        let _ = self.connection.free_gc(self.draw_gc);
+        let _ = self.connection.free_colormap(self.colormap);
+        let _ = self.connection.flush();
+    }
+}
+
 /// Run the X11 backend until a shutdown signal arrives.
 pub async fn run(
     socket: PathBuf,
@@ -382,22 +875,23 @@ fn run_loop(
         )
         .into());
     }
-    // Missing XFixes is not fatal: only cursor hiding needs it, and the edge
-    // bridge must keep running. The extension check itself can fail before a
-    // cookie is returned, so handle both layers.
-    let cursor_control = match connection.xfixes_query_version(5, 0) {
+    // Missing XFixes is not fatal: only cursor hiding and the passive visual
+    // overlay need it, and the edge bridge must keep running. The extension
+    // check itself can fail before a cookie is returned, so handle both layers.
+    let xfixes_version = match connection.xfixes_query_version(5, 0) {
         Ok(cookie) => match cookie.reply() {
-            Ok(_) => true,
+            Ok(reply) => Some((reply.major_version, reply.minor_version)),
             Err(err) => {
                 eprintln!("limina-bridge: XFixes unavailable, cursor hiding disabled: {err}");
-                false
+                None
             }
         },
         Err(err) => {
             eprintln!("limina-bridge: XFixes unavailable, cursor hiding disabled: {err}");
-            false
+            None
         }
     };
+    let cursor_control = xfixes_version.is_some();
 
     let mut monitors = query_monitors(&connection, root)?;
     if monitors.is_empty() {
@@ -417,6 +911,46 @@ fn run_loop(
     let mut visibility = CursorVisibility::default();
     let mut cursor = HiddenCursor::new(&connection, root);
     let mut cursor_error_logged = false;
+
+    let mut overlay_visual = if xfixes_version.is_some_and(|(major, _)| major >= XFIXES_SHAPE_MAJOR)
+    {
+        let screen = &connection.setup().roots[screen_num];
+        match select_argb_visual(screen) {
+            Some(visual) => match compositor_available(&connection, screen_num) {
+                Ok(true) => Some(visual),
+                Ok(false) => {
+                    eprintln!(
+                        "limina-bridge: visual cues disabled: no compositing manager owns \
+                         _NET_WM_CM_S{screen_num}; an ARGB overlay would not be transparent"
+                    );
+                    None
+                }
+                Err(err) => {
+                    eprintln!(
+                        "limina-bridge: visual cues disabled: could not query the compositing \
+                         manager: {err}"
+                    );
+                    None
+                }
+            },
+            None => {
+                eprintln!(
+                    "limina-bridge: visual cues disabled: X server has no 32-bit TrueColor \
+                     ARGB visual"
+                );
+                None
+            }
+        }
+    } else {
+        eprintln!(
+            "limina-bridge: visual cues disabled: XFixes {XFIXES_SHAPE_MAJOR}.0+ required for \
+             input passthrough"
+        );
+        None
+    };
+    let mut cue_state = VisualCueState::default();
+    let mut overlay: Option<VisualOverlay<'_, x11rb::rust_connection::RustConnection>> = None;
+    let mut overlay_error_logged = false;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -490,7 +1024,16 @@ fn run_loop(
 
         if now >= next_status {
             next_status = now + STATUS_POLL;
-            let remote = read_status(&socket, &mut status_connection)
+            let status = read_status(&socket, &mut status_connection);
+            if let Some(status) = status.as_ref() {
+                cue_state.observe(
+                    status.visual_cues,
+                    status.visual_cue.as_ref(),
+                    Instant::now(),
+                );
+            }
+            let remote = status
+                .as_ref()
                 .map(|status| status.enabled && status.peer.is_some());
             if cursor_control {
                 match visibility.update(remote) {
@@ -521,9 +1064,63 @@ fn run_loop(
             }
         }
 
+        match cue_state.frame(&monitors, Instant::now()) {
+            Some(frame) => {
+                if let Some(visual) = overlay_visual {
+                    if x11_window_geometry(frame.window).is_none() {
+                        overlay = None;
+                    } else {
+                        if let Some(existing) = overlay.as_mut() {
+                            if existing.rect != frame.window {
+                                if let Err(err) = existing.reconfigure(frame.window) {
+                                    if !overlay_error_logged {
+                                        eprintln!(
+                                            "limina-bridge: visual cue overlay resize failed: {err}"
+                                        );
+                                        overlay_error_logged = true;
+                                    }
+                                    overlay = None;
+                                }
+                            }
+                        }
+                        if overlay.is_none() {
+                            match VisualOverlay::create(&connection, root, visual, frame.window) {
+                                Ok(created) => {
+                                    overlay = Some(created);
+                                    overlay_error_logged = false;
+                                }
+                                Err(err) => {
+                                    if !overlay_error_logged {
+                                        eprintln!(
+                                            "limina-bridge: visual cue overlay unavailable: {err}"
+                                        );
+                                        overlay_error_logged = true;
+                                    }
+                                    overlay_visual = None;
+                                }
+                            }
+                        }
+                        if let Some(active) = overlay.as_ref() {
+                            if let Err(err) = active.draw(&frame) {
+                                if !overlay_error_logged {
+                                    eprintln!("limina-bridge: visual cue draw failed: {err}");
+                                    overlay_error_logged = true;
+                                }
+                                overlay = None;
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                overlay = None;
+            }
+        }
+
         std::thread::sleep(POLL_INTERVAL);
     }
 
+    drop(overlay);
     if cursor.is_hidden() {
         if let Err(err) = cursor.show() {
             eprintln!("limina-bridge: failed to restore cursor: {err}");
@@ -796,5 +1393,210 @@ mod tests {
             gate.update(Some(top), now + Duration::from_millis(1)),
             Some(top)
         );
+    }
+
+    fn visual_rect(x: i32, y: i32, width: i32, height: i32) -> VisualRect {
+        VisualRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn visual_cue_sequences_are_deduplicated_and_expire() {
+        let monitors = [monitor("eDP-1", 0, 0, 1920, 1080)];
+        let t0 = Instant::now();
+        let cue = VisualCue::edge_flash(4, 0, Side::Right);
+        let mut state = VisualCueState::default();
+        state.observe(true, Some(&cue), t0);
+        assert_eq!(state.active_sequence(), Some(4));
+        assert!(
+            state
+                .frame(&monitors, t0 + Duration::from_millis(20))
+                .is_some()
+        );
+        state.observe(true, Some(&cue), t0 + Duration::from_millis(100));
+        assert!(
+            state
+                .frame(&monitors, t0 + Duration::from_millis(200))
+                .is_some()
+        );
+        state.observe(true, Some(&cue), t0 + Duration::from_millis(350));
+        assert!(
+            state
+                .frame(&monitors, t0 + Duration::from_millis(350))
+                .is_none()
+        );
+        assert_eq!(state.active_sequence(), None);
+    }
+
+    #[test]
+    fn visual_cue_stops_promptly_when_disabled_or_missing() {
+        let monitors = [monitor("eDP-1", 0, 0, 1920, 1080)];
+        let t0 = Instant::now();
+        let cue = VisualCue::identify_screen(9, 0);
+        let mut state = VisualCueState::default();
+        state.observe(false, Some(&cue), t0);
+        assert_eq!(state.active_sequence(), None);
+
+        state.observe(true, Some(&cue), t0);
+        assert!(
+            state
+                .frame(&monitors, t0 + Duration::from_millis(60))
+                .is_some()
+        );
+        state.observe(false, Some(&cue), t0 + Duration::from_millis(80));
+        assert_eq!(state.active_sequence(), None);
+        assert!(
+            state
+                .frame(&monitors, t0 + Duration::from_millis(80))
+                .is_none()
+        );
+
+        let next = VisualCue::edge_flash(1, 0, Side::Left);
+        state.observe(true, Some(&next), t0 + Duration::from_millis(90));
+        assert_eq!(state.active_sequence(), Some(1));
+        state.observe(true, None, t0 + Duration::from_millis(100));
+        assert_eq!(state.active_sequence(), None);
+        assert!(
+            state
+                .frame(&monitors, t0 + Duration::from_millis(100))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn visual_cue_ignores_stale_and_invalid_sequences() {
+        let monitors = [monitor("eDP-1", 0, 0, 1920, 1080)];
+        let t0 = Instant::now();
+        let mut state = VisualCueState::default();
+        let newer = VisualCue::edge_flash(5, 0, Side::Top);
+        state.observe(true, Some(&newer), t0);
+        let stale = VisualCue::edge_flash(4, 0, Side::Left);
+        state.observe(true, Some(&stale), t0 + Duration::from_millis(10));
+        let frame = state
+            .frame(&monitors, t0 + Duration::from_millis(60))
+            .expect("newer cue remains active");
+        assert_eq!(
+            frame.bands[0],
+            edge_flash_rect(frame.window, Side::Top, VISUAL_EDGE_THICKNESS).unwrap()
+        );
+
+        let invalid = VisualCue {
+            sequence: 9,
+            kind: VisualCueKind::EdgeFlash,
+            output: 0,
+            side: None,
+            x: None,
+            y: None,
+            duration_ms: 350,
+        };
+        state.observe(true, Some(&invalid), t0 + Duration::from_millis(70));
+        assert_eq!(state.active_sequence(), Some(5));
+    }
+
+    #[test]
+    fn edge_and_identify_frames_use_six_pixel_outer_bands() {
+        let rect = visual_rect(100, 50, 1920, 1080);
+        let edge = VisualCue::edge_flash(1, 0, Side::Right);
+        let frame = cue_frame(&edge, rect, 60).expect("edge frame");
+        assert_eq!(frame.window, rect);
+        assert_eq!(frame.band_count, 1);
+        assert_eq!(
+            frame.bands[0],
+            edge_flash_rect(rect, Side::Right, VISUAL_EDGE_THICKNESS).unwrap()
+        );
+        assert_eq!(frame.bands[0].width, VISUAL_EDGE_THICKNESS);
+        assert!(frame.alpha > 0 && frame.alpha <= VISUAL_CUE_MAX_ALPHA);
+        assert!(frame.ring.is_none());
+
+        let identify = VisualCue::identify_screen(2, 0);
+        let frame = cue_frame(&identify, rect, 60).expect("identify frame");
+        assert_eq!(frame.band_count, 4);
+        for (index, side) in [Side::Left, Side::Right, Side::Top, Side::Bottom]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                frame.bands[index],
+                edge_flash_rect(rect, side, VISUAL_EDGE_THICKNESS).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn enter_frame_combines_edge_band_and_expanding_ring() {
+        let rect = visual_rect(1920, 0, 2560, 1440);
+        let cue = VisualCue::enter(3, 1, Side::Left, 12, 300);
+        let early = cue_frame(&cue, rect, 50).expect("early enter frame");
+        let late = cue_frame(&cue, rect, 250).expect("late enter frame");
+        assert_eq!(early.band_count, 1);
+        assert_eq!(
+            early.bands[0],
+            edge_flash_rect(rect, Side::Left, VISUAL_EDGE_THICKNESS).unwrap()
+        );
+        assert_eq!(late.bands[0], early.bands[0]);
+        let early_ring = early.ring.expect("early ring");
+        let late_ring = late.ring.expect("late ring");
+        assert_eq!((early_ring.cx, early_ring.cy), (1932, 300));
+        assert_eq!(early_ring.stroke, VISUAL_RING_STROKE);
+        assert_eq!(early_ring.radius, ring_radius(50.0 / 300.0));
+        assert!(late_ring.radius > early_ring.radius);
+    }
+
+    #[test]
+    fn cue_frame_rejects_zero_alpha_and_expired_cues() {
+        let rect = visual_rect(0, 0, 1920, 1080);
+        let cue = VisualCue::edge_flash(1, 0, Side::Bottom);
+        assert!(cue_frame(&cue, rect, 0).is_none());
+        assert!(cue_frame(&cue, rect, cue.duration_ms).is_none());
+        assert!(cue_frame(&cue, rect, cue.duration_ms + 50).is_none());
+        assert!(cue_frame(&cue, visual_rect(0, 0, 0, 0), 60).is_none());
+    }
+
+    #[test]
+    fn argb_pixel_and_geometry_helpers_match_x11_requirements() {
+        let visual = ArgbVisual {
+            visual_id: 0x21,
+            red_mask: 0x00ff_0000,
+            green_mask: 0x0000_ff00,
+            blue_mask: 0x0000_00ff,
+        };
+        assert_eq!(argb_pixel(visual, 0), 0x00ff_8fb8);
+        assert_eq!(argb_pixel(visual, 0x80), 0x80ff_8fb8);
+        assert_eq!(argb_pixel(visual, 0xff), 0xffff_8fb8);
+
+        assert!(rgb_masks_supported(0x00ff_0000, 0x0000_ff00, 0x0000_00ff));
+        assert!(!rgb_masks_supported(0x3ff0_0000, 0x000f_fc00, 0x0000_03ff));
+        assert!(!rgb_masks_supported(0, 0xff00, 0xff));
+
+        assert_eq!(
+            x11_window_geometry(visual_rect(-1920, 0, 2560, 1440)),
+            Some((-1920, 0, 2560, 1440))
+        );
+        assert_eq!(
+            x11_window_geometry(visual_rect(40_000, 0, 1920, 1080)),
+            None
+        );
+        assert_eq!(x11_window_geometry(visual_rect(0, 0, 0, 1080)), None);
+
+        let window = visual_rect(100, 50, 1920, 1080);
+        let band = local_rect(visual_rect(100, 50, 6, 1080), window).expect("local band");
+        assert_eq!((band.x, band.y), (0, 0));
+        assert_eq!((band.width, band.height), (6, 1080));
+        let segments = ring_segments(
+            RingShape {
+                cx: 150,
+                cy: 150,
+                radius: 20,
+                stroke: VISUAL_RING_STROKE,
+            },
+            window,
+        )
+        .expect("ring segments");
+        assert_eq!(segments[0].x1, segments[RING_SEGMENTS - 1].x2);
+        assert_eq!(segments[0].y1, segments[RING_SEGMENTS - 1].y2);
     }
 }

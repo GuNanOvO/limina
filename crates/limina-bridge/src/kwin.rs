@@ -15,9 +15,21 @@ use tokio::sync::Mutex;
 
 use crate::{
     FORWARD_ATTEMPTS, STATUS_FRAME, edge_cancel_payload, edge_payload, encode_frame,
-    final_forward_attempt, hello_frame, parse_edge_side, parse_output_id, parse_reply,
-    parse_screens_json, screens_payload,
+    final_forward_attempt, hello_frame, layer_shell::VisualOverlay, parse_edge_side,
+    parse_output_id, parse_reply, parse_screens_json, screens_payload,
 };
+
+fn should_start_visual_overlay(
+    session_type: Option<&str>,
+    wayland_display: Option<&str>,
+    wayland_socket: Option<&str>,
+) -> bool {
+    let has_wayland_socket = [wayland_display, wayland_socket]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.is_empty());
+    has_wayland_socket && !session_type.is_some_and(|value| value.eq_ignore_ascii_case("x11"))
+}
 
 #[derive(Clone)]
 struct Bridge {
@@ -237,19 +249,36 @@ pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::err
     let cursor_task = tokio::spawn(async move {
         cursor_visibility_loop(cursor_socket, cursor_connection, cursor_owned).await;
     });
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut terminate = signal(SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result?,
-            _ = terminate.recv() => {}
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let wayland_socket = std::env::var("WAYLAND_SOCKET").ok();
+    let visual_overlay = should_start_visual_overlay(
+        session_type.as_deref(),
+        wayland_display.as_deref(),
+        wayland_socket.as_deref(),
+    )
+    .then(|| VisualOverlay::spawn(socket.clone()));
+    let signal_result = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut terminate = signal(SignalKind::terminate())?;
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => result,
+                _ = terminate.recv() => Ok(()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await
         }
     }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
+    .await;
     cursor_task.abort();
     let _ = cursor_task.await;
+    if let Some(visual_overlay) = visual_overlay {
+        visual_overlay.shutdown().await;
+    }
     if effect_owned.swap(false, Ordering::SeqCst) {
         if let Ok(proxy) = zbus::Proxy::new(
             &connection,
@@ -266,6 +295,7 @@ pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::err
     if effect_config_changed {
         let _ = write_kwin_setting(effect_original.as_ref().and_then(|value| value.as_deref()));
     }
+    signal_result?;
     Ok(())
 }
 
@@ -451,5 +481,31 @@ async fn cursor_visibility_loop(
         // perceives the pointer as stuck. 500ms polling was visible as a
         // one-second freeze after crossing.
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visual_overlay_starts_only_with_a_wayland_display() {
+        assert!(should_start_visual_overlay(
+            Some("wayland"),
+            Some("wayland-0"),
+            None
+        ));
+        assert!(should_start_visual_overlay(None, None, Some("3")));
+        assert!(!should_start_visual_overlay(Some("wayland"), None, None));
+        assert!(!should_start_visual_overlay(
+            Some("wayland"),
+            Some(""),
+            None
+        ));
+        assert!(!should_start_visual_overlay(
+            Some("x11"),
+            Some("wayland-0"),
+            None
+        ));
     }
 }

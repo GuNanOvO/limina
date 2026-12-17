@@ -69,6 +69,7 @@ use network_state::{build_snapshot, member_record_with_legacy_pin};
 mod session_state;
 mod settings;
 mod status;
+mod visual;
 
 use bootstrap::run_inner;
 use lease::HandoffState;
@@ -1492,6 +1493,7 @@ mod local_settings_tests {
             remote_unlock_grace_ms: Some(60_000),
             remote_unlock_keep_after_unlock: None,
             allow_admin_windows: None,
+            visual_cues: None,
             remote_sas: None,
             emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
             emergency_single_key: Some(false),
@@ -10008,5 +10010,53 @@ mod runtime_event_tests {
             .expect("topology")
             .announcement();
         assert_eq!(after_legacy.revision, lowered.revision + 1);
+    }
+
+    #[tokio::test]
+    async fn visual_cues_are_opt_in_sequenced_and_validated() {
+        let TestNode { mut runtime, _dir } = test_node(None).await;
+        assert!(!runtime.settings.visual_cues);
+        visual::publish(
+            &runtime,
+            limina_ipc::VisualCue::edge_flash(0, 0, Side::Left),
+        );
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .is_none()
+        );
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        visual::identify_target(&runtime, None, 0, reply_tx).await;
+        assert!(!reply_rx.await.expect("disabled reply").ok);
+
+        runtime.settings.visual_cues = true;
+        visual::publish(
+            &runtime,
+            limina_ipc::VisualCue::edge_flash(0, 0, Side::Left),
+        );
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            let cue = status.visual_cue.as_ref().expect("edge cue");
+            assert_eq!(cue.sequence, 1);
+            assert_eq!(cue.kind, limina_ipc::VisualCueKind::EdgeFlash);
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        visual::identify_target(&runtime, Some(hex(&runtime.local.0)), 0, reply_tx).await;
+        assert!(reply_rx.await.expect("identify reply").ok);
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            let cue = status.visual_cue.as_ref().expect("identify cue");
+            assert_eq!(cue.sequence, 2);
+            assert_eq!(cue.kind, limina_ipc::VisualCueKind::IdentifyScreen);
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        visual::identify_target(&runtime, Some("bad".to_owned()), 0, reply_tx).await;
+        assert!(!reply_rx.await.expect("invalid target reply").ok);
     }
 }

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures_util::{Stream, StreamExt};
+use limina_ipc::{Status, VisualCue, VisualCueKind};
 use serde_json::{Map, Value, json};
 
 use crate::control::{ControlLink, StatusConnection, read_status};
@@ -23,6 +24,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const CURSOR_TIMEOUT: Duration = Duration::from_secs(1);
+const VISUAL_TIMEOUT: Duration = Duration::from_millis(500);
 const RETRY_INITIAL: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 const LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -40,6 +42,18 @@ const MAX_DIMENSION: u16 = 32_000;
 )]
 trait GnomeShellBridge {
     fn set_cursor_hidden(&self, hidden: bool) -> zbus::Result<()>;
+
+    fn show_visual_cue(
+        &self,
+        kind: &str,
+        output: u16,
+        side: &str,
+        x: i32,
+        y: i32,
+        duration_ms: u32,
+    ) -> zbus::Result<()>;
+
+    fn clear_visual_cue(&self) -> zbus::Result<()>;
 
     fn ping(&self) -> zbus::Result<u32>;
 
@@ -377,19 +391,18 @@ impl StatusPoller {
         }
     }
 
-    async fn remote(&mut self) -> Option<bool> {
+    async fn poll(&mut self) -> Option<Status> {
         let socket = self.socket.clone();
         let mut connection = self.connection.take();
         match tokio::task::spawn_blocking(move || {
-            let remote = read_status(&socket, &mut connection)
-                .map(|status| status.enabled && status.peer.is_some());
-            (connection, remote)
+            let status = read_status(&socket, &mut connection);
+            (connection, status)
         })
         .await
         {
-            Ok((connection, remote)) => {
+            Ok((connection, status)) => {
                 self.connection = connection;
-                remote
+                status
             }
             Err(_) => {
                 self.connection = None;
@@ -630,6 +643,8 @@ where
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut cursor = CursorState::default();
     let mut cursor_log = RateLimit::new(LOG_INTERVAL);
+    let mut visual = VisualCueState::default();
+    let mut visual_log = RateLimit::new(LOG_INTERVAL);
 
     loop {
         tokio::select! {
@@ -639,9 +654,16 @@ where
             }
             _ = ticker.tick() => {
                 forwarding.retry_outputs().await;
-                let remote = status.remote().await;
+                let status = status.poll().await;
+                let remote = status
+                    .as_ref()
+                    .map(|status| status.enabled && status.peer.is_some());
                 let action = cursor.update(remote);
                 apply_cursor(proxy, &mut cursor, action, &mut cursor_log).await;
+                if let Some(status) = status.as_ref() {
+                    let action = visual.update(status.visual_cues, status.visual_cue.as_ref());
+                    apply_visual(proxy, action, &mut visual_log).await;
+                }
             }
             signal = outputs.next() => {
                 match signal {
@@ -927,6 +949,88 @@ async fn restore_cursor(
         Err(_) => log_rate_limited(log, format_args!("restoring cursor timed out")),
     }
     cursor.mark(false);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VisualAction {
+    None,
+    Show(VisualCue),
+    Clear,
+}
+
+/// Tracks the last forwarded visual-cue sequence. The extension owns the
+/// on-screen lifetime, so the bridge only forwards new cues and clears an
+/// active one when cues are disabled or withdrawn.
+#[derive(Debug, Default)]
+struct VisualCueState {
+    last_sequence: Option<u64>,
+    showing: bool,
+}
+
+impl VisualCueState {
+    fn update(&mut self, visual_cues: bool, cue: Option<&VisualCue>) -> VisualAction {
+        let cue = if visual_cues { cue } else { None };
+        let Some(cue) = cue else {
+            let was_showing = self.showing;
+            self.showing = false;
+            self.last_sequence = None;
+            return if was_showing {
+                VisualAction::Clear
+            } else {
+                VisualAction::None
+            };
+        };
+        if !cue.valid() {
+            return VisualAction::None;
+        }
+        if self.last_sequence.is_some_and(|last| cue.sequence <= last) {
+            return VisualAction::None;
+        }
+        self.last_sequence = Some(cue.sequence);
+        self.showing = true;
+        VisualAction::Show(cue.clone())
+    }
+}
+
+async fn apply_visual(
+    proxy: &GnomeShellBridgeProxy<'_>,
+    action: VisualAction,
+    log: &mut RateLimit,
+) {
+    match action {
+        VisualAction::None => {}
+        VisualAction::Show(cue) => {
+            let kind = match cue.kind {
+                VisualCueKind::EdgeFlash => "edge_flash",
+                VisualCueKind::Enter => "enter",
+                VisualCueKind::IdentifyScreen => "identify_screen",
+            };
+            let side = cue.side.map(|side| side.as_str()).unwrap_or("");
+            let x = cue.x.unwrap_or(0);
+            let y = cue.y.unwrap_or(0);
+            match tokio::time::timeout(
+                VISUAL_TIMEOUT,
+                proxy.show_visual_cue(kind, cue.output, side, x, y, cue.duration_ms),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    log_rate_limited(log, format_args!("could not show visual cue: {err}"));
+                }
+                Err(_) => log_rate_limited(log, format_args!("showing visual cue timed out")),
+            }
+        }
+        VisualAction::Clear => {
+            match tokio::time::timeout(VISUAL_TIMEOUT, proxy.clear_visual_cue()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    log_rate_limited(log, format_args!("could not clear visual cue: {err}"));
+                }
+                Err(_) => log_rate_limited(log, format_args!("clearing visual cue timed out")),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1237,5 +1341,66 @@ mod tests {
             RETRY_MAX,
             "backoff never exceeds the cap"
         );
+    }
+
+    #[test]
+    fn visual_cues_gate_on_setting_and_deduplicate_sequences() {
+        let mut state = VisualCueState::default();
+        let first = VisualCue::edge_flash(1, 0, limina_proto::Side::Right);
+        assert_eq!(state.update(false, Some(&first)), VisualAction::None);
+        assert_eq!(state.update(false, None), VisualAction::None);
+        assert_eq!(
+            state.update(true, Some(&first)),
+            VisualAction::Show(first.clone())
+        );
+        assert_eq!(state.update(true, Some(&first)), VisualAction::None);
+        let second = VisualCue::enter(2, 1, limina_proto::Side::Left, 12, 34);
+        assert_eq!(
+            state.update(true, Some(&second)),
+            VisualAction::Show(second.clone())
+        );
+        assert_eq!(state.update(true, Some(&first)), VisualAction::None);
+    }
+
+    #[test]
+    fn visual_cues_clear_when_disabled_or_withdrawn_and_accept_restart() {
+        let mut state = VisualCueState::default();
+        let cue = VisualCue::identify_screen(5, 0);
+        assert_eq!(
+            state.update(true, Some(&cue)),
+            VisualAction::Show(cue.clone())
+        );
+        assert_eq!(state.update(true, None), VisualAction::Clear);
+        assert_eq!(state.update(true, None), VisualAction::None);
+        let restarted = VisualCue::edge_flash(1, 0, limina_proto::Side::Top);
+        assert_eq!(
+            state.update(true, Some(&restarted)),
+            VisualAction::Show(restarted.clone())
+        );
+
+        assert_eq!(state.update(false, Some(&restarted)), VisualAction::Clear);
+        assert_eq!(state.update(false, Some(&restarted)), VisualAction::None);
+        let reenabled = VisualCue::edge_flash(1, 0, limina_proto::Side::Bottom);
+        assert_eq!(
+            state.update(true, Some(&reenabled)),
+            VisualAction::Show(reenabled)
+        );
+    }
+
+    #[test]
+    fn visual_cues_ignore_invalid_payloads() {
+        let mut state = VisualCueState::default();
+        let invalid = VisualCue {
+            sequence: 1,
+            kind: VisualCueKind::EdgeFlash,
+            output: 0,
+            side: None,
+            x: None,
+            y: None,
+            duration_ms: 350,
+        };
+        assert_eq!(state.update(true, Some(&invalid)), VisualAction::None);
+        let valid = VisualCue::edge_flash(2, 0, limina_proto::Side::Left);
+        assert_eq!(state.update(true, Some(&valid)), VisualAction::Show(valid));
     }
 }

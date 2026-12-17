@@ -91,6 +91,10 @@ pub struct LocalSettings {
     /// for Windows lock/UAC desktops. Local-only and off by default.
     #[serde(default)]
     pub allow_admin_windows: bool,
+    /// Enable passive visual edge/entry cues. Off by default; overlay backends
+    /// must not allocate windows or surfaces while this is false.
+    #[serde(default)]
+    pub visual_cues: bool,
     /// Let a remote Ctrl+Alt+Del chord invoke the Windows service's SendSAS.
     /// Local-only, enterprise policy gated, and off by default.
     #[serde(default)]
@@ -217,6 +221,7 @@ impl Default for LocalSettings {
             remote_unlock_grace_ms: default_remote_unlock_grace_ms(),
             remote_unlock_keep_after_unlock: false,
             allow_admin_windows: false,
+            visual_cues: false,
             remote_sas: false,
             emergency_shortcut: String::new(),
             emergency_single_key: false,

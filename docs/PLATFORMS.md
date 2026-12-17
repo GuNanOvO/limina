@@ -16,6 +16,7 @@ or machine.
 | Lock-screen input | Linux only, explicit opt-in, configurable grace and no-input keep; hardware unverified | not supported as a verified path; lock screen not assumed | not verified | installed service only, explicit `admin-windows` + `remote_unlock` opt-in; QEMU-unlocked, physical hardware unverified | **unsupported** |
 | UAC / secure desktop | not applicable | not applicable | not applicable | installed service only, same explicit opt-ins; QEMU-tested secure desktop and UAC consent, physical hardware unverified | not applicable |
 | Multi-monitor / per-output topology | implemented in layout/bridge; hardware unverified | implemented in layout/bridge; hardware unverified | implemented in X11 bridge/layout; hardware unverified | display geometry code exists; hardware unverified | unsupported |
+| Opt-in passive visual cues | layer-shell Overlay from KWin bridge; live compositor unverified | GNOME Shell extension overlay; live Shell unverified | XFixes ARGB click-through overlay when a compositor is present; live unverified | layered no-activate click-through topmost window; cross-target compile only, live unverified | unsupported |
 | SSH / no-keyboard CLI configuration | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI named-pipe path implemented; Windows host/CI unverified | not applicable |
 | Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | unsigned development package only; QEMU install/lifecycle smoke passed; no signed release or physical run | no |
 
@@ -43,6 +44,10 @@ hardware verification pending.
 - Per-output topology and multi-screen edge projection are implemented in the
   layout layer; the KWin/bridge geometry path still needs a real multi-monitor
   run before it can be called verified.
+- Opt-in visual cues (`limina visual-cues on`, off by default) use a visual-only
+  `wlr-layer-shell` Overlay surface with an empty input region while the KWin
+  D-Bus bridge continues to own edge reporting. Cue rendering is unit-tested;
+  KWin Plasma 6 live verification is still pending.
 
 ## Linux / GNOME Wayland
 
@@ -56,6 +61,8 @@ pending.
 - The extension does not provide a lock-screen edge bridge. GNOME lock-screen
   behavior is not claimed as supported or verified.
 - A GNOME logout/login or extension reload may be required after installation.
+- Opt-in visual cues use the Shell extension's passive non-reactive overlay for
+  edge flashes and entry rings. Live GNOME Shell rendering remains unverified.
 
 ## Linux / X11
 
@@ -64,6 +71,10 @@ Status: implemented XRandR/XCB bridge; physical hardware verification pending.
 - XRandR monitor geometry is used for per-output edges and internal-seam
   suppression.
 - XFixes cursor hide/show is paired; XTest is not used for capture.
+- Opt-in visual cues use a passive ARGB override-redirect window with an empty
+  XFixes input region, and skip drawing when no compositing manager, 32-bit
+  TrueColor ARGB visual, or XFixes 2.0 is available. Live X11 compositor
+  rendering and click-through remain unverified.
 - Lock-screen behavior and traditional screensavers remain unverified.
 - Root-screen and nested/multi-monitor geometry need field acceptance before
   being called verified.
@@ -98,6 +109,11 @@ verification pending.
 - Control/helper pipes use DACL, executable identity, session checks, and an
   optional Authenticode requirement; node/helper protocol and package versions
   must match.
+- Opt-in visual cues use a layered topmost no-activate click-through popup
+  window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
+  WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) and allocate drawing resources only
+  while a cue is active. Cross-target compilation and unit tests pass; live
+  Windows rendering remains unverified.
 - The ordinary-user clipboard listener supports bounded Unicode text and PNG
   images. It reads a native PNG clipboard format or converts uncompressed
   24/32-bit CF_DIB to PNG, and writes remote images as CF_DIB plus PNG; the

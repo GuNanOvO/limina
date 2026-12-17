@@ -60,6 +60,12 @@ pub enum MeshMessage {
         seq: u32,
         reason: String,
     },
+    /// Passive request for one peer to flash output edges locally.
+    IdentifyScreen {
+        target: String,
+        #[serde(default)]
+        output: u16,
+    },
     LeaseClaim {
         target: String,
         source: String,

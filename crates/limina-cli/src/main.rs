@@ -163,6 +163,9 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
         CommandLine::RemoteSas { action, json } => {
             settings::update_remote_sas(&socket, matches!(action, ToggleAction::On), json)
         }
+        CommandLine::VisualCues { action, json } => {
+            settings::update_visual_cues(&socket, matches!(action, ToggleAction::On), json)
+        }
         CommandLine::Block { action } => settings::block_command(&socket, action),
         CommandLine::Lock { json } => settings::update_focus_lock(&socket, true, json),
         CommandLine::Unlock { json } => settings::update_focus_lock(&socket, false, json),

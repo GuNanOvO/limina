@@ -102,6 +102,7 @@ impl Runtime {
         if let Ok(mut status) = self.shared_status.lock() {
             status.presence = presence.to_owned();
             status.clipboard_enabled = self.clipboard.enabled;
+            status.visual_cues = self.settings.visual_cues;
             status.capture = if self.session_state.session.capture_intent == CaptureIntent::On {
                 "on"
             } else {

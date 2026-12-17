@@ -73,6 +73,12 @@ pub(crate) enum Event {
     },
     /// Latest helper descriptor/handle sample for diagnostics.
     HelperMetrics(limina_ipc::HelperMetrics),
+    /// Local request to flash one output's outer edges.
+    IdentifyScreen {
+        target: Option<String>,
+        output: u16,
+        reply: oneshot::Sender<Reply>,
+    },
     PairDone,
     PeerPaired {
         peer: PeerId,
