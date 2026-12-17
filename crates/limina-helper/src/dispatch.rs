@@ -88,6 +88,9 @@ pub trait HelperBackend {
     async fn release(&mut self) -> Reply;
     async fn release_keep_keys(&mut self) -> Reply;
     async fn release_all(&mut self) -> Reply;
+    async fn lock_workstation(&mut self) -> Reply {
+        Reply::error("lock workstation is unsupported on this helper")
+    }
     async fn monitor_local(&mut self) -> Reply;
     async fn monitor_stop(&mut self) -> Reply;
     async fn apply(&mut self, batch: &InputBatch) -> Reply;
@@ -116,6 +119,7 @@ pub async fn handle<B: HelperBackend>(request: Request, backend: &mut B) -> Opti
         Request::Release => Some(backend.release().await),
         Request::ReleaseKeepKeys => Some(backend.release_keep_keys().await),
         Request::ReleaseAll => Some(backend.release_all().await),
+        Request::LockWorkstation => Some(backend.lock_workstation().await),
         Request::Metrics => Some(Reply::ok(
             serde_json::to_string(&crate::process_metrics()).unwrap_or_default(),
         )),

@@ -49,7 +49,11 @@ impl LocalToggle {
         if event.value != 1 {
             return (self.blocked.contains(&event.code), false);
         }
-        self.held.insert(event.code);
+        if !self.held.insert(event.code) {
+            // A duplicated observation of an already-held key must not
+            // re-trigger the toggle or block release tracking.
+            return (self.blocked.contains(&event.code), false);
+        }
         if self.blocked.contains(&event.code) {
             return (true, false);
         }
@@ -268,4 +272,38 @@ pub(super) fn parse_shortcut_setting(settings: &LocalSettings) -> Result<Shortcu
         );
     }
     Ok(shortcut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LocalToggle;
+    use limina_input::shortcuts::parse_shortcut;
+    use limina_proto::InputEvent;
+
+    fn key(code: u16, value: i32) -> InputEvent {
+        InputEvent {
+            kind: 1,
+            code,
+            value,
+        }
+    }
+
+    #[test]
+    fn duplicate_held_modifier_does_not_retrigger_toggle() {
+        let shortcut = parse_shortcut("Ctrl+Shift+A").expect("shortcut");
+        let mut local = LocalToggle::default();
+        assert_eq!(local.observe(&key(29, 1), &shortcut), (false, false));
+        assert_eq!(
+            local.observe(&key(29, 1), &shortcut),
+            (false, false),
+            "duplicate Ctrl press must be idempotent"
+        );
+        assert_eq!(local.observe(&key(42, 1), &shortcut), (false, false));
+        let first_a = local.observe(&key(30, 1), &shortcut);
+        assert_eq!(first_a, (true, true));
+        // A duplicated terminal press while held is consumed but never fires again.
+        assert_eq!(local.observe(&key(30, 1), &shortcut), (true, false));
+        assert_eq!(local.observe(&key(30, 0), &shortcut), (true, false));
+        assert_eq!(local.observe(&key(30, 1), &shortcut), (true, true));
+    }
 }

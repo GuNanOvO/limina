@@ -582,6 +582,17 @@ impl Drop for LocalAcl {
     }
 }
 
+fn cancelled_overlapped_outcome(completed: bool, transferred: u32) -> io::Result<usize> {
+    if completed && transferred > 0 {
+        Ok(transferred as usize)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "control pipe I/O timed out",
+        ))
+    }
+}
+
 /// A security descriptor allocated by the SDDL conversion API.
 struct LocalSddl(PSECURITY_DESCRIPTOR);
 
@@ -1017,11 +1028,23 @@ impl HelperJob {
 pub struct SessionHelper {
     pid: u32,
     process: OwnedHandle,
+    pipe: PathBuf,
+    privileged: bool,
 }
 
 impl SessionHelper {
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Named pipe owned by this helper instance.
+    pub fn pipe(&self) -> &Path {
+        &self.pipe
+    }
+
+    /// Whether this helper was launched in privileged LocalSystem mode.
+    pub fn privileged(&self) -> bool {
+        self.privileged
     }
 
     /// Whether the process is still running.
@@ -1117,6 +1140,8 @@ fn attach_helper_to_job(
     job: &HelperJob,
     process_info: PROCESS_INFORMATION,
     kind: &str,
+    pipe: &Path,
+    privileged: bool,
 ) -> io::Result<SessionHelper> {
     let pid = process_info.dwProcessId;
     let process = match OwnedHandle::new(process_info.hProcess) {
@@ -1155,7 +1180,12 @@ fn attach_helper_to_job(
         let _ = unsafe { TerminateProcess(process.raw(), 1) };
         return Err(error);
     }
-    Ok(SessionHelper { pid, process })
+    Ok(SessionHelper {
+        pid,
+        process,
+        pipe: pipe.to_path_buf(),
+        privileged,
+    })
 }
 
 /// Start the per-session helper with the active user's token. The service
@@ -1229,7 +1259,7 @@ pub fn spawn_session_helper(
     if created == 0 {
         return Err(create_error);
     }
-    attach_helper_to_job(job, process_info, "session")
+    attach_helper_to_job(job, process_info, "session", pipe, false)
 }
 
 /// Start the privileged per-session helper from the LocalSystem service. The
@@ -1374,7 +1404,7 @@ pub fn spawn_privileged_session_helper(
     if created == 0 {
         return Err(create_error);
     }
-    attach_helper_to_job(job, process_info, "privileged session")
+    attach_helper_to_job(job, process_info, "privileged session", pipe, true)
 }
 
 pub fn process_alive(pid: u32) -> bool {
@@ -1640,16 +1670,18 @@ impl BlockingStream {
             // SAFETY: cancel the pending operation and wait for it to finish
             // before `overlapped` is dropped.
             unsafe { CancelIoEx(self.pipe.raw(), &overlapped) };
-            let mut ignored = 0u32;
+            let mut transferred_after_cancel = 0u32;
             // SAFETY: the overlapped operation remains valid until this
             // blocking completion check returns.
-            unsafe {
-                GetOverlappedResult(self.pipe.raw(), &overlapped, &mut ignored, 1);
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "control pipe I/O timed out",
-            ));
+            let completed = unsafe {
+                GetOverlappedResult(
+                    self.pipe.raw(),
+                    &overlapped,
+                    &mut transferred_after_cancel,
+                    1,
+                )
+            } != 0;
+            return cancelled_overlapped_outcome(completed, transferred_after_cancel);
         }
         // SAFETY: the event was signaled, so the operation has completed and
         // GetOverlappedResult fills in the transferred byte count.
@@ -1667,6 +1699,30 @@ impl BlockingStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_overlapped_transfer_preserves_partial_bytes() {
+        assert_eq!(
+            cancelled_overlapped_outcome(true, 17).expect("partial read is data"),
+            17
+        );
+        assert_eq!(
+            cancelled_overlapped_outcome(true, 1).expect("one byte is data"),
+            1
+        );
+        assert_eq!(
+            cancelled_overlapped_outcome(false, 9)
+                .expect_err("failed completion is a timeout")
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            cancelled_overlapped_outcome(true, 0)
+                .expect_err("zero transferred bytes is a timeout")
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
 
     #[test]
     fn token_user_sid_is_readable() {
@@ -1720,7 +1776,14 @@ mod tests {
             "CreateProcessW failed: {}",
             io::Error::last_os_error()
         );
-        let child = attach_helper_to_job(&job, process_info, "test").expect("attach to job");
+        let child = attach_helper_to_job(
+            &job,
+            process_info,
+            "test",
+            Path::new(r"\\.\pipe\limina-test-helper"),
+            false,
+        )
+        .expect("attach to job");
         assert!(child.is_alive());
         drop(job);
         assert!(

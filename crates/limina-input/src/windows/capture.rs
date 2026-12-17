@@ -103,6 +103,19 @@ impl Capture {
         self.shared.display_changed.swap(false, Ordering::AcqRel)
     }
 
+    /// True once the low-level hook thread detected a silently removed hook.
+    pub fn hook_lost(&self) -> bool {
+        self.shared.hook_lost.load(Ordering::Acquire)
+    }
+
+    /// True when the hook thread has exited on its own (for example after
+    /// detecting a lost hook). The helper treats this as capture loss.
+    pub fn hook_thread_exited(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }
@@ -144,6 +157,13 @@ impl Capture {
     /// parked on an edge.
     pub fn restore_cursor(&mut self) -> bool {
         self.cursor.restore()
+    }
+
+    /// Saved restore target for the most recent cursor restore. The helper
+    /// derives the restored edge from this point instead of racing an
+    /// asynchronous `GetCursorPos` against the pending cursor move.
+    pub fn cursor_restore_position(&self) -> Option<(i32, i32)> {
+        self.cursor.restore_target()
     }
 
     pub fn cursor_managed(&self) -> bool {

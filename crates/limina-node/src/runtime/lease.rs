@@ -107,6 +107,7 @@ impl Runtime {
         self.leases.clear_leases();
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
+        self.input_telemetry.lock_armed.clear();
         self.shortcut_filter.reset();
         self.reject_inbound_leases(inbounds, reason).await;
     }
@@ -158,6 +159,7 @@ impl Runtime {
         let had_inbound = !inbounds.is_empty();
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
+        self.input_telemetry.lock_armed.clear();
         self.abort_handoff("leases cleared", false).await;
         self.cancel_pending_lease("leases cleared").await;
         if let Some(lease) = self.leases.clear_outbound() {
@@ -320,6 +322,7 @@ impl Runtime {
         } else {
             self.inbound_held.clear();
             self.input_telemetry.sas_armed.clear();
+            self.input_telemetry.lock_armed.clear();
             self.edge_state.clear_entry_edge();
             // A compositor can report the same crossing twice. The entry-edge
             // arming rule is the real authority; this short guard only absorbs
@@ -1257,6 +1260,7 @@ impl Runtime {
             } else {
                 self.inbound_held.clear();
                 self.input_telemetry.sas_armed.clear();
+                self.input_telemetry.lock_armed.clear();
                 self.edge_state.clear_entry_edge();
                 self.clear_rejection();
                 self.shortcut_filter.reset();

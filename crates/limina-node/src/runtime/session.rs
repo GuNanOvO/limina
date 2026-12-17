@@ -106,6 +106,7 @@ async fn release_for_stop(runtime: &mut Runtime, reason: RejectReason) {
     runtime.edge_state.pending_handoff_source = None;
     runtime.edge_state.handoff.target.reject("capture released");
     runtime.shortcut_filter.reset();
+    runtime.input_telemetry.lock_armed.clear();
     runtime.edge_state.clear_entry_edge();
     runtime.edge_state.reset_emergency_gesture();
     send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
@@ -362,6 +363,7 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
     let inbounds = runtime.leases.clear_inbounds();
     runtime.inbound_held.clear();
     runtime.input_telemetry.sas_armed.clear();
+    runtime.input_telemetry.lock_armed.clear();
     runtime.cancel_pending_edge();
     if !inbounds.is_empty() {
         runtime.edge_state.clear_entry_edge();
@@ -404,6 +406,9 @@ pub(super) async fn helper_capture_ready(runtime: &mut Runtime, generation: u32)
             .session
             .capture_desired(runtime.focus_state.focus, runtime.local);
         runtime.apply_capture(desired).await;
+        if let Ok(mut status) = runtime.shared_status.lock() {
+            status.capture_effective = runtime.session_state.local_capture;
+        }
         runtime.refresh_runtime_status();
         return;
     }
@@ -417,5 +422,8 @@ pub(super) async fn helper_capture_ready(runtime: &mut Runtime, generation: u32)
         .session
         .capture_desired(runtime.focus_state.focus, runtime.local);
     runtime.apply_capture(desired).await;
+    if let Ok(mut status) = runtime.shared_status.lock() {
+        status.capture_effective = runtime.session_state.local_capture;
+    }
     runtime.refresh_runtime_status();
 }

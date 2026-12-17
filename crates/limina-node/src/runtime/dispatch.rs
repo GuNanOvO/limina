@@ -129,6 +129,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             runtime.leases.clear_leases();
             runtime.inbound_held.clear();
             runtime.input_telemetry.sas_armed.clear();
+            runtime.input_telemetry.lock_armed.clear();
             runtime.shortcut_filter.reset();
             runtime.edge_state.clear_entry_edge();
             runtime.focus_state.sync_projection(&runtime.leases);

@@ -970,6 +970,7 @@ impl Runtime {
             if self.leases.inbounds().is_empty() {
                 self.inbound_held.clear();
                 self.input_telemetry.sas_armed.clear();
+                self.input_telemetry.lock_armed.clear();
                 self.edge_state.clear_entry_edge();
                 self.shortcut_filter.reset();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
@@ -1248,6 +1249,7 @@ impl Runtime {
                     suppress::clear(self);
                     self.inbound_held.clear();
                     self.input_telemetry.sas_armed.clear();
+                    self.input_telemetry.lock_armed.clear();
                     self.edge_state.clear_entry_edge();
                     self.shortcut_filter.reset();
                     send_helper(&self.helper, HelperCommand::ReleaseAll).await;

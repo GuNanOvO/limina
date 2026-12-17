@@ -169,7 +169,12 @@ impl EmergencyGesture {
         if event.value == 2 {
             return false;
         }
-        self.held.insert(event.code);
+        if !self.held.insert(event.code) {
+            // The same physical press can arrive twice if a platform feeds
+            // both a local monitor and the capture stream. A held key must not
+            // count as another tap.
+            return false;
+        }
         if self.fired {
             return false;
         }
@@ -403,6 +408,25 @@ mod tests {
         assert!(!gesture.observe(key(88, 1), now));
         assert!(!gesture.observe(key(88, 0), now));
         assert!(gesture.observe(key(88, 1), now + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn duplicate_held_press_does_not_count_extra_taps() {
+        let mut local = settings("F12");
+        local.emergency_single_key = true;
+        local.emergency_trigger_mode = EmergencyTriggerMode::MultiTap;
+        local.emergency_double_tap_ms = 350;
+        local.emergency_tap_count = 2;
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        let now = Instant::now();
+        // One physical tap observed twice while held must not fire.
+        assert!(!gesture.observe(key(88, 1), now));
+        assert!(!gesture.observe(key(88, 1), now));
+        assert!(!gesture.observe(key(88, 0), now));
+        // A second distinct tap fires exactly once.
+        assert!(gesture.observe(key(88, 1), now + Duration::from_millis(100)));
+        assert!(!gesture.observe(key(88, 1), now + Duration::from_millis(100)));
     }
 
     #[test]

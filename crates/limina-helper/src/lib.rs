@@ -45,7 +45,7 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 /// value rather than interpreting an incompatible request stream. Version 10
 /// is the stabilization cutover: daemon and helper must be upgraded together
 /// so pre-cutover helpers fail version negotiation even where commands overlap.
-pub const PROTOCOL_VERSION: &str = "10";
+pub const PROTOCOL_VERSION: &str = "11";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum JSON line accepted from either side of the helper protocol.
 pub const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
@@ -102,6 +102,8 @@ pub enum Request {
     },
     ReleaseAll,
     Shutdown,
+    /// Lock the interactive Windows workstation from the session helper.
+    LockWorkstation,
     /// Sample process descriptor/handle usage for `limina diag`.
     Metrics,
 }
@@ -824,6 +826,12 @@ impl HelperClient {
         self.request(Request::ReleaseAll).await.map(|_| ())
     }
 
+    /// Release any injected modifiers and lock the interactive Windows
+    /// workstation. Unix helpers answer unsupported.
+    pub async fn lock_workstation(&mut self) -> io::Result<()> {
+        self.request(Request::LockWorkstation).await.map(|_| ())
+    }
+
     pub async fn shutdown(&mut self) -> io::Result<()> {
         self.request(Request::Shutdown).await.map(|_| ())
     }
@@ -925,14 +933,14 @@ mod protocol_version_tests {
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=10;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=11;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_is_rejected_by_exact_comparison() {
         let old = format!("protocol=9;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "10");
+        assert_eq!(PROTOCOL_VERSION, "11");
         assert_ne!(wire_version(), old);
     }
 

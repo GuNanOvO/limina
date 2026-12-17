@@ -5,6 +5,64 @@
 
 use crate::windows_convert::{VirtualDesktop, absolute_normalized as normalize_absolute};
 use limina_proto::OutputAnnounce;
+use std::path::{Path, PathBuf};
+
+/// Recovery sentinel prefixes for session-scoped temporary Windows state.
+/// A crashed helper leaves the corresponding `.session-<id>` marker behind;
+/// the next helper startup restores the system cursor / MouseKeys and clears
+/// the marker instead of trusting Limina's temporary state as a user choice.
+pub const CURSOR_HIDDEN_PREFIX: &str = "cursor-hidden";
+pub const MOUSEKEYS_TEMP_PREFIX: &str = "mousekeys-temp";
+
+/// Temporary directory shared by the helper instances on this host. The
+/// session id in each marker scopes recovery to the crashed session.
+pub fn recovery_state_dir() -> PathBuf {
+    std::env::temp_dir().join("limina")
+}
+
+pub fn recovery_marker_path(state_dir: &Path, session: u32, prefix: &str) -> PathBuf {
+    state_dir.join(format!("{prefix}.session-{session}"))
+}
+
+pub fn write_recovery_marker(state_dir: &Path, session: u32, prefix: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(state_dir)?;
+    std::fs::write(recovery_marker_path(state_dir, session, prefix), b"")
+}
+
+pub fn clear_recovery_marker(state_dir: &Path, session: u32, prefix: &str) {
+    let _ = std::fs::remove_file(recovery_marker_path(state_dir, session, prefix));
+}
+
+pub fn recovery_marker_present(state_dir: &Path, session: u32, prefix: &str) -> bool {
+    recovery_marker_path(state_dir, session, prefix).exists()
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SentinelRecovery {
+    pub cursor: bool,
+    pub mouse_keys: bool,
+}
+
+/// Restore each crash-pending piece of temporary state and delete its marker
+/// only when the restore succeeds. Injectable actions keep the ordering and
+/// failure retention testable off Windows.
+pub fn recover_session_sentinels(
+    state_dir: &Path,
+    session: u32,
+    restore_cursor: impl FnOnce() -> bool,
+    restore_mouse_keys: impl FnOnce() -> bool,
+) -> SentinelRecovery {
+    let mut recovered = SentinelRecovery::default();
+    if recovery_marker_present(state_dir, session, CURSOR_HIDDEN_PREFIX) && restore_cursor() {
+        clear_recovery_marker(state_dir, session, CURSOR_HIDDEN_PREFIX);
+        recovered.cursor = true;
+    }
+    if recovery_marker_present(state_dir, session, MOUSEKEYS_TEMP_PREFIX) && restore_mouse_keys() {
+        clear_recovery_marker(state_dir, session, MOUSEKEYS_TEMP_PREFIX);
+        recovered.mouse_keys = true;
+    }
+    recovered
+}
 
 /// One logical monitor rectangle as reported by Win32 plus its effective DPI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +291,7 @@ pub(crate) struct CursorPark<C: CursorControl> {
     control: C,
     saved: Option<SavedCursor>,
     restore_pending: bool,
+    last_restored_position: Option<(i32, i32)>,
 }
 
 impl<C: CursorControl> CursorPark<C> {
@@ -241,6 +300,7 @@ impl<C: CursorControl> CursorPark<C> {
             control,
             saved: None,
             restore_pending: false,
+            last_restored_position: None,
         }
     }
 
@@ -251,6 +311,16 @@ impl<C: CursorControl> CursorPark<C> {
     #[cfg(target_os = "windows")]
     pub(crate) fn restore_pending(&self) -> bool {
         self.restore_pending
+    }
+
+    /// Target coordinate saved at capture entry for the cursor restore. The
+    /// helper uses this saved point instead of racing an asynchronous
+    /// `GetCursorPos` against the pending `SendInput` restore.
+    pub(crate) fn restore_target(&self) -> Option<(i32, i32)> {
+        self.saved
+            .as_ref()
+            .and_then(|saved| saved.original_position)
+            .or(self.last_restored_position)
     }
 
     pub(crate) fn begin(&mut self) -> bool {
@@ -264,6 +334,7 @@ impl<C: CursorControl> CursorPark<C> {
                 return true;
             }
         }
+        self.last_restored_position = None;
         let original_position = self.control.position();
         let visible = self.control.visible();
         let hidden_visibility = visible == Some(true) && self.control.hide();
@@ -335,6 +406,7 @@ impl<C: CursorControl> CursorPark<C> {
         }
         let restored = !saved.position_pending && !saved.visibility_pending;
         if restored {
+            self.last_restored_position = saved.original_position;
             self.saved = None;
             self.restore_pending = false;
         } else {
@@ -383,6 +455,7 @@ mod win32 {
     use windows_sys::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
     };
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
@@ -402,8 +475,9 @@ mod win32 {
 
     use super::super::hook::INJECT_TAG;
     use super::{
-        DisplayMonitor, MouseKeys, VirtualDesktop, dpi_to_scale_milli, raw_mouse_desktop,
-        sort_monitors,
+        CURSOR_HIDDEN_PREFIX, DisplayMonitor, MouseKeys, VirtualDesktop, clear_recovery_marker,
+        dpi_to_scale_milli, raw_mouse_desktop, recovery_state_dir, sort_monitors,
+        write_recovery_marker,
     };
 
     /// Pixel rectangle used to decode a raw absolute mouse report.
@@ -548,7 +622,47 @@ mod win32 {
         }
     }
 
+    fn cursor_recovery_marker() -> Option<(std::path::PathBuf, u32)> {
+        let mut session = 0u32;
+        // SAFETY: ProcessIdToSessionId writes one u32 into the provided slot.
+        if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
+            return None;
+        }
+        Some((recovery_state_dir(), session))
+    }
+
+    fn mark_cursor_hidden() {
+        if let Some((state_dir, session)) = cursor_recovery_marker() {
+            let _ = write_recovery_marker(&state_dir, session, CURSOR_HIDDEN_PREFIX);
+        }
+    }
+
+    fn clear_cursor_hidden_marker() {
+        if let Some((state_dir, session)) = cursor_recovery_marker() {
+            clear_recovery_marker(&state_dir, session, CURSOR_HIDDEN_PREFIX);
+        }
+    }
+
+    static CURSOR_REFRESH: std::sync::LazyLock<std::sync::mpsc::SyncSender<()>> =
+        std::sync::LazyLock::new(|| {
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<()>(1);
+            let _ = std::thread::Builder::new()
+                .name("limina-cursor-refresh".to_owned())
+                .spawn(move || {
+                    while receiver.recv().is_ok() {
+                        refresh_current_cursor_blocking();
+                    }
+                });
+            sender
+        });
+
+    /// Coalesce cursor refreshes onto a dedicated thread so the single-thread
+    /// Tokio helper runtime never blocks in `SendMessageTimeoutW`.
     fn refresh_current_cursor() {
+        let _ = CURSOR_REFRESH.try_send(());
+    }
+
+    fn refresh_current_cursor_blocking() {
         let Some((x, y)) = cursor_position() else {
             return;
         };
@@ -592,6 +706,9 @@ mod win32 {
         // SAFETY: SPI_SETCURSORS reloads the user's configured cursor scheme
         // and ignores pvParam (null is allowed).
         let ok = unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0) } != 0;
+        if ok {
+            clear_cursor_hidden_marker();
+        }
         refresh_current_cursor();
         ok
     }
@@ -600,6 +717,7 @@ mod win32 {
     /// the cross-process/thread supported path; per-thread `ShowCursor` cannot
     /// hide the cursor of another application's window.
     pub fn hide_cursor() -> bool {
+        mark_cursor_hidden();
         for id in SYSTEM_CURSOR_IDS {
             let cursor = create_transparent_cursor();
             if cursor.is_null() {
@@ -996,6 +1114,82 @@ mod tests {
         ];
         assert_eq!(safe_park_point(&monitors), Some((-960, 540)));
         assert_eq!(safe_park_point(&[monitor("tiny", 0, 0, 2, 2)]), None);
+    }
+
+    #[test]
+    fn recovery_sentinels_restore_then_delete_and_keep_failed_markers() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "limina-display-sentinel-{}-{unique}",
+            std::process::id()
+        ));
+        let session = 7u32;
+        assert_eq!(
+            recovery_marker_path(&dir, session, CURSOR_HIDDEN_PREFIX)
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("cursor-hidden.session-7")
+        );
+        assert_eq!(
+            recovery_marker_path(&dir, session, MOUSEKEYS_TEMP_PREFIX)
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("mousekeys-temp.session-7")
+        );
+        write_recovery_marker(&dir, session, CURSOR_HIDDEN_PREFIX).expect("cursor marker");
+        write_recovery_marker(&dir, session, MOUSEKEYS_TEMP_PREFIX).expect("mousekeys marker");
+        write_recovery_marker(&dir, session + 1, CURSOR_HIDDEN_PREFIX).expect("other session");
+
+        let recovered = recover_session_sentinels(&dir, session, || true, || true);
+        assert_eq!(
+            recovered,
+            SentinelRecovery {
+                cursor: true,
+                mouse_keys: true,
+            }
+        );
+        assert!(!recovery_marker_present(
+            &dir,
+            session,
+            CURSOR_HIDDEN_PREFIX
+        ));
+        assert!(!recovery_marker_present(
+            &dir,
+            session,
+            MOUSEKEYS_TEMP_PREFIX
+        ));
+        assert!(
+            recovery_marker_present(&dir, session + 1, CURSOR_HIDDEN_PREFIX),
+            "other sessions' markers stay untouched"
+        );
+
+        // A failed restore must keep its marker so the next helper retries.
+        write_recovery_marker(&dir, session, CURSOR_HIDDEN_PREFIX).expect("cursor marker");
+        let recovered = recover_session_sentinels(&dir, session, || false, || false);
+        assert_eq!(recovered, SentinelRecovery::default());
+        assert!(recovery_marker_present(&dir, session, CURSOR_HIDDEN_PREFIX));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cursor_park_reports_saved_restore_target_after_restore() {
+        let cursor = FakeCursor {
+            position: Some((1919, 500)),
+            visible: Some(true),
+            park_point: Some((50, 60)),
+            hide_result: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        assert_eq!(park.restore_target(), Some((1919, 500)));
+        assert!(park.restore());
+        assert_eq!(
+            park.restore_target(),
+            Some((1919, 500)),
+            "the saved target survives until the next capture begins"
+        );
     }
 
     #[test]

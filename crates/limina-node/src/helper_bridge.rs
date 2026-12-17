@@ -84,6 +84,7 @@ pub(crate) enum HelperCommand {
     Apply(InputBatch),
     ApplyNow(InputBatch),
     ReleaseAll,
+    LockWorkstation,
     ReleaseLocal,
     ReleaseLocalAck(oneshot::Sender<bool>),
     ReleaseLocalKeepKeys,
@@ -341,7 +342,24 @@ pub(crate) fn helper_path(base: &std::path::Path, prefix: Option<&str>) -> PathB
     #[cfg(windows)]
     if let Some(prefix) = prefix {
         if let Some(session) = limina_ipc::active_session_id() {
-            let effective = if limina_ipc::privileged_helper_enabled() {
+            let privileged = limina_ipc::privileged_helper_enabled();
+            return helper_path_with_privileged(base, Some(prefix), privileged, Some(session));
+        }
+    }
+    let _ = prefix;
+    base.to_path_buf()
+}
+
+#[cfg(windows)]
+fn helper_path_with_privileged(
+    base: &std::path::Path,
+    prefix: Option<&str>,
+    privileged: bool,
+    session: Option<u32>,
+) -> PathBuf {
+    if let Some(prefix) = prefix {
+        if let Some(session) = session {
+            let effective = if privileged {
                 limina_ipc::WINDOWS_PRIVILEGED_HELPER_PIPE_PREFIX
             } else {
                 prefix
@@ -349,7 +367,6 @@ pub(crate) fn helper_path(base: &std::path::Path, prefix: Option<&str>) -> PathB
             return PathBuf::from(format!("{effective}{session}"));
         }
     }
-    let _ = prefix;
     base.to_path_buf()
 }
 
@@ -480,9 +497,19 @@ impl HelperLoopState {
                 let _ = self.config.session_source;
                 None
             };
+            #[cfg(windows)]
+            let privileged = limina_ipc::privileged_helper_enabled();
+            #[cfg(windows)]
+            let active_path = helper_path_with_privileged(
+                &self.config.path,
+                self.config.pipe_prefix.as_deref(),
+                privileged,
+                active_session,
+            );
+            #[cfg(not(windows))]
             let active_path = helper_path(&self.config.path, self.config.pipe_prefix.as_deref());
             #[cfg(windows)]
-            let connect_result = if limina_ipc::privileged_helper_enabled() {
+            let connect_result = if privileged {
                 HelperClient::connect_privileged_with_expected(
                     &active_path,
                     self.config.expected_exe.as_deref(),
@@ -923,6 +950,16 @@ pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCo
                 true
             }
         }
+        // Keep the lock action ordered after any already-queued Apply batch
+        // (so injected Win/L modifiers exist and are released by the helper).
+        // Fall back to the critical queue only if the normal queue is full.
+        lock @ HelperCommand::LockWorkstation => match helper.apply.try_send(lock) {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => {
+                helper.critical.send(command).is_ok()
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+        },
         command => helper.critical.send(command).is_ok(),
     }
 }
@@ -1306,6 +1343,7 @@ mod helper_loop_ordering_tests {
                         Request::Release => ("release", None),
                         Request::ReleaseKeepKeys => ("release_keep_keys", None),
                         Request::ReleaseAll => ("release_all", None),
+                        Request::LockWorkstation => ("lock_workstation", None),
                         Request::Shutdown => ("shutdown", None),
                         Request::Ping => ("ping", None),
                         Request::Apply { batch } => ("apply", Some(batch)),

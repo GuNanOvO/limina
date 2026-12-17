@@ -37,9 +37,11 @@ const HELPER_SLEEP_STEP: Duration = Duration::from_millis(50);
 /// Bound for waiting on the runtime to finish releasing leases and sending
 /// `Shutdown` before the supervisor starts its helper-exit grace.
 const HELPER_DRAIN_WAIT: Duration = Duration::from_secs(2);
-/// How long helpers get to exit on their own after the runtime sent
-/// `ReleaseAll`/`Shutdown` before termination is the fallback.
-const HELPER_EXIT_GRACE: Duration = Duration::from_secs(3);
+/// How long helpers get to restore cursor/MouseKeys and exit after a
+/// `Shutdown` request before termination is the fallback.
+const HELPER_EXIT_GRACE: Duration = Duration::from_millis(500);
+/// Bound for one direct graceful-shutdown pipe attempt.
+const HELPER_SHUTDOWN_NOTIFY_TIMEOUT: Duration = Duration::from_millis(150);
 /// Bound for waiting on a terminated helper, and for the old process in a
 /// restart, before moving on.
 const HELPER_KILL_WAIT: Duration = Duration::from_secs(1);
@@ -454,27 +456,24 @@ fn supervise_helpers(args: SuperviseHelpers) {
         // a healthy helper to restart.
         reconcile.store(false, Ordering::Release);
         helpers.retain(|_, helper| helper.is_alive());
-        let active = limina_ipc::active_sessions();
+        // The node connects only to the preferred active session. Maintaining
+        // helpers for inactive/other sessions leaves orphan processes that
+        // never receive Shutdown and stall service stop for the exit grace.
+        let active: Vec<u32> = limina_ipc::active_session_id().into_iter().collect();
         let actions = reconcile_sessions(&helpers, &active, false);
         for action in actions {
             match action {
                 SessionAction::Stop(session) => {
                     if let Some(helper) = helpers.remove(&session) {
-                        stop_helper(session, helper);
+                        stop_helper(session, helper, &helper_exe);
                     }
                 }
                 SessionAction::Restart(session) => {
                     if let Some(old) = helpers.remove(&session) {
                         // Never overlap two helpers on the same desktop: wait
                         // for the old process to exit before starting the new.
-                        old.terminate();
-                        let exited = old.wait_for_exit(HELPER_KILL_WAIT);
-                        tracing::info!(
-                            session,
-                            pid = old.pid(),
-                            exited,
-                            "restarting per-session Windows helper"
-                        );
+                        let exited = stop_helper(session, old, &helper_exe);
+                        tracing::info!(session, exited, "restarting per-session Windows helper");
                         if !exited {
                             continue;
                         }
@@ -516,48 +515,129 @@ fn supervise_helpers(args: SuperviseHelpers) {
         }
     }
     limina_ipc::set_privileged_helper_enabled(false);
-    stop_helpers(&mut helpers, &drained);
+    stop_helpers(&mut helpers, &helper_exe, &drained);
 }
 
-fn stop_helper(session: u32, helper: SessionHelper) {
+/// Best-effort direct helper `Shutdown` over its existing control pipe. This
+/// lets the helper restore cursor/MouseKeys even when the node's own
+/// connection is not active (for example after a session switch).
+fn notify_helper_shutdown(helper: &SessionHelper, helper_exe: &Path) -> bool {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            tracing::debug!(%err, "cannot build runtime for helper shutdown notify");
+            return false;
+        }
+    };
+    runtime.block_on(async {
+        let result = tokio::time::timeout(HELPER_SHUTDOWN_NOTIFY_TIMEOUT, async {
+            let mut client = if helper.privileged() {
+                limina_helper::HelperClient::connect_privileged_with_expected(
+                    helper.pipe(),
+                    Some(helper_exe),
+                    None,
+                    false,
+                )
+                .await?
+            } else {
+                limina_helper::HelperClient::connect_with_expected(
+                    helper.pipe(),
+                    Some(helper_exe),
+                    None,
+                )
+                .await?
+            };
+            client.shutdown().await
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                tracing::debug!(%err, "helper shutdown notify rejected");
+                false
+            }
+            Err(_) => {
+                tracing::debug!("helper shutdown notify timed out");
+                false
+            }
+        }
+    })
+}
+
+/// Give a helper a short bounded chance to process `Shutdown` and restore
+/// cursor/MouseKeys before terminating it.
+fn shutdown_helper_gracefully(session: u32, helper: &SessionHelper, helper_exe: &Path) -> bool {
+    let deadline = Instant::now() + HELPER_EXIT_GRACE;
+    let mut next_notify = Instant::now();
+    loop {
+        if !helper.is_alive() {
+            tracing::info!(
+                session,
+                pid = helper.pid(),
+                "per-session Windows helper exited cleanly"
+            );
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if now >= next_notify {
+            let _ = notify_helper_shutdown(helper, helper_exe);
+            next_notify = now + Duration::from_millis(100);
+        }
+        if helper.wait_for_exit(Duration::from_millis(25)) {
+            tracing::info!(
+                session,
+                pid = helper.pid(),
+                "per-session Windows helper exited after Shutdown"
+            );
+            return true;
+        }
+    }
     helper.terminate();
     let exited = helper.wait_for_exit(HELPER_KILL_WAIT);
-    tracing::info!(
+    tracing::warn!(
         session,
         pid = helper.pid(),
         exited,
-        "stopped per-session Windows helper"
+        "terminated lingering per-session Windows helper"
     );
+    exited
+}
+
+fn stop_helper(session: u32, helper: SessionHelper, helper_exe: &Path) -> bool {
+    let pid = helper.pid();
+    let exited = shutdown_helper_gracefully(session, &helper, helper_exe);
+    tracing::info!(session, pid, exited, "stopped per-session Windows helper");
+    exited
 }
 
 /// Stop path: the runtime already asked helpers to release devices and exit,
-/// so wait a bounded time for them before terminating leftovers.
-fn stop_helpers(helpers: &mut BTreeMap<u32, SessionHelper>, drained: &AtomicBool) {
+/// so wait a bounded time for them before gracefully notifying and terminating
+/// any leftovers.
+fn stop_helpers(
+    helpers: &mut BTreeMap<u32, SessionHelper>,
+    helper_exe: &Path,
+    drained: &AtomicBool,
+) {
     // Wait for the runtime's lease release and `Shutdown` commands before
     // starting the helper-exit grace; both sides poll the same stop flag.
     let drain_deadline = Instant::now() + HELPER_DRAIN_WAIT;
     while !drained.load(Ordering::Acquire) && Instant::now() < drain_deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let deadline = Instant::now() + HELPER_EXIT_GRACE;
     for (session, helper) in std::mem::take(helpers) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if helper.wait_for_exit(remaining) {
+        if shutdown_helper_gracefully(session, &helper, helper_exe) {
             tracing::info!(
                 session,
                 pid = helper.pid(),
                 "per-session Windows helper exited on service stop"
             );
-            continue;
         }
-        helper.terminate();
-        let exited = helper.wait_for_exit(HELPER_KILL_WAIT);
-        tracing::warn!(
-            session,
-            pid = helper.pid(),
-            exited,
-            "terminated lingering per-session Windows helper on service stop"
-        );
     }
 }
 

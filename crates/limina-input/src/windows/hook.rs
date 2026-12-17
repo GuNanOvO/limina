@@ -37,11 +37,12 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage,
-    RegisterClassW, SPI_SETWORKAREA, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+    PostMessageW, PostQuitMessage, RegisterClassW, SPI_SETWORKAREA, SetTimer, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+    WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW,
 };
 
 use super::capture::Capture;
@@ -60,6 +61,10 @@ const WM_APP_DRAIN: u32 = WM_APP + 1;
 const WM_APP_RESUME: u32 = WM_APP + 2;
 pub(super) const EVENT_CHANNEL_CAPACITY: usize = 2048;
 pub(super) const INJECT_TAG: usize = 0x4C49_4D4E;
+const HOOK_LIVENESS_TIMER_ID: usize = 0x4C49;
+const HOOK_LIVENESS_INTERVAL_MS: u32 = 200;
+const HOOK_LIVENESS_SILENT_TICKS: u32 = 5;
+const RESUME_TIMEOUT: Duration = Duration::from_secs(1);
 const SYN_REPORT_EVENT: WireEvent = WireEvent {
     kind: 0,
     code: 0,
@@ -221,6 +226,17 @@ pub(super) struct Shared {
     /// release callback is still queued behind the resume message.
     paused_pressed: [AtomicU64; PRESSED_WORDS],
     paused_unmapped: [AtomicU64; UNMAPPED_WORDS],
+    raw_input_events: AtomicU64,
+    mouse_hook_events: AtomicU64,
+    pub(super) hook_lost: AtomicBool,
+    liveness: Mutex<HookLiveness>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct HookLiveness {
+    last_raw: u64,
+    last_mouse: u64,
+    silent_ticks: u32,
 }
 
 impl Shared {
@@ -249,6 +265,10 @@ impl Shared {
             unmapped_preheld: std::array::from_fn(|_| AtomicU64::new(0)),
             paused_pressed: std::array::from_fn(|_| AtomicU64::new(0)),
             paused_unmapped: std::array::from_fn(|_| AtomicU64::new(0)),
+            raw_input_events: AtomicU64::new(0),
+            mouse_hook_events: AtomicU64::new(0),
+            hook_lost: AtomicBool::new(false),
+            liveness: Mutex::new(HookLiveness::default()),
         }
     }
 }
@@ -476,12 +496,16 @@ pub(super) fn request_resume(shared: &Shared) -> io::Result<u32> {
 }
 
 pub(super) async fn await_resume(shared: &Shared, generation: u32) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(1);
+    await_resume_with(shared, generation, RESUME_TIMEOUT).await
+}
+
+async fn await_resume_with(shared: &Shared, generation: u32, timeout: Duration) -> io::Result<()> {
+    let first_deadline = Instant::now() + timeout;
     loop {
         if shared.resume_ack.load(Ordering::Acquire) == generation {
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= first_deadline {
             if cancel_resume(shared, generation) {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -492,14 +516,25 @@ pub(super) async fn await_resume(shared: &Shared, generation: u32) -> io::Result
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+    // The hook thread claimed the token but has not published the ack yet.
+    // A dead or wedged hook thread must never leave resume waiting forever.
+    let second_deadline = Instant::now() + timeout;
     loop {
         if shared.resume_ack.load(Ordering::Acquire) == generation {
             return Ok(());
         }
         if shared.stop.load(Ordering::Acquire) {
+            let _ = super::display::restore_cursor_visibility();
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "Windows hook thread stopped during resume",
+            ));
+        }
+        if Instant::now() >= second_deadline {
+            let _ = super::display::restore_cursor_visibility();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Windows hook thread claimed resume but did not finish",
             ));
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -586,6 +621,38 @@ fn hook_shared() -> Option<&'static Shared> {
     unsafe { pointer.as_ref() }
 }
 
+fn check_hook_liveness(shared: &Shared) {
+    if shared.paused.load(Ordering::Relaxed) || shared.stop.load(Ordering::Relaxed) {
+        let mut state = shared
+            .liveness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.last_raw = shared.raw_input_events.load(Ordering::Relaxed);
+        state.last_mouse = shared.mouse_hook_events.load(Ordering::Relaxed);
+        state.silent_ticks = 0;
+        return;
+    }
+    let raw = shared.raw_input_events.load(Ordering::Relaxed);
+    let mouse = shared.mouse_hook_events.load(Ordering::Relaxed);
+    let mut state = shared
+        .liveness
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let raw_delta = raw.wrapping_sub(state.last_raw);
+    let mouse_delta = mouse.wrapping_sub(state.last_mouse);
+    state.last_raw = raw;
+    state.last_mouse = mouse;
+    if raw_delta > 0 && mouse_delta == 0 {
+        state.silent_ticks = state.silent_ticks.saturating_add(1);
+        if state.silent_ticks >= HOOK_LIVENESS_SILENT_TICKS {
+            shared.hook_lost.store(true, Ordering::Release);
+            state.silent_ticks = 0;
+        }
+    } else {
+        state.silent_ticks = 0;
+    }
+}
+
 fn queue_lock(shared: &Shared) -> MutexGuard<'_, EventQueue> {
     shared
         .queue
@@ -663,12 +730,39 @@ fn key_destination(limina_injected: bool, paused: bool, mapped: bool) -> KeyDest
     }
 }
 
+/// Delivery decision for one physical key event. While capture is paused the
+/// monitor only reports local physical activity; any injected event (Limina's
+/// own tag or a third-party tool/IME/TSF flag) must be ignored so software
+/// synthesis cannot masquerade as a local preemption. While capture is active
+/// only Limina's `INJECT_TAG` is special; third-party remappers stay captured.
+fn physical_key_destination(
+    limina_injected: bool,
+    injected_flag: bool,
+    paused: bool,
+    mapped: bool,
+) -> KeyDestination {
+    if limina_injected || (paused && injected_flag) {
+        KeyDestination::PassThrough
+    } else {
+        key_destination(false, paused, mapped)
+    }
+}
+
+/// Whether a low-level mouse event is local physical activity for the paused
+/// monitor. Injected events carrying `LLMHF_INJECTED` are ignored while paused
+/// even without Limina's tag; active capture keeps the INJECT_TAG-only
+/// compatibility policy so third-party remappers are still captured.
+fn observes_mouse_monitor(limina_injected: bool, injected_flag: bool, paused: bool) -> bool {
+    !(limina_injected || (paused && injected_flag))
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(shared) = hook_shared() {
             // SAFETY: for nCode >= 0 Windows passes a valid KBDLLHOOKSTRUCT.
             let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
             let limina_injected = is_limina_injected(info.dwExtraInfo);
+            let injected_flag = info.flags & LLKHF_INJECTED != 0;
             let message = wparam as u32;
             let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
             let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
@@ -676,6 +770,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 let extended = info.flags & LLKHF_EXTENDED != 0;
                 let event = key_event(info.scanCode as u8, extended, info.vkCode as u16, down);
                 let paused = shared.paused.load(Ordering::Relaxed);
+                let paused_injected = paused && injected_flag && !limina_injected;
                 // Windows handles Win+L in the shell and cannot be suppressed
                 // by WH_KEYBOARD_LL. Restore the system cursors in the hook
                 // callback before Windows switches to the lock screen; the
@@ -695,7 +790,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 {
                     request_cursor_restore(shared);
                 }
-                if !limina_injected && paused {
+                if !limina_injected && !paused_injected && paused {
                     if let Some(event) = event.as_ref() {
                         track_paused_event(shared, event.code, down);
                     } else {
@@ -711,6 +806,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             clear_preheld_bit(&shared.preheld, event.code);
                         }
                     }
+                } else if paused_injected {
+                    // Software-injected input (IME/TSF/third-party tools) must
+                    // never trigger LocalOnly/LocalActivity while paused.
                 } else if event.as_ref().is_some_and(|event| {
                     preheld_event_passthrough(false, paused, down, &shared.preheld, event.code)
                 }) {
@@ -730,7 +828,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     if note_pressed(&shared.pressed, event.code, down) && down {
                         event.value = 2;
                     }
-                    match key_destination(false, paused, true) {
+                    match physical_key_destination(limina_injected, injected_flag, paused, true) {
                         KeyDestination::LocalOnly => {
                             enqueue_local(shared, WindowsMonitorEvent::Key(event));
                         }
@@ -754,7 +852,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     // The local application saw this unmapped key-down before
                     // capture became active; let its first release (and repeats)
                     // finish locally instead of sticking the key.
-                } else if key_destination(false, paused, false) == KeyDestination::Consume {
+                } else if physical_key_destination(limina_injected, injected_flag, paused, false)
+                    == KeyDestination::Consume
+                {
                     // Keep unmapped keys local while paused, but never let them
                     // leak to the local desktop while capture owns input.
                     return 1;
@@ -772,6 +872,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             // SAFETY: for nCode >= 0 Windows passes a valid MSLLHOOKSTRUCT.
             let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
             let limina_injected = is_limina_injected(info.dwExtraInfo);
+            let injected_flag = info.flags & LLMHF_INJECTED != 0;
             let message = wparam as u32;
             let xbutton = ((info.mouseData >> 16) & 0xffff) as u16;
             let button_event = if message == WM_MOUSEMOVE {
@@ -779,17 +880,22 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             } else {
                 mouse_button_event(message, xbutton)
             };
-            if limina_injected {
-                // Remote-held button releases stay ordinary injected passes.
-                // Clear a stale pre-held marker so later physical presses are
-                // captured normally.
-                if let Some(event) = button_event.as_ref() {
-                    if event.value == 0 {
-                        clear_preheld_bit(&shared.preheld, event.code);
+            let paused = shared.paused.load(Ordering::Relaxed);
+            if !paused && !limina_injected {
+                shared.mouse_hook_events.fetch_add(1, Ordering::Relaxed);
+            }
+            if !observes_mouse_monitor(limina_injected, injected_flag, paused) {
+                if limina_injected {
+                    // Remote-held button releases stay ordinary injected passes.
+                    // Clear a stale pre-held marker so later physical presses are
+                    // captured normally.
+                    if let Some(event) = button_event.as_ref() {
+                        if event.value == 0 {
+                            clear_preheld_bit(&shared.preheld, event.code);
+                        }
                     }
                 }
             } else {
-                let paused = shared.paused.load(Ordering::Relaxed);
                 if paused {
                     if let Some(event) = button_event.as_ref() {
                         track_paused_event(shared, event.code, event.value != 0);
@@ -858,6 +964,12 @@ unsafe extern "system" fn raw_window_proc(
                 // during the drain schedule another wakeup instead of being
                 // stranded behind a stale flag.
                 shared.wake_pending.store(false, Ordering::Release);
+            }
+            0
+        }
+        WM_TIMER => {
+            if let Some(shared) = hook_shared() {
+                check_hook_liveness(shared);
             }
             0
         }
@@ -961,6 +1073,7 @@ fn handle_raw_input(lparam: LPARAM) {
     if shared.paused.load(Ordering::Relaxed) {
         return;
     }
+    shared.raw_input_events.fetch_add(1, Ordering::Relaxed);
     let source = raw_mouse_source(raw.header.hDevice);
     let flags = mouse.usFlags;
     let desktop = if flags & MOUSE_MOVE_ABSOLUTE != 0 {
@@ -1124,6 +1237,22 @@ unsafe fn install_parts(shared: &Arc<Shared>, setup: &mut HookSetup) -> io::Resu
         return Err(io::Error::last_os_error());
     }
     setup.mouse = mouse;
+    // Periodic message-loop timer checks that the low-level mouse hook still
+    // fires while Raw Input is active. Windows silently removes a hook that
+    // exceeds LowLevelHooksTimeout; this lets the thread release capture
+    // instead of leaving the node blind with hooks gone.
+    // SAFETY: hwnd is the live hidden window created on this thread.
+    if unsafe {
+        SetTimer(
+            hwnd,
+            HOOK_LIVENESS_TIMER_ID,
+            HOOK_LIVENESS_INTERVAL_MS,
+            None,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -1255,6 +1384,13 @@ pub(super) fn run_hook_thread(
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            if shared.hook_lost.load(Ordering::Acquire) {
+                shared.paused.store(true, Ordering::Release);
+                clear_preheld(&shared);
+                clear_raw_absolute_state(&shared);
+                let _ = super::display::restore_cursor_visibility();
+                break;
+            }
             if drain_queue(&shared, &sender) {
                 std::thread::sleep(Duration::from_millis(1));
                 signal_drain(&shared);
@@ -1318,9 +1454,10 @@ mod tests {
     use super::{
         EV_REL, EV_SYN, EventQueue, INJECT_TAG, KeyDestination, PRESSED_WORDS, Shared,
         cancel_resume, claim_resume, clear_preheld, clear_preheld_bit, is_limina_injected,
-        key_destination, merge_paused_preheld, note_pressed, preheld_event_passthrough,
-        raw_input_is_physical, raw_mouse_source, snapshot_preheld_from, track_paused_event,
-        track_paused_unmapped, unmapped_preheld_passthrough, vk_to_evdev,
+        key_destination, merge_paused_preheld, note_pressed, observes_mouse_monitor,
+        physical_key_destination, preheld_event_passthrough, raw_input_is_physical,
+        raw_mouse_source, snapshot_preheld_from, track_paused_event, track_paused_unmapped,
+        unmapped_preheld_passthrough, vk_to_evdev,
     };
     use crate::EV_KEY;
     use crate::windows_convert::{BTN_LEFT, NULL_HANDLE_SOURCE_BIT, REL_X, REL_Y};
@@ -1715,6 +1852,28 @@ mod tests {
     }
 
     #[test]
+    fn paused_injected_events_are_ignored_even_without_limina_tag() {
+        assert_eq!(
+            physical_key_destination(false, true, true, true),
+            KeyDestination::PassThrough
+        );
+        assert_eq!(
+            physical_key_destination(false, true, false, true),
+            KeyDestination::Capture,
+            "active capture keeps third-party injected/remapped keys"
+        );
+        assert_eq!(
+            physical_key_destination(true, false, true, true),
+            KeyDestination::PassThrough
+        );
+        assert!(!observes_mouse_monitor(false, true, true));
+        assert!(observes_mouse_monitor(false, true, false));
+        assert!(!observes_mouse_monitor(true, false, false));
+        assert!(!observes_mouse_monitor(true, false, true));
+        assert!(observes_mouse_monitor(false, false, true));
+    }
+
+    #[test]
     fn paused_transitions_merge_into_preheld_at_resume() {
         let shared = Shared::new();
         track_paused_event(&shared, 30, true);
@@ -1739,5 +1898,37 @@ mod tests {
             &shared.preheld,
             31
         ));
+    }
+
+    #[tokio::test]
+    async fn resume_ack_wait_times_out_instead_of_hanging() {
+        let shared = Shared::new();
+        let error = super::await_resume_with(&shared, 7, std::time::Duration::from_millis(5))
+            .await
+            .expect_err("unclaimed resume token must time out");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn liveness_flags_raw_input_without_matching_mouse_hook() {
+        let shared = Shared::new();
+        shared.paused.store(false, Ordering::Release);
+        for tick in 0..super::HOOK_LIVENESS_SILENT_TICKS {
+            shared.raw_input_events.fetch_add(1, Ordering::Relaxed);
+            super::check_hook_liveness(&shared);
+            if tick + 1 < super::HOOK_LIVENESS_SILENT_TICKS {
+                assert!(!shared.hook_lost.load(Ordering::Acquire));
+            }
+        }
+        assert!(shared.hook_lost.load(Ordering::Acquire));
+
+        let healthy = Shared::new();
+        healthy.paused.store(false, Ordering::Release);
+        for _ in 0..super::HOOK_LIVENESS_SILENT_TICKS {
+            healthy.raw_input_events.fetch_add(1, Ordering::Relaxed);
+            healthy.mouse_hook_events.fetch_add(1, Ordering::Relaxed);
+            super::check_hook_liveness(&healthy);
+        }
+        assert!(!healthy.hook_lost.load(Ordering::Acquire));
     }
 }

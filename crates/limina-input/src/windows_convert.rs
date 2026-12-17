@@ -423,7 +423,7 @@ fn normalize_axis(value: i32, origin: i32, extent: i32) -> i32 {
     }
     let last = i64::from(extent) - 1;
     let relative = (i64::from(value) - i64::from(origin)).clamp(0, last);
-    (relative * i64::from(ABSOLUTE_MAX) / last) as i32
+    ((relative * i64::from(ABSOLUTE_MAX) + last / 2) / last) as i32
 }
 
 /// Normalize a virtual-desktop pixel point to `MOUSEEVENTF_ABSOLUTE` units.
@@ -925,7 +925,7 @@ mod tests {
         let primary = VirtualDesktop::new(0, 0, 1920, 1080);
         assert_eq!(absolute_normalized(0, 0, primary), (0, 0));
         assert_eq!(absolute_normalized(1919, 1079, primary), (65_535, 65_535));
-        assert_eq!(absolute_normalized(960, 540, primary), (32_784, 32_797));
+        assert_eq!(absolute_normalized(960, 540, primary), (32_785, 32_798));
         assert_eq!(absolute_normalized(-100, -100, primary), (0, 0));
         assert_eq!(absolute_normalized(5_000, 5_000, primary), (65_535, 65_535));
 
@@ -935,7 +935,40 @@ mod tests {
             absolute_normalized(1919, 1079, left_of_primary),
             (65_535, 65_535)
         );
-        assert_eq!(absolute_normalized(0, 0, left_of_primary), (32_776, 10_247));
+        assert_eq!(absolute_normalized(0, 0, left_of_primary), (32_776, 10_248));
+    }
+
+    #[test]
+    fn normalize_axis_round_trips_with_integer_rounding() {
+        let pixel_at = |normalized: i32, extent: i32| -> i32 {
+            if extent <= 1 {
+                return 0;
+            }
+            let last = i64::from(extent) - 1;
+            ((i64::from(normalized) * last + i64::from(ABSOLUTE_MAX) / 2) / i64::from(ABSOLUTE_MAX))
+                as i32
+        };
+        for extent in [2, 3, 17, 1080, 1440, 1920, 2160, 2560, 3840, 4096, 65_536] {
+            let last = extent - 1;
+            for relative in [0, 1, last / 3, last / 2, last - 1, last] {
+                let normalized = normalize_axis(relative, 0, extent);
+                let pixel = pixel_at(normalized, extent);
+                assert_eq!(
+                    pixel, relative,
+                    "extent={extent} relative={relative} normalized={normalized}"
+                );
+            }
+            if last <= 4096 {
+                for relative in 0..=last {
+                    let normalized = normalize_axis(relative, 0, extent);
+                    assert_eq!(
+                        pixel_at(normalized, extent),
+                        relative,
+                        "extent={extent} relative={relative}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

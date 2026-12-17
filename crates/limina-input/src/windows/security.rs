@@ -117,41 +117,133 @@ pub enum ForegroundQuery {
     Unavailable,
 }
 
+/// Policy result for one capture-security observation. Deterministic
+/// boundaries (`Blocked`) fail closed immediately. A transient
+/// `ForegroundQuery::Unavailable` is retried once before being confirmed as
+/// blocked so a single destroyed-window race does not tear down live leases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureDecision {
+    Ready,
+    Blocked(String),
+    Transient(String),
+}
+
+impl CaptureDecision {
+    pub fn reason(self) -> Option<String> {
+        match self {
+            Self::Ready => None,
+            Self::Blocked(reason) | Self::Transient(reason) => Some(reason),
+        }
+    }
+
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient(_))
+    }
+}
+
+/// Resolve a transient query failure with one immediate retry. Only two
+/// consecutive transient failures confirm a block; a deterministic boundary
+/// or ready result from the retry wins. Non-transient first results never call
+/// `retry`.
+pub fn confirm_transient(
+    first: CaptureDecision,
+    retry: impl FnOnce() -> CaptureDecision,
+) -> CaptureDecision {
+    match first {
+        CaptureDecision::Transient(_) => match retry() {
+            CaptureDecision::Transient(reason) => CaptureDecision::Blocked(reason),
+            other => other,
+        },
+        other => other,
+    }
+}
+
+/// Pure capture policy decision. See [`block_reason`] for the fail-closed view.
+pub fn capture_decision_from_parts(
+    desktop: DesktopQuery,
+    own: Option<Integrity>,
+    foreground: ForegroundQuery,
+) -> CaptureDecision {
+    match desktop {
+        DesktopQuery::Named(name) if name.is_empty() => {
+            return CaptureDecision::Blocked("input desktop name unavailable".to_owned());
+        }
+        DesktopQuery::Named(name) if secure_desktop(&name) => {
+            return CaptureDecision::Blocked(format!("secure desktop: {name}"));
+        }
+        DesktopQuery::AccessDenied => {
+            return CaptureDecision::Blocked("secure desktop (access denied)".to_owned());
+        }
+        DesktopQuery::Unavailable => {
+            return CaptureDecision::Blocked("input desktop unavailable".to_owned());
+        }
+        DesktopQuery::Named(_) => {}
+    }
+    let Some(own) = own else {
+        return CaptureDecision::Blocked("helper token integrity unavailable".to_owned());
+    };
+    match foreground {
+        ForegroundQuery::NoWindow => CaptureDecision::Ready,
+        ForegroundQuery::AccessDenied => CaptureDecision::Blocked(
+            "foreground window has higher integrity or protected process".to_owned(),
+        ),
+        ForegroundQuery::Unavailable => {
+            CaptureDecision::Transient("foreground window integrity unavailable".to_owned())
+        }
+        ForegroundQuery::Known(foreground) => {
+            if blocks_capture(Some(own), Some(foreground)) {
+                CaptureDecision::Blocked("foreground window has higher integrity".to_owned())
+            } else {
+                CaptureDecision::Ready
+            }
+        }
+    }
+}
+
 /// Fail-closed capture policy. A secure or unreadable input desktop, an
 /// unknown own integrity, or any unreadable foreground-process query blocks
 /// capture. A missing foreground window is allowed because it is a normal
-/// desktop state, not a failed query.
+/// desktop state, not a failed query. Transient `Unavailable` results are
+/// still mapped to a block here; callers that can retry use
+/// [`capture_decision_from_parts`] / [`confirm_transient`].
 pub fn block_reason(
     desktop: DesktopQuery,
     own: Option<Integrity>,
     foreground: ForegroundQuery,
 ) -> Option<String> {
-    match desktop {
-        DesktopQuery::Named(name) if name.is_empty() => {
-            return Some("input desktop name unavailable".to_owned());
+    capture_decision_from_parts(desktop, own, foreground).reason()
+}
+
+/// Pure privileged-helper capture policy decision.
+pub fn capture_decision_privileged_from_parts(
+    desktop: DesktopQuery,
+    own: Option<Integrity>,
+    foreground: ForegroundQuery,
+    allow_secure_desktop: bool,
+) -> CaptureDecision {
+    match &desktop {
+        DesktopQuery::Named(name) if secure_desktop(name) => {
+            if !allow_secure_desktop {
+                return CaptureDecision::Blocked(format!("secure desktop: {name}"));
+            }
+            if own != Some(Integrity::System) {
+                return CaptureDecision::Blocked("privileged helper is not LocalSystem".to_owned());
+            }
+            match foreground {
+                ForegroundQuery::NoWindow => CaptureDecision::Ready,
+                ForegroundQuery::AccessDenied => CaptureDecision::Blocked(
+                    "foreground window is inaccessible or protected".to_owned(),
+                ),
+                ForegroundQuery::Unavailable => {
+                    CaptureDecision::Transient("foreground window integrity unavailable".to_owned())
+                }
+                ForegroundQuery::Known(foreground) if blocks_capture(own, Some(foreground)) => {
+                    CaptureDecision::Blocked("foreground window has higher integrity".to_owned())
+                }
+                ForegroundQuery::Known(_) => CaptureDecision::Ready,
+            }
         }
-        DesktopQuery::Named(name) if secure_desktop(&name) => {
-            return Some(format!("secure desktop: {name}"));
-        }
-        DesktopQuery::AccessDenied => {
-            return Some("secure desktop (access denied)".to_owned());
-        }
-        DesktopQuery::Unavailable => {
-            return Some("input desktop unavailable".to_owned());
-        }
-        DesktopQuery::Named(_) => {}
-    }
-    let Some(own) = own else {
-        return Some("helper token integrity unavailable".to_owned());
-    };
-    match foreground {
-        ForegroundQuery::NoWindow => None,
-        ForegroundQuery::AccessDenied => {
-            Some("foreground window has higher integrity or protected process".to_owned())
-        }
-        ForegroundQuery::Unavailable => Some("foreground window integrity unavailable".to_owned()),
-        ForegroundQuery::Known(foreground) => blocks_capture(Some(own), Some(foreground))
-            .then(|| "foreground window has higher integrity".to_owned()),
+        _ => capture_decision_from_parts(desktop, own, foreground),
     }
 }
 
@@ -164,41 +256,28 @@ pub fn block_reason_privileged(
     foreground: ForegroundQuery,
     allow_secure_desktop: bool,
 ) -> Option<String> {
-    match &desktop {
-        DesktopQuery::Named(name) if secure_desktop(name) => {
-            if !allow_secure_desktop {
-                return Some(format!("secure desktop: {name}"));
-            }
-            if own != Some(Integrity::System) {
-                return Some("privileged helper is not LocalSystem".to_owned());
-            }
-            match foreground {
-                ForegroundQuery::NoWindow => None,
-                ForegroundQuery::AccessDenied => {
-                    Some("foreground window is inaccessible or protected".to_owned())
-                }
-                ForegroundQuery::Unavailable => {
-                    Some("foreground window integrity unavailable".to_owned())
-                }
-                ForegroundQuery::Known(foreground) if blocks_capture(own, Some(foreground)) => {
-                    Some("foreground window has higher integrity".to_owned())
-                }
-                ForegroundQuery::Known(_) => None,
-            }
-        }
-        _ => block_reason(desktop, own, foreground),
-    }
+    capture_decision_privileged_from_parts(desktop, own, foreground, allow_secure_desktop).reason()
 }
 
 #[cfg(target_os = "windows")]
 pub use win32::{
     attach_input_desktop_checked_with, capture_block_reason, capture_block_reason_privileged,
-    restore_default_desktop,
+    capture_decision, capture_decision_privileged, lock_workstation, restore_default_desktop,
 };
 
 #[cfg(not(target_os = "windows"))]
 pub fn capture_block_reason() -> Option<String> {
     None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_decision() -> CaptureDecision {
+    CaptureDecision::Ready
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_decision_privileged(_allow_secure_desktop: bool) -> CaptureDecision {
+    CaptureDecision::Ready
 }
 
 #[cfg(target_os = "windows")]
@@ -210,9 +289,10 @@ mod win32 {
         CloseHandle, ERROR_ACCESS_DENIED, GENERIC_ALL, HANDLE, HWND,
     };
     use windows_sys::Win32::Security::{
-        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
-        TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, ImpersonateLoggedOnUser,
+        RevertToSelf, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
     };
+    use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken};
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW, HDESK,
         OpenDesktopW, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
@@ -226,9 +306,17 @@ mod win32 {
     };
 
     use super::{
-        DesktopQuery, ForegroundQuery, Integrity, block_reason, block_reason_privileged,
-        integrity_from_rid, secure_desktop,
+        CaptureDecision, DesktopQuery, ForegroundQuery, Integrity, capture_decision_from_parts,
+        capture_decision_privileged_from_parts, integrity_from_rid, secure_desktop,
     };
+
+    // Win32_System_Shutdown is not enabled in the workspace feature set, so
+    // declare the small user32 entry point directly. The function has no
+    // preconditions and returns BOOL.
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LockWorkStation() -> i32;
+    }
 
     fn access_denied(err: &io::Error) -> bool {
         err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
@@ -409,29 +497,109 @@ mod win32 {
         }
     }
 
-    pub fn capture_block_reason() -> Option<String> {
+    pub fn capture_decision() -> CaptureDecision {
         let desktop = input_desktop_query();
         // A secure desktop is already decisive; skip token queries that would
         // only fail on the Winlogon desktop.
         if let DesktopQuery::Named(name) = &desktop {
             if secure_desktop(name) {
-                return block_reason(desktop, None, ForegroundQuery::NoWindow);
+                return capture_decision_from_parts(desktop, None, ForegroundQuery::NoWindow);
             }
         }
-        block_reason(desktop, current_integrity(), foreground_query())
+        capture_decision_from_parts(desktop, current_integrity(), foreground_query())
     }
 
-    pub fn capture_block_reason_privileged(allow_secure_desktop: bool) -> Option<String> {
+    pub fn capture_decision_privileged(allow_secure_desktop: bool) -> CaptureDecision {
         // The helper attaches to the current input desktop before calling this
         // check, so the foreground query below runs on the same desktop named
         // by this single OpenInputDesktop handle.
         let desktop = input_desktop_query();
-        block_reason_privileged(
+        capture_decision_privileged_from_parts(
             desktop,
             current_integrity(),
             foreground_query(),
             allow_secure_desktop,
         )
+    }
+
+    pub fn capture_block_reason() -> Option<String> {
+        capture_decision().reason()
+    }
+
+    pub fn capture_block_reason_privileged(allow_secure_desktop: bool) -> Option<String> {
+        capture_decision_privileged(allow_secure_desktop).reason()
+    }
+
+    fn lock_workstation_direct() -> io::Result<()> {
+        // SAFETY: LockWorkStation takes no arguments and returns BOOL.
+        if unsafe { LockWorkStation() } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn lock_workstation_as_session_user() -> io::Result<()> {
+        let mut session = 0u32;
+        // SAFETY: ProcessIdToSessionId writes one u32 into the provided slot.
+        if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut token: HANDLE = null_mut();
+        // SAFETY: token is a writable HANDLE slot; success returns an owned
+        // primary token for the active user of this session.
+        if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: token is a live token handle from WTSQueryUserToken.
+        if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: token is owned by this function.
+            unsafe { CloseHandle(token) };
+            return Err(error);
+        }
+        let locked = lock_workstation_direct();
+        // SAFETY: the thread is impersonating and must always revert.
+        if unsafe { RevertToSelf() } == 0 && locked.is_ok() {
+            let error = io::Error::last_os_error();
+            // SAFETY: token is owned by this function.
+            unsafe { CloseHandle(token) };
+            return Err(error);
+        }
+        // SAFETY: token is owned by this function.
+        unsafe { CloseHandle(token) };
+        locked
+    }
+
+    /// Lock the interactive workstation from the session helper. The calling
+    /// thread is moved to `WinSta0\Default` first; if the restricted
+    /// LocalSystem helper token cannot lock directly, the session user's token
+    /// is impersonated for the call and reverted immediately.
+    pub fn lock_workstation() -> io::Result<()> {
+        ensure_default_desktop()?;
+        match lock_workstation_direct() {
+            Ok(()) => Ok(()),
+            Err(direct_error) => match lock_workstation_as_session_user() {
+                Ok(()) => Ok(()),
+                Err(fallback_error) => Err(io::Error::other(format!(
+                    "LockWorkStation failed ({direct_error}); session-user fallback failed ({fallback_error})"
+                ))),
+            },
+        }
+    }
+
+    fn ensure_default_desktop() -> io::Result<()> {
+        // SAFETY: GetThreadDesktop returns the current thread's desktop handle
+        // which must not be closed.
+        let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        if !current.is_null() {
+            if let Ok(name) = desktop_name(current) {
+                if name.eq_ignore_ascii_case("Default") {
+                    return Ok(());
+                }
+            }
+        }
+        restore_default_desktop()
     }
 
     const DESKTOP_ACCESS: u32 = GENERIC_ALL;
@@ -509,9 +677,115 @@ mod win32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        DesktopQuery, ForegroundQuery, Integrity, block_reason, block_reason_privileged,
-        blocks_capture, integrity_from_rid, secure_desktop,
+        CaptureDecision, DesktopQuery, ForegroundQuery, Integrity, block_reason,
+        block_reason_privileged, blocks_capture, capture_decision_from_parts,
+        capture_decision_privileged_from_parts, confirm_transient, integrity_from_rid,
+        secure_desktop,
     };
+
+    #[test]
+    fn transient_foreground_unavailable_requires_confirmation() {
+        let default = || DesktopQuery::Named("Default".to_owned());
+        let transient = capture_decision_from_parts(
+            default(),
+            Some(Integrity::Medium),
+            ForegroundQuery::Unavailable,
+        );
+        assert!(transient.is_transient());
+        let mut retries = 0;
+        let recovered = confirm_transient(transient.clone(), || {
+            retries += 1;
+            capture_decision_from_parts(
+                default(),
+                Some(Integrity::Medium),
+                ForegroundQuery::Known(Integrity::Medium),
+            )
+        });
+        assert_eq!(retries, 1);
+        assert_eq!(recovered, CaptureDecision::Ready);
+
+        let confirmed = confirm_transient(transient.clone(), || {
+            capture_decision_from_parts(
+                default(),
+                Some(Integrity::Medium),
+                ForegroundQuery::Unavailable,
+            )
+        });
+        assert!(matches!(confirmed, CaptureDecision::Blocked(_)));
+
+        // Deterministic boundaries fail closed immediately with no retry.
+        let mut immediate_retries = 0;
+        let winlogon = capture_decision_from_parts(
+            DesktopQuery::Named("Winlogon".to_owned()),
+            Some(Integrity::Medium),
+            ForegroundQuery::NoWindow,
+        );
+        let blocked = confirm_transient(winlogon, || {
+            immediate_retries += 1;
+            CaptureDecision::Ready
+        });
+        assert!(matches!(blocked, CaptureDecision::Blocked(_)));
+        assert_eq!(immediate_retries, 0);
+
+        let high = capture_decision_from_parts(
+            default(),
+            Some(Integrity::Medium),
+            ForegroundQuery::Known(Integrity::High),
+        );
+        let blocked = confirm_transient(high, || {
+            immediate_retries += 1;
+            CaptureDecision::Ready
+        });
+        assert!(matches!(blocked, CaptureDecision::Blocked(_)));
+        assert_eq!(immediate_retries, 0);
+
+        let denied = capture_decision_from_parts(
+            default(),
+            Some(Integrity::Medium),
+            ForegroundQuery::AccessDenied,
+        );
+        let blocked = confirm_transient(denied, || {
+            immediate_retries += 1;
+            CaptureDecision::Ready
+        });
+        assert!(matches!(blocked, CaptureDecision::Blocked(_)));
+        assert_eq!(immediate_retries, 0);
+    }
+
+    #[test]
+    fn privileged_transient_secure_desktop_unavailable_is_confirmable() {
+        let desktop = || DesktopQuery::Named("Winlogon".to_owned());
+        let first = capture_decision_privileged_from_parts(
+            desktop(),
+            Some(Integrity::System),
+            ForegroundQuery::Unavailable,
+            true,
+        );
+        assert!(first.is_transient());
+        let resolved = confirm_transient(first, || {
+            capture_decision_privileged_from_parts(
+                desktop(),
+                Some(Integrity::System),
+                ForegroundQuery::Known(Integrity::System),
+                true,
+            )
+        });
+        assert_eq!(resolved, CaptureDecision::Ready);
+        let high = capture_decision_privileged_from_parts(
+            desktop(),
+            Some(Integrity::System),
+            ForegroundQuery::Known(Integrity::Protected),
+            true,
+        );
+        assert!(matches!(high, CaptureDecision::Blocked(_)));
+        let denied = capture_decision_privileged_from_parts(
+            desktop(),
+            Some(Integrity::System),
+            ForegroundQuery::AccessDenied,
+            true,
+        );
+        assert!(matches!(denied, CaptureDecision::Blocked(_)));
+    }
 
     #[test]
     fn privileged_secure_desktop_requires_opt_in_and_system_integrity() {

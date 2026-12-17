@@ -348,6 +348,7 @@ impl Runtime {
             if !remaining {
                 self.inbound_held.clear();
                 self.input_telemetry.sas_armed.clear();
+                self.input_telemetry.lock_armed.clear();
                 self.edge_state.clear_entry_edge();
                 self.shortcut_filter.reset();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
@@ -355,6 +356,7 @@ impl Runtime {
             }
             for lease in &expired {
                 self.input_telemetry.sas_armed.remove(&lease.source);
+                self.input_telemetry.lock_armed.remove(&lease.source);
                 self.edge_state
                     .cancel_target_handoff_for_lease(lease.source, lease.epoch);
                 self.edge_state.clear_entry_edge_for(lease.source);

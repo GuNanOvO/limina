@@ -754,6 +754,7 @@ struct InputTelemetry {
     latency: VecDeque<u32>,
     service_mode: bool,
     sas_armed: HashSet<PeerId>,
+    lock_armed: HashSet<PeerId>,
 }
 
 struct PendingInputAck {
@@ -1063,6 +1064,7 @@ impl Runtime {
             if !remaining {
                 self.inbound_held.clear();
                 self.input_telemetry.sas_armed.clear();
+                self.input_telemetry.lock_armed.clear();
                 self.shortcut_filter.reset();
                 self.edge_state.clear_entry_edge();
                 self.edge_state.clear_warp_state();
@@ -1070,6 +1072,7 @@ impl Runtime {
             }
             for lease in &expired_inbounds {
                 self.input_telemetry.sas_armed.remove(&lease.source);
+                self.input_telemetry.lock_armed.remove(&lease.source);
                 self.edge_state
                     .cancel_target_handoff_for_lease(lease.source, lease.epoch);
                 self.edge_state.clear_entry_edge_for(lease.source);
@@ -1170,6 +1173,7 @@ impl Runtime {
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             self.inbound_held.clear();
             self.input_telemetry.sas_armed.clear();
+            self.input_telemetry.lock_armed.clear();
             release_local_immediate(&self.helper).await;
         } else {
             release_local_keep_keys_immediate(&self.helper).await;

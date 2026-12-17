@@ -245,6 +245,12 @@ impl HelperSession {
                             Flow::Reconnect
                         }
                     }
+                    HelperCommand::LockWorkstation => {
+                        if let Err(err) = self.client.lock_workstation().await {
+                            tracing::warn!(%err, "helper lock workstation failed");
+                        }
+                        Flow::Continue
+                    }
                     HelperCommand::ReleaseLocal => {
                         self.capture_requested = false;
                         if self.captured {

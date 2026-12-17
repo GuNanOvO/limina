@@ -11,6 +11,70 @@ const SAS_RIGHT_CTRL: u16 = 97;
 const SAS_LEFT_ALT: u16 = 56;
 const SAS_RIGHT_ALT: u16 = 100;
 const SAS_DELETE: u16 = 111;
+const LOCK_LEFT_SUPER: u16 = 125;
+const LOCK_RIGHT_SUPER: u16 = 126;
+const LOCK_KEY_L: u16 = 38;
+
+fn lock_chord_held(held: &HeldInput) -> bool {
+    (held.contains_key(LOCK_LEFT_SUPER) || held.contains_key(LOCK_RIGHT_SUPER))
+        && held.contains_key(LOCK_KEY_L)
+}
+
+/// Detect the first physical `Win+L` press in a filtered inbound batch.
+/// Auto-repeat (`value == 2`) and a held L never re-trigger.
+fn lock_chord_trigger(held: Option<&HeldInput>, events: &[InputEvent]) -> bool {
+    let mut left = held.is_some_and(|held| held.contains_key(LOCK_LEFT_SUPER));
+    let mut right = held.is_some_and(|held| held.contains_key(LOCK_RIGHT_SUPER));
+    let mut l_held = held.is_some_and(|held| held.contains_key(LOCK_KEY_L));
+    for event in events {
+        if event.kind != 1 {
+            continue;
+        }
+        let down = event.value != 0;
+        match event.code {
+            LOCK_LEFT_SUPER => left = down,
+            LOCK_RIGHT_SUPER => right = down,
+            LOCK_KEY_L => {
+                if down && event.value == 1 && (left || right) && !l_held {
+                    return true;
+                }
+                l_held = down;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Per-source dedup for the remote lock action. Mirrors `sas_armed`: the
+/// chord must be released before another trigger can fire.
+fn remote_lock_should_send(
+    target_is_windows: bool,
+    session_locked: bool,
+    lock_armed: &mut std::collections::HashSet<PeerId>,
+    source: PeerId,
+    triggered: bool,
+    chord_held: bool,
+) -> bool {
+    if !chord_held {
+        lock_armed.remove(&source);
+        return false;
+    }
+    if !target_is_windows || session_locked || !triggered {
+        return false;
+    }
+    lock_armed.insert(source)
+}
+
+fn send_sas_after_release(
+    helper: &Option<HelperHandle>,
+    send: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if let Some(helper) = helper {
+        let _ = helper.critical.send(HelperCommand::ReleaseAll);
+    }
+    send()
+}
 
 fn sas_chord_held(keys: impl Iterator<Item = u16>) -> bool {
     let (mut ctrl, mut alt, mut delete) = (false, false, false);
@@ -194,7 +258,7 @@ pub(super) fn maybe_send_remote_sas_with(
     if !runtime.input_telemetry.sas_armed.insert(source) {
         return;
     }
-    if let Err(err) = send() {
+    if let Err(err) = send_sas_after_release(&runtime.helper, send) {
         tracing::warn!(%err, "remote Ctrl+Alt+Del was not sent");
     }
 }
@@ -734,6 +798,7 @@ impl Runtime {
         self.edge_state.clear_entry_edge();
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
+        self.input_telemetry.lock_armed.clear();
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         self.focus_state.sync_projection(&self.leases);
@@ -951,10 +1016,28 @@ impl Runtime {
         }
         *last = (epoch, input_seq);
         if !pure_pointer {
+            if !self.inbound_held.contains_key(&source) {
+                // A fresh source has no held chord; drop any stale dedup
+                // marker left by an earlier lease/source teardown.
+                self.input_telemetry.lock_armed.remove(&source);
+            }
+            let lock_triggered = lock_chord_trigger(self.inbound_held.get(&source), &events);
             self.observe_inbound_held(source, &events);
             maybe_send_remote_sas(self, source);
+            let chord_held = self.inbound_held.get(&source).is_some_and(lock_chord_held);
+            let send_lock = remote_lock_should_send(
+                cfg!(windows),
+                self.session_state.session.platform_session == PlatformSession::Locked,
+                &mut self.input_telemetry.lock_armed,
+                source,
+                lock_triggered,
+                chord_held,
+            );
             let events = self.filter_shared_inbound_releases(source, Self::now_ms(), events);
             if events.is_empty() {
+                if send_lock {
+                    send_helper(&self.helper, HelperCommand::LockWorkstation).await;
+                }
                 return;
             }
             send_helper(
@@ -966,6 +1049,11 @@ impl Runtime {
                 }),
             )
             .await;
+            if send_lock {
+                // `send_helper` queues this after the Apply batch; the helper
+                // releases the injected Win/L modifiers and locks.
+                send_helper(&self.helper, HelperCommand::LockWorkstation).await;
+            }
         } else if !events.is_empty() {
             // TCP fallback for pure motion/EV_SYN batches must match the UDP
             // fast path: no InputApplied ack, no held-input allocation, and no
@@ -1213,6 +1301,7 @@ impl Runtime {
     pub(super) async fn release_inbound_source_input(&mut self, source: PeerId) {
         self.shortcut_filter.remove(source);
         self.input_telemetry.sas_armed.remove(&source);
+        self.input_telemetry.lock_armed.remove(&source);
         let Some(held) = self.inbound_held.remove(&source) else {
             return;
         };
@@ -1392,5 +1481,118 @@ mod sas_tests {
     #[test]
     fn sas_chord_ignores_auto_repeat_and_extra_keys() {
         assert!(sas_chord_held([29u16, 29, 56, 111, 111, 30].into_iter()));
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::{
+        LOCK_KEY_L, LOCK_LEFT_SUPER, LOCK_RIGHT_SUPER, lock_chord_trigger, remote_lock_should_send,
+        send_sas_after_release,
+    };
+    use crate::helper_bridge::{HelperCommand, HelperHandle};
+    use limina_input::HeldInput;
+    use limina_input::shortcuts::{ShortcutFilter, parse_shortcut};
+    use limina_proto::{InputEvent, PeerId};
+    use std::collections::HashSet;
+
+    fn key(code: u16, value: i32) -> InputEvent {
+        InputEvent {
+            kind: 1,
+            code,
+            value,
+        }
+    }
+
+    #[test]
+    fn win_l_triggers_only_on_first_press_with_win_held() {
+        assert!(lock_chord_trigger(
+            None,
+            &[key(LOCK_LEFT_SUPER, 1), key(LOCK_KEY_L, 1)]
+        ));
+        assert!(lock_chord_trigger(
+            None,
+            &[key(LOCK_RIGHT_SUPER, 1), key(LOCK_KEY_L, 1)]
+        ));
+        assert!(
+            !lock_chord_trigger(None, &[key(LOCK_KEY_L, 1), key(LOCK_LEFT_SUPER, 1)]),
+            "L pressed before Win is not the chord"
+        );
+        let mut held = HeldInput::default();
+        held.observe(&key(LOCK_LEFT_SUPER, 1));
+        assert!(lock_chord_trigger(Some(&held), &[key(LOCK_KEY_L, 1)]));
+        held.observe(&key(LOCK_KEY_L, 1));
+        assert!(!lock_chord_trigger(Some(&held), &[key(LOCK_KEY_L, 2)]));
+        assert!(!lock_chord_trigger(Some(&held), &[key(LOCK_KEY_L, 1)]));
+        held.observe(&key(LOCK_KEY_L, 0));
+        assert!(lock_chord_trigger(Some(&held), &[key(LOCK_KEY_L, 1)]));
+    }
+
+    #[test]
+    fn win_l_respects_blocked_shortcuts_after_filter() {
+        let events = vec![
+            key(LOCK_LEFT_SUPER, 1),
+            key(LOCK_KEY_L, 1),
+            key(LOCK_KEY_L, 0),
+            key(LOCK_LEFT_SUPER, 0),
+        ];
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("Super+L").unwrap()]);
+        let blocked = filter.filter(&events);
+        assert!(!lock_chord_trigger(None, &blocked));
+
+        let mut open = ShortcutFilter::new(Vec::new());
+        let forwarded = open.filter(&events);
+        assert!(lock_chord_trigger(None, &forwarded));
+    }
+
+    #[test]
+    fn remote_lock_dedups_per_source_until_chord_released() {
+        let source = PeerId([0x51; 16]);
+        let other = PeerId([0x52; 16]);
+        let mut armed = HashSet::new();
+        assert!(remote_lock_should_send(
+            true, false, &mut armed, source, true, true
+        ));
+        assert!(
+            !remote_lock_should_send(true, false, &mut armed, source, true, true),
+            "held key repeat or duplicate channel must not re-fire"
+        );
+        assert!(remote_lock_should_send(
+            true, false, &mut armed, other, true, true
+        ));
+        assert!(!remote_lock_should_send(
+            true, true, &mut armed, source, true, true
+        ));
+        assert!(!remote_lock_should_send(
+            false, false, &mut armed, source, true, true
+        ));
+        assert!(!remote_lock_should_send(
+            true, false, &mut armed, source, false, false
+        ));
+        assert!(!armed.contains(&source));
+        assert!(
+            remote_lock_should_send(true, false, &mut armed, source, true, true),
+            "releasing the chord re-arms the source"
+        );
+    }
+
+    #[test]
+    fn send_sas_queues_release_all_before_triggering_sas() {
+        let (apply, _apply_rx) = tokio::sync::mpsc::channel(4);
+        let (critical, mut critical_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (warp, _warp_rx) = tokio::sync::mpsc::channel(1);
+        let helper = Some(HelperHandle {
+            apply,
+            critical,
+            warp,
+        });
+        let result = send_sas_after_release(&helper, || {
+            assert!(matches!(
+                critical_rx.try_recv(),
+                Ok(HelperCommand::ReleaseAll)
+            ));
+            Ok(())
+        });
+        assert!(result.is_ok());
     }
 }

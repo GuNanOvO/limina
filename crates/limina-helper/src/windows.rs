@@ -40,6 +40,9 @@ const INPUT_BATCH_LIMIT: usize = 64;
 /// indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_QUEUE_CAPACITY: usize = 512;
+/// A destroyed foreground window can make the integrity query fail for one
+/// frame. Retry once after this short delay before releasing capture.
+const SECURITY_RETRY_DELAY: Duration = Duration::from_millis(30);
 
 fn local_pointer_activity_due(last: Option<Instant>, now: Instant) -> bool {
     match last {
@@ -77,6 +80,16 @@ fn batch_resets_edge_latch(batch: &InputBatch) -> bool {
     batch.events.is_empty()
 }
 
+/// Lock actions must release every injected modifier first so Win/L cannot
+/// stick after the desktop locks. Kept as a small ordering seam for tests.
+fn release_before_lock(
+    release: impl FnOnce(),
+    lock: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    release();
+    lock()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EdgeTransition {
     None,
@@ -92,6 +105,13 @@ fn edge_key(edges: &[DisplayEdge]) -> Option<EdgeKey> {
     } else {
         Some(edges.iter().map(|edge| (edge.output, edge.side)).collect())
     }
+}
+
+/// Edge set at a saved CursorPark restore coordinate. `None` means no known
+/// restore point or an interior point.
+fn restored_edge_key(monitors: &[DisplayMonitor], position: Option<(i32, i32)>) -> Option<EdgeKey> {
+    let (x, y) = position?;
+    edge_key(&display::edges_at(monitors, x, y, 1))
 }
 
 #[derive(Debug, Default)]
@@ -359,16 +379,58 @@ pub struct EmbeddedConfig {
     pub require_signature: bool,
 }
 
+/// Heal temporary Windows state left by a previously killed helper. The
+/// session-scoped sentinels prevent Limina's temporary MouseKeys grant from
+/// being mistaken for a user preference after a restart.
+fn recover_startup_state(session: Option<u32>) {
+    let session = session.or_else(limina_ipc::current_session_id).unwrap_or(0);
+    let state_dir = display::recovery_state_dir();
+    let cursor_pending =
+        display::recovery_marker_present(&state_dir, session, display::CURSOR_HIDDEN_PREFIX);
+    let mouse_pending =
+        display::recovery_marker_present(&state_dir, session, display::MOUSEKEYS_TEMP_PREFIX);
+    let recovered = display::recover_session_sentinels(
+        &state_dir,
+        session,
+        || display::restore_cursor_visibility(),
+        || display::set_mouse_keys(false),
+    );
+    if !cursor_pending {
+        if !display::restore_cursor_visibility() {
+            tracing::warn!("restoring system cursors at helper startup failed");
+        }
+    } else if !recovered.cursor {
+        tracing::warn!("crash recovery of hidden system cursors failed; marker retained");
+    }
+    if mouse_pending && !recovered.mouse_keys {
+        tracing::warn!("crash recovery of temporary MouseKeys failed; marker retained");
+    } else if recovered.mouse_keys {
+        tracing::info!("recovered temporary MouseKeys state left by a previous helper");
+    }
+}
+
+fn mark_mouse_keys_temporary() {
+    if let Some(session) = limina_ipc::current_session_id() {
+        let state_dir = display::recovery_state_dir();
+        let _ = display::write_recovery_marker(&state_dir, session, display::MOUSEKEYS_TEMP_PREFIX);
+    }
+}
+
+fn clear_mouse_keys_marker() {
+    if let Some(session) = limina_ipc::current_session_id() {
+        let state_dir = display::recovery_state_dir();
+        display::clear_recovery_marker(&state_dir, session, display::MOUSEKEYS_TEMP_PREFIX);
+    }
+}
+
 /// Run the Windows session helper on the current thread. The portable node
 /// uses this so a normal-user portable install is two processes (agent +
 /// node), not three; service mode keeps its separate LocalSystem helper.
 pub fn run_embedded(config: EmbeddedConfig) -> Result<(), Box<dyn std::error::Error>> {
     limina_input::windows::enable_per_monitor_v2();
-    // A previously killed helper could leave system cursors replaced. A fresh
-    // helper always heals that state before accepting input.
-    if !display::restore_cursor_visibility() {
-        tracing::warn!("restoring system cursors at helper startup failed");
-    }
+    // A previously killed helper could leave system cursors replaced or
+    // temporary MouseKeys enabled. A fresh helper always heals both.
+    recover_startup_state(None);
     let args = Args {
         pipe: config.pipe,
         require_exe: config.require_exe,
@@ -394,11 +456,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .or_else(|| default_log_path(args.session));
     init_logging(log_file.as_deref());
-    // A previously killed helper could leave system cursors replaced. A fresh
-    // helper always heals that state before accepting input.
-    if !display::restore_cursor_visibility() {
-        tracing::warn!("restoring system cursors at helper startup failed");
-    }
+    // A previously killed helper could leave system cursors replaced or
+    // temporary MouseKeys enabled. A fresh helper always heals both.
+    recover_startup_state(args.session);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -622,9 +682,19 @@ impl WindowsState {
         let mouse_present = display::mouse_present();
         let already_enabled = !mouse_present && display::mouse_keys_enabled();
         if let Some(enabled) = self.mouse_keys.desired(mouse_present, already_enabled) {
+            if enabled {
+                // Persist the crash sentinel before enabling temporary state.
+                mark_mouse_keys_temporary();
+            }
             if display::set_mouse_keys(enabled) {
                 self.mouse_keys.set_temporary(enabled);
+                if !enabled {
+                    clear_mouse_keys_marker();
+                }
             } else {
+                if enabled {
+                    clear_mouse_keys_marker();
+                }
                 tracing::warn!(enabled, "Windows MouseKeys update failed");
             }
         }
@@ -633,6 +703,7 @@ impl WindowsState {
     fn restore_mouse_keys(&mut self) {
         if self.mouse_keys.temporary && display::set_mouse_keys(false) {
             self.mouse_keys.set_temporary(false);
+            clear_mouse_keys_marker();
         }
     }
 
@@ -641,10 +712,11 @@ impl WindowsState {
     }
 
     fn note_restored_cursor(&mut self) {
-        let current = display::cursor_position().and_then(|(x, y)| {
-            let edges = display::edges_at(&self.monitors, x, y, 1);
-            edge_key(&edges)
-        });
+        let position = self
+            .capture
+            .as_ref()
+            .and_then(Capture::cursor_restore_position);
+        let current = restored_edge_key(&self.monitors, position);
         self.edge_latch.suppress_restored(current);
     }
 
@@ -667,22 +739,33 @@ impl WindowsState {
         }
     }
 
+    fn evaluate_security(&mut self) -> security::CaptureDecision {
+        if self.privileged {
+            let attach_error = self.attach_before_injection().err();
+            match attach_error {
+                Some(err) => {
+                    security::CaptureDecision::Blocked(format!("input desktop unavailable: {err}"))
+                }
+                None => security::capture_decision_privileged(self.allow_secure_desktop),
+            }
+        } else {
+            security::capture_decision()
+        }
+    }
+
     /// Report the current integrity state. `initial` starts a new connection
     /// at generation 1 and always writes a frame, even when capture is ready;
     /// the daemon must learn the state immediately instead of waiting for the
     /// 250 ms security tick or inferring it from silence.
-    fn update_security(&mut self, initial: bool) {
-        let attach_error = if self.privileged {
-            self.attach_before_injection().err()
+    async fn update_security(&mut self, initial: bool) {
+        let first = self.evaluate_security();
+        let decision = if first.is_transient() {
+            tokio::time::sleep(SECURITY_RETRY_DELAY).await;
+            security::confirm_transient(first, || self.evaluate_security())
         } else {
-            None
+            first
         };
-        let reason = if self.privileged {
-            security::capture_block_reason_privileged(self.allow_secure_desktop)
-                .or_else(|| attach_error.map(|err| format!("input desktop unavailable: {err}")))
-        } else {
-            security::capture_block_reason()
-        };
+        let reason = decision.reason();
         if reason.is_some() {
             self.release_injected();
         }
@@ -895,6 +978,13 @@ impl HelperBackend for WindowsState {
         reply
     }
 
+    async fn lock_workstation(&mut self) -> Reply {
+        match release_before_lock(|| self.release_injected(), security::lock_workstation) {
+            Ok(()) => Reply::ok("locked"),
+            Err(err) => Reply::error(err.to_string()),
+        }
+    }
+
     async fn monitor_local(&mut self) -> Reply {
         match local_input_present() {
             Ok(present) => {
@@ -1048,6 +1138,14 @@ impl Drop for WindowsState {
 
 impl Session for WindowsState {
     async fn next_event(&mut self) -> std::io::Result<Step> {
+        if let Some(capture) = self.capture.as_ref() {
+            if capture.hook_lost() || capture.hook_thread_exited() {
+                tracing::error!(
+                    "Windows low-level input hook stopped unexpectedly; releasing capture for reinstall"
+                );
+                return Ok(Step::Stop);
+            }
+        }
         if self.write.failed() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -1085,7 +1183,7 @@ impl Session for WindowsState {
                 self.flush_pending_frames().await?;
             }
             _ = self.security_tick.tick() => {
-                self.update_security(false);
+                self.update_security(false).await;
                 self.flush_pending_frames().await?;
             }
             _ = self.edge_tick.tick() => {
@@ -1260,7 +1358,7 @@ async fn handle_client(
         input_presence: None,
     };
     state.queue_outputs();
-    state.update_security(true);
+    state.update_security(true).await;
     state.flush_pending_frames().await?;
     let result = serve::serve(&mut read, &mut state).await;
     if state.stopping() {
@@ -1286,7 +1384,7 @@ mod tests {
         EdgeLatch, EdgeTransition, INPUT_BATCH_LIMIT, LOCAL_POINTER_ACTIVITY_INTERVAL,
         MessageWriter, MouseKeysActivation, Outbox, batch_has_pointer_motion, batch_is_warp,
         batch_resets_edge_latch, fill_input_batch, local_pointer_activity_due,
-        pipe_matches_session,
+        pipe_matches_session, release_before_lock, restored_edge_key,
     };
     use limina_helper::WireMessage;
     use limina_input::{EV_ABS, EV_REL};
@@ -1387,6 +1485,33 @@ mod tests {
         assert!(!batch_has_pointer_motion(&key));
         assert!(!batch_is_warp(&key));
         assert!(!batch_resets_edge_latch(&key));
+    }
+
+    #[test]
+    fn saved_cursor_coordinate_drives_restored_edge_suppression() {
+        use limina_input::windows::display::DisplayMonitor;
+        let monitors = vec![DisplayMonitor {
+            name: "main".to_owned(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+        }];
+        let saved = restored_edge_key(&monitors, Some((1919, 500)));
+        assert_eq!(saved, Some(vec![(0, "right")]));
+        assert_eq!(restored_edge_key(&monitors, Some((100, 100))), None);
+        assert_eq!(restored_edge_key(&monitors, None), None);
+
+        let mut latch = EdgeLatch::default();
+        latch.suppress_restored(saved.clone());
+        assert_eq!(
+            latch.update(saved),
+            EdgeTransition::None,
+            "saved restore target must suppress the restored edge even before async cursor movement lands"
+        );
+        assert_eq!(latch.update(None), EdgeTransition::None);
+        assert_eq!(latch.update(Some(vec![(0, "left")])), EdgeTransition::Enter);
     }
 
     #[test]
@@ -1522,6 +1647,22 @@ mod tests {
             .expect("second queued");
         outbox.close().await;
         assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn lock_workstation_releases_injected_input_before_locking() {
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let release_order = std::rc::Rc::clone(&order);
+        let lock_order = std::rc::Rc::clone(&order);
+        let result = release_before_lock(
+            || release_order.borrow_mut().push("release"),
+            || {
+                lock_order.borrow_mut().push("lock");
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(*order.borrow(), ["release", "lock"]);
     }
 
     #[test]
