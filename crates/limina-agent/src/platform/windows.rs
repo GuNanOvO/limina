@@ -650,7 +650,7 @@ pub(crate) mod autostart {
         None,
         WriteUser,
         DeleteUser,
-        MachineManaged,
+        DeleteMachineAndUser,
     }
 
     #[cfg(any(windows, test))]
@@ -662,7 +662,7 @@ pub(crate) mod autostart {
                 AutostartAction::WriteUser
             }
         } else if machine_present {
-            AutostartAction::MachineManaged
+            AutostartAction::DeleteMachineAndUser
         } else {
             AutostartAction::DeleteUser
         }
@@ -698,10 +698,10 @@ pub(crate) mod autostart {
                     set_run_value(&run_value(&exe))
                 }
                 AutostartAction::DeleteUser => delete_run_value(),
-                AutostartAction::MachineManaged => Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Autostart is managed by the Windows installer; uninstall or modify the Limina MSI to disable it",
-                )),
+                AutostartAction::DeleteMachineAndUser => {
+                    delete_machine_run_elevated()?;
+                    delete_run_value()
+                }
             }
         }
         #[cfg(not(windows))]
@@ -712,6 +712,37 @@ pub(crate) mod autostart {
                 crate::i18n::t(crate::i18n::Key::CapabilitiesUnsupported),
             ))
         }
+    }
+
+    #[cfg(windows)]
+    fn delete_machine_run_elevated() -> io::Result<()> {
+        let system_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let reg = system_root.join("System32").join("reg.exe");
+        if !reg.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                crate::platform::ActionError::CommandMissing.code(),
+            ));
+        }
+        let parameters =
+            r#"delete "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v Limina /f"#;
+        let code = super::run_elevated_file(&reg, parameters).map_err(|error| {
+            io::Error::other(format!(
+                "{}: {}",
+                crate::platform::ActionError::CommandFailed.code(),
+                error.code()
+            ))
+        })?;
+        // reg.exe returns 1 when the value is already absent; that is a
+        // successful end state for disabling autostart.
+        if code != 0 && code != 1 {
+            return Err(io::Error::other(format!(
+                "could not remove machine autostart (reg.exe exit {code})"
+            )));
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -841,7 +872,10 @@ pub(crate) mod autostart {
         fn machine_autostart_is_adopted_and_not_duplicated() {
             assert_eq!(plan_autostart(true, true), AutostartAction::None);
             assert_eq!(plan_autostart(true, false), AutostartAction::WriteUser);
-            assert_eq!(plan_autostart(false, true), AutostartAction::MachineManaged);
+            assert_eq!(
+                plan_autostart(false, true),
+                AutostartAction::DeleteMachineAndUser
+            );
             assert_eq!(plan_autostart(false, false), AutostartAction::DeleteUser);
         }
     }
@@ -919,6 +953,42 @@ pub(crate) mod service {
     use std::io;
 
     pub(crate) fn stop_bridge() -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Change whether the installed service starts at boot. Service ACLs do
+    /// not grant SERVICE_CHANGE_CONFIG, so this uses the existing controlled
+    /// UAC helper; portable installs have no service and skip it.
+    #[cfg(windows)]
+    pub(crate) fn set_startup(enabled: bool) -> io::Result<()> {
+        if !super::limina_service_installed() {
+            return Ok(());
+        }
+        let system_root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let sc = system_root.join("System32").join("sc.exe");
+        if !sc.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                crate::platform::ActionError::CommandMissing.code(),
+            ));
+        }
+        let start = if enabled { "auto" } else { "demand" };
+        let parameters = format!("config {} start= {start}", super::LIMINA_NODE_SERVICE);
+        let code = super::run_elevated_file(&sc, &parameters).map_err(|error| {
+            io::Error::other(format!(
+                "{}: {}",
+                crate::platform::ActionError::CommandFailed.code(),
+                error.code()
+            ))
+        })?;
+        if code != 0 {
+            return Err(io::Error::other(format!(
+                "could not set {} startup type (sc.exe exit {code})",
+                super::LIMINA_NODE_SERVICE
+            )));
+        }
         Ok(())
     }
 

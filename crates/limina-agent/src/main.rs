@@ -1069,8 +1069,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (for example an MSI Autostart feature), adopt it; if settings request
     // autostart, ensure the entry exists.
     let autostart = settings.autostart || crate::platform::autostart::is_enabled().unwrap_or(false);
-    if autostart {
-        let _ = settings.set_autostart(true);
+    if autostart && !settings.autostart {
+        // Adopt a package-created login entry without re-running the
+        // privileged service-startup mutation on every launch.
+        settings.autostart = true;
+        let _ = settings.save();
     }
     let start_view = match args.view {
         Some(StartView::Status) | None => View::Status,

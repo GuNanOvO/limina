@@ -121,35 +121,64 @@ impl Settings {
     }
 
     pub fn set_autostart(&mut self, enabled: bool) -> io::Result<()> {
-        self.set_autostart_with(enabled, crate::platform::autostart::set, |settings| {
-            settings.save()
-        })
+        self.set_autostart_with(
+            enabled,
+            crate::platform::autostart::set,
+            crate::platform::service::set_startup,
+            |settings| settings.save(),
+        )
     }
 
-    fn set_autostart_with<F, G>(
+    fn set_autostart_with<F, G, H>(
         &mut self,
         enabled: bool,
-        set_platform: F,
-        mut save: G,
+        set_login: F,
+        set_service: G,
+        mut save: H,
     ) -> io::Result<()>
     where
         F: Fn(bool) -> io::Result<()>,
-        G: FnMut(&Settings) -> io::Result<()>,
+        G: Fn(bool) -> io::Result<()>,
+        H: FnMut(&Settings) -> io::Result<()>,
     {
         let previous = self.autostart;
-        if let Err(error) = set_platform(enabled) {
+        // A service start-type change may require controlled elevation. Do it
+        // before touching the per-user login entry so a cancelled prompt leaves
+        // the login entry untouched.
+        if let Err(error) = set_service(enabled) {
+            self.autostart_error = Some(error.to_string());
+            return Err(error);
+        }
+        if let Err(error) = set_login(enabled) {
+            let restored = set_service(previous);
+            let error = match restored {
+                Ok(()) => error,
+                Err(rollback_error) => io::Error::new(
+                    error.kind(),
+                    format!("{error}; could not restore service startup: {rollback_error}"),
+                ),
+            };
             self.autostart_error = Some(error.to_string());
             return Err(error);
         }
         self.autostart = enabled;
         if let Err(save_error) = save(self) {
             self.autostart = previous;
-            let restored = set_platform(previous);
-            let error = match restored {
-                Ok(()) => save_error,
-                Err(rollback_error) => io::Error::new(
+            let login_restored = set_login(previous);
+            let service_restored = set_service(previous);
+            let error = match (login_restored, service_restored) {
+                (Ok(()), Ok(())) => save_error,
+                (login, service) => io::Error::new(
                     save_error.kind(),
-                    format!("{save_error}; could not restore autostart: {rollback_error}"),
+                    format!(
+                        "{save_error}; rollback login: {}; rollback service: {}",
+                        login
+                            .err()
+                            .map_or_else(|| "ok".to_owned(), |err| err.to_string()),
+                        service
+                            .err()
+                            .map_or_else(|| "ok".to_owned(), |err| err.to_string())
+                    ),
                 ),
             };
             self.autostart_error = Some(error.to_string());
@@ -256,19 +285,24 @@ mod tests {
     }
 
     #[test]
-    fn autostart_platform_failure_restores_previous_value_without_saving() {
+    fn autostart_service_failure_leaves_login_untouched_without_saving() {
         let mut settings = Settings {
             autostart: true,
             ..Default::default()
         };
         let mut saves = 0;
+        let login_calls = Rc::new(RefCell::new(Vec::new()));
         let error = settings
             .set_autostart_with(
                 false,
+                |enabled| {
+                    login_calls.borrow_mut().push(enabled);
+                    Ok(())
+                },
                 |_enabled| {
                     Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "registry denied",
+                        "service denied",
                     ))
                 },
                 |_| {
@@ -276,23 +310,52 @@ mod tests {
                     Ok(())
                 },
             )
-            .expect_err("platform failure");
-        assert_eq!(error.to_string(), "registry denied");
+            .expect_err("service failure");
+        assert_eq!(error.to_string(), "service denied");
         assert!(settings.autostart);
-        assert_eq!(settings.autostart_error.as_deref(), Some("registry denied"));
+        assert_eq!(settings.autostart_error.as_deref(), Some("service denied"));
+        assert!(login_calls.borrow().is_empty());
         assert_eq!(saves, 0);
     }
 
     #[test]
-    fn autostart_save_failure_rolls_back_setting_and_platform_state() {
-        let calls = Rc::new(RefCell::new(Vec::new()));
+    fn autostart_login_failure_rolls_back_service_startup() {
+        let service_calls = Rc::new(RefCell::new(Vec::new()));
+        let mut settings = Settings {
+            autostart: true,
+            ..Default::default()
+        };
+        let error = settings
+            .set_autostart_with(
+                false,
+                |_enabled| Err(io::Error::other("login denied")),
+                |enabled| {
+                    service_calls.borrow_mut().push(enabled);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .expect_err("login failure");
+        assert_eq!(error.to_string(), "login denied");
+        assert!(settings.autostart);
+        assert_eq!(*service_calls.borrow(), vec![false, true]);
+    }
+
+    #[test]
+    fn autostart_save_failure_rolls_back_login_and_service_state() {
+        let service_calls = Rc::new(RefCell::new(Vec::new()));
+        let login_calls = Rc::new(RefCell::new(Vec::new()));
         let saves = Rc::new(RefCell::new(Vec::new()));
         let mut settings = Settings::default();
         let error = settings
             .set_autostart_with(
                 true,
                 |enabled| {
-                    calls.borrow_mut().push(enabled);
+                    login_calls.borrow_mut().push(enabled);
+                    Ok(())
+                },
+                |enabled| {
+                    service_calls.borrow_mut().push(enabled);
                     Ok(())
                 },
                 |current| {
@@ -304,7 +367,8 @@ mod tests {
         assert_eq!(error.to_string(), "disk full");
         assert!(!settings.autostart);
         assert_eq!(settings.autostart_error.as_deref(), Some("disk full"));
-        assert_eq!(*calls.borrow(), vec![true, false]);
+        assert_eq!(*login_calls.borrow(), vec![true, false]);
+        assert_eq!(*service_calls.borrow(), vec![true, false]);
         assert_eq!(*saves.borrow(), vec![true]);
     }
 
@@ -317,6 +381,7 @@ mod tests {
         settings
             .set_autostart_with(
                 true,
+                |_| Ok(()),
                 |_| Ok(()),
                 |current| {
                     assert!(current.autostart);

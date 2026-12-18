@@ -353,6 +353,7 @@ pub(crate) mod autostart {
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     pub(crate) const AUTOSTART_ENTRY: &str = "[Desktop Entry]\nType=Application\nName=Limina\nComment=Start the Limina tray, edge bridge, and session\nExec=/usr/bin/systemctl --user start limina-agent.service limina-bridge.service\nTerminal=false\nNoDisplay=true\n";
 
@@ -367,7 +368,27 @@ pub(crate) mod autostart {
 
     pub(crate) fn is_enabled() -> io::Result<bool> {
         let path = path().ok_or_else(|| io::Error::other("no home directory"))?;
-        Ok(path.exists())
+        if path.exists() {
+            return Ok(true);
+        }
+        // Packages enable system/user units during setup. Treat that as an
+        // active login-autostart state so the first launch adopts it instead
+        // of showing a false "off" toggle.
+        let system = Command::new("systemctl")
+            .args(["is-enabled", "--quiet", "limina-system.service"])
+            .status()
+            .is_ok_and(|status| status.success());
+        let user = Command::new("systemctl")
+            .args([
+                "--user",
+                "is-enabled",
+                "--quiet",
+                "limina-agent.service",
+                "limina-bridge.service",
+            ])
+            .status()
+            .is_ok_and(|status| status.success());
+        Ok(system && user)
     }
 
     fn path_from(base: &Path) -> PathBuf {
@@ -622,6 +643,7 @@ pub(crate) mod setup {
 
 pub(crate) mod service {
     use std::io;
+    use std::path::Path;
     use std::process::Command;
 
     pub(crate) fn stop_bridge() -> io::Result<()> {
@@ -629,6 +651,51 @@ pub(crate) mod service {
             .args(["--user", "stop", "limina-bridge.service"])
             .status()
             .map(|_| ())
+    }
+
+    /// Toggle boot-time startup for the system daemon/helper and the user
+    /// tray/bridge. System-unit changes use the same sudo/pkexec setup
+    /// mechanism as first-run configuration; no UAC-style prompt is involved
+    /// in an ordinary quit.
+    pub(crate) fn set_startup(enabled: bool) -> io::Result<()> {
+        const SETUP: &str = "/usr/bin/limina-setup";
+        const ASKPASS: &str = "/usr/lib/limina/limina-askpass";
+        if !Path::new(SETUP).is_file() {
+            return Ok(());
+        }
+        let mode = if enabled { "on" } else { "off" };
+        let mut failures = Vec::new();
+        if Path::new("/usr/bin/sudo").is_file() {
+            let output = Command::new("/usr/bin/sudo")
+                .arg("-A")
+                .env("SUDO_ASKPASS", ASKPASS)
+                .env("SUDO_ASKPASS_REQUIRE", "force")
+                .args([SETUP, "--autostart", mode])
+                .output();
+            match output {
+                Ok(output) if output.status.success() => return Ok(()),
+                Ok(output) => {
+                    failures.push(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+                }
+                Err(err) => failures.push(err.to_string()),
+            }
+        }
+        if Path::new("/usr/bin/pkexec").is_file() {
+            let output = Command::new("/usr/bin/pkexec")
+                .args([SETUP, "--autostart", mode])
+                .output();
+            match output {
+                Ok(output) if output.status.success() => return Ok(()),
+                Ok(output) => {
+                    failures.push(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+                }
+                Err(err) => failures.push(err.to_string()),
+            }
+        }
+        if failures.is_empty() {
+            failures.push("sudo and pkexec are unavailable".to_owned());
+        }
+        Err(io::Error::other(failures.join("; ")))
     }
 }
 

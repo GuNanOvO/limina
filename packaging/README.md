@@ -119,6 +119,11 @@ No autostart entry is active by default. The application menu gets a
 **Limina** entry (`limina-agent --show`), and the Settings page can create a
 per-user autostart entry. Packages also ship the desktop-neutral autostart
 template at `/usr/share/limina/autostart/limina.desktop` for manual opt-in.
+The same switch enables/disables `limina-system.service` and
+`limina-helper.socket` plus the user `limina-agent`/`limina-bridge` units
+through `limina-setup --autostart on|off`; enabled units start at the next
+login, disabling does not interrupt the current session. The agent unit runs
+`ExecStopPost` to stop the bridge if the tray crashes or is killed.
 Both desktop entries have no `OnlyShowIn` restriction, so they also work on
 GNOME, wlroots, and plain X11 sessions. `/usr/local/bin/limina-setup` is the explicit privileged setup step:
 it writes the common node configuration, installs the KWin edge plugin for KDE

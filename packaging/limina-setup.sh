@@ -19,6 +19,44 @@ TARGET_UID="$(id -u "$TARGET_USER")"
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 TARGET_GROUP="$(id -gn "$TARGET_USER")"
 
+# The desktop toggle changes boot-time startup, not the current session.
+# Running service processes are left alone until the user fully quits Limina.
+if [ "${1:-}" = "--autostart" ]; then
+    mode="${2:-}"
+    case "$mode" in
+        on|off) ;;
+        *)
+            echo "usage: limina-setup --autostart on|off" >&2
+            exit 2
+            ;;
+    esac
+    if ! command -v systemctl >/dev/null 2>&1; then
+        echo "limina-setup: systemctl is unavailable" >&2
+        exit 1
+    fi
+    if [ "$mode" = on ]; then
+        systemctl enable limina-helper.socket limina-system.service
+    else
+        systemctl disable limina-system.service limina-helper.socket
+    fi
+    [ -S "/run/user/$TARGET_UID/bus" ] || {
+        echo "limina-setup: user systemd bus is unavailable for $TARGET_USER" >&2
+        exit 1
+    }
+    if [ "$mode" = on ]; then
+        sudo -u "$TARGET_USER" env \
+            XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
+            systemctl --user enable limina-agent.service limina-bridge.service
+    else
+        sudo -u "$TARGET_USER" env \
+            XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
+            systemctl --user disable limina-agent.service limina-bridge.service
+    fi
+    exit 0
+fi
+
 SEAT="${LIMINA_SEAT:-seat0}"
 
 # This build has no controller/controlled role. Every node uses the same

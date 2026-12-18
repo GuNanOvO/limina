@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Static checks for the installation-time minimum-privilege controls.
 
-B-02 grants a narrow service ACL on Windows and a narrow polkit rule on Linux.
-Both are easy to widen accidentally during packaging edits, so keep their
-shapes asserted in CI without requiring a Windows host or a running polkit.
+Installation-time service ACLs, polkit scope, and desktop lifecycle wiring are
+easy to widen or disconnect accidentally. Keep their shapes asserted in CI
+without requiring a Windows host or a running polkit/systemd session.
 """
 from __future__ import annotations
 
@@ -16,6 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 WINDOWS_INSTALLER = ROOT / "packaging/windows/install-service.ps1"
 WINDOWS_MSI = ROOT / "packaging/windows/limina.wxs"
 WINDOWS_STATUS = ROOT / "packaging/windows/service-status.ps1"
+AGENT_UNIT = ROOT / "packaging/systemd/limina-agent.service"
+SETUP_SCRIPT = ROOT / "packaging/limina-setup.sh"
+AGENT_SETTINGS = ROOT / "crates/limina-agent/src/settings.rs"
+WINDOWS_PLATFORM = ROOT / "crates/limina-agent/src/platform/windows.rs"
+UNIX_PLATFORM = ROOT / "crates/limina-agent/src/platform/unix.rs"
 POLKIT_RULE = ROOT / "packaging/polkit/50-limina-helper.rules"
 NFPM = ROOT / "packaging/nfpm.yaml"
 SOURCE_INSTALL = ROOT / "packaging/install.sh"
@@ -142,10 +147,41 @@ def check_linux_polkit() -> None:
         fail("Linux CI must run tools/check_packaging_security.py")
 
 
+def check_lifecycle() -> None:
+    setup = read(SETUP_SCRIPT)
+    for token in (
+        "--autostart",
+        "systemctl enable limina-helper.socket limina-system.service",
+        "systemctl disable limina-system.service limina-helper.socket",
+        "systemctl --user enable limina-agent.service limina-bridge.service",
+        "systemctl --user disable limina-agent.service limina-bridge.service",
+    ):
+        if token not in setup:
+            fail(f"limina-setup autostart mode is missing {token}")
+    settings = read(AGENT_SETTINGS)
+    if "crate::platform::service::set_startup" not in settings:
+        fail("Settings::set_autostart must update service startup")
+    windows = read(WINDOWS_PLATFORM)
+    for token in (
+        "config {} start= {start}",
+        'let start = if enabled { "auto" } else { "demand" };',
+        "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE",
+    ):
+        if token not in windows:
+            fail(f"Windows service startup switch is missing {token}")
+    unix = read(UNIX_PLATFORM)
+    if '"--autostart"' not in unix:
+        fail("Unix service startup switch must call limina-setup --autostart")
+    unit = read(AGENT_UNIT)
+    if "ExecStopPost=-/usr/bin/systemctl --user stop limina-bridge.service" not in unit:
+        fail("agent unit must stop the bridge after failure/exit")
+
+
 def main() -> int:
     try:
         check_windows_sddl(windows_sddl())
         check_linux_polkit()
+        check_lifecycle()
     except CheckError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

@@ -9,6 +9,8 @@ Type=simple
 ExecStart=/usr/local/bin/limina-agent
 # A Wayland/winit crash must not auto-reopen the GUI in a loop.
 Restart=no
+# A failed or killed agent must not leave the edge bridge running.
+ExecStopPost=-/usr/bin/systemctl --user stop limina-bridge.service
 
 [Install]
 WantedBy=graphical-session.target

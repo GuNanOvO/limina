@@ -85,12 +85,20 @@ supplied by the release pipeline.
   service and per-session helper but does not install or autostart the tray
   agent. The ACL is reapplied when `-Upgrade` recreates the service, so the
   tray can start/stop it without another UAC prompt; the agent first tries a
-  non-elevated SCM start and only falls back to UAC when the ACL is missing. Unsigned development ZIPs
+  non-elevated SCM start and only falls back to UAC when the ACL is missing.
+  The Settings “Start Limina at login” switch writes the per-user Run entry
+  and changes the service start type to automatic (on) or manual/on-demand
+  (off); service changes use the controlled UAC helper. Disabling also removes
+  a legacy machine Run entry so a reboot cannot silently start the service. Unsigned development ZIPs
   require `-RequireSignature:$false` after reviewing the binaries; signed
   releases use the default signature check.
 - `uninstall-service.ps1` waits for `Stopped` before deleting the service,
   waits for the service to disappear, and removes all firewall rules in the
   `Limina` group.
+- The tray autostart setting is the source of truth for login behavior. The
+  service start type is kept in sync: automatic while enabled, manual while
+  disabled. Portable mode has no service and only manages the per-user Run
+  entry.
 - `service-status.ps1` lists the control and helper named pipes, attempts a
   short connection to the control pipe, reports `limina-helper` processes
   with PID, session, start time, and path, shows the effective service SDDL,
