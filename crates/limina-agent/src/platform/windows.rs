@@ -993,8 +993,8 @@ pub(crate) mod service {
     }
 
     /// Stop the installed `LiminaNode` service without requesting elevation.
-    /// The MSI grants this right to the interactive user (B-02); if that ACL
-    /// is missing, the SCM returns access denied and the caller keeps the app
+    /// The MSI grants this right to the interactive user; if that ACL is
+    /// missing, the SCM returns access denied and the caller keeps the app
     /// open with an error instead of claiming a clean exit.
     #[cfg(windows)]
     pub(crate) fn stop_node() -> io::Result<()> {
