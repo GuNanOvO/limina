@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Version of the daemon/client control protocol. Clients send
 /// [`Command::Hello`] before any operational command on every new connection.
-pub const IPC_PROTOCOL_VERSION: u16 = 2;
+pub const IPC_PROTOCOL_VERSION: u16 = 3;
 
 /// Human-readable message returned when an upgraded or stale client speaks a
 /// different control protocol version.
@@ -831,6 +831,19 @@ mod tests {
         assert_eq!(encoded, golden, "serialized JSON drifted");
         let decoded: T = serde_json::from_str(golden).expect("decode golden JSON");
         assert_eq!(&decoded, value, "golden JSON decoded to another value");
+    }
+
+    #[test]
+    fn old_ipc_version_is_rejected_after_prepare_quit() {
+        let reply = version_mismatch_reply(Some(2));
+        assert_eq!(reply.code, Some(ReplyCode::VersionMismatch));
+        assert_eq!(
+            reply.params.get("found_ipc_version").map(String::as_str),
+            Some("2")
+        );
+        let expected = reply.params.get("expected_ipc_version").map(String::as_str);
+        assert!(expected.is_some(), "expected version must be reported");
+        assert_ne!(expected, Some("2"), "PrepareQuit must bump the protocol");
     }
 
     #[test]
