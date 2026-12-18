@@ -363,6 +363,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             enabled: true,
             reply,
         } => runtime.on_capture_on(reply).await,
+        Event::PrepareQuit { reply } => session::prepare_quit(runtime, reply).await,
         Event::Shutdown { reply } => runtime.on_shutdown(reply).await,
         Event::TakeFocus { reply } => runtime.on_take_focus(reply).await,
         Event::Operate { target, reply } => runtime.on_operate(target, reply).await,

@@ -11951,6 +11951,28 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn prepare_quit_releases_capture_but_keeps_the_daemon_alive() {
+        let (handle, mut seen) = acking_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let _network = create_active_network(runtime, "prepare-quit");
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        session::prepare_quit(runtime, reply_tx).await;
+        assert!(reply_rx.await.expect("prepare reply").ok);
+        assert!(!runtime.shutdown_requested);
+        assert!(!runtime.session_state.local_capture);
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
+        let commands = drain_seen(&mut seen).await;
+        assert!(commands.contains(&"ReleaseAll"), "{commands:?}");
+    }
+
+    #[tokio::test]
     async fn capture_off_preserves_inbound_target_held_keys_and_skips_release_all() {
         let (handle, mut seen) = acking_helper();
         let mut node = test_node(Some(handle)).await;

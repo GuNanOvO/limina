@@ -562,6 +562,7 @@ pub async fn worker(
             continue;
         }
         let mut quit_requested = false;
+        let mut force_quit = false;
         match action {
             Action::Show => {
                 // Reveal immediately; cancelling an old pairing request must
@@ -594,18 +595,41 @@ pub async fn worker(
                 if let Ok(mut model) = model.lock() {
                     model.visible = true;
                     model.close_request = true;
+                    model.quit_confirm = false;
                     model.error = None;
                 }
                 wake(&repaint, true);
             }
+            Action::RequestExit => {
+                let active = model
+                    .lock()
+                    .map(|model| has_active_cross_screen_session(&model.server.status))
+                    .unwrap_or(false);
+                if active {
+                    if let Ok(mut model) = model.lock() {
+                        model.visible = true;
+                        model.quit_confirm = true;
+                        model.error = None;
+                    }
+                    wake(&repaint, true);
+                } else {
+                    if let Ok(mut model) = model.lock() {
+                        model.pending_action = None;
+                        model.quit_confirm = false;
+                    }
+                    quit_requested = true;
+                }
+            }
+            Action::DismissQuit => {
+                if let Ok(mut model) = model.lock() {
+                    model.quit_confirm = false;
+                }
+                wake(&repaint, true);
+            }
             Action::Minimize => {
-                // Windows minimizes to the taskbar; hiding to the tray
-                // is the close button's job. Other platforms keep the
-                // existing hide/minimize transition.
-                #[cfg(windows)]
+                // A real taskbar minimize on every platform; hiding to the
+                // tray is the close button's configured behavior.
                 minimize(&repaint);
-                #[cfg(not(windows))]
-                set_visible(&model, false);
             }
             Action::Hide => {
                 if !model
@@ -1305,21 +1329,30 @@ pub async fn worker(
                 }
             }
             Action::PendingControlDone => {}
-            Action::Quit => {
+            Action::Quit { force } => {
                 if let Ok(mut model) = model.lock() {
                     model.pending_action = None;
+                    model.quit_confirm = false;
                 }
+                force_quit = force;
                 quit_requested = true;
             }
         }
         if quit_requested {
-            // Exiting the tray must not tear down a system service. Only
-            // a portable per-user daemon is shut down and has its local
-            // bridge stopped.
-            shutdown_for_quit(&socket, &model, || {
-                let _ = crate::platform::service::stop_bridge();
-            })
-            .await;
+            let result =
+                shutdown_for_quit(&socket, &model, crate::platform::service::stop_bridge).await;
+            if let Err(error) = result {
+                if force_quit {
+                    tracing::warn!(%error, "forced quit could not stop every component");
+                } else {
+                    if let Ok(mut model) = model.lock() {
+                        model.visible = true;
+                        model.error = Some(error);
+                    }
+                    wake(&repaint, true);
+                    continue;
+                }
+            }
             // Drop the tray before process::exit skips destructors;
             // the handle's drop removes the icon and joins its
             // thread with a bounded wait.
@@ -1570,9 +1603,9 @@ mod tests {
             "unexpected pending control request: {request:?}"
         );
         actions_tx
-            .send(Action::Quit)
+            .send(Action::Quit { force: true })
             .expect("queue quit while pending control waits");
-        let exited = tokio::time::timeout(Duration::from_secs(3), &mut worker_handle).await;
+        let exited = tokio::time::timeout(Duration::from_secs(5), &mut worker_handle).await;
         if exited.is_err() {
             worker_handle.abort();
             let _ = worker_handle.await;
@@ -1814,9 +1847,9 @@ mod tests {
         .await
         .expect("RequestQuit must not wait behind the pending control");
         actions_tx
-            .send(Action::Quit)
+            .send(Action::Quit { force: true })
             .expect("queue quit while control waits");
-        let exited = tokio::time::timeout(Duration::from_secs(2), worker_handle).await;
+        let exited = tokio::time::timeout(Duration::from_secs(5), worker_handle).await;
         let _ = release_tx.send(());
         let _ = server.await;
         exited

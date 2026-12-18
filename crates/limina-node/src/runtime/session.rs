@@ -441,3 +441,19 @@ pub(super) async fn helper_capture_ready(runtime: &mut Runtime, generation: u32)
     // `local_capture` and the current session state.
     runtime.refresh_runtime_status();
 }
+
+/// Release input before an external service stop. Unlike `on_shutdown` this
+/// keeps the daemon alive so the caller can report a failed stop and leave a
+/// resumable session instead of a half-stopped service.
+pub(super) async fn prepare_quit(runtime: &mut Runtime, reply: oneshot::Sender<Reply>) {
+    runtime.release_all_leases(RejectReason::NotTarget).await;
+    runtime.edge_state.clear_transient_input();
+    runtime.clear_rejection();
+    runtime.session_state.session.capture_intent = CaptureIntent::Off;
+    runtime.session_state.local_capture = false;
+    runtime.refresh_runtime_status();
+    send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
+    release_local_immediate(&runtime.helper).await;
+    runtime.apply_capture(false).await;
+    let _ = reply.send(Reply::ok("input released", None));
+}

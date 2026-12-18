@@ -655,18 +655,28 @@ impl AgentApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             #[cfg(windows)]
             {
-                // The custom title-bar close button sends RequestQuit; a
-                // foreign WM_CLOSE here is the installer/Restart Manager or
-                // session shutdown and must terminate the whole process.
+                // The custom title-bar close button applies the configured
+                // close behavior; a foreign WM_CLOSE here is the installer,
+                // Restart Manager, or session shutdown and must terminate the
+                // whole process.
                 if !self.quitting {
                     self.quitting = true;
-                    let _ = self.actions.send(Action::Quit);
+                    let _ = self.actions.send(Action::Quit { force: true });
                 }
                 ctx.request_repaint();
             }
             #[cfg(not(windows))]
             {
-                self.close_prompt = true;
+                let tray_available = model_arc
+                    .lock()
+                    .map(|model| model.tray_available)
+                    .unwrap_or(false);
+                let action = crate::model::close_action(
+                    settings.close_behavior,
+                    tray_available,
+                    self.native_wayland,
+                );
+                let _ = self.actions.send(action);
             }
         }
         let mut model = {
@@ -676,6 +686,9 @@ impl AgentApp {
             if guard.close_request {
                 guard.close_request = false;
                 self.close_prompt = true;
+            }
+            if guard.quit_confirm {
+                self.close_prompt = false;
             }
             if !guard.visible && self.native_wayland {
                 // winit cannot hide/unminimize a native Wayland toplevel. Treat
@@ -703,13 +716,10 @@ impl AgentApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();
             } else {
-                // Windows hides the toplevel so the tray icon is the only
-                // way back; Linux keeps its existing minimize behavior.
-                #[cfg(windows)]
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                #[cfg(not(windows))]
+                // Hide to the tray. Native Wayland cannot unmap this
+                // toplevel, so the close path asks instead of reaching here.
                 if !self.native_wayland {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
             }
             self.was_visible = model.visible;
@@ -729,7 +739,14 @@ impl AgentApp {
                     .inner_margin(egui::Margin::same(0)),
             )
             .show(ctx, |ui| {
-                Self::title_bar(ui, ctx, &model, &self.actions, self.native_wayland);
+                Self::title_bar(
+                    ui,
+                    ctx,
+                    &model,
+                    &self.actions,
+                    self.native_wayland,
+                    settings.close_behavior,
+                );
             });
         let mut topbar_rect = titlebar.response.rect;
         if show_nav {
@@ -850,6 +867,9 @@ impl AgentApp {
         self.render_toasts(ctx, show_nav, &mut model);
         if self.close_prompt {
             self.close_dialog(ctx);
+        }
+        if model.quit_confirm {
+            self.quit_confirm_dialog(ctx);
         }
         theme::enforce_modal_focus_trap(ctx);
         let busy = model.busy;
@@ -1492,7 +1512,14 @@ mod tests {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_width(260.0);
-                    AgentApp::title_bar(ui, ctx, &model, &actions, false);
+                    AgentApp::title_bar(
+                        ui,
+                        ctx,
+                        &model,
+                        &actions,
+                        false,
+                        crate::settings::CloseBehavior::default(),
+                    );
                 });
             },
         );

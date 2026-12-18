@@ -866,6 +866,104 @@ pub(crate) mod service {
         Ok(())
     }
 
+    /// Stop the installed `LiminaNode` service without requesting elevation.
+    /// The MSI grants this right to the interactive user (B-02); if that ACL
+    /// is missing, the SCM returns access denied and the caller keeps the app
+    /// open with an error instead of claiming a clean exit.
+    #[cfg(windows)]
+    pub(crate) fn stop_node() -> io::Result<()> {
+        use super::{LIMINA_NODE_SERVICE, wide_str};
+        use std::time::Duration;
+        use windows_sys::Win32::System::Services::{
+            CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+            SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_STATUS,
+            SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
+        };
+
+        let name = wide_str(LIMINA_NODE_SERVICE);
+        // SAFETY: null machine/database names select the local SCM.
+        let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+        if scm.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: scm is live; name is NUL-terminated; the access bits request
+        // only stop and status.
+        let service =
+            unsafe { OpenServiceW(scm, name.as_ptr(), SERVICE_STOP | SERVICE_QUERY_STATUS) };
+        if service.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: scm came from OpenSCManagerW.
+            unsafe { CloseServiceHandle(scm) };
+            return Err(error);
+        }
+        // SAFETY: SERVICE_STATUS is fully initialized by QueryServiceStatus.
+        let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        // SAFETY: service is live and status is writable.
+        if unsafe { QueryServiceStatus(service, &mut status) } == 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: both handles are live.
+            unsafe {
+                CloseServiceHandle(service);
+                CloseServiceHandle(scm);
+            }
+            return Err(error);
+        }
+        if status.dwCurrentState != SERVICE_STOPPED {
+            // SAFETY: service is live and status is writable.
+            let sent = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) };
+            if sent == 0 {
+                let error = io::Error::last_os_error();
+                // A service that stopped between the query and the request is
+                // already in the desired state.
+                // SAFETY: status is writable.
+                let _ = unsafe { QueryServiceStatus(service, &mut status) };
+                if status.dwCurrentState != SERVICE_STOPPED
+                    && status.dwCurrentState != SERVICE_STOP_PENDING
+                {
+                    // SAFETY: both handles are live.
+                    unsafe {
+                        CloseServiceHandle(service);
+                        CloseServiceHandle(scm);
+                    }
+                    return Err(error);
+                }
+            }
+            for _ in 0..100 {
+                if status.dwCurrentState == SERVICE_STOPPED {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                // SAFETY: service is live and status is writable.
+                if unsafe { QueryServiceStatus(service, &mut status) } == 0 {
+                    let error = io::Error::last_os_error();
+                    // SAFETY: both handles are live.
+                    unsafe {
+                        CloseServiceHandle(service);
+                        CloseServiceHandle(scm);
+                    }
+                    return Err(error);
+                }
+            }
+            if status.dwCurrentState != SERVICE_STOPPED {
+                // SAFETY: both handles are live.
+                unsafe {
+                    CloseServiceHandle(service);
+                    CloseServiceHandle(scm);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "LiminaNode did not stop",
+                ));
+            }
+        }
+        // SAFETY: both handles are live.
+        unsafe {
+            CloseServiceHandle(service);
+            CloseServiceHandle(scm);
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     mod tests {
         use super::stop_bridge;

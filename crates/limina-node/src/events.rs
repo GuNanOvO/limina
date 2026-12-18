@@ -155,6 +155,9 @@ pub(crate) enum Event {
         enabled: bool,
         reply: oneshot::Sender<Reply>,
     },
+    PrepareQuit {
+        reply: oneshot::Sender<Reply>,
+    },
     Shutdown {
         reply: oneshot::Sender<Reply>,
     },

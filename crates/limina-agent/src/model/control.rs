@@ -8,6 +8,7 @@ pub(super) fn command_timeout(command: &Command) -> Duration {
         | Command::Status
         | Command::StatusSubscribe
         | Command::Shutdown
+        | Command::PrepareQuit
         | Command::ReadNodeLog { .. } => Duration::from_secs(2),
         _ => Duration::from_secs(40),
     }
@@ -144,66 +145,143 @@ pub(super) async fn control_inner(socket: &Path, command: &Command) -> Result<Re
         .map(|(reply, _)| reply)
 }
 
-/// Send Shutdown only on a connection that actually points at a portable
-/// per-user daemon. A service-backed connection is left running untouched.
-pub(super) async fn shutdown_if_portable(
-    client: &mut ControlClient,
-    backend: ControlBackend,
-) -> bool {
-    if backend != ControlBackend::Portable {
-        return false;
+/// Release every active lease and stop local capture without stopping the
+/// daemon. Windows service mode uses this before the SCM stop so a failed
+/// stop cannot leave an input grab behind.
+#[cfg(windows)]
+async fn prepare_service_quit(client: &mut ControlClient) -> Result<(), String> {
+    let reply = tokio::time::timeout(
+        command_timeout(&Command::PrepareQuit),
+        exchange(client, &Command::PrepareQuit),
+    )
+    .await
+    .map_err(|_| t(Key::ErrorDaemonTimeout).to_owned())??;
+    if reply.ok {
+        Ok(())
+    } else {
+        Err(reply_error_text(&reply))
     }
-    let _ = exchange(client, &Command::Shutdown).await;
-    true
 }
 
-/// Close the agent's daemon only when it owns it. If the control endpoint
-/// cannot be reached, preserve the previous portable bridge cleanup behavior
-/// without ever sending Shutdown to a service-backed daemon.
-pub(super) async fn shutdown_for_quit<F: FnOnce() + Send>(
+/// Stop a daemon that the agent owns, or one that exits cleanly on Shutdown.
+/// Linux's system daemon and all portable daemons accept Shutdown; the Windows
+/// service is stopped through the SCM after capture is released.
+async fn stop_daemon(socket: &Path) -> Result<ControlBackend, String> {
+    let (mut client, backend) =
+        tokio::time::timeout(command_timeout(&Command::Shutdown), connect_control(socket))
+            .await
+            .map_err(|_| t(Key::ErrorDaemonTimeout).to_owned())??;
+    match backend {
+        ControlBackend::Portable => {
+            // The daemon exits without a reply once it has released the
+            // helper. A read error here is the expected close, not a failure.
+            let _ = tokio::time::timeout(
+                command_timeout(&Command::Shutdown),
+                exchange(&mut client, &Command::Shutdown),
+            )
+            .await;
+        }
+        ControlBackend::Service => {
+            #[cfg(windows)]
+            {
+                prepare_service_quit(&mut client).await?;
+                drop(client);
+                tokio::task::spawn_blocking(crate::platform::service::stop_node)
+                    .await
+                    .map_err(|_| t(Key::ErrorQuitFailed).to_owned())?
+                    .map_err(|err| {
+                        i18n::format(Key::ErrorQuitFailed, &[("error", &err.to_string())])
+                    })?;
+            }
+            #[cfg(not(windows))]
+            {
+                // The Linux system daemon handles a clean Shutdown itself and
+                // releases helper devices before exiting.
+                let _ = tokio::time::timeout(
+                    command_timeout(&Command::Shutdown),
+                    exchange(&mut client, &Command::Shutdown),
+                )
+                .await;
+            }
+        }
+    }
+    Ok(backend)
+}
+
+/// Quit sequence: release capture through IPC, stop the daemon, then stop the
+/// user bridge. Only return Ok once every reachable component was asked to
+/// stop; the caller exits the agent only on Ok.
+pub(super) async fn shutdown_for_quit<F>(
     socket: &Path,
     model: &Arc<Mutex<Model>>,
     stop_bridge: F,
-) {
-    let known_service = model
+) -> Result<(), String>
+where
+    F: FnOnce() -> std::io::Result<()>,
+{
+    let (known, _windows_service_installed) = model
         .lock()
-        .map(|model| model.control_backend == Some(ControlBackend::Service))
-        .unwrap_or(false);
-    if known_service {
-        return;
+        .map(|model| (model.control_backend, model.windows_service_installed))
+        .unwrap_or((None, false));
+    let (backend, stop_result): (Option<ControlBackend>, Result<(), String>) =
+        match stop_daemon(socket).await {
+            Ok(backend) => (Some(backend), Ok(())),
+            Err(err) => {
+                // A Windows service may still be stoppable even when its
+                // control pipe is unavailable. A portable daemon that is no
+                // longer reachable is already gone.
+                #[cfg(windows)]
+                if known == Some(ControlBackend::Service)
+                    || (known.is_none() && _windows_service_installed)
+                {
+                    let stopped = tokio::task::spawn_blocking(crate::platform::service::stop_node)
+                        .await
+                        .map_err(|_| t(Key::ErrorQuitFailed).to_owned())?
+                        .map_err(|err| {
+                            i18n::format(Key::ErrorQuitFailed, &[("error", &err.to_string())])
+                        });
+                    (None, stopped)
+                } else {
+                    (
+                        None,
+                        if known == Some(ControlBackend::Portable) {
+                            Ok(())
+                        } else {
+                            Err(err)
+                        },
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    (
+                        None,
+                        if known == Some(ControlBackend::Portable) || known.is_none() {
+                            Ok(())
+                        } else {
+                            Err(err)
+                        },
+                    )
+                }
+            }
+        };
+    if let Ok(mut model) = model.lock() {
+        model.control_backend = backend;
     }
-    let outcome = tokio::time::timeout(command_timeout(&Command::Shutdown), async {
-        let (mut client, backend) = connect_control(socket).await?;
-        let portable = shutdown_if_portable(&mut client, backend).await;
-        Ok::<_, String>((backend, portable))
-    })
-    .await;
-    match outcome {
-        Ok(Ok((backend, portable))) => {
-            if let Ok(mut model) = model.lock() {
-                model.control_backend = Some(backend);
-            }
-            if portable {
-                stop_bridge();
-            }
-        }
-        _ => {
-            let portable = model
-                .lock()
-                .map(|model| model.control_backend == Some(ControlBackend::Portable))
-                .unwrap_or(false);
-            if portable {
-                stop_bridge();
-            }
-        }
+    stop_result?;
+    if let Err(err) = stop_bridge() {
+        return Err(i18n::format(
+            Key::ErrorQuitFailed,
+            &[("error", &err.to_string())],
+        ));
     }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn reply_errors_drop_raw_english_details() {
@@ -224,57 +302,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_backed_quit_sends_no_shutdown() {
-        let dir = tempfile::tempdir().expect("temporary control directory");
-        let socket = dir.path().join("control.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept quit client");
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            let read = reader.read_line(&mut line).await.unwrap_or(0);
-            line.truncate(read);
-            line
-        });
-        let (mut client, _) = crate::platform::control::connect(&socket)
-            .await
-            .expect("connect test socket");
-        let portable = shutdown_if_portable(&mut client, ControlBackend::Service).await;
-        assert!(!portable);
-        drop(client);
-        let request = tokio::time::timeout(Duration::from_secs(2), server)
-            .await
-            .expect("server observes client close")
-            .expect("server task");
-        assert!(request.is_empty(), "service quit wrote {request:?}");
-    }
-
-    #[tokio::test]
-    async fn service_backed_quit_leaves_the_bridge_running_without_connecting() {
-        let dir = tempfile::tempdir().expect("temporary control directory");
-        let socket = dir.path().join("control.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
-        let model = Arc::new(Mutex::new(Model {
-            control_backend: Some(ControlBackend::Service),
-            ..Default::default()
-        }));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stopped_by_worker = stopped.clone();
-        shutdown_for_quit(&socket, &model, move || {
-            stopped_by_worker.store(true, Ordering::SeqCst);
-        })
-        .await;
-        assert!(!stopped.load(Ordering::SeqCst));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                .await
-                .is_err(),
-            "service-backed quit must not connect or send Shutdown"
-        );
-    }
-
-    #[tokio::test]
-    async fn portable_quit_sends_shutdown_and_stops_bridge() {
+    async fn quit_releases_and_stops_a_reachable_daemon_before_the_bridge() {
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
@@ -291,8 +319,10 @@ mod tests {
         let stopped_by_worker = stopped.clone();
         shutdown_for_quit(&socket, &model, move || {
             stopped_by_worker.store(true, Ordering::SeqCst);
+            Ok(())
         })
-        .await;
+        .await
+        .expect("portable quit");
         let request = server.await.expect("server task");
         assert_eq!(request, "{\"cmd\":\"shutdown\"}\n");
         assert!(stopped.load(Ordering::SeqCst));
@@ -300,6 +330,47 @@ mod tests {
             model.lock().expect("model mutex").control_backend,
             Some(ControlBackend::Portable)
         );
+    }
+
+    #[tokio::test]
+    async fn unreachable_portable_daemon_is_already_stopped_but_bridge_is_stopped() {
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("missing.sock");
+        let model = Arc::new(Mutex::new(Model {
+            control_backend: Some(ControlBackend::Portable),
+            ..Default::default()
+        }));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_by_worker = stopped.clone();
+        shutdown_for_quit(&socket, &model, move || {
+            stopped_by_worker.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .expect("an unreachable portable daemon is gone");
+        assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn unreachable_service_daemon_reports_failure_before_stopping_the_bridge() {
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("missing.sock");
+        let model = Arc::new(Mutex::new(Model {
+            control_backend: Some(ControlBackend::Service),
+            ..Default::default()
+        }));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_by_worker = stopped.clone();
+        let result = shutdown_for_quit(&socket, &model, move || {
+            stopped_by_worker.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert!(
+            result.is_err(),
+            "a service daemon must be confirmed stopped"
+        );
+        assert!(!stopped.load(Ordering::SeqCst));
     }
 }
 
@@ -1004,9 +1075,8 @@ pub(super) fn wake(repaint: &Arc<Mutex<Option<egui::Context>>>, activate: bool) 
     if let Ok(ctx) = repaint.lock() {
         if let Some(ctx) = ctx.as_ref() {
             if activate {
-                // A Windows window minimized with the title-bar button keeps
-                // `model.visible == true`, so this is the only unminimize.
-                #[cfg(windows)]
+                // A window minimized with the title-bar button keeps
+                // `model.visible == true`, so this is the only restore.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1028,8 +1098,7 @@ pub(super) fn hide(repaint: &Arc<Mutex<Option<egui::Context>>>) {
     }
 }
 
-/// Real minimize on Windows; hiding to the tray stays with `Action::Hide`.
-#[cfg(windows)]
+/// Real taskbar minimize; hiding to the tray stays with `Action::Hide`.
 pub(super) fn minimize(repaint: &Arc<Mutex<Option<egui::Context>>>) {
     if let Ok(ctx) = repaint.lock() {
         if let Some(ctx) = ctx.as_ref() {

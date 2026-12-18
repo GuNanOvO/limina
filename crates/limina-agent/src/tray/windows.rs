@@ -289,7 +289,7 @@ fn send_action_checked(action: Action) -> bool {
 }
 
 fn request_clean_quit(window: HWND) {
-    if !send_action_checked(Action::Quit) {
+    if !send_action_checked(Action::Quit { force: true }) {
         remove_icon(window);
         // SAFETY: `window` is the live tray window that received the close
         // or session-end message on this thread.
@@ -804,15 +804,7 @@ fn show_menu(window: HWND) {
     let Some(context) = current_context() else {
         return;
     };
-    let (
-        summary,
-        capture_enabled,
-        online,
-        control_backend,
-        presence_away,
-        can_toggle_presence,
-        networks,
-    ) = context
+    let (summary, capture_enabled, online, presence_away, can_toggle_presence, networks) = context
         .model
         .lock()
         .map(|model| {
@@ -820,7 +812,6 @@ fn show_menu(window: HWND) {
                 tray_status_text(&model),
                 model.server.status.capture == "on",
                 service_online(&model),
-                model.control_backend,
                 tray_presence_away(&model),
                 tray_can_toggle_presence(&model),
                 tray_inactive_networks(&model),
@@ -830,8 +821,6 @@ fn show_menu(window: HWND) {
             (
                 t(Key::TrayUnavailable).to_owned(),
                 false,
-                false,
-                None,
                 false,
                 false,
                 Vec::new(),
@@ -854,7 +843,7 @@ fn show_menu(window: HWND) {
         let label = if action == TrayAction::ToggleCapture {
             t(capture_label(capture_enabled))
         } else {
-            action.label_for(capture_enabled, control_backend)
+            action.label(capture_enabled)
         };
         append_item_state(menu, id, label, action.enabled(online));
     }
@@ -878,7 +867,7 @@ fn show_menu(window: HWND) {
         append_item_state(
             menu,
             id,
-            action.label_for(capture_enabled, control_backend),
+            action.label(capture_enabled),
             action.enabled(online),
         );
     }
@@ -886,12 +875,7 @@ fn show_menu(window: HWND) {
     unsafe {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
     }
-    append_item_state(
-        menu,
-        QUIT_ID,
-        TrayAction::Quit.label_for(capture_enabled, control_backend),
-        true,
-    );
+    append_item_state(menu, QUIT_ID, TrayAction::Quit.label(capture_enabled), true);
 
     let mut point = POINT { x: 0, y: 0 };
     // SAFETY: `point` is writable for the duration of the call.
@@ -1141,7 +1125,7 @@ mod tests {
         ));
         assert!(matches!(
             action_for(MenuCommand::Quit, false),
-            Action::RequestQuit
+            Action::RequestExit
         ));
     }
 

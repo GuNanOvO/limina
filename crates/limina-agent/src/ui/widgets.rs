@@ -1,7 +1,8 @@
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, Model, View};
+use crate::model::{Action, Model, View, close_action};
+use crate::settings::CloseBehavior;
 
 use super::AgentApp;
 use super::theme::{
@@ -44,6 +45,7 @@ impl AgentApp {
         model: &Model,
         actions: &UnboundedSender<Action>,
         native_wayland: bool,
+        close_behavior: CloseBehavior,
     ) {
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), 36.0),
@@ -62,9 +64,9 @@ impl AgentApp {
         } else {
             t(Key::TitleSessionActive)
         };
-        let has_minimize = !native_wayland && model.tray_available;
+        let has_minimize = true;
         let button = 36.0;
-        let controls_width = button * if has_minimize { 2.0 } else { 1.0 };
+        let controls_width = button * 2.0;
         let brand_left = rect.left() + 2.0;
         ui.painter().galley(
             egui::pos2(brand_left, rect.center().y - brand_galley.size().y / 2.0),
@@ -134,15 +136,15 @@ impl AgentApp {
             )
         });
         close.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                true,
-                crate::i18n::text(crate::i18n::lang(), Key::TrayQuitAgent),
-            )
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t(Key::TitleWindowClose))
         });
         if let Some(minimize) = minimize.as_ref() {
             minimize.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Minimize")
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    t(Key::TitleWindowMinimize),
+                )
             });
         }
         if close.hovered() || close.has_focus() {
@@ -193,7 +195,11 @@ impl AgentApp {
             );
         }
         if close.clicked() {
-            let _ = actions.send(Action::RequestQuit);
+            let _ = actions.send(close_action(
+                close_behavior,
+                model.tray_available,
+                native_wayland,
+            ));
         }
         if minimize.as_ref().is_some_and(|response| {
             response.clicked()
@@ -209,7 +215,11 @@ impl AgentApp {
                 input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
             })
         {
-            let _ = actions.send(Action::RequestQuit);
+            let _ = actions.send(close_action(
+                close_behavior,
+                model.tray_available,
+                native_wayland,
+            ));
         }
     }
     pub(crate) fn card() -> egui::Frame {

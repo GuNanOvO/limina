@@ -25,48 +25,48 @@ pub enum ControlBackend {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QuitDialogCopy {
+pub struct ClosePromptCopy {
     pub detail: Key,
     pub secondary: Option<Key>,
-    pub quit: Key,
 }
 
-/// Choose quit-dialog copy that matches whether exiting the agent also stops
-/// the daemon. Service-backed exits leave input sharing running.
-pub fn quit_dialog_copy(
-    control_backend: Option<ControlBackend>,
-    can_hide: bool,
-    tray_available: bool,
-) -> QuitDialogCopy {
-    let service = control_backend == Some(ControlBackend::Service);
-    let detail = match (service, can_hide, tray_available) {
-        (true, true, _) => Key::DialogQuitDetailService,
-        (true, false, true) => Key::DialogQuitDetailWaylandService,
-        (true, false, false) => Key::DialogQuitDetailNoTrayService,
-        (false, true, _) => Key::DialogQuitDetail,
-        (false, false, true) => Key::DialogQuitDetailWayland,
-        (false, false, false) => Key::DialogQuitDetailNoTray,
+/// Copy for the close button's "ask" prompt. The close button is the only
+/// caller; full quit has its own confirmation.
+pub fn close_prompt_copy(can_hide: bool, tray_available: bool) -> ClosePromptCopy {
+    let detail = match (can_hide, tray_available) {
+        (true, _) => Key::DialogQuitDetail,
+        (false, true) => Key::DialogQuitDetailWayland,
+        (false, false) => Key::DialogQuitDetailNoTray,
     };
     let secondary = if can_hide {
         Some(Key::DialogTrayDetail)
     } else if tray_available {
-        Some(if service {
-            Key::DialogWaylandDetailService
-        } else {
-            Key::DialogWaylandDetail
-        })
+        Some(Key::DialogWaylandDetail)
     } else {
         None
     };
-    QuitDialogCopy {
-        detail,
-        secondary,
-        quit: if service {
-            Key::DialogQuitService
-        } else {
-            Key::DialogQuit
-        },
+    ClosePromptCopy { detail, secondary }
+}
+
+/// Apply the local close-button preference, falling back to the prompt when
+/// the window cannot actually be hidden.
+pub fn close_action(
+    behavior: crate::settings::CloseBehavior,
+    tray_available: bool,
+    native_wayland: bool,
+) -> Action {
+    use crate::settings::CloseBehavior;
+    match behavior {
+        CloseBehavior::Hide if tray_available && !native_wayland => Action::Hide,
+        CloseBehavior::Hide | CloseBehavior::Ask => Action::RequestQuit,
+        CloseBehavior::Quit => Action::RequestExit,
     }
+}
+
+/// A lease in either direction means a live cross-screen path. A paired but
+/// idle network does not need the full-exit warning.
+pub fn has_active_cross_screen_session(status: &Status) -> bool {
+    status.outbound.is_some() || !status.inbounds.is_empty()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +178,7 @@ pub struct Model {
     pub local_log_loading: bool,
     pub local_log_loaded: bool,
     pub close_request: bool,
+    pub quit_confirm: bool,
     pub shortcut_capture: Option<ShortcutCapture>,
     pub emergency_capture: Option<ShortcutCapture>,
     pub topology_reset_generation: u64,
@@ -1039,6 +1040,7 @@ impl Default for Model {
             local_log_loading: false,
             local_log_loaded: false,
             close_request: false,
+            quit_confirm: false,
             shortcut_capture: None,
             emergency_capture: None,
             topology_reset_generation: 0,
@@ -1126,8 +1128,12 @@ pub enum Action {
         token: u64,
         stage: PairingStage,
     },
-    Quit,
+    Quit {
+        force: bool,
+    },
     RequestQuit,
+    RequestExit,
+    DismissQuit,
     LoadNodeLog,
     LoadLocalLog(std::path::PathBuf),
     LocalLogLoaded {
@@ -1767,18 +1773,6 @@ impl TrayAction {
         }
     }
 
-    pub fn label_for(
-        self,
-        capture_enabled: bool,
-        control_backend: Option<ControlBackend>,
-    ) -> &'static str {
-        if self == Self::Quit && control_backend == Some(ControlBackend::Service) {
-            t(Key::TrayQuitAgentService)
-        } else {
-            self.label(capture_enabled)
-        }
-    }
-
     #[cfg(unix)]
     pub fn icon_name(self, capture_enabled: bool) -> &'static str {
         match self {
@@ -1802,7 +1796,7 @@ impl TrayAction {
             Self::Discover => Action::Discover,
             Self::Reconnect => Action::Reconnect,
             Self::Layout => Action::ShowLayout,
-            Self::Quit => Action::RequestQuit,
+            Self::Quit => Action::RequestExit,
         }
     }
 }
@@ -1991,50 +1985,77 @@ mod tests {
     }
 
     #[test]
-    fn quit_copy_distinguishes_service_and_portable_connections() {
-        let service = quit_dialog_copy(Some(ControlBackend::Service), true, true);
-        assert_eq!(service.detail, Key::DialogQuitDetailService);
-        assert_eq!(service.secondary, Some(Key::DialogTrayDetail));
-        assert_eq!(service.quit, Key::DialogQuitService);
+    fn close_prompt_copy_only_depends_on_hide_capability() {
+        let can_hide = close_prompt_copy(true, true);
+        assert_eq!(can_hide.detail, Key::DialogQuitDetail);
+        assert_eq!(can_hide.secondary, Some(Key::DialogTrayDetail));
 
-        let service_wayland = quit_dialog_copy(Some(ControlBackend::Service), false, true);
-        assert_eq!(service_wayland.detail, Key::DialogQuitDetailWaylandService);
-        assert_eq!(
-            service_wayland.secondary,
-            Some(Key::DialogWaylandDetailService)
-        );
-        assert_eq!(service_wayland.quit, Key::DialogQuitService);
+        let wayland = close_prompt_copy(false, true);
+        assert_eq!(wayland.detail, Key::DialogQuitDetailWayland);
+        assert_eq!(wayland.secondary, Some(Key::DialogWaylandDetail));
 
-        let service_no_tray = quit_dialog_copy(Some(ControlBackend::Service), false, false);
-        assert_eq!(service_no_tray.detail, Key::DialogQuitDetailNoTrayService);
-        assert_eq!(service_no_tray.secondary, None);
-
-        let portable = quit_dialog_copy(Some(ControlBackend::Portable), true, true);
-        assert_eq!(portable.detail, Key::DialogQuitDetail);
-        assert_eq!(portable.secondary, Some(Key::DialogTrayDetail));
-        assert_eq!(portable.quit, Key::DialogQuit);
-        assert_eq!(
-            quit_dialog_copy(None, false, true).detail,
-            Key::DialogQuitDetailWayland
-        );
-        assert_eq!(
-            quit_dialog_copy(None, false, false).detail,
-            Key::DialogQuitDetailNoTray
-        );
+        let no_tray = close_prompt_copy(false, false);
+        assert_eq!(no_tray.detail, Key::DialogQuitDetailNoTray);
+        assert_eq!(no_tray.secondary, None);
     }
 
     #[test]
-    fn tray_quit_label_distinguishes_service_backed_agents() {
-        set_lang(Lang::En);
-        assert_eq!(
-            TrayAction::Quit.label_for(false, Some(ControlBackend::Service)),
-            "Exit tray app…"
-        );
-        assert_eq!(
-            TrayAction::Quit.label_for(false, Some(ControlBackend::Portable)),
-            "Quit Limina…"
-        );
-        assert_eq!(TrayAction::Quit.label(false), "Quit Limina…");
+    fn close_button_preference_falls_back_when_hiding_is_impossible() {
+        use crate::settings::CloseBehavior;
+        assert!(matches!(
+            close_action(CloseBehavior::Hide, true, false),
+            Action::Hide
+        ));
+        assert!(matches!(
+            close_action(CloseBehavior::Hide, true, true),
+            Action::RequestQuit
+        ));
+        assert!(matches!(
+            close_action(CloseBehavior::Hide, false, false),
+            Action::RequestQuit
+        ));
+        assert!(matches!(
+            close_action(CloseBehavior::Ask, true, false),
+            Action::RequestQuit
+        ));
+        assert!(matches!(
+            close_action(CloseBehavior::Quit, true, false),
+            Action::RequestExit
+        ));
+    }
+
+    #[test]
+    fn tray_quit_always_requests_full_exit() {
+        assert!(matches!(
+            TrayAction::Quit.action(false),
+            Action::RequestExit
+        ));
+        assert_eq!(TrayAction::Quit.label(false), t(Key::TrayQuitAgent));
+    }
+
+    #[test]
+    fn active_cross_screen_session_requires_a_lease() {
+        let mut status = Status::default();
+        assert!(!has_active_cross_screen_session(&status));
+        status.outbound = Some(limina_ipc::LeaseView {
+            target: "peer".to_owned(),
+            source: "peer".to_owned(),
+            epoch: 1,
+            remaining_ms: 1,
+            policy: "exclusive".to_owned(),
+            state: "active".to_owned(),
+        });
+        assert!(has_active_cross_screen_session(&status));
+        status.outbound = None;
+        status.inbounds.push(limina_ipc::LeaseView {
+            target: "local".to_owned(),
+            source: "peer".to_owned(),
+            epoch: 1,
+            remaining_ms: 1,
+            policy: "exclusive".to_owned(),
+            state: "active".to_owned(),
+        });
+        assert!(has_active_cross_screen_session(&status));
     }
 
     #[cfg(unix)]
@@ -2612,6 +2633,68 @@ mod tests {
                 .any(|line| line.contains("\"cmd\":\"shutdown\"")),
             "tray quit request must not send shutdown: {commands:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn worker_request_exit_confirms_only_with_an_active_lease() {
+        let model = Arc::new(Mutex::new(Model::default()));
+        model.lock().expect("model mutex").server.status.outbound = Some(limina_ipc::LeaseView {
+            target: "peer".to_owned(),
+            source: "peer".to_owned(),
+            epoch: 1,
+            remaining_ms: 1,
+            policy: "exclusive".to_owned(),
+            state: "active".to_owned(),
+        });
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            PathBuf::from("/nonexistent/limina-agent-exit-test.sock"),
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::RequestExit)
+            .expect("queue exit request");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if model
+                    .lock()
+                    .map(|model| model.quit_confirm && model.visible)
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("active lease must open the quit confirmation");
+        assert!(
+            !model.lock().expect("model mutex").close_request,
+            "full-exit confirmation must not reuse the close prompt"
+        );
+        actions_tx
+            .send(Action::DismissQuit)
+            .expect("dismiss quit confirmation");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !model
+                    .lock()
+                    .map(|model| model.quit_confirm)
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dismiss clears the quit confirmation");
+        worker_handle.abort();
+        let _ = worker_handle.await;
     }
 
     #[tokio::test]
@@ -4544,7 +4627,7 @@ mod tests {
         ));
         assert!(matches!(
             TrayAction::Quit.action(false),
-            Action::RequestQuit
+            Action::RequestExit
         ));
     }
 

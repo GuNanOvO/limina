@@ -254,6 +254,10 @@ pub enum Command {
     Capture {
         enabled: bool,
     },
+    /// Release every active lease and local capture without stopping the
+    /// daemon. Used before an external service stop so a failed stop cannot
+    /// leave an input grab behind.
+    PrepareQuit,
     /// Stop helper capture and exit the daemon and helper cleanly.
     Shutdown,
     /// Stream authoritative status snapshots after the acknowledgement. The
@@ -938,6 +942,8 @@ mod tests {
             Command::Reconnect,
             Command::Capture { enabled: false },
             Command::Capture { enabled: true },
+            Command::PrepareQuit,
+            Command::Shutdown,
         ] {
             let json = serde_json::to_string(&command).expect("encode");
             let decoded: Command = serde_json::from_str(&json).expect("decode");

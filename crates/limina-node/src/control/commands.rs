@@ -244,6 +244,9 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
         Command::Reconnect => {
             Outcome::Reply(request(&context.events, |reply| Event::Reconnect { reply }).await)
         }
+        Command::PrepareQuit => {
+            Outcome::Reply(request(&context.events, |reply| Event::PrepareQuit { reply }).await)
+        }
         Command::Shutdown => {
             if let Some(reply) = service_mode_shutdown_reply(context.service_mode) {
                 Outcome::Reply(reply)
@@ -645,6 +648,28 @@ mod tests {
             test.events.try_recv().expect("clipboard event queued"),
             Event::ClipboardLocal { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn prepare_quit_is_forwarded_even_in_service_mode() {
+        let mut test = control_context(false);
+        test.context.service_mode = true;
+        let context = &test.context;
+        let events = &mut test.events;
+        let (outcome, ()) = tokio::join!(execute(Command::PrepareQuit, context), async {
+            match events.recv().await.expect("prepare event") {
+                Event::PrepareQuit { reply } => {
+                    reply
+                        .send(limina_ipc::Reply::ok("input released", None))
+                        .expect("reply channel");
+                }
+                _ => panic!("PrepareQuit must forward the release event"),
+            }
+        });
+        match outcome {
+            Outcome::Reply(reply) => assert!(reply.ok, "{}", reply.message),
+            _ => panic!("PrepareQuit must reply instead of closing"),
+        }
     }
 
     #[tokio::test]

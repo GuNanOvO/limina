@@ -1,7 +1,7 @@
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, DeviceDirectory, Model, input_policy_summary_label, quit_dialog_copy};
+use crate::model::{Action, DeviceDirectory, Model, close_prompt_copy, input_policy_summary_label};
 use crate::platform;
 
 use super::views::status::{
@@ -54,13 +54,13 @@ pub(crate) fn danger_button(
 
 impl AgentApp {
     pub(crate) fn close_dialog(&mut self, ctx: &egui::Context) {
-        let (tray_available, control_backend) = self
+        let tray_available = self
             .model
             .lock()
-            .map(|model| (model.tray_available, model.control_backend))
-            .unwrap_or((false, None));
+            .map(|model| model.tray_available)
+            .unwrap_or(false);
         let can_hide = tray_available && !self.native_wayland;
-        let copy = quit_dialog_copy(control_backend, can_hide, tray_available);
+        let copy = close_prompt_copy(can_hide, tray_available);
         let mut choice = None;
         let mut first_focus = None;
         let mut last_focus = None;
@@ -96,7 +96,7 @@ impl AgentApp {
                         }
                     }
                     ui.add_space(4.0);
-                    let quit = danger_button(ui, t(copy.quit), width);
+                    let quit = danger_button(ui, t(Key::DialogQuit), width);
                     if !can_hide {
                         last_focus = Some(quit.id);
                     }
@@ -124,16 +124,65 @@ impl AgentApp {
         match choice {
             Some(true) => {
                 self.close_prompt = false;
-                self.quitting = true;
-                // Let the worker own shutdown so it can tear down the tray
-                // before process::exit skips destructors.
-                let _ = self.actions.send(Action::Quit);
+                // A live cross-screen lease needs the full-exit warning; the
+                // worker checks it and either opens that modal or quits now.
+                let _ = self.actions.send(Action::RequestExit);
             }
             Some(false) => {
                 let _ = self.actions.send(Action::Hide);
                 self.close_prompt = false;
             }
             None => {}
+        }
+    }
+}
+
+impl AgentApp {
+    pub(crate) fn quit_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut first_focus = None;
+        let mut last_focus = None;
+        let width = modal_content_width(ctx, 360.0);
+        let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        let modal = egui::Modal::new(egui::Id::new("quit-limina-confirm"))
+            .frame(modal_frame())
+            .backdrop_color(shadow_tone())
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.label(display(t(Key::DialogQuitActiveTitle), 24.0));
+                ui.add_space(6.0);
+                ui.label(body(t(Key::DialogQuitActiveDetail)));
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    let quit = danger_button(ui, t(Key::DialogQuit), width);
+                    first_focus = Some(quit.id);
+                    request_initial_focus(ctx, "quit-limina-confirm", &quit);
+                    if quit.clicked() {
+                        confirm = true;
+                    }
+                    ui.add_space(4.0);
+                    let keep = Self::ghost_button(ui, t(Key::CommonCancel));
+                    last_focus = Some(keep.id);
+                    if keep.clicked() || escape {
+                        cancel = true;
+                    }
+                });
+            });
+        if let (Some(first), Some(last)) = (first_focus, last_focus) {
+            set_modal_focus_trap(ctx, modal.response.layer_id, first, last);
+        }
+        if modal.should_close() {
+            cancel = true;
+        }
+        if !cancel && !confirm {
+            return;
+        }
+        reset_initial_focus(ctx, "quit-limina-confirm");
+        if confirm {
+            let _ = self.actions.send(Action::Quit { force: false });
+        } else {
+            let _ = self.actions.send(Action::DismissQuit);
         }
     }
 }

@@ -16,6 +16,15 @@ pub enum ThemePreference {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloseBehavior {
+    #[default]
+    Hide,
+    Ask,
+    Quit,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_language")]
@@ -26,6 +35,8 @@ pub struct Settings {
     pub autostart: bool,
     #[serde(default)]
     pub auto_resume: bool,
+    #[serde(default)]
+    pub close_behavior: CloseBehavior,
     #[serde(default)]
     pub window_size: Option<[f32; 2]>,
     #[serde(skip)]
@@ -48,6 +59,7 @@ impl Default for Settings {
             theme: ThemePreference::System,
             autostart: false,
             auto_resume: false,
+            close_behavior: CloseBehavior::Hide,
             window_size: None,
             autostart_error: None,
         }
@@ -344,6 +356,23 @@ mod tests {
         }
         let legacy: Settings = serde_json::from_str(r#"{"language":"zh"}"#).expect("legacy");
         assert_eq!(legacy.theme, ThemePreference::System);
+    }
+
+    #[test]
+    fn close_behavior_defaults_and_round_trips() {
+        let settings = Settings::default();
+        assert_eq!(settings.close_behavior, CloseBehavior::Hide);
+        for behavior in [CloseBehavior::Hide, CloseBehavior::Ask, CloseBehavior::Quit] {
+            let encoded = serde_json::to_string(&Settings {
+                close_behavior: behavior,
+                ..Default::default()
+            })
+            .expect("encode close behavior");
+            let decoded: Settings = serde_json::from_str(&encoded).expect("decode close behavior");
+            assert_eq!(decoded.close_behavior, behavior);
+        }
+        let legacy: Settings = serde_json::from_str(r#"{"language":"zh"}"#).expect("legacy");
+        assert_eq!(legacy.close_behavior, CloseBehavior::Hide);
     }
 
     #[test]

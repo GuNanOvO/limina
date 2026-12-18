@@ -50,15 +50,7 @@ impl Tray for AgentTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let (
-            summary,
-            capture_enabled,
-            online,
-            control_backend,
-            presence_away,
-            can_toggle_presence,
-            networks,
-        ) = self
+        let (summary, capture_enabled, online, presence_away, can_toggle_presence, networks) = self
             .model
             .lock()
             .map(|model| {
@@ -66,7 +58,6 @@ impl Tray for AgentTray {
                     tray_status_text(&model),
                     model.server.status.capture == "on",
                     service_online(&model),
-                    model.control_backend,
                     tray_presence_away(&model),
                     tray_can_toggle_presence(&model),
                     tray_inactive_networks(&model),
@@ -77,7 +68,6 @@ impl Tray for AgentTray {
                     t(Key::TrayUnavailable).to_owned(),
                     false,
                     false,
-                    None,
                     false,
                     false,
                     Vec::new(),
@@ -98,9 +88,7 @@ impl Tray for AgentTray {
             let target = action.action(capture_enabled);
             items.push(
                 StandardItem {
-                    label: action
-                        .label_for(capture_enabled, control_backend)
-                        .to_owned(),
+                    label: action.label(capture_enabled).to_owned(),
                     enabled: action.enabled(online),
                     icon_name: action.icon_name(capture_enabled).to_owned(),
                     activate: Box::new(move |_| {
@@ -182,9 +170,7 @@ impl Tray for AgentTray {
             let target = action.action(capture_enabled);
             items.push(
                 StandardItem {
-                    label: action
-                        .label_for(capture_enabled, control_backend)
-                        .to_owned(),
+                    label: action.label(capture_enabled).to_owned(),
                     enabled: action.enabled(online),
                     icon_name: action.icon_name(capture_enabled).to_owned(),
                     activate: Box::new(move |_| {
@@ -199,9 +185,7 @@ impl Tray for AgentTray {
         let quit = self.actions.clone();
         items.push(
             StandardItem {
-                label: TrayAction::Quit
-                    .label_for(capture_enabled, control_backend)
-                    .to_owned(),
+                label: TrayAction::Quit.label(capture_enabled).to_owned(),
                 enabled: true,
                 icon_name: TrayAction::Quit.icon_name(capture_enabled).to_owned(),
                 activate: Box::new(move |_| {
@@ -308,20 +292,8 @@ mod tests {
         assert!(matches!(receiver.try_recv(), Ok(Action::Resume)));
 
         activate(&mut tray, &mut items, TrayAction::Quit.label(false));
-        assert!(matches!(receiver.try_recv(), Ok(Action::RequestQuit)));
+        assert!(matches!(receiver.try_recv(), Ok(Action::RequestExit)));
         assert!(receiver.try_recv().is_err());
-    }
-
-    #[test]
-    fn service_backed_menu_labels_quit_as_exiting_the_tray_app() {
-        let mut model = online_model("off");
-        model.control_backend = Some(crate::model::ControlBackend::Service);
-        let (mut tray, mut receiver) = tray(model);
-        let mut items = Tray::menu(&tray);
-        let label = TrayAction::Quit.label_for(false, Some(crate::model::ControlBackend::Service));
-        assert_ne!(label, TrayAction::Quit.label(false));
-        activate(&mut tray, &mut items, label);
-        assert!(matches!(receiver.try_recv(), Ok(Action::RequestQuit)));
     }
 
     #[test]

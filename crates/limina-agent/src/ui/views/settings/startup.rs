@@ -2,7 +2,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, Lang, set_lang, t};
 use crate::model::Action;
-use crate::settings::{Settings, ThemePreference};
+use crate::settings::{CloseBehavior, Settings, ThemePreference};
 use crate::ui::AgentApp;
 use crate::ui::theme::*;
 
@@ -31,6 +31,23 @@ pub(super) fn section(
             {
                 changed = true;
             }
+            ui.add_space(12.0);
+            ui.label(label(t(Key::SettingsCloseBehavior)));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (behavior, key) in [
+                    (CloseBehavior::Hide, Key::SettingsCloseHide),
+                    (CloseBehavior::Ask, Key::SettingsCloseAsk),
+                    (CloseBehavior::Quit, Key::SettingsCloseQuit),
+                ] {
+                    if AgentApp::choice(ui, settings.close_behavior == behavior, t(key)).clicked()
+                        && settings.close_behavior != behavior
+                    {
+                        settings.close_behavior = behavior;
+                        changed = true;
+                    }
+                }
+            });
             ui.add_space(12.0);
             ui.label(label(t(Key::SettingsTheme)));
             ui.add_space(6.0);
@@ -65,6 +82,10 @@ pub(super) fn section(
                     changed = true;
                 }
             });
+            ui.add_space(14.0);
+            if crate::ui::modals::danger_button(ui, t(Key::DialogQuit), 180.0).clicked() {
+                let _ = actions.send(Action::RequestExit);
+            }
             if settings.autostart_error.is_some() {
                 ui.add_space(6.0);
                 ui.label(
