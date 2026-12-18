@@ -1894,30 +1894,87 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(540.0, 560.0));
-        render_modal_on_screen(ctx, model, actions, open, tab, snapshot, events, screen)
+        let mut harness = ModalHarness {
+            ctx,
+            model,
+            actions,
+            open,
+            tab,
+            snapshot,
+        };
+        harness.on_screen(screen, events)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_modal_on_screen(
-        ctx: &egui::Context,
-        model: &mut Model,
-        actions: &UnboundedSender<Action>,
-        open: &mut bool,
-        tab: &mut ShortcutSettingsTab,
-        snapshot: &mut Option<ReceiverSettings>,
-        events: Vec<egui::Event>,
-        screen: egui::Rect,
-    ) -> egui::FullOutput {
-        ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                shortcut_settings_modal(ctx, model, actions, open, tab, snapshot);
-            },
-        )
+    struct ModalHarness<'a> {
+        ctx: &'a egui::Context,
+        model: &'a mut Model,
+        actions: &'a UnboundedSender<Action>,
+        open: &'a mut bool,
+        tab: &'a mut ShortcutSettingsTab,
+        snapshot: &'a mut Option<ReceiverSettings>,
+    }
+
+    impl ModalHarness<'_> {
+        fn on_screen(&mut self, screen: egui::Rect, events: Vec<egui::Event>) -> egui::FullOutput {
+            let ctx = self.ctx;
+            let model = &mut *self.model;
+            let actions = self.actions;
+            let open = &mut *self.open;
+            let tab = &mut *self.tab;
+            let snapshot = &mut *self.snapshot;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    shortcut_settings_modal(ctx, model, actions, open, tab, snapshot);
+                },
+            )
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
+            let output = self.on_screen(screen, events);
+            enforce_modal_focus_trap(self.ctx);
+            output
+        }
+
+        fn stable_center(
+            &mut self,
+            find: impl Fn(&[(String, egui::Rect, egui::Rect)]) -> Option<egui::Pos2>,
+            label: &str,
+        ) -> egui::Pos2 {
+            let mut previous = None;
+            for _ in 0..10 {
+                let output = self.frame(Vec::new());
+                let shapes = modal_text_shapes(&output);
+                let center = find(&shapes).unwrap_or_else(|| panic!("{label} missing"));
+                if previous == Some(center) {
+                    return center;
+                }
+                previous = Some(center);
+            }
+            panic!("{label} layout never stabilized");
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) {
+            let modifiers = egui::Modifiers::default();
+            let _ = self.frame(vec![egui::Event::PointerMoved(pos)]);
+            let _ = self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }]);
+            let _ = self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }]);
+        }
     }
 
     #[test]
@@ -2184,31 +2241,17 @@ mod tests {
         let mut open = true;
         let mut tab = ShortcutSettingsTab::Emergency;
         let mut snapshot = Some(model.draft.receiver.clone());
-        let _ = render_modal_frame(
-            &ctx,
-            &mut model,
-            &actions,
-            &mut open,
-            &mut tab,
-            &mut snapshot,
-            Vec::new(),
-        );
-        let _ = render_modal_frame(
-            &ctx,
-            &mut model,
-            &actions,
-            &mut open,
-            &mut tab,
-            &mut snapshot,
-            Vec::new(),
-        );
-        let plus_pos = stable_modal_center(
-            &ctx,
-            &mut model,
-            &actions,
-            &mut open,
-            &mut tab,
-            &mut snapshot,
+        let mut harness = ModalHarness {
+            ctx: &ctx,
+            model: &mut model,
+            actions: &actions,
+            open: &mut open,
+            tab: &mut tab,
+            snapshot: &mut snapshot,
+        };
+        let _ = harness.frame(Vec::new());
+        let _ = harness.frame(Vec::new());
+        let plus_pos = harness.stable_center(
             |shapes| {
                 shapes
                     .iter()
@@ -2218,35 +2261,13 @@ mod tests {
             },
             "emergency shortcut add button",
         );
-        click_modal_at(
-            &ctx,
-            &mut model,
-            &actions,
-            &mut open,
-            &mut tab,
-            &mut snapshot,
-            plus_pos,
-        );
-        let _ = render_modal_frame(
-            &ctx,
-            &mut model,
-            &actions,
-            &mut open,
-            &mut tab,
-            &mut snapshot,
-            Vec::new(),
-        );
+        harness.click_at(plus_pos);
+        let _ = harness.frame(Vec::new());
         assert!(
-            model.emergency_capture.is_some(),
+            harness.model.emergency_capture.is_some(),
             "plus must start shortcut capture"
         );
-        let list_pos = stable_modal_center(
-            &ctx,
-            &mut model,
-            &actions,
-            &mut open,
-            &mut tab,
-            &mut snapshot,
+        let list_pos = harness.stable_center(
             |shapes| {
                 shapes
                     .iter()
@@ -2255,26 +2276,10 @@ mod tests {
             },
             "shortcut key list toggle",
         );
-        click_modal_at(
-            &ctx,
-            &mut model,
-            &actions,
-            &mut open,
-            &mut tab,
-            &mut snapshot,
-            list_pos,
-        );
+        harness.click_at(list_pos);
         let mut output = None;
         for _ in 0..8 {
-            output = Some(render_modal_frame(
-                &ctx,
-                &mut model,
-                &actions,
-                &mut open,
-                &mut tab,
-                &mut snapshot,
-                Vec::new(),
-            ));
+            output = Some(harness.frame(Vec::new()));
         }
         let shapes = modal_text_shapes(&output.expect("key list frames"));
         assert!(
@@ -2282,97 +2287,6 @@ mod tests {
                 .iter()
                 .any(|(text, _, _)| text == t(Key::SettingsShortcutFilter)),
             "key list should open and stay interactive"
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn stable_modal_center(
-        ctx: &egui::Context,
-        model: &mut Model,
-        actions: &UnboundedSender<Action>,
-        open: &mut bool,
-        tab: &mut ShortcutSettingsTab,
-        snapshot: &mut Option<ReceiverSettings>,
-        find: impl Fn(&[(String, egui::Rect, egui::Rect)]) -> Option<egui::Pos2>,
-        label: &str,
-    ) -> egui::Pos2 {
-        let mut previous = None;
-        for _ in 0..10 {
-            let output = render_modal_frame(ctx, model, actions, open, tab, snapshot, Vec::new());
-            let shapes = modal_text_shapes(&output);
-            let center = find(&shapes).unwrap_or_else(|| panic!("{label} missing"));
-            if previous == Some(center) {
-                return center;
-            }
-            previous = Some(center);
-        }
-        panic!("{label} layout never stabilized");
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_modal_frame(
-        ctx: &egui::Context,
-        model: &mut Model,
-        actions: &UnboundedSender<Action>,
-        open: &mut bool,
-        tab: &mut ShortcutSettingsTab,
-        snapshot: &mut Option<ReceiverSettings>,
-        events: Vec<egui::Event>,
-    ) -> egui::FullOutput {
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
-        let output =
-            render_modal_on_screen(ctx, model, actions, open, tab, snapshot, events, screen);
-        enforce_modal_focus_trap(ctx);
-        output
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn click_modal_at(
-        ctx: &egui::Context,
-        model: &mut Model,
-        actions: &UnboundedSender<Action>,
-        open: &mut bool,
-        tab: &mut ShortcutSettingsTab,
-        snapshot: &mut Option<ReceiverSettings>,
-        pos: egui::Pos2,
-    ) {
-        let modifiers = egui::Modifiers::default();
-        let _ = render_modal_frame(
-            ctx,
-            model,
-            actions,
-            open,
-            tab,
-            snapshot,
-            vec![egui::Event::PointerMoved(pos)],
-        );
-        let _ = render_modal_frame(
-            ctx,
-            model,
-            actions,
-            open,
-            tab,
-            snapshot,
-            vec![egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers,
-            }],
-        );
-        let _ = render_modal_frame(
-            ctx,
-            model,
-            actions,
-            open,
-            tab,
-            snapshot,
-            vec![egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers,
-            }],
         );
     }
 
