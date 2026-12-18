@@ -81,12 +81,13 @@ try {
     $readme = Join-Path $root "README.md"
     if (-not (Test-Path $readme -PathType Leaf)) { throw "README.md is missing" }
     Copy-Item $readme (Join-Path $stage "README.md") -Force
-    $license = Get-ChildItem -Path $root -File -Filter "LICENSE*" -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($license) {
-        Copy-Item $license.FullName (Join-Path $stage "LICENSE") -Force
+    $licenses = @(Get-ChildItem -Path $root -File -Filter "LICENSE*" -ErrorAction SilentlyContinue)
+    if ($licenses.Count -gt 0) {
+        foreach ($license in $licenses) {
+            Copy-Item $license.FullName (Join-Path $stage $license.Name) -Force
+        }
     } else {
-        Write-Warning "No LICENSE file exists in the repository root; the archive will not contain one."
+        Write-Warning "No LICENSE* files exist in the repository root; the archive will not contain any."
     }
 
     $scriptDir = Join-Path $stage "scripts"
