@@ -216,6 +216,21 @@ impl AgentApp {
         card_frame().inner_margin(egui::Margin::symmetric(18, 16))
     }
 
+    pub(crate) fn rename_input(
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        text: &mut String,
+        width: f32,
+    ) -> egui::Response {
+        ui.add(
+            egui::TextEdit::singleline(text)
+                .id(id)
+                .desired_width(width)
+                .min_size(egui::vec2(width, 40.0))
+                .char_limit(128),
+        )
+    }
+
     pub(crate) fn primary_button(
         ui: &mut egui::Ui,
         text: impl Into<String>,
@@ -314,6 +329,9 @@ impl AgentApp {
                 visuals.widgets.active.bg_stroke = egui::Stroke::new(3.0_f32, focus_ring());
                 visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0_f32, ink());
                 ui.style_mut().visuals = visuals;
+                let button_padding = ui.spacing().button_padding;
+                ui.style_mut().spacing.button_padding =
+                    egui::vec2(button_padding.x + 20.0, button_padding.y);
                 let button = egui::Button::new(
                     egui::RichText::new(display)
                         .family(semibold_family())
@@ -349,18 +367,42 @@ impl AgentApp {
         min_size: egui::Vec2,
     ) -> egui::Response {
         let response = ui
-            .scope(|ui| {
-                ui.style_mut().visuals = borderless_visuals(ui.visuals().clone());
-                ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
-                ui.add(
-                    egui::Button::new(text)
-                        .frame_when_inactive(false)
-                        .corner_radius(0)
-                        .min_size(min_size),
-                )
-            })
+            .scope(|ui| Self::add_borderless_button(ui, text, min_size))
             .inner;
         paint_focus_ring(ui, &response);
+        response
+    }
+
+    /// Like [`Self::borderless_button`], but applies the style inline so a
+    /// wrapping layout accounts for the button itself instead of an unbounded
+    /// scoped child. Use this inside `horizontal_wrapped` rows.
+    pub(crate) fn borderless_button_wrapped(
+        ui: &mut egui::Ui,
+        text: egui::RichText,
+        min_size: egui::Vec2,
+    ) -> egui::Response {
+        let response = Self::add_borderless_button(ui, text, min_size);
+        paint_focus_ring(ui, &response);
+        response
+    }
+
+    fn add_borderless_button(
+        ui: &mut egui::Ui,
+        text: egui::RichText,
+        min_size: egui::Vec2,
+    ) -> egui::Response {
+        let previous_visuals = ui.visuals().clone();
+        let previous_padding = ui.spacing().button_padding;
+        ui.style_mut().visuals = borderless_visuals(previous_visuals.clone());
+        ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+        let response = ui.add(
+            egui::Button::new(text)
+                .frame_when_inactive(false)
+                .corner_radius(0)
+                .min_size(min_size),
+        );
+        ui.style_mut().visuals = previous_visuals;
+        ui.spacing_mut().button_padding = previous_padding;
         response
     }
 

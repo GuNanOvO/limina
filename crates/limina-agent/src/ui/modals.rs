@@ -446,6 +446,7 @@ pub(crate) fn network_switcher_modal(
                             let switch =
                                 AgentApp::secondary_button(ui, t(Key::NetworksSwitch), 100.0);
                             if first_focus.is_none() {
+                                request_initial_focus(ctx, "network-switcher-modal", &switch);
                                 first_focus = Some(switch.id);
                             }
                             if switch.clicked() {
@@ -459,10 +460,10 @@ pub(crate) fn network_switcher_modal(
             ui.add_space(10.0);
             let cancel = AgentApp::ghost_button(ui, t(Key::CommonCancel));
             if first_focus.is_none() {
+                request_initial_focus(ctx, "network-switcher-modal", &cancel);
                 first_focus = Some(cancel.id);
             }
             last_focus = Some(cancel.id);
-            request_initial_focus(ctx, "network-switcher-modal", &cancel);
             if cancel.clicked() {
                 close = true;
             }

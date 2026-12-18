@@ -325,18 +325,16 @@ pub(crate) fn network_name_control(
         let Some(mut draft) = model.draft.network_name_draft.clone() else {
             return;
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.label(label(t(label_key)));
-        });
-        ui.add_space(3.0);
         let mut submit = false;
         let mut cancel = false;
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut draft)
-                    .desired_width(200.0)
-                    .char_limit(128),
+            ui.label(label(t(label_key)));
+            let response = AgentApp::rename_input(
+                ui,
+                egui::Id::new(("network-rename-input", network.id.as_str())),
+                &mut draft,
+                200.0,
             );
             changed = response.changed();
             if !model.busy
@@ -386,6 +384,7 @@ pub(crate) fn network_name_control(
         clear_rename_guard(ui, "network", &network.id);
         ui.horizontal_wrapped(|ui| {
             ui.label(label(t(label_key)));
+            ui.label(display(i18n::display_network_name(&network.name), 18.0));
             if !model.busy && AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
                 model.draft.network_name_draft =
                     Some(editable_network_name(&model.server.status, &network.id));
@@ -393,8 +392,6 @@ pub(crate) fn network_name_control(
                 model.error = None;
             }
         });
-        ui.add_space(3.0);
-        ui.label(display(i18n::display_network_name(&network.name), 18.0));
     }
 }
 
@@ -1376,6 +1373,91 @@ mod tests {
             network.topology = Some(announce);
         }
         model
+    }
+
+    #[test]
+    fn current_network_name_shares_row_with_label_and_rename() {
+        let (mut model, _) = single_device_model();
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let labels = [
+            i18n::text(i18n::Lang::En, Key::LayoutActiveNetwork),
+            i18n::text(i18n::Lang::Zh, Key::LayoutActiveNetwork),
+        ];
+        let renames = [
+            i18n::text(i18n::Lang::En, Key::CommonRename),
+            i18n::text(i18n::Lang::Zh, Key::CommonRename),
+        ];
+        let name = centers
+            .iter()
+            .filter(|(text, _)| text == "Home")
+            .map(|(_, pos)| *pos)
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("current network name missing");
+        let label = centers
+            .iter()
+            .filter(|(text, _)| labels.contains(&text.as_str()))
+            .map(|(_, pos)| *pos)
+            .min_by(|a, b| (a.y - name.y).abs().total_cmp(&(b.y - name.y).abs()))
+            .expect("current network label missing");
+        let rename = centers
+            .iter()
+            .filter(|(text, _)| renames.contains(&text.as_str()))
+            .map(|(_, pos)| *pos)
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("current network rename control missing");
+        assert!(
+            (name.y - label.y).abs() < 6.0 && (name.y - rename.y).abs() < 6.0,
+            "network name should share the label/rename row: label={label:?} name={name:?} rename={rename:?}"
+        );
+        assert!(
+            label.x < name.x && name.x < rename.x,
+            "network row order should be label, name, rename: label={label:?} name={name:?} rename={rename:?}"
+        );
+    }
+
+    #[test]
+    fn rename_inputs_match_action_button_height() {
+        let (mut model, _) = single_device_model();
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        model.draft.network_name_draft = Some("Home".to_owned());
+        model.draft.network_name_target = Some("net-1".to_owned());
+        for _ in 0..2 {
+            let _ = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        }
+        let network_input = ctx
+            .read_response(egui::Id::new(("network-rename-input", "net-1")))
+            .expect("network rename input missing");
+        assert!(
+            (network_input.rect.height() - 40.0).abs() < 0.5,
+            "network rename input height {} does not match 40px buttons",
+            network_input.rect.height()
+        );
+
+        model.draft.network_name_draft = None;
+        model.draft.network_name_target = None;
+        model.draft.device_name_draft = Some("Studio".to_owned());
+        for _ in 0..2 {
+            let _ = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        }
+        let device_input = ctx
+            .read_response(egui::Id::new("device-rename-input"))
+            .expect("device rename input missing");
+        assert!(
+            (device_input.rect.height() - 40.0).abs() < 0.5,
+            "device rename input height {} does not match 40px buttons",
+            device_input.rect.height()
+        );
     }
 
     #[test]

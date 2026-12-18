@@ -574,10 +574,11 @@ fn capture_widget(
                     egui::TextEdit::singleline(&mut capture.filter)
                         .id(filter_id)
                         .hint_text(t(Key::SettingsShortcutFilter))
-                        .desired_width(f32::INFINITY),
+                        .desired_width(ui.available_width()),
                 );
+                let filter_focused = filter_response.has_focus();
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(filter_focus_id, filter_response.has_focus());
+                    data.insert_temp(filter_focus_id, filter_focused);
                 });
                 ui.add_space(4.0);
                 ui.scope(|ui| {
@@ -593,7 +594,7 @@ fn capture_widget(
                             ui.label(semibold(t(group.label()), SECONDARY_SIZE));
                             ui.horizontal_wrapped(|ui| {
                                 for name in names {
-                                    let response = AgentApp::borderless_button(
+                                    let response = AgentApp::borderless_button_wrapped(
                                         ui,
                                         egui::RichText::new(pretty_key(name)).size(SECONDARY_SIZE),
                                         egui::vec2(46.0, 28.0),
@@ -1893,6 +1894,20 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(540.0, 560.0));
+        render_modal_on_screen(ctx, model, actions, open, tab, snapshot, events, screen)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_modal_on_screen(
+        ctx: &egui::Context,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        open: &mut bool,
+        tab: &mut ShortcutSettingsTab,
+        snapshot: &mut Option<ReceiverSettings>,
+        events: Vec<egui::Event>,
+        screen: egui::Rect,
+    ) -> egui::FullOutput {
         ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -2153,6 +2168,211 @@ mod tests {
                 .iter()
                 .any(|(text, _, _)| text == t(Key::SettingsShortcutsModalTitle)),
             "modal must stay rendered after Shift+Esc"
+        );
+    }
+
+    #[test]
+    fn opening_candidate_list_after_add_slot_does_not_freeze() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let (actions, _receiver) = tokio::sync::mpsc::unbounded_channel::<Action>();
+        let mut model = Model {
+            view: View::Settings,
+            ..Default::default()
+        };
+        let mut open = true;
+        let mut tab = ShortcutSettingsTab::Emergency;
+        let mut snapshot = Some(model.draft.receiver.clone());
+        let _ = render_modal_frame(
+            &ctx,
+            &mut model,
+            &actions,
+            &mut open,
+            &mut tab,
+            &mut snapshot,
+            Vec::new(),
+        );
+        let _ = render_modal_frame(
+            &ctx,
+            &mut model,
+            &actions,
+            &mut open,
+            &mut tab,
+            &mut snapshot,
+            Vec::new(),
+        );
+        let plus_pos = stable_modal_center(
+            &ctx,
+            &mut model,
+            &actions,
+            &mut open,
+            &mut tab,
+            &mut snapshot,
+            |shapes| {
+                shapes
+                    .iter()
+                    .filter(|(text, _, _)| text == "+")
+                    .map(|(_, rect, _)| rect.center())
+                    .max_by(|a, b| a.x.total_cmp(&b.x))
+            },
+            "emergency shortcut add button",
+        );
+        click_modal_at(
+            &ctx,
+            &mut model,
+            &actions,
+            &mut open,
+            &mut tab,
+            &mut snapshot,
+            plus_pos,
+        );
+        let _ = render_modal_frame(
+            &ctx,
+            &mut model,
+            &actions,
+            &mut open,
+            &mut tab,
+            &mut snapshot,
+            Vec::new(),
+        );
+        assert!(
+            model.emergency_capture.is_some(),
+            "plus must start shortcut capture"
+        );
+        let list_pos = stable_modal_center(
+            &ctx,
+            &mut model,
+            &actions,
+            &mut open,
+            &mut tab,
+            &mut snapshot,
+            |shapes| {
+                shapes
+                    .iter()
+                    .find(|(text, _, _)| text == t(Key::SettingsShortcutKeyList))
+                    .map(|(_, rect, _)| rect.center())
+            },
+            "shortcut key list toggle",
+        );
+        click_modal_at(
+            &ctx,
+            &mut model,
+            &actions,
+            &mut open,
+            &mut tab,
+            &mut snapshot,
+            list_pos,
+        );
+        let mut output = None;
+        for _ in 0..8 {
+            output = Some(render_modal_frame(
+                &ctx,
+                &mut model,
+                &actions,
+                &mut open,
+                &mut tab,
+                &mut snapshot,
+                Vec::new(),
+            ));
+        }
+        let shapes = modal_text_shapes(&output.expect("key list frames"));
+        assert!(
+            shapes
+                .iter()
+                .any(|(text, _, _)| text == t(Key::SettingsShortcutFilter)),
+            "key list should open and stay interactive"
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stable_modal_center(
+        ctx: &egui::Context,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        open: &mut bool,
+        tab: &mut ShortcutSettingsTab,
+        snapshot: &mut Option<ReceiverSettings>,
+        find: impl Fn(&[(String, egui::Rect, egui::Rect)]) -> Option<egui::Pos2>,
+        label: &str,
+    ) -> egui::Pos2 {
+        let mut previous = None;
+        for _ in 0..10 {
+            let output = render_modal_frame(ctx, model, actions, open, tab, snapshot, Vec::new());
+            let shapes = modal_text_shapes(&output);
+            let center = find(&shapes).unwrap_or_else(|| panic!("{label} missing"));
+            if previous == Some(center) {
+                return center;
+            }
+            previous = Some(center);
+        }
+        panic!("{label} layout never stabilized");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_modal_frame(
+        ctx: &egui::Context,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        open: &mut bool,
+        tab: &mut ShortcutSettingsTab,
+        snapshot: &mut Option<ReceiverSettings>,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
+        let output =
+            render_modal_on_screen(ctx, model, actions, open, tab, snapshot, events, screen);
+        enforce_modal_focus_trap(ctx);
+        output
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn click_modal_at(
+        ctx: &egui::Context,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        open: &mut bool,
+        tab: &mut ShortcutSettingsTab,
+        snapshot: &mut Option<ReceiverSettings>,
+        pos: egui::Pos2,
+    ) {
+        let modifiers = egui::Modifiers::default();
+        let _ = render_modal_frame(
+            ctx,
+            model,
+            actions,
+            open,
+            tab,
+            snapshot,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        let _ = render_modal_frame(
+            ctx,
+            model,
+            actions,
+            open,
+            tab,
+            snapshot,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+        );
+        let _ = render_modal_frame(
+            ctx,
+            model,
+            actions,
+            open,
+            tab,
+            snapshot,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
         );
     }
 

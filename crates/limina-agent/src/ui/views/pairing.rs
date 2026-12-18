@@ -608,6 +608,21 @@ mod tests {
         }
     }
 
+    fn collect_text_rects(shape: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                texts.push((text.galley.text().to_owned(), rect));
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_rects(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn render_pairing(model: &mut Model) -> Vec<String> {
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
@@ -857,6 +872,52 @@ mod tests {
         assert!(
             texts.iter().any(|text| target_new.contains(&text.as_str())),
             "join page should announce new network creation: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn join_page_selected_device_checkmark_does_not_overlap_device_name() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1100.0));
+        let mut model = Model {
+            pairing_mode: PairingMode::JoinDevice,
+            ..Default::default()
+        };
+        let discovered = vec![pairing_peer(
+            3,
+            "ThinkPad",
+            Some(("net-office", "Office")),
+            true,
+        )];
+        update_pairing_discovered(&mut model, discovered);
+        assert!(
+            !model.address.is_empty(),
+            "unique device should be selected"
+        );
+
+        let mut output = None;
+        for _ in 0..2 {
+            output = Some(pairing_frame(&ctx, screen, &mut model, Vec::new()));
+        }
+        let output = output.expect("pairing frame");
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_rects(&clipped.shape, &mut texts);
+        }
+        let check = texts
+            .iter()
+            .find(|(text, _)| text == "✓")
+            .expect("selected device checkmark missing");
+        let device = texts
+            .iter()
+            .find(|(text, _)| text.contains("ThinkPad"))
+            .expect("selected device name missing");
+        assert!(
+            !check.1.intersects(device.1),
+            "device checkmark {:?} overlaps device name {:?}",
+            check,
+            device
         );
     }
 

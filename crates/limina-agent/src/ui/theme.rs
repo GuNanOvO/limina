@@ -67,7 +67,7 @@ impl ThemeTokens {
         divider: egui::Color32::from_rgb(224, 227, 232),
         border: egui::Color32::from_black_alpha(20),
         shadow: egui::Color32::from_black_alpha(48),
-        focus_ring: egui::Color32::from_rgb(11, 87, 208),
+        focus_ring: egui::Color32::from_rgb(158, 53, 71),
         disabled_bg: egui::Color32::from_rgb(229, 224, 226),
         disabled_text: egui::Color32::from_rgb(122, 115, 118),
         outline_outer: egui::Color32::from_rgb(205, 208, 214),
@@ -90,7 +90,7 @@ impl ThemeTokens {
         divider: egui::Color32::from_rgb(56, 53, 59),
         border: egui::Color32::from_rgba_premultiplied(26, 26, 26, 26),
         shadow: egui::Color32::from_black_alpha(140),
-        focus_ring: egui::Color32::from_rgb(143, 193, 255),
+        focus_ring: egui::Color32::from_rgb(231, 144, 160),
         disabled_bg: egui::Color32::from_rgb(51, 45, 48),
         disabled_text: egui::Color32::from_rgb(138, 131, 134),
         outline_outer: egui::Color32::from_rgb(46, 44, 49),
@@ -333,22 +333,24 @@ fn cjk_candidates() -> Vec<std::path::PathBuf> {
 
 #[cfg(not(windows))]
 fn fontconfig_cjk_candidate() -> Option<std::path::PathBuf> {
-    let output = std::process::Command::new("fc-list")
-        .args(["-f", "%{file}\n", ":charset=4e2d:scalable=true"])
+    let output = std::process::Command::new("fc-match")
+        .args([
+            "-f",
+            "%{file}\n",
+            "sans-serif:charset=4e2d:scalable=true:lang=zh-cn",
+        ])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let mut paths: Vec<std::path::PathBuf> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_file())
-        .collect();
-    paths.sort_by_key(|path| !path.to_string_lossy().contains("Regular"));
-    paths.into_iter().next()
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let path = stdout.lines().next()?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(path);
+    path.is_file().then_some(path)
 }
 
 fn is_sfnt_font(bytes: &[u8]) -> bool {
@@ -359,17 +361,18 @@ fn is_sfnt_font(bytes: &[u8]) -> bool {
 }
 
 /// Windows does not ship Noto CJK; Microsoft YaHei and the traditional
-/// fallbacks live in the system font directory. `%SystemRoot%` is
-/// authoritative, with the default location for stripped environments.
+/// sans-serif fallbacks live in the system font directory. SimSun remains a
+/// last-resort serif fallback. `%SystemRoot%` is authoritative, with the
+/// default location for stripped environments.
 #[cfg(any(windows, test))]
 fn windows_cjk_candidates(root: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
     const FILES: [&str; 6] = [
         "msyh.ttc",
         "msyhbd.ttc",
         "simhei.ttf",
-        "simsun.ttc",
-        "YuGothR.ttc",
         "msjh.ttc",
+        "YuGothR.ttc",
+        "simsun.ttc",
     ];
     let fonts = match root {
         Some(root) => root.join("Fonts"),
@@ -827,6 +830,11 @@ mod tests {
             paths
                 .iter()
                 .any(|path| path.file_name().unwrap() == "simhei.ttf")
+        );
+        assert_eq!(
+            paths.last().unwrap().file_name().unwrap(),
+            "simsun.ttc",
+            "serif SimSun should stay a last-resort fallback"
         );
     }
 

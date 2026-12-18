@@ -87,10 +87,6 @@ pub(crate) fn capture_block_status_text(status: &limina_ipc::Status) -> Option<S
     }
 }
 
-pub(crate) fn capture_enabled_but_inactive(status: &limina_ipc::Status) -> bool {
-    status.capture == "on" && !status.capture_effective
-}
-
 pub(crate) fn device_online_counts(status: &limina_ipc::Status) -> (usize, usize) {
     let local = status.local_peer_id.trim().to_ascii_lowercase();
     let mut all = BTreeSet::new();
@@ -189,8 +185,6 @@ fn multi_focus_title(model: &Model) -> Key {
         Key::StatusTitleBlocked
     } else if status.capture != "on" {
         Key::StatusTitleCaptureOff
-    } else if capture_enabled_but_inactive(status) {
-        Key::StatusTitleNotSharing
     } else if status.peer.is_some() {
         Key::StatusTitleRemote
     } else {
@@ -204,8 +198,6 @@ fn multi_focus_detail(model: &Model) -> Key {
         Key::StatusBlockedDetail
     } else if status.capture != "on" {
         Key::StatusDetailCaptureOff
-    } else if capture_enabled_but_inactive(status) {
-        Key::StatusDetailNotSharing
     } else if status.peer.is_some() {
         Key::StatusDetailRemote
     } else {
@@ -273,8 +265,6 @@ fn status_sentence(model: &Model) -> String {
                 }
             } else if status.capture != "on" {
                 i18n::format(Key::StatusSentenceCaptureOff, &[("device", &local)])
-            } else if capture_enabled_but_inactive(status) {
-                i18n::format(Key::StatusSentenceNotSharing, &[("device", &local)])
             } else if let Some(peer) = status.peer.as_deref() {
                 let names = DeviceDirectory::from_status(status);
                 let device = names.label(peer);
@@ -427,11 +417,8 @@ pub(crate) fn device_name_control(
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(label(t(Key::StatusDevice)));
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut draft)
-                    .desired_width(180.0)
-                    .char_limit(128),
-            );
+            let response =
+                AgentApp::rename_input(ui, egui::Id::new("device-rename-input"), &mut draft, 180.0);
             changed = response.changed();
             if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 submit = true;
@@ -490,11 +477,17 @@ pub(crate) fn peer_error_label(error: &limina_proto::LastPeerError) -> String {
         limina_proto::PeerErrorCode::Protocol => t(Key::DiagnosticsPeerErrorProtocol),
     };
     let age = peer_error_age(error.timestamp_ms);
+    let peer_version = error
+        .peer_version
+        .as_deref()
+        .filter(|version| !version.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| t(Key::DiagnosticsPeerErrorVersionUnknown).to_owned());
     i18n::format(
         Key::DiagnosticsPeerErrorSummary,
         &[
             ("reason", reason),
-            ("peer", error.peer_version.as_deref().unwrap_or("?")),
+            ("peer", peer_version.as_str()),
             ("local", &error.local_version),
             ("age", &age),
         ],
@@ -703,9 +696,6 @@ fn capture_state_banners(ui: &mut egui::Ui, model: &Model) {
     let status = &model.server.status;
     if let Some(reason) = capture_block_status_text(status) {
         status_notice_banner(ui, &reason, true);
-        ui.add_space(10.0);
-    } else if capture_enabled_but_inactive(status) {
-        status_notice_banner(ui, t(Key::StatusDetailNotSharing), true);
         ui.add_space(10.0);
     }
 }
@@ -1705,16 +1695,19 @@ mod tests {
     }
 
     #[test]
-    fn capture_on_but_not_effective_is_rendered_as_not_sharing() {
+    fn capture_on_while_local_input_is_rendered_as_this_screen() {
         set_lang(Lang::En);
         let mut multi = online_multi_model();
         multi.server.status.capture = "on".to_owned();
         multi.server.status.capture_effective = false;
-        assert_eq!(focus_title(&multi), Key::StatusTitleNotSharing);
-        assert_eq!(focus_detail(&multi), Key::StatusDetailNotSharing);
+        assert_eq!(focus_title(&multi), Key::StatusTitleThisScreen);
+        assert_eq!(focus_detail(&multi), Key::StatusDetailThisScreen);
         let sentence = status_sentence(&multi);
-        assert!(sentence.contains("Sharing is turned on"), "{sentence}");
-        assert!(!sentence.contains("is using the keyboard"));
+        let local = local_device_label(&multi.server.status);
+        assert_eq!(
+            sentence,
+            i18n::format(Key::StatusSentenceThisDevice, &[("device", &local)])
+        );
         let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
@@ -1725,16 +1718,14 @@ mod tests {
             collect_text_centers(&clipped.shape, &mut centers);
         }
         assert!(
-            centers
-                .iter()
-                .any(|(text, _)| text == t(Key::StatusDetailNotSharing)),
-            "inactive sharing notice missing: {centers:?}"
+            centers.iter().any(|(text, _)| text == &sentence),
+            "local-focus sentence missing: {centers:?}"
         );
         assert!(
-            centers
+            !centers
                 .iter()
-                .any(|(text, _)| text == t(Key::StatusEffectiveOff)),
-            "effective sharing state missing: {centers:?}"
+                .any(|(text, _)| text == t(Key::StatusDetailNotSharing)),
+            "normal local input must not show not-sharing warning: {centers:?}"
         );
     }
 
@@ -1849,6 +1840,24 @@ mod tests {
             !all_text.contains("raw internal detail"),
             "sync error must use localized copy: {all_text}"
         );
+    }
+
+    #[test]
+    fn missing_peer_version_explains_incomplete_tls_handshake() {
+        set_lang(Lang::Zh);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64);
+        let label = peer_error_label(&limina_proto::LastPeerError {
+            code: limina_proto::PeerErrorCode::CertificateMismatch,
+            peer_id: None,
+            peer_version: None,
+            local_version: "0.4.0".to_owned(),
+            timestamp_ms: now_ms,
+        });
+        assert!(label.contains("TLS 证书不匹配"), "{label}");
+        assert!(label.contains("未知（TLS 握手未完成）"), "{label}");
+        assert!(!label.contains('?'), "{label}");
     }
 
     #[test]

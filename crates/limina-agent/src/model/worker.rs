@@ -406,14 +406,6 @@ async fn run_control_task(
                     match result {
                         Ok(reply) if reply.ok => {
                             model.error = None;
-                            model.notice = Some(
-                                t(if suppressed {
-                                    Key::NoticeEdgePaused
-                                } else {
-                                    Key::NoticeEdgeResumed
-                                })
-                                .to_owned(),
-                            );
                         }
                         Ok(reply) => model.error = Some(reply_error_text(&reply)),
                         Err(err) => model.error = Some(err),
@@ -1886,6 +1878,10 @@ mod tests {
         })
         .await
         .expect("ordered control jobs should finish");
+        assert!(
+            model.lock().expect("model mutex").notice.is_none(),
+            "edge suppress feedback should rely on the daemon notice toast"
+        );
         worker_handle.abort();
         let _ = worker_handle.await;
         let lines = commands.lock().expect("commands mutex").clone();
