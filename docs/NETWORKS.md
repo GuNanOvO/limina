@@ -244,11 +244,10 @@ topology value.
    refresh for verified matching certificates while preserving connected direct
    addresses; membership removal propagates through higher membership epochs and
    persisted `removed_members` tombstones, with full snapshots on leave/removal.
-10. `MESH_VERSION` is 10; a peer with another wire version is rejected at the Hello instead of
-    repeatedly failing on unknown network messages. `Hello` carries optional
-    `app_version`, `min_mesh_version`, and `capabilities` (`edge-suppress`,
-    `visual-cue`) fields; additive visual/suppression controls are sent only to
-    peers advertising support. A version, network, identity, or
+10. `MESH_VERSION` is 10; a peer with another wire version is rejected at the
+    Hello instead of repeatedly failing on unknown network messages. `Hello`
+    carries optional `app_version` and `min_mesh_version` fields. A version,
+    network, identity, or
     fatal framing failure is reported through a structured `LastPeerError`
     (code, peer version, local version, timestamp) in the node `Status`, the
     `limina diag` report, and the app diagnostics. The refusing side also sends

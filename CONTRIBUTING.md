@@ -8,9 +8,10 @@ expected in a pull request, and the repository's public-documentation rules.
 - Rust stable (edition 2024). `Cargo.toml` declares the workspace
   `rust-version = 1.85`, while current locked dependencies may require a newer
   stable toolchain.
-- Linux builds need the system development packages used by the CI workflow
-  (`pkg-config`, Mesa/GL, Wayland, X11/XCB, libudev, xkbcommon, and X11 cursor/
-  randr/input development headers).
+- Linux builds need the system development packages used by the release and
+  packaging workflow (`pkg-config`, Mesa/GL, Wayland, X11/XCB, libudev,
+  xkbcommon, and X11 cursor/randr/input development headers). The CI check job
+  uses the smaller package list in `.github/workflows/ci.yml`.
 - Windows builds use Rust's MSVC toolchain and WiX 5 for the MSI; the Windows
   workflow also runs PowerShell syntax checks and the MSI smoke script.
 - `limina-bridge` is Linux-only. Windows checks cover the Windows-capable

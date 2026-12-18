@@ -45,9 +45,11 @@ still be operated and can hand input back through the edge it entered.
   bridge), X11, and wlroots/compatible compositors are supported through the
   runtime-selected `limina-bridge`. A keyboard-less SSH host can be configured
   with the CLI.
-- **Windows** — the MSI and the bundled `install-service.ps1` script install a
-  `LiminaNode` service (Session 0, LocalSystem) plus a per-session
-  `limina-helper` and a medium-integrity tray agent. Portable mode (running
+- **Windows** — the MSI installs a `LiminaNode` service (Session 0,
+  LocalSystem), a per-session `limina-helper`, and a medium-integrity tray
+  agent with per-machine autostart. The bundled `install-service.ps1` script
+  registers the same service and per-session helper layout for portable ZIPs;
+  it does not install or autostart the tray agent. Portable mode (running
   `limina-node.exe` directly without `--service`) embeds the ordinary-user
   helper in the node process. UIPI and secure-desktop boundaries fail closed
   by default; lock-screen and UAC secure-desktop input are explicit opt-ins
@@ -65,7 +67,6 @@ still be operated and can hand input back through the edge it entered.
   networks, topology, status, diagnostics, settings, and shortcuts; `limina`
   exposes status, discovery, pairing, topology, leases, and diagnostics.
 
-
 ## Install
 
 ### Linux
@@ -78,7 +79,8 @@ curl -fsSL https://github.com/GuNanOvO/limina/releases/latest/download/get-limin
   | LIMINA_VERSION=0.4.0 sh
 ```
 
-Or install from a local checkout:
+Or run the installer script from a local checkout (it downloads the selected
+published package):
 
 ```sh
 LIMINA_VERSION=0.4.0 ./packaging/get-limina.sh
@@ -92,7 +94,7 @@ systems receive layering instructions instead of a forced `/usr` write.
 [`packaging/README.md`](packaging/README.md).
 
 Local builds produce `.deb`, `.rpm`, and Arch `.pkg.tar.zst` packages from
-[`packaging/nfpm.yaml`](packaging/nfpm.yaml):
+[`packaging/nfpm.yaml`](https://github.com/GuNanOvO/limina/blob/main/packaging/nfpm.yaml):
 
 ```sh
 packaging/nfpm/build.sh
@@ -120,11 +122,14 @@ and an optional clipboard feature (`Clipboard` is selected by default in the
 interactive feature tree and can be deselected). It launches the
 medium-integrity agent through Explorer after interactive installation or
 upgrade. The portable ZIP can run the same four binaries directly without
-installing a service; its bundled `scripts/install-service.ps1` installs the
-same LocalSystem service and per-session helper layout as the MSI and accepts
-`-Clipboard` for script installs. Portable and script installs default to
-clipboard sharing off. See [`packaging/windows/README.md`](packaging/windows/README.md)
-for WiX/manifest details.
+installing a service. Its bundled `scripts/install-service.ps1` registers the same
+LocalSystem service and per-session helper layout as the MSI and accepts
+`-Clipboard`; it does not install or autostart the tray agent. For an unsigned
+development ZIP, pass `-RequireSignature:$false` to the script after reviewing
+the binaries; signed releases use the default signature check. Portable and
+script installs default to clipboard sharing off. See
+[`packaging/windows/README.md`](packaging/windows/README.md) for
+WiX/manifest details.
 
 ## Quick start
 

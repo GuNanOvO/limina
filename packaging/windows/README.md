@@ -15,19 +15,23 @@ supplied by the release pipeline.
   `Limina Input Helper`/`Limina 输入引擎`, `Limina Desktop`/`Limina 桌面应用`,
   and `Limina CLI`/`Limina 命令行工具`. It fails if any binary
   is missing, has no `FileVersion` resource, or reports a different version
-  from the others. The ZIP contains the binaries, the root `README.md`,
-  `LICENSE-MIT`, `LICENSE-APACHE`, the bundled Inter font license under
-  `crates/limina-agent/assets/LICENSE.txt`, and a `scripts/` directory with
-  the service install/uninstall/status scripts and package templates. The MSI
+  from the others. The ZIP contains the binaries, `README.md`,
+  `README.zh-CN.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/NETWORKS.md`,
+  `docs/PLATFORMS.md`, `packaging/README.md`, `packaging/windows/README.md`,
+  `packaging/nfpm.yaml`, `LICENSE-MIT`, `LICENSE-APACHE`, the bundled Inter
+  font license under `crates/limina-agent/assets/LICENSE.txt`, and a `scripts/`
+  directory with the service install/uninstall/status scripts and package
+  templates. The MSI
   installs `LICENSE-MIT`, `LICENSE-APACHE`, and `LICENSE-INTER.txt` with the
   binaries. Developer build scripts and `limina.wxs` stay in the source tree;
   they cannot resolve the repository root from a flattened ZIP.
   `tools/check_windows_resources.py`
   can verify the bilingual `VERSIONINFO` blocks on built `.exe` files.
 - `build-msi.ps1` requires a numeric `Major.Minor.Build` ProductVersion, WiX
-  5 (`wix.exe`) with the Firewall, Util, and UI extensions, and all four
-  staged binaries. It validates `app.manifest` (PerMonitorV2) and
-  `assets/limina.ico`, then passes the icon to the MSI.
+  5 (`wix.exe`) with the Firewall, Util, and UI extensions, all four staged
+  binaries, and the staged license files `LICENSE-MIT`, `LICENSE-APACHE`, and
+  `crates/limina-agent/assets/LICENSE.txt`. It validates `app.manifest`
+  (PerMonitorV2) and `assets/limina.ico`, then passes the icon to the MSI.
 - `limina.wxs` is WiX 5 schema. It uses `<MediaTemplate EmbedCab="yes" />`
   (single-file MSI), explicitly installs the four executables, adds the
   install directory to the system `PATH`, and registers the node as an
@@ -73,7 +77,10 @@ supplied by the release pipeline.
   four executables outside `-DataRoot`: the service intentionally makes data
   files SYSTEM-only, so co-locating the CLI/agent there would lock them out.
   Pass `-Clipboard` to opt into clipboard sharing by appending `--clipboard`
-  to the service command line; it is off by default.
+  to the service command line; it is off by default. The script registers the
+  service and per-session helper but does not install or autostart the tray
+  agent. Unsigned development ZIPs require `-RequireSignature:$false` after
+  reviewing the binaries; signed releases use the default signature check.
 - `uninstall-service.ps1` waits for `Stopped` before deleting the service,
   waits for the service to disappear, and removes all firewall rules in the
   `Limina` group.
@@ -85,10 +92,12 @@ supplied by the release pipeline.
 ## Paths and private files
 
 Portable mode prefers `%APPDATA%\limina` for configuration and
-`%LOCALAPPDATA%\Temp\limina` for runtime state, falling back to
-`%USERPROFILE%`, then `TEMP`/`TMP`. `HOME` is never required, and it is not
-preferred over `APPDATA`, so Git Bash and PowerShell resolve the same identity.
-Service mode always uses the explicit `%ProgramData%\Limina` paths above.
+`%LOCALAPPDATA%\Temp\limina` for runtime state. Configuration falls back to
+`%USERPROFILE%\AppData\Roaming`, then `HOME\.config`; runtime falls back to
+`%TEMP%`, then `%TMP%`, then `%USERPROFILE%\AppData\Local\Temp`. `HOME` is never
+required, and it is not preferred over `APPDATA`, so Git Bash and PowerShell
+resolve the same identity. Service mode always uses the explicit
+`%ProgramData%\Limina` paths above.
 
 Identity and TLS private keys are written through a `name.tmp.<pid>` file,
 closed before the atomic rename, and renamed with a short retry for transient

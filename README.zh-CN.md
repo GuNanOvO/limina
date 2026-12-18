@@ -29,11 +29,10 @@ Limina 是一款面向 Linux 与 Windows 的对称、点对点软件 KVM。一�
 - **点对点网状网络** — 任意成员都可以显示一次性配对码；新设备通过任意已有成员加入整个网络。可以保存多个网络，但同一时间只有一个处于活跃状态。
 - **端到端认证传输** — SPAKE2 一次性配对码、固定 Ed25519 身份、TCP 7381 双向 TLS，以及用于 UDP 指针快路径（7383）的按方向分离 ChaCha20-Poly1305 密钥。局域网发现（UDP 7384）只提供候选提示，绝不授予信任。
 - **Linux，包括无头环境** — 节点以专用且无特权的 `limina` 系统用户运行；`limina-helper` 以无网络能力、空 capability 集合的专用 `limina-helper` 用户运行，并通过 udev 获取 `evdev`/`uinput` 权限。KDE Plasma（KWin 脚本）、GNOME Wayland（Shell 扩展 + bridge）、X11 以及 wlroots/兼容合成器由运行时选择的 `limina-bridge` 支持。没有键盘的 SSH 主机也可以通过 CLI 完成配置。
-- **Windows** — MSI 与随 ZIP 提供的 `install-service.ps1` 脚本会安装 `LiminaNode` 服务（Session 0，LocalSystem）、每会话 `limina-helper` 和中等完整性级别的托盘 agent。便携模式（不传 `--service` 直接运行 `limina-node.exe`）会把普通用户 helper 内嵌到节点进程中。UIPI 与安全桌面边界默认 Fail-Closed；锁屏与 UAC 安全桌面输入只在已安装服务模式下由用户显式开启。
+- **Windows** — MSI 会安装 `LiminaNode` 服务（Session 0，LocalSystem）、每会话 `limina-helper` 和带按机器自启的中等完整性级别托盘 agent。随 ZIP 提供的 `install-service.ps1` 脚本会注册相同的服务与每会话 helper 布局，但不会安装或自启托盘 agent。便携模式（不传 `--service` 直接运行 `limina-node.exe`）会把普通用户 helper 内嵌到节点进程中。UIPI 与安全桌面边界默认 Fail-Closed；锁屏与 UAC 安全桌面输入只在已安装服务模式下由用户显式开启。
 - **对称捕获模型** — “捕获”只决定本机键鼠是否可以离开本机，不阻止他人入站和回切边缘。按目标租约、冲突模式、紧急看门狗以及可配置的边缘切换临时暂停快捷键，保证多机环境始终可恢复。
 - **可选剪贴板同步** — Linux 通过 Wayland data-control 后端（`limina-bridge`）支持文本、PNG 图片和 `text/uri-list` 文件；Windows 支持有界 Unicode 文本和 PNG 图片。Linux、便携与脚本安装默认关闭剪贴板传输；Windows MSI 默认启用可在功能树中取消的 `Clipboard` 功能。
 - **托盘界面与 CLI** — 浅色/深色 `egui` 桌面界面覆盖配对、网络、拓扑、状态、诊断、设置与快捷键；`limina` 提供状态、发现、配对、拓扑、租约和诊断命令。
-
 
 ## 安装
 
@@ -46,7 +45,7 @@ curl -fsSL https://github.com/GuNanOvO/limina/releases/latest/download/get-limin
   | LIMINA_VERSION=0.4.0 sh
 ```
 
-或在本地检出目录安装：
+或从本地检出目录运行安装脚本（脚本下载所选已发布版本）：
 
 ```sh
 LIMINA_VERSION=0.4.0 ./packaging/get-limina.sh
@@ -54,7 +53,7 @@ LIMINA_VERSION=0.4.0 ./packaging/get-limina.sh
 
 安装脚本会识别 APT/DNF/pacman 发行版，下载对应包和 `SHA256SUMS`，校验后安装，并在存在控制终端时询问是否执行 setup。不可变的 ostree/NixOS/SteamOS 系统会收到分层安装说明，而不是被强行写入 `/usr`。`LIMINA_REPO_BASE` 可以指向镜像或 [`packaging/README.md`](packaging/README.md) 中描述的静态软件仓库。
 
-本地构建使用 [`packaging/nfpm.yaml`](packaging/nfpm.yaml) 生成 `.deb`、`.rpm` 和 Arch `.pkg.tar.zst`：
+本地构建使用 [`packaging/nfpm.yaml`](https://github.com/GuNanOvO/limina/blob/main/packaging/nfpm.yaml) 生成 `.deb`、`.rpm` 和 Arch `.pkg.tar.zst`：
 
 ```sh
 packaging/nfpm/build.sh
@@ -68,7 +67,7 @@ Linux 软件包会创建专用的 `limina` 系统用户与 `limina-helper` 用�
 
 请从 [GitHub Releases](https://github.com/GuNanOvO/limina/releases) 下载 MSI 或便携 ZIP。当前公开构建是**未签名的开发包**（除非对应 Release 已配置签名）；Windows 代码签名不是运行应用的必要条件，但未签名下载可能触发 SmartScreen 提示。
 
-MSI 会把 `limina-node.exe` 安装为 `LiminaNode` 服务，创建 Domain/Private 防火墙规则、开始菜单快捷方式、按机器自启，以及可选剪贴板功能（交互式功能树中默认勾选 `Clipboard`，可以取消）。交互式安装或升级完成后，它会通过 Explorer 拉起中等完整性级别的 agent。便携 ZIP 可以不安装服务，直接运行相同的四个二进制；其中附带的 `scripts/install-service.ps1` 会安装与 MSI 相同的 LocalSystem 服务和每会话 helper 布局，并接受 `-Clipboard` 以在脚本安装中开启剪贴板。便携与脚本安装默认关闭剪贴板共享。WiX/manifest 细节见 [`packaging/windows/README.md`](packaging/windows/README.md)。
+MSI 会把 `limina-node.exe` 安装为 `LiminaNode` 服务，创建 Domain/Private 防火墙规则、开始菜单快捷方式、按机器自启，以及可选剪贴板功能（交互式功能树中默认勾选 `Clipboard`，可以取消）。交互式安装或升级完成后，它会通过 Explorer 拉起中等完整性级别的 agent。便携 ZIP 可以不安装服务，直接运行相同的四个二进制；其中附带的 `scripts/install-service.ps1` 会注册与 MSI 相同的 LocalSystem 服务和每会话 helper 布局，并接受 `-Clipboard`，但不会安装或自启托盘 agent。未签名的开发 ZIP 需在检查二进制后向脚本传入 `-RequireSignature:$false`；已签名发布使用默认签名校验。便携与脚本安装默认关闭剪贴板共享。WiX/manifest 细节见 [`packaging/windows/README.md`](packaging/windows/README.md)。
 
 ## 快速开始
 
