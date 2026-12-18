@@ -147,6 +147,11 @@ verification pending.
   ordinary-user helper in the node process, so a portable session is two
   processes (agent + node) rather than three; closing the agent kills the node
   through its Job Object and leaves no helper child.
+- The tray close button follows the local close setting (hide/ask/quit). Full
+  **Quit Limina** releases capture, stops the service/helper and bridge, then
+  exits. The login-autostart switch also updates the service start type
+  (automatic when on, manual when off) and removes a legacy machine Run entry
+  when disabled, so a reboot does not silently restart the daemon.
 - The helper owns low-level hooks, Raw Input, `SendInput`, and read-only local
   key monitoring for emergency focus. Ordinary mode runs as the interactive
   user and pauses fail-closed at UIPI/secure-desktop boundaries. Transient
@@ -188,7 +193,8 @@ verification pending.
   leaves the interactive feature tree available, defaults Start Menu,
   Autostart and Clipboard to Level 1, keeps the desktop shortcut at Level 2,
   adds the install directory to system `PATH`, writes per-machine autostart
-  under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`, preserves
+  under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` (the tray
+  setting can later remove it with controlled elevation), preserves
   `--clipboard` on Modify/Repair while selected, launches the non-elevated
   agent through Explorer after interactive install/upgrade/repair, and groups
   its Domain/Private firewall rules under `Limina` with 5-second service

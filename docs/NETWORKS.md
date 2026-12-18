@@ -74,10 +74,16 @@ pairwise mesh.
 
 `Settings.auto_resume` re-enables capture after login for this user; it is a
 user preference, not a membership operation. A logout or user-unit restart
-stops capture only, so the system daemon and helper keep running. A
-service-backed agent quit exits only the tray UI and leaves the system services
-running; a portable agent quit sends `Shutdown` to its own child daemon,
-helper, and bridge.
+stops capture only, so the system daemon and helper keep running.
+
+The tray close button follows the local **When closing the window** setting:
+hide to the tray, ask, or quit. **Quit Limina** is a full exit: it releases
+active leases and local capture, stops the daemon/helper and bridge, and exits
+the tray. If an active cross-screen link exists, the tray asks first. On Linux,
+a system daemon survives a bare tray crash by design; the user-unit
+`ExecStopPost` stops the bridge, and a later full quit stops the daemon/helper.
+Portable mode has no system service: quitting sends `Shutdown` to its child
+daemon and bridge, and the Windows Job Object kills any remaining child tree.
 
 Reconnect (`limina reconnect`, or automatic re-dial after a mesh failure)
 rebuilds mesh sessions only. It does not choose a focus target or restore a

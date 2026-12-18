@@ -61,13 +61,13 @@ sudo apt install ./dist/packages/limina_0.4.0_amd64.deb
 sudo limina-setup
 ```
 
-Linux 软件包会创建专用的 `limina` 系统用户与 `limina-helper` 用户，安装 systemd 单元、udev 规则、桌面入口以及用户级 agent/bridge 单元。软件包会创建 `/etc/limina`，一次性执行的 `sudo limina-setup` 会写入由 root 管理的 `/etc/limina/limina.env`。默认不启用开机自启；可以在设置页面创建用户级自启项。
+Linux 软件包会创建专用的 `limina` 系统用户与 `limina-helper` 用户，安装 systemd 单元、udev 规则、桌面入口以及用户级 agent/bridge 单元。软件包会创建 `/etc/limina`，一次性执行的 `sudo limina-setup` 会写入由 root 管理的 `/etc/limina/limina.env`。默认不启用开机自启；设置页面可以创建用户级自启项，并同步调整下次登录所需的服务与用户单元。
 
 ### Windows
 
 请从 [GitHub Releases](https://github.com/GuNanOvO/limina/releases) 下载 MSI 或便携 ZIP。当前公开构建是**未签名的开发包**（除非对应 Release 已配置签名）；Windows 代码签名不是运行应用的必要条件，但未签名下载可能触发 SmartScreen 提示。
 
-MSI 会把 `limina-node.exe` 安装为 `LiminaNode` 服务，创建 Domain/Private 防火墙规则、开始菜单快捷方式、按机器自启，以及可选剪贴板功能（交互式功能树中默认勾选 `Clipboard`，可以取消）。交互式安装或升级完成后，它会通过 Explorer 拉起中等完整性级别的 agent。便携 ZIP 可以不安装服务，直接运行相同的四个二进制；其中附带的 `scripts/install-service.ps1` 会注册与 MSI 相同的 LocalSystem 服务和每会话 helper 布局，并接受 `-Clipboard`，但不会安装或自启托盘 agent。未签名的开发 ZIP 需在检查二进制后向脚本传入 `-RequireSignature:$false`；已签名发布使用默认签名校验。便携与脚本安装默认关闭剪贴板共享。WiX/manifest 细节见 [`packaging/windows/README.md`](packaging/windows/README.md)。
+MSI 会把 `limina-node.exe` 安装为 `LiminaNode` 服务，创建 Domain/Private 防火墙规则、开始菜单快捷方式、按机器自启，以及可选剪贴板功能（交互式功能树中默认勾选 `Clipboard`，可以取消）。交互式安装或升级完成后，它会通过 Explorer 拉起中等完整性级别的 agent。关闭窗口遵循本地“隐藏/询问/完全退出”设置；**退出 Limina** 会释放捕获并停止服务、helper 与 bridge。登录自启开关也会调整服务启动类型，并在关闭时移除旧的机器级 Run 项。便携 ZIP 可以不安装服务，直接运行相同的四个二进制；其中附带的 `scripts/install-service.ps1` 会注册与 MSI 相同的 LocalSystem 服务和每会话 helper 布局，并接受 `-Clipboard`，但不会安装或自启托盘 agent。未签名的开发 ZIP 需在检查二进制后向脚本传入 `-RequireSignature:$false`；已签名发布使用默认签名校验。便携与脚本安装默认关闭剪贴板共享。WiX/manifest 细节见 [`packaging/windows/README.md`](packaging/windows/README.md)。
 
 ## 快速开始
 

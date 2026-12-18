@@ -106,7 +106,8 @@ The Linux packages install a dedicated `limina` system user, the
 `limina-helper` user, systemd units, udev rules, desktop entry, and per-user
 agent/bridge units. They create `/etc/limina`, and the one-time
 `sudo limina-setup` writes the root-owned `/etc/limina/limina.env`. No
-autostart entry is active by default; the Settings page can create one.
+autostart entry is active by default; the Settings page can create one and
+also enables/disables the system and user units needed at the next login.
 
 ### Windows
 
@@ -121,7 +122,10 @@ Domain/Private firewall rules, a Start Menu shortcut, per-machine autostart,
 and an optional clipboard feature (`Clipboard` is selected by default in the
 interactive feature tree and can be deselected). It launches the
 medium-integrity agent through Explorer after interactive installation or
-upgrade. The portable ZIP can run the same four binaries directly without
+upgrade. Closing the window follows the local hide/ask/quit setting; **Quit
+Limina** releases capture and stops the service, helper, and bridge. The login
+autostart switch also changes the service start type and removes a legacy
+machine Run entry when disabled. The portable ZIP can run the same four binaries directly without
 installing a service. Its bundled `scripts/install-service.ps1` registers the same
 LocalSystem service and per-session helper layout as the MSI and accepts
 `-Clipboard`; it does not install or autostart the tray agent. For an unsigned
