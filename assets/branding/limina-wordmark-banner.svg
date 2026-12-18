@@ -21,6 +21,46 @@
     </filter>
 
     <style>
+      :root {
+        color-scheme: light dark;
+        --frame: #78716C;
+        --ink: #18181B;
+        --accent: #C75A6B;
+        --accent-soft: #E598A4;
+        --wheel-detail: #FFF1F2;
+        --cursor-fill: #000000;
+        --cursor-stroke: #FFFFFF;
+        --cursor-shadow-color: #000000;
+        --cursor-shadow-opacity: 0.28;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          color-scheme: dark;
+          --frame: #A8A29E;
+          --ink: #F5F5F4;
+          --accent: #F08A98;
+          --accent-soft: #F7B7C2;
+          --wheel-detail: #FFF1F2;
+          --cursor-fill: #FAFAF9;
+          --cursor-stroke: #18181B;
+          --cursor-shadow-color: #000000;
+          --cursor-shadow-opacity: 0.62;
+        }
+      }
+
+      .frame { stroke: var(--frame); }
+      .ink { stroke: var(--ink); }
+      .accent { stroke: var(--accent); }
+      .accent-soft { stroke: var(--accent-soft); }
+      .accent-fill { fill: var(--accent); }
+      .wheel-detail { stroke: var(--wheel-detail); }
+      .cursor { fill: var(--cursor-fill); stroke: var(--cursor-stroke); }
+      #cursor-shadow feDropShadow {
+        flood-color: var(--cursor-shadow-color);
+        flood-opacity: var(--cursor-shadow-opacity);
+      }
+
       
       
       @keyframes m-flick {
@@ -142,7 +182,7 @@
   </defs>
 
   
-  <path d="M 110,44 L 110,180 L 530,180 L 530,44"
+  <path class="frame" d="M 110,44 L 110,180 L 530,180 L 530,44"
         fill="none"
         stroke="#78716C"
         stroke-width="3"
@@ -150,12 +190,12 @@
         stroke-linejoin="round"/>
 
   
-  <line class="warp-flash-line" x1="110" y1="44" x2="110" y2="180" stroke="#C75A6B" stroke-width="3.8" stroke-linecap="round"/>
-  <line class="warp-flash-line" x1="530" y1="44" x2="530" y2="180" stroke="#C75A6B" stroke-width="3.8" stroke-linecap="round"/>
+  <line class="warp-flash-line accent" x1="110" y1="44" x2="110" y2="180" stroke="#C75A6B" stroke-width="3.8" stroke-linecap="round"/>
+  <line class="warp-flash-line accent" x1="530" y1="44" x2="530" y2="180" stroke="#C75A6B" stroke-width="3.8" stroke-linecap="round"/>
 
   
   <g id="letter-L" clip-path="url(#left-border-clip)">
-    <path d="M 110,64 L 110,150.25 L 148,150.25"
+    <path class="ink" d="M 110,64 L 110,150.25 L 148,150.25"
           fill="none"
           stroke="#18181B"
           stroke-width="9.5"
@@ -165,54 +205,54 @@
 
   
   <g id="letter-i-cursor">
-    <line x1="181" y1="98" x2="181" y2="150.25" stroke="#18181B" stroke-width="9.5" stroke-linecap="round"/>
+    <line class="ink" x1="181" y1="98" x2="181" y2="150.25" stroke="#18181B" stroke-width="9.5" stroke-linecap="round"/>
   </g>
 
   
   <g id="letter-m-mouse">
     
-    <path d="M 218,150.25 L 218,128 C 218,92 314,92 314,128 L 314,150.25"
+    <path class="ink" d="M 218,150.25 L 218,128 C 218,92 314,92 314,128 L 314,150.25"
           fill="none" stroke="#18181B" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
 
     
     <g id="m-wheel-group">
-      <line x1="266" y1="100" x2="266" y2="107" stroke="#18181B" stroke-width="7.5" stroke-linecap="round"/>
-      <line x1="266" y1="141" x2="266" y2="150.25" stroke="#18181B" stroke-width="7.5" stroke-linecap="round"/>
-      <rect x="261.5" y="116" width="9" height="16" rx="4.5" fill="#C75A6B" stroke="#18181B" stroke-width="2.2"/>
-      <line x1="264.5" y1="121" x2="267.5" y2="121" stroke="#FFF1F2" stroke-width="1.6" stroke-linecap="round"/>
-      <line x1="264.5" y1="124" x2="267.5" y2="124" stroke="#FFF1F2" stroke-width="1.6" stroke-linecap="round"/>
-      <line x1="264.5" y1="127" x2="267.5" y2="127" stroke="#FFF1F2" stroke-width="1.6" stroke-linecap="round"/>
+      <line class="ink" x1="266" y1="100" x2="266" y2="107" stroke="#18181B" stroke-width="7.5" stroke-linecap="round"/>
+      <line class="ink" x1="266" y1="141" x2="266" y2="150.25" stroke="#18181B" stroke-width="7.5" stroke-linecap="round"/>
+      <rect class="ink accent-fill" x="261.5" y="116" width="9" height="16" rx="4.5" fill="#C75A6B" stroke="#18181B" stroke-width="2.2"/>
+      <line class="wheel-detail" x1="264.5" y1="121" x2="267.5" y2="121" stroke="#FFF1F2" stroke-width="1.6" stroke-linecap="round"/>
+      <line class="wheel-detail" x1="264.5" y1="124" x2="267.5" y2="124" stroke="#FFF1F2" stroke-width="1.6" stroke-linecap="round"/>
+      <line class="wheel-detail" x1="264.5" y1="127" x2="267.5" y2="127" stroke="#FFF1F2" stroke-width="1.6" stroke-linecap="round"/>
     </g>
   </g>
 
   
   <g id="letter-i-standard">
     
-    <circle id="click-ring" cx="354" cy="71" r="10" fill="none" stroke="#C75A6B" stroke-width="2"/>
-    <circle id="click-ring-outer" cx="354" cy="71" r="10" fill="none" stroke="#E598A4" stroke-width="1.4"/>
+    <circle class="accent" id="click-ring" cx="354" cy="71" r="10" fill="none" stroke="#C75A6B" stroke-width="2"/>
+    <circle class="accent-soft" id="click-ring-outer" cx="354" cy="71" r="10" fill="none" stroke="#E598A4" stroke-width="1.4"/>
     
-    <circle id="second-i-dot" cx="354" cy="71" r="6" fill="#C75A6B"/>
-    <line x1="354" y1="98" x2="354" y2="150.25" stroke="#18181B" stroke-width="9.5" stroke-linecap="round"/>
+    <circle class="accent-fill" id="second-i-dot" cx="354" cy="71" r="6" fill="#C75A6B"/>
+    <line class="ink" x1="354" y1="98" x2="354" y2="150.25" stroke="#18181B" stroke-width="9.5" stroke-linecap="round"/>
   </g>
 
   
   <g id="letter-n-standard">
-    <path d="M 392,150.25 L 392,115 C 392,99 414,94 426,104 C 434,110 436,118 436,126 L 436,150.25"
+    <path class="ink" d="M 392,150.25 L 392,115 C 392,99 414,94 426,104 C 434,110 436,118 436,126 L 436,150.25"
           fill="none" stroke="#18181B" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
 
   
   <g id="letter-a-static" clip-path="url(#right-border-clip)">
-    <path d="M 530,108 C 520,94 496,94 486,106 C 476,118 476,134 486,144 C 496,154 520,154 530,140"
+    <path class="ink" d="M 530,108 C 520,94 496,94 486,106 C 476,118 476,134 486,144 C 496,154 520,154 530,140"
           fill="none" stroke="#18181B" stroke-width="9.5" stroke-linecap="round"/>
-    <line x1="530" y1="96" x2="530" y2="150.25"
+    <line class="ink" x1="530" y1="96" x2="530" y2="150.25"
           stroke="#18181B" stroke-width="9.5" stroke-linecap="round"/>
   </g>
 
   
   <g clip-path="url(#frame-inner-clip)">
     <g id="moving-cursor" filter="url(#cursor-shadow)">
-      <path d="M 0,0 L 0,25 L 5.8,19.2 L 10.6,28.8 C 11.2,30 12.6,30.5 13.8,29.9 C 15,29.3 15.5,27.9 14.9,26.7 L 10.2,17.2 L 18.2,17.2 Z"
+      <path class="cursor" d="M 0,0 L 0,25 L 5.8,19.2 L 10.6,28.8 C 11.2,30 12.6,30.5 13.8,29.9 C 15,29.3 15.5,27.9 14.9,26.7 L 10.2,17.2 L 18.2,17.2 Z"
             fill="#000000"
             stroke="#FFFFFF"
             stroke-width="2.3"
