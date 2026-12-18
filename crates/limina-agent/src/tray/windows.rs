@@ -823,6 +823,7 @@ fn show_menu(window: HWND) {
                 false,
                 false,
                 false,
+                false,
                 Vec::new(),
             )
         });
