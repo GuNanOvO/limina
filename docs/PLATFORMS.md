@@ -30,10 +30,11 @@ secure-desktop smoke results are not physical-hardware verification. The
 desktop agent UI (light/dark themes, adaptive shortcut dialog, topology card
 clipping, staged pairing/cancel, and responsive status/IPC sync) is implemented
 and covered by unit/layout tests on Linux; live Wayland wheel feel and Windows
-rendering/DPI/scroll behavior remain hardware-unverified. The remote edge-suppress toggle hint is an in-window toast in
-`limina-agent`, not guaranteed visible while the agent window is hidden or
-minimized to the tray. The default edge-suppress shortcut is
-`Ctrl+Alt+Shift+Pause`; it can be changed in Settings.
+rendering/DPI/scroll behavior remain hardware-unverified. The remote
+edge-suppress toggle hint is an in-window toast in `limina-agent`, not
+guaranteed visible while the agent window is hidden or minimized to the tray.
+The default edge-suppress shortcut is `Ctrl+Alt+Shift+Pause` and can be changed
+in Settings.
 
 Limina forwards physical key positions; dead keys, AltGr, Caps/Num Lock, and IME
 composition are interpreted by the target OS layout.
@@ -46,7 +47,10 @@ while `aligned=false` uses proportional along-edge mapping.
 Clipboard transfer is gated to an active network, an allowed platform session,
 no logind lock-down, and no sleep state; chunks use compact base64 JSON on the
 bulk lane, while input and output reports use a reliable ordered lane that
-clipboard traffic cannot overtake.
+clipboard traffic cannot overtake. Linux clipboard transfer is implemented by
+the Wayland `limina-bridge` backend and requires a compositor exposing
+`ext_data_control_manager_v1` or `zwlr_data_control_manager_v1`; X11 clipboard
+sync is unsupported.
 
 Diagnostic input latency measures source-to-target receipt for keyboard and
 button events (`InputApplied` acknowledged before helper injection), not
@@ -226,15 +230,14 @@ current release as macOS-capable.
 ## Cross-platform boundary
 
 The cross-platform physical acceptance matrix remains **unverified**: a
-three-machine Linux + Windows setup must still demonstrate
-fresh reset/pairing (<2 s, all three devices visible), kick/leave consistency
-without member resurrection or `TopologyMembersMismatch`, remote unlock beyond
-90 seconds with local capture off, Windows remote `Win+L` with sticky-free
-unlock, Task Manager + Chinese IME input without focus bounce, helper-kill and
-daemon-restart stress with 5 MB clipboard + typing, and the GUI
-theme/dialog/topology/wheel/Task Manager language acceptance. Automated unit,
-layout, syntax, cross-compile and PE-resource checks in this repository do not
-replace those hardware results.
+three-machine Linux + Windows setup must still demonstrate fresh reset/pairing
+(<2 s, all three devices visible), kick/leave consistency without member
+resurrection or `TopologyMembersMismatch`, remote unlock beyond 90 seconds with
+local capture off, Windows remote `Win+L` with sticky-free unlock, Task Manager
++ Chinese IME input without focus bounce, helper-kill and daemon-restart stress
+with 5 MB clipboard + typing, and the GUI theme/dialog/topology/wheel/Task
+Manager language acceptance. Automated unit, layout, syntax, target-compile and
+PE-resource checks in this repository do not replace those hardware results.
 
 Platform-neutral: `limina-proto`, `limina-mesh`, `limina-pair`, `limina-tls`,
 `limina-layout`, discovery, and the core focus/input state policy.

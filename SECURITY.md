@@ -46,19 +46,21 @@ privilege, and fail-closed session boundaries:
   replay-protected sequence numbers.
 - **Linux privilege split** runs the node as the dedicated `limina` system
   user, while `limina-helper` runs as `limina-helper` with no network
-  capability and owns `evdev`/`uinput` through udev. The helper socket and
-  control socket enforce executable/UID/session checks. The node does not run
-  as root during normal operation.
+  capability and owns `evdev`/`uinput` through udev. On Linux, the helper
+  socket and control socket enforce executable and UID checks, and the helper
+  additionally verifies its systemd unit/cgroup. The node does not run as root
+  during normal operation.
 - **Windows privilege split** uses a Session 0 `LocalSystem` service for
   networking/state/control and a per-session helper for input; the tray agent
-  stays at ordinary user integrity. Named pipes use restricted DACLs,
-  executable/session checks, and optional Authenticode enforcement. UIPI and
-  secure-desktop boundaries fail closed.
+  stays at ordinary user integrity. Named pipes enforce restricted DACLs,
+  executable/UID/session checks, and optional Authenticode enforcement. UIPI
+  and secure-desktop boundaries fail closed.
 - **Opt-in sensitive desktop access** — lock-screen/unlock and UAC
   secure-desktop input are disabled by default. On Windows they require the
   installed service mode plus both `limina admin-windows on` and
-  `limina remote-unlock on`; optional remote SAS additionally requires
-  `limina remote-sas on` and the documented Windows policy settings.
+  `limina remote-unlock on`. Optional remote SAS requires installed service
+  mode, `limina admin-windows on`, `limina remote-sas on`, and the documented
+  Windows policy settings; it does not require `limina remote-unlock on`.
 - **No keystroke logging** — logs, diagnostics, and persisted configuration do
   not record typed key contents or clipboard payloads.
 - **Clipboard gating** — clipboard transfer requires an active network, an

@@ -45,19 +45,22 @@ still be operated and can hand input back through the edge it entered.
   bridge), X11, and wlroots/compatible compositors are supported through the
   runtime-selected `limina-bridge`. A keyboard-less SSH host can be configured
   with the CLI.
-- **Windows** — the MSI installs a `LiminaNode` service (Session 0, LocalSystem)
-  plus a per-session `limina-helper` and a medium-integrity tray agent.
-  Portable/script mode embeds the ordinary-user helper in the node process.
-  UIPI and secure-desktop boundaries fail closed by default; lock-screen and
-  UAC secure-desktop input are explicit opt-ins on the installed service.
+- **Windows** — the MSI and the bundled `install-service.ps1` script install a
+  `LiminaNode` service (Session 0, LocalSystem) plus a per-session
+  `limina-helper` and a medium-integrity tray agent. Portable mode (running
+  `limina-node.exe` directly without `--service`) embeds the ordinary-user
+  helper in the node process. UIPI and secure-desktop boundaries fail closed
+  by default; lock-screen and UAC secure-desktop input are explicit opt-ins
+  on the installed service.
 - **Symmetric capture model** — “Capture” controls whether a node's own
   keyboard and mouse may leave it; it does not block inbound input or the
   return edge. Per-target leases, conflict modes, emergency watchdog, and a
   configurable edge-suppress shortcut keep multi-machine setups recoverable.
-- **Opt-in clipboard** — Linux supports text, PNG images, and `text/uri-list`
-  files through the reliable mesh lane; Windows supports bounded Unicode text
-  and PNG images. Clipboard transports are off by default on Linux/portable
-  installs and can be excluded from the Windows MSI feature tree.
+- **Opt-in clipboard** — Linux Wayland (through the `limina-bridge`
+  data-control backend) supports text, PNG images, and `text/uri-list` files;
+  X11 clipboard sync is unsupported. Windows supports bounded Unicode text and
+  PNG images. Clipboard transports are off by default on Linux, portable, and
+  script installs and can be excluded from the Windows MSI feature tree.
 - **Tray UI and CLI** — a light/dark `egui` desktop UI covers pairing,
   networks, topology, status, diagnostics, settings, and shortcuts; `limina`
   exposes status, discovery, pairing, topology, leases, and diagnostics.
@@ -98,8 +101,9 @@ sudo limina-setup
 ```
 
 The Linux packages install a dedicated `limina` system user, the
-`limina-helper` user, root-owned configuration at `/etc/limina/limina.env`,
-systemd units, udev rules, desktop entry, and per-user agent/bridge units. No
+`limina-helper` user, systemd units, udev rules, desktop entry, and per-user
+agent/bridge units. They create `/etc/limina`, and the one-time
+`sudo limina-setup` writes the root-owned `/etc/limina/limina.env`. No
 autostart entry is active by default; the Settings page can create one.
 
 ### Windows
@@ -115,8 +119,11 @@ Domain/Private firewall rules, a Start Menu shortcut, per-machine autostart,
 and an optional clipboard feature (`Clipboard` is selected by default in the
 interactive feature tree and can be deselected). It launches the
 medium-integrity agent through Explorer after interactive installation or
-upgrade. The portable ZIP/script path uses the same four binaries without
-installing a service; see [`packaging/windows/README.md`](packaging/windows/README.md)
+upgrade. The portable ZIP can run the same four binaries directly without
+installing a service; its bundled `scripts/install-service.ps1` installs the
+same LocalSystem service and per-session helper layout as the MSI and accepts
+`-Clipboard` for script installs. Portable and script installs default to
+clipboard sharing off. See [`packaging/windows/README.md`](packaging/windows/README.md)
 for WiX/manifest details.
 
 ## Quick start
@@ -143,7 +150,8 @@ limina pair join 192.0.2.20:7382 12345678
 limina discover --interface tailscale0 --target 100.64.0.2:7384
 ```
 
-`192.0.2.0/24` and `100.64.0.0/10` are documentation/example addresses. See
+`192.0.2.0/24` is RFC 5737 documentation space; `100.64.0.2` is an example of
+shared/CGNAT address space commonly used by Tailscale. See
 [`docs/NETWORKS.md`](docs/NETWORKS.md) for pairing intents, network actions,
 lease semantics, topology convergence, and persistence.
 
@@ -168,11 +176,19 @@ lease semantics, topology convergence, and persistence.
 
 ### Clipboard
 
-Linux clipboard sync is off by default: start `liminad --clipboard` and
-`limina-bridge --clipboard`, or use the install script's opt-in path. The
-Windows MSI's default-enabled `Clipboard` feature appends `--clipboard` to the
-service; deselect it in the interactive feature tree or use feature
-properties for unattended installs. Transfers are chunked over the reliable
+Linux clipboard sync is off by default and uses the Wayland
+`limina-bridge` backend, which requires a Wayland compositor exposing
+`ext_data_control_manager_v1` or `zwlr_data_control_manager_v1`; X11 clipboard
+sync is not supported. To opt in on a Linux service install, add `--clipboard`
+to `LIMINAD_ARGS` in `/etc/limina/limina.env`, restart `limina-system`, and run
+`limina-bridge --clipboard` via a user-unit drop-in or directly. The
+installer/setup scripts do not enable clipboard sharing.
+
+The Windows MSI's default-enabled `Clipboard` feature appends `--clipboard`
+to the service; deselect it in the interactive feature tree or use feature
+properties for unattended installs. For script or portable installs, clipboard
+sharing is explicit opt-in: pass `-Clipboard` to `install-service.ps1` or start
+the portable node with `--clipboard`. Transfers are chunked over the reliable
 TCP mesh and never use the UDP pointer path.
 
 Linux supports Unicode text, PNG images, and `text/uri-list` files; received
@@ -227,7 +243,9 @@ capabilities are in [`docs/PLATFORMS.md`](docs/PLATFORMS.md),
 
 ## Architecture
 
-Limina is a 14-crate Rust workspace (Rust stable ≥ 1.85, edition 2024):
+Limina is a 14-crate Rust workspace (Rust stable, edition 2024; `Cargo.toml`
+declares a workspace `rust-version = 1.85`, while current locked dependencies
+may require a newer stable release):
 
 | Crate | Purpose | Platform |
 |---|---|---|
@@ -286,10 +304,11 @@ cargo deny check
 ```
 
 The `limina-bridge` crate is Linux-only and is excluded from Windows target
-checks. The Windows workflows cross-build the Windows-capable crates, validate
-bilingual PE resources, build the unsigned MSI, and run the PowerShell/WiX
-checks. The Linux CI runs formatting, Clippy, unit/integration tests, installer
-checks, dependency audit/policy checks, and optional CycloneDX SBOM generation.
+checks. The Windows workflows build the Windows-capable crates with the MSVC
+toolchain, validate bilingual PE resources, build the unsigned MSI, and run
+the PowerShell/WiX checks. The Linux CI runs formatting, Clippy,
+unit/integration tests, installer checks, dependency audit/policy checks, and
+optional CycloneDX SBOM generation.
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contribution workflow.
 
 The uinput smoke test is ignored by default because `/dev/uinput` is normally
@@ -309,6 +328,8 @@ metadata and package manifests use `MIT OR Apache-2.0`; the crate version is
 The bundled Inter font files in `crates/limina-agent/assets/` are distributed
 under the SIL Open Font License 1.1; see
 [`crates/limina-agent/assets/LICENSE.txt`](crates/limina-agent/assets/LICENSE.txt).
+Linux packages, the Windows ZIP, and the Windows MSI include the project
+license texts and the Inter font license notice.
 
 ## Name
 

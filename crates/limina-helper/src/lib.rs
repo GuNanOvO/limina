@@ -160,7 +160,7 @@ pub enum WireMessage {
         outputs: Vec<OutputAnnounce>,
     },
     /// A pointer reached a physical outer edge. Produced by the Windows edge
-    /// edge detection.
+    /// detection.
     Edge {
         output: u16,
         side: String,
@@ -171,13 +171,13 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         candidates: Vec<EdgeCandidate>,
     },
-    /// Injection is blocked at an integrity boundary. Produced by the UIPI
+    /// Injection is blocked at an integrity boundary. Produced by the Windows
     /// UIPI boundary detection.
     CaptureBlocked {
         reason: String,
         generation: u32,
     },
-    /// Injection may resume after a `CaptureBlocked`. Produced by the UIPI
+    /// Injection may resume after a `CaptureBlocked`. Produced by the Windows
     /// UIPI boundary detection.
     CaptureReady {
         generation: u32,

@@ -5,7 +5,9 @@ expected in a pull request, and the repository's public-documentation rules.
 
 ## Prerequisites
 
-- Rust stable ≥ 1.85 (edition 2024).
+- Rust stable (edition 2024). `Cargo.toml` declares the workspace
+  `rust-version = 1.85`, while current locked dependencies may require a newer
+  stable toolchain.
 - Linux builds need the system development packages used by the CI workflow
   (`pkg-config`, Mesa/GL, Wayland, X11/XCB, libudev, xkbcommon, and X11 cursor/
   randr/input development headers).
@@ -46,7 +48,7 @@ cargo deny check
 The optional CycloneDX SBOM job uses `cargo-cyclonedx`:
 
 ```sh
-cargo cyclonedx --format json --spec-version 1.5 \
+cargo cyclonedx --format json --spec-version 1.5 --target all \
   --override-filename limina-sbom.cdx
 ```
 

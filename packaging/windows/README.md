@@ -16,10 +16,12 @@ supplied by the release pipeline.
   and `Limina CLI`/`Limina 命令行工具`. It fails if any binary
   is missing, has no `FileVersion` resource, or reports a different version
   from the others. The ZIP contains the binaries, the root `README.md`,
-  `LICENSE-MIT` and `LICENSE-APACHE` when present, and a `scripts/` directory
-  with the service install/uninstall/status scripts and package templates.
-  Developer build scripts and `limina.wxs` stay in the source tree; they
-  cannot resolve the repository root from a flattened ZIP.
+  `LICENSE-MIT`, `LICENSE-APACHE`, the bundled Inter font license under
+  `crates/limina-agent/assets/LICENSE.txt`, and a `scripts/` directory with
+  the service install/uninstall/status scripts and package templates. The MSI
+  installs `LICENSE-MIT`, `LICENSE-APACHE`, and `LICENSE-INTER.txt` with the
+  binaries. Developer build scripts and `limina.wxs` stay in the source tree;
+  they cannot resolve the repository root from a flattened ZIP.
   `tools/check_windows_resources.py`
   can verify the bilingual `VERSIONINFO` blocks on built `.exe` files.
 - `build-msi.ps1` requires a numeric `Major.Minor.Build` ProductVersion, WiX

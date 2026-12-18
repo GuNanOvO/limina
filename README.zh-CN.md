@@ -29,9 +29,9 @@ Limina 是一款面向 Linux 与 Windows 的对称、点对点软件 KVM。一�
 - **点对点网状网络** — 任意成员都可以显示一次性配对码；新设备通过任意已有成员加入整个网络。可以保存多个网络，但同一时间只有一个处于活跃状态。
 - **端到端认证传输** — SPAKE2 一次性配对码、固定 Ed25519 身份、TCP 7381 双向 TLS，以及用于 UDP 指针快路径（7383）的按方向分离 ChaCha20-Poly1305 密钥。局域网发现（UDP 7384）只提供候选提示，绝不授予信任。
 - **Linux，包括无头环境** — 节点以专用且无特权的 `limina` 系统用户运行；`limina-helper` 以无网络能力、空 capability 集合的专用 `limina-helper` 用户运行，并通过 udev 获取 `evdev`/`uinput` 权限。KDE Plasma（KWin 脚本）、GNOME Wayland（Shell 扩展 + bridge）、X11 以及 wlroots/兼容合成器由运行时选择的 `limina-bridge` 支持。没有键盘的 SSH 主机也可以通过 CLI 完成配置。
-- **Windows** — MSI 会安装 `LiminaNode` 服务（Session 0，LocalSystem）、每会话 `limina-helper` 和中等完整性级别的托盘 agent。便携/脚本模式则把普通用户 helper 内嵌到节点进程中。UIPI 与安全桌面边界默认 Fail-Closed；锁屏与 UAC 安全桌面输入只在已安装服务模式下由用户显式开启。
+- **Windows** — MSI 与随 ZIP 提供的 `install-service.ps1` 脚本会安装 `LiminaNode` 服务（Session 0，LocalSystem）、每会话 `limina-helper` 和中等完整性级别的托盘 agent。便携模式（不传 `--service` 直接运行 `limina-node.exe`）会把普通用户 helper 内嵌到节点进程中。UIPI 与安全桌面边界默认 Fail-Closed；锁屏与 UAC 安全桌面输入只在已安装服务模式下由用户显式开启。
 - **对称捕获模型** — “捕获”只决定本机键鼠是否可以离开本机，不阻止他人入站和回切边缘。按目标租约、冲突模式、紧急看门狗以及可配置的边缘切换临时暂停快捷键，保证多机环境始终可恢复。
-- **可选剪贴板同步** — Linux 通过可靠 mesh 通道支持文本、PNG 图片和 `text/uri-list` 文件；Windows 支持有界 Unicode 文本和 PNG 图片。Linux/便携安装默认关闭剪贴板传输，Windows MSI 可在功能树中取消该功能。
+- **可选剪贴板同步** — Linux 通过 Wayland data-control 后端（`limina-bridge`）支持文本、PNG 图片和 `text/uri-list` 文件；Windows 支持有界 Unicode 文本和 PNG 图片。Linux、便携与脚本安装默认关闭剪贴板传输；Windows MSI 默认启用可在功能树中取消的 `Clipboard` 功能。
 - **托盘界面与 CLI** — 浅色/深色 `egui` 桌面界面覆盖配对、网络、拓扑、状态、诊断、设置与快捷键；`limina` 提供状态、发现、配对、拓扑、租约和诊断命令。
 
 
@@ -62,13 +62,13 @@ sudo apt install ./dist/packages/limina_0.4.0_amd64.deb
 sudo limina-setup
 ```
 
-Linux 软件包会创建专用的 `limina` 系统用户与 `limina-helper` 用户，安装由 root 管理的 `/etc/limina/limina.env`、systemd 单元、udev 规则、桌面入口以及用户级 agent/bridge 单元。默认不启用开机自启；可以在设置页面创建用户级自启项。
+Linux 软件包会创建专用的 `limina` 系统用户与 `limina-helper` 用户，安装 systemd 单元、udev 规则、桌面入口以及用户级 agent/bridge 单元。软件包会创建 `/etc/limina`，一次性执行的 `sudo limina-setup` 会写入由 root 管理的 `/etc/limina/limina.env`。默认不启用开机自启；可以在设置页面创建用户级自启项。
 
 ### Windows
 
 请从 [GitHub Releases](https://github.com/GuNanOvO/limina/releases) 下载 MSI 或便携 ZIP。当前公开构建是**未签名的开发包**（除非对应 Release 已配置签名）；Windows 代码签名不是运行应用的必要条件，但未签名下载可能触发 SmartScreen 提示。
 
-MSI 会把 `limina-node.exe` 安装为 `LiminaNode` 服务，创建 Domain/Private 防火墙规则、开始菜单快捷方式、按机器自启，以及可选剪贴板功能（交互式功能树中默认勾选 `Clipboard`，可以取消）。交互式安装或升级完成后，它会通过 Explorer 拉起中等完整性级别的 agent。便携 ZIP/脚本方式使用相同的四个二进制，但不安装服务；WiX/manifest 细节见 [`packaging/windows/README.md`](packaging/windows/README.md)。
+MSI 会把 `limina-node.exe` 安装为 `LiminaNode` 服务，创建 Domain/Private 防火墙规则、开始菜单快捷方式、按机器自启，以及可选剪贴板功能（交互式功能树中默认勾选 `Clipboard`，可以取消）。交互式安装或升级完成后，它会通过 Explorer 拉起中等完整性级别的 agent。便携 ZIP 可以不安装服务，直接运行相同的四个二进制；其中附带的 `scripts/install-service.ps1` 会安装与 MSI 相同的 LocalSystem 服务和每会话 helper 布局，并接受 `-Clipboard` 以在脚本安装中开启剪贴板。便携与脚本安装默认关闭剪贴板共享。WiX/manifest 细节见 [`packaging/windows/README.md`](packaging/windows/README.md)。
 
 ## 快速开始
 
@@ -85,7 +85,7 @@ limina pair join 192.0.2.20:7382 12345678
 limina discover --interface tailscale0 --target 100.64.0.2:7384
 ```
 
-`192.0.2.0/24` 和 `100.64.0.0/10` 是文档/示例地址。配对意图、网络操作、租约语义、拓扑收敛和持久化细节见 [`docs/NETWORKS.md`](docs/NETWORKS.md)。
+`192.0.2.0/24` 是 RFC 5737 文档地址空间；`100.64.0.2` 是常见于 Tailscale 的共享/CGNAT 地址空间示例。配对意图、网络操作、租约语义、拓扑收敛和持久化细节见 [`docs/NETWORKS.md`](docs/NETWORKS.md)。
 
 ### 捕获、暂离与恢复
 
@@ -97,7 +97,9 @@ limina discover --interface tailscale0 --target 100.64.0.2:7384
 
 ### 剪贴板
 
-Linux 剪贴板同步默认关闭：启动 `liminad --clipboard` 和 `limina-bridge --clipboard`，或使用安装脚本中的可选开启方式。Windows MSI 默认勾选的 `Clipboard` 功能会给服务追加 `--clipboard`；可在交互式功能树中取消，或在无人值守安装中通过功能属性禁用。传输使用可靠 TCP mesh 分片，绝不使用 UDP 指针路径。
+Linux 剪贴板同步默认关闭，并使用 Wayland 的 `limina-bridge` 后端；合成器需要提供 `ext_data_control_manager_v1` 或 `zwlr_data_control_manager_v1`。X11 不支持剪贴板同步。在 Linux 服务安装中开启时，请在 `/etc/limina/limina.env` 的 `LIMINAD_ARGS` 中加入 `--clipboard`，重启 `limina-system`，并通过用户级 unit drop-in 或直接运行 `limina-bridge --clipboard`。安装/setup 脚本不会开启剪贴板共享。
+
+Windows MSI 默认勾选的 `Clipboard` 功能会给服务追加 `--clipboard`；可在交互式功能树中取消，或在无人值守安装中通过功能属性禁用。脚本或便携安装默认关闭剪贴板共享，需要显式选择：给 `install-service.ps1` 传 `-Clipboard`，或以 `--clipboard` 启动便携节点。传输使用可靠 TCP mesh 分片，绝不使用 UDP 指针路径。
 
 Linux 支持 Unicode 文本、PNG 图片和 `text/uri-list` 文件；接收到的文件只会写入具有路径校验的私有 `$XDG_RUNTIME_DIR/limina/clipboard/` 目录，携带 `x-kde-passwordManagerHint` 的 offer 会在读取数据前放弃。Windows 支持有界 Unicode 文本（`CF_UNICODETEXT`）和 PNG 图片（优先读取原生 PNG，或转换 24/32 位 `CF_DIB`；写回 `CF_DIB` 与 PNG）。Windows 文件剪贴板传输（`CF_HDROP`）尚未实现，也不会对外声明文件格式。剪贴板传输只在网络活跃、会话允许且没有锁定或休眠时放行；完整平台矩阵和验证边界见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
 
@@ -124,7 +126,7 @@ Linux 支持 Unicode 文本、PNG 图片和 `text/uri-list` 文件；接收到�
 
 ## 架构
 
-Limina 是一个包含 14 个 crate 的 Rust workspace（Rust stable ≥ 1.85，edition 2024）：
+Limina 是一个包含 14 个 crate 的 Rust workspace（Rust stable，edition 2024；`Cargo.toml` 声明 workspace `rust-version = 1.85`，但当前锁定的依赖可能需要更新的 stable 发行版）：
 
 | Crate | 作用 | 平台 |
 |---|---|---|
@@ -174,7 +176,7 @@ cargo audit
 cargo deny check
 ```
 
-`limina-bridge` 仅支持 Linux，不会进入 Windows 目标检查。Windows 工作流会交叉构建 Windows 可用 crate、验证双语 PE 资源、构建未签名 MSI 并执行 PowerShell/WiX 检查。Linux CI 执行格式检查、Clippy、单元/集成测试、安装脚本检查、依赖审计/策略检查，以及可选的 CycloneDX SBOM 生成。完整贡献流程见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+`limina-bridge` 仅支持 Linux，不会进入 Windows 目标检查。Windows 工作流使用 MSVC 工具链构建 Windows 可用 crate、验证双语 PE 资源、构建未签名 MSI 并执行 PowerShell/WiX 检查。Linux CI 执行格式检查、Clippy、单元/集成测试、安装脚本检查、依赖审计/策略检查，以及可选的 CycloneDX SBOM 生成。完整贡献流程见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 uinput 冒烟测试默认被忽略，因为 `/dev/uinput` 通常受 root 或用户组限制。临时把测试用户加入 `limina-helper` 后：
 
@@ -186,7 +188,7 @@ sudo -u <user> sg limina-helper -c 'cargo test -p limina-input -- --ignored'
 
 Limina 采用双重许可：你可以选择 [MIT License](LICENSE-MIT) 或 [Apache License, Version 2.0](LICENSE-APACHE)。workspace 元数据和包清单使用 `MIT OR Apache-2.0`；crate 版本为 `0.4.0`。
 
-`crates/limina-agent/assets/` 中的 Inter 字体文件按 SIL Open Font License 1.1 分发，详见 [`crates/limina-agent/assets/LICENSE.txt`](crates/limina-agent/assets/LICENSE.txt)。
+`crates/limina-agent/assets/` 中的 Inter 字体文件按 SIL Open Font License 1.1 分发，详见 [`crates/limina-agent/assets/LICENSE.txt`](crates/limina-agent/assets/LICENSE.txt)。Linux 软件包、Windows ZIP 与 Windows MSI 均包含项目许可证文本及 Inter 字体许可声明。
 
 ## 名称
 

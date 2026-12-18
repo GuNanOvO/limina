@@ -6,8 +6,8 @@
     "Name[zh_CN]": "Limina 边缘桥接",
     "Description": "Reports outer screen-edge crossings to the Limina daemon",
     "Description[zh_CN]": "向 Limina 后台服务报告屏幕外边缘穿越",
-    "Version": "0.3.62",
-    "License": "MIT",
+    "Version": "0.4.0",
+    "License": "MIT OR Apache-2.0",
     "EnabledByDefault": false
   },
   "X-Plasma-API": "javascript"
