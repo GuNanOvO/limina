@@ -180,10 +180,14 @@ if command -v systemctl >/dev/null 2>&1; then
 
     # Preserve the pre-upgrade state. A fresh package install must not enable
     # or start anything; limina-setup performs the explicit first-run step.
-    # The helper is socket-activated; daemon-reload is enough for unit metadata
-    # changes, so never restart the socket (Requires= would stop the helper).
+    # The helper is socket-activated; restart an active helper service so the
+    # new daemon accepts its protocol and maps the new binary, but never the
+    # socket (Requires= would stop the helper and disturb socket activation).
     if systemctl is-enabled --quiet limina-helper.socket 2>/dev/null; then
         systemctl enable limina-helper.socket >/dev/null 2>&1 || true
+    fi
+    if systemctl is-active --quiet limina-helper.service 2>/dev/null; then
+        systemctl try-restart limina-helper.service >/dev/null 2>&1 || true
     fi
     if systemctl is-enabled --quiet limina-system.service 2>/dev/null \
         || systemctl is-active --quiet limina-system.service 2>/dev/null; then

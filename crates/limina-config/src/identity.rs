@@ -467,11 +467,7 @@ fn set_windows_private_acl(path: &Path) -> io::Result<()> {
             "cannot resolve the process user SID for a private ACL",
         )
     })?;
-    let inherit = if is_dir { "OICI;" } else { "" };
-    let mut sddl = format!("O:{owner}D:P(A;{inherit}FA;;;{owner})(A;{inherit}FA;;;SY)");
-    if is_dir {
-        sddl.push_str(&format!("(A;{inherit}FA;;;BA)"));
-    }
+    let sddl = private_acl_sddl(owner, is_dir);
     let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: `sddl` is NUL-terminated and `descriptor` is writable; the
@@ -546,6 +542,16 @@ fn set_windows_private_acl(path: &Path) -> io::Result<()> {
     // this descriptor with LocalAlloc.
     unsafe { LocalFree(descriptor.cast()) };
     result
+}
+
+#[cfg(any(windows, test))]
+fn private_acl_sddl(owner: &str, is_dir: bool) -> String {
+    let inherit = if is_dir { "OICI" } else { "" };
+    let mut sddl = format!("O:{owner}D:P(A;{inherit};FA;;;{owner})(A;{inherit};FA;;;SY)");
+    if is_dir {
+        sddl.push_str(&format!("(A;{inherit};FA;;;BA)"));
+    }
+    sddl
 }
 
 #[cfg(windows)]
@@ -917,5 +923,20 @@ mod tests {
             .filter(|name| name.contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty(), "leftover temporaries: {leftovers:?}");
+    }
+
+    #[test]
+    fn private_acl_sddl_emits_well_formed_file_and_directory_aces() {
+        let owner = "S-1-5-21-1-2-3-500";
+        assert_eq!(
+            private_acl_sddl(owner, false),
+            format!("O:{owner}D:P(A;;FA;;;{owner})(A;;FA;;;SY)")
+        );
+        assert_eq!(
+            private_acl_sddl(owner, true),
+            format!(
+                "O:{owner}D:P(A;OICI;FA;;;{owner})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+            )
+        );
     }
 }
