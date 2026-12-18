@@ -25,7 +25,7 @@ if awk '/[^[:alnum:]_]read[[:space:]]/ && $0 !~ /<\/dev\/tty/ { print; bad=1 } E
     exit 1
 fi
 
-if grep -nE '/home/|/Users/|192\.168\.|10\.[0-9]+\.[0-9]+\.[0-9]+' "$SCRIPT"; then
+if grep -nE '/home/|/Users/|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|10\.[0-9]+\.[0-9]+\.[0-9]+' "$SCRIPT"; then
     printf 'hardcoded local data found in %s\n' "$SCRIPT" >&2
     exit 1
 fi

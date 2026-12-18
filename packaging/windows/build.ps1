@@ -90,6 +90,22 @@ try {
         Write-Warning "No LICENSE* files exist in the repository root; the archive will not contain any."
     }
     $interLicense = Join-Path $root "crates/limina-agent/assets/LICENSE.txt"
+
+    $docFiles = @(
+        "README.zh-CN.md", "SECURITY.md", "CONTRIBUTING.md",
+        "docs/NETWORKS.md", "docs/PLATFORMS.md",
+        "packaging/README.md", "packaging/windows/README.md",
+        "packaging/nfpm.yaml"
+    )
+    foreach ($doc in $docFiles) {
+        $source = Join-Path $root $doc
+        if (-not (Test-Path $source -PathType Leaf)) {
+            throw "documentation file missing: $source"
+        }
+        $destination = Join-Path $stage $doc
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+        Copy-Item $source $destination -Force
+    }
     if (-not (Test-Path $interLicense -PathType Leaf)) {
         throw "Inter font license is missing: $interLicense"
     }

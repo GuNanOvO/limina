@@ -199,32 +199,32 @@ jobs:
           Remove-Item Env:WINDOWS_CERTIFICATE_PASSWORD -ErrorAction SilentlyContinue
           $certificatePath = $null
           $sign = @{}
-          if ($certBase64) {
-            if (-not $certPassword) {
-              throw "Windows signing certificate is configured but password is missing"
-            }
-            if (-not (Get-Command signtool.exe -ErrorAction SilentlyContinue)) {
-              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" `
-                -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -like '*\x64\signtool.exe' } |
-                Sort-Object FullName -Descending |
-                Select-Object -First 1
-              if ($signtool) {
-                $env:PATH = "$($signtool.DirectoryName);$env:PATH"
+          try {
+            if ($certBase64) {
+              if (-not $certPassword) {
+                throw "Windows signing certificate is configured but password is missing"
+              }
+              if (-not (Get-Command signtool.exe -ErrorAction SilentlyContinue)) {
+                $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" `
+                  -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -like '*\x64\signtool.exe' } |
+                  Sort-Object FullName -Descending |
+                  Select-Object -First 1
+                if ($signtool) {
+                  $env:PATH = "$($signtool.DirectoryName);$env:PATH"
+                }
+              }
+              $certificatePath = Join-Path $env:RUNNER_TEMP "limina-signing.pfx"
+              [IO.File]::WriteAllBytes(
+                $certificatePath,
+                [Convert]::FromBase64String($certBase64)
+              )
+              $sign = @{
+                Sign = $true
+                CertificatePath = $certificatePath
+                CertificatePassword = $certPassword
               }
             }
-            $certificatePath = Join-Path $env:RUNNER_TEMP "limina-signing.pfx"
-            [IO.File]::WriteAllBytes(
-              $certificatePath,
-              [Convert]::FromBase64String($certBase64)
-            )
-            $sign = @{
-              Sign = $true
-              CertificatePath = $certificatePath
-              CertificatePassword = $certPassword
-            }
-          }
-          try {
             ./packaging/windows/build.ps1 `
               -Version $version `
               -Configuration release `

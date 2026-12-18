@@ -63,6 +63,17 @@ $numericFileVersion = ($fileVersion -split '[-+]')[0]
 if (-not ($numericFileVersion -eq $Version -or $numericFileVersion.StartsWith("$Version."))) {
     throw "MSI version $Version does not match staged binary FileVersion $fileVersion"
 }
+
+$stagedLicenses = @(
+    (Join-Path $StageDir "LICENSE-MIT"),
+    (Join-Path $StageDir "LICENSE-APACHE"),
+    (Join-Path $StageDir "crates/limina-agent/assets/LICENSE.txt")
+)
+foreach ($license in $stagedLicenses) {
+    if (-not (Test-Path $license -PathType Leaf)) {
+        throw "staged license missing: $license (run build.ps1 first)"
+    }
+}
 if ($Sign) {
     foreach ($name in @("limina-node.exe", "limina-helper.exe", "limina-agent.exe", "limina.exe")) {
         $path = Join-Path $StageDir $name
