@@ -64,7 +64,7 @@ pub use visual::{
 };
 
 /// Resolve the daemon control endpoint. `LIMINA_CONTROL_SOCKET` overrides
-/// everything. On Unix a root-owned system daemon uses
+/// everything. On Unix the dedicated `limina` system daemon uses
 /// `/run/limina/control.sock`; a per-user development daemon falls back to
 /// `$XDG_RUNTIME_DIR/limina/control.sock`. On Windows the endpoint is the
 /// `\\.\pipe\limina-control` service named pipe (see [`WINDOWS_PIPE_PATH`]);

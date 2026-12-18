@@ -1,0 +1,90 @@
+# Security Policy
+
+Limina handles keyboard and mouse input across machines, so security reports
+are taken seriously. Please do not disclose a vulnerability in a public issue,
+discussion, or pull request before a fix is available.
+
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| `0.4.x` | Yes (current public line) |
+| Older versions | No |
+
+## Reporting a vulnerability
+
+Use GitHub's private vulnerability reporting:
+
+<https://github.com/GuNanOvO/limina/security/advisories/new>
+
+Please include:
+
+- affected version (`limina --version`) and platform (Linux desktop environment
+  or Windows build);
+- a concise impact statement and reproduction steps or proof of concept;
+- relevant logs or configuration with **secrets, device names, addresses,
+  keystrokes, and clipboard contents removed**;
+- whether the issue requires a paired peer, local access, administrator
+  access, or a hostile network.
+
+Maintainers will acknowledge the report, assess impact, prepare a fix, and
+coordinate disclosure with the reporter. This is a volunteer open-source
+project, so response times are best-effort.
+
+## Security model and trust boundaries
+
+Limina is designed around explicit pairing, pinned identities, least
+privilege, and fail-closed session boundaries:
+
+- **Pairing** uses a short-lived one-time 8-digit SPAKE2 v2 code with
+  role/session-bound confirmations, encrypted certificate/network metadata, and
+  rate-limited pairing endpoints. LAN discovery only suggests candidates; it
+  never grants trust.
+- **Mesh transport** uses mutual TLS with pinned self-signed Ed25519
+  certificates whose SPKI-derived peer ids must be trusted network members.
+  UDP pointer frames use role-separated keys exported from TLS and monotonic,
+  replay-protected sequence numbers.
+- **Linux privilege split** runs the node as the dedicated `limina` system
+  user, while `limina-helper` runs as `limina-helper` with no network
+  capability and owns `evdev`/`uinput` through udev. The helper socket and
+  control socket enforce executable/UID/session checks. The node does not run
+  as root during normal operation.
+- **Windows privilege split** uses a Session 0 `LocalSystem` service for
+  networking/state/control and a per-session helper for input; the tray agent
+  stays at ordinary user integrity. Named pipes use restricted DACLs,
+  executable/session checks, and optional Authenticode enforcement. UIPI and
+  secure-desktop boundaries fail closed.
+- **Opt-in sensitive desktop access** — lock-screen/unlock and UAC
+  secure-desktop input are disabled by default. On Windows they require the
+  installed service mode plus both `limina admin-windows on` and
+  `limina remote-unlock on`; optional remote SAS additionally requires
+  `limina remote-sas on` and the documented Windows policy settings.
+- **No keystroke logging** — logs, diagnostics, and persisted configuration do
+  not record typed key contents or clipboard payloads.
+- **Clipboard gating** — clipboard transfer requires an active network, an
+  allowed session, and no lock-down or sleep state. Sensitive
+  password-manager offers are dropped before reading; transfer size and path
+  handling are bounded.
+
+### Supported platforms and boundaries
+
+Linux and Windows are supported; macOS is not. The public capability and
+hardware-verification matrix is in [`docs/PLATFORMS.md`](docs/PLATFORMS.md).
+Items listed there as hardware-unverified must not be treated as a production
+security guarantee.
+
+The following are outside Limina's threat model or explicitly unsupported:
+
+- a compromised local account, administrator/SYSTEM process, kernel, firmware,
+  or malicious input device on a participating machine;
+- isolation from other same-user processes on Windows;
+- remote injection into UIPI-elevated windows, UAC/secure desktops, or lock
+  screens without the required local opt-ins and supported service mode;
+- code signing or anti-tamper guarantees for unsigned development builds;
+- blocking denial-of-service traffic on a shared LAN, or bypassing enterprise
+  endpoint controls such as WDAC/AppLocker/Smart App Control;
+- anti-cheat or kernel-driver bypasses — Limina does not install kernel
+  drivers, and anti-cheat compatibility is not guaranteed.
+
+If you find a gap between these boundaries and the actual behavior, report it
+privately so it can be fixed and documented.

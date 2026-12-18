@@ -1,0 +1,60 @@
+name: Feature request
+description: Suggest a product, platform, or developer-experience improvement
+title: "[Feature] "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [`docs/PLATFORMS.md`](https://github.com/GuNanOvO/limina/blob/main/docs/PLATFORMS.md)
+        and the README first; implemented-but-hardware-unverified capabilities
+        are already tracked there.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow is difficult or missing today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the desired behavior without assuming a specific implementation if possible.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing commands, settings, or workarounds you have tried.
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: Limina version
+      description: Output of `limina --version`
+      placeholder: "0.4.0"
+    validations:
+      required: false
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Relevant platform
+      options:
+        - Linux
+        - Windows
+        - Cross-platform
+        - Documentation / packaging / CI
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Mockups, related issues, or constraints. Do not include secrets or private data.
+    validations:
+      required: false

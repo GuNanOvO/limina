@@ -4,65 +4,68 @@
   <img src="assets/branding/limina-wordmark-banner.svg" alt="Limina wordmark" width="520">
 </p>
 
-**The threshold between machines.**
+<p align="center">
+  <strong>The threshold between machines.</strong>
+</p>
 
-Limina is a software KVM: one keyboard and mouse control multiple computers
-over the LAN, with input following accepted links across configured screen
-edges.
+<p align="center">
+  English | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-## Status
+<p align="center">
+  <a href="https://github.com/GuNanOvO/limina/actions/workflows/ci.yml"><img src="https://github.com/GuNanOvO/limina/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/GuNanOvO/limina/actions/workflows/windows.yml"><img src="https://github.com/GuNanOvO/limina/actions/workflows/windows.yml/badge.svg" alt="Windows CI"></a>
+  <a href="https://github.com/GuNanOvO/limina/releases"><img src="https://img.shields.io/github/v/release/GuNanOvO/limina?display_name=tag" alt="Latest release"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
+  <a href="#platform-support"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey.svg" alt="Platforms: Linux and Windows"></a>
+</p>
 
-Limina is now a symmetric KVM mesh. There is no controller/controlled role:
-every node captures its local physical keyboard and pointer, joins the same
-peer mesh, and offers that input to the target it is currently linked to. A
-node has one outbound link (the node it operates); inbound links are one in
-the default exclusive conflict mode and may be multiple in blend mode. The
-outbound and inbound directions are independent. The target accepts the link
-and injects input. Focus is only a UI/compatibility projection of the outbound
-link, not a routing authority.
+Limina is a symmetric, peer-to-peer software KVM for Linux and Windows. One
+physical keyboard and mouse can control several computers over a LAN. Every
+machine is an equal member of a network: there is no controller/controlled
+role, no server, and no central broker.
 
-- SPAKE2 one-time-code pairing with pinned Ed25519 identities and mutual TLS;
-- network objects with member snapshots and full-mesh peer sessions; a node may
-  store several networks but only one is active; mesh wire
-  `MESH_VERSION = 9` rejects mismatched peers at `Hello` with structured
-  diagnostics;
-- per-target accepted leases; a source sends input only to its active outbound
-  target, and the target validates each claim and release;
-- network-wide topology: every machine has at most one neighbour on each side,
-  reciprocal edges are validated, and edits converge by Lamport revision/author;
-- physical input from any node can move the pointer or type on its accepted
-  target; capture-off targets still accept input and the return edge;
-- session edge bridge: KWin D-Bus script on KDE Plasma, pointer polling on X11,
-  wlroots layer-shell capture bars on Sway/Hyprland/compatible compositors,
-  selected at runtime;
-- privileged evdev/uinput helper that captures local devices on every node;
-- tray agent with light/dark themes, responsive topology and shortcut dialogs, native-paced wheel scrolling, staged pairing with cancel, and visible capture/sync diagnostics;
-- root-owned system daemon and state.
+Input follows explicit edge crossings between adjacent screens and per-target
+accepted leases. A node that is not sharing its own keyboard and mouse can
+still be operated and can hand input back through the edge it entered.
 
-## Architecture
+## Highlights
 
-| Crate | Purpose |
-|---|---|
-| `limina-node` | Symmetric node daemon: capture, per-target leases, helper injection |
-| `limina-mesh` | Full-mesh TLS transport and deterministic session dedup |
-| `limina-pair` | SPAKE2 v2 pairing, encrypted metadata, and pinned Ed25519 identities |
-| `limina-config` | Identity, TLS certificate, pinned peers |
-| `limina-helper` | Socket-activated, unprivileged evdev grab / uinput injection service |
-| `limina-layout` | Validated device topology and local edge projection |
-| `limina-agent` | Tray, networks, pairing, status, and topology UI |
-| `limina-bridge` | Session edge bridge; backend selected at runtime |
-| `limina-ipc` | JSON-line control protocol |
-| `limina-cli` | `limina` CLI |
+- **Peer-to-peer mesh** — any member can show a one-time pairing code; a new
+  device joins the whole network through any existing member. Multiple
+  networks can be stored, with one active at a time.
+- **End-to-end authenticated transport** — SPAKE2 one-time-code pairing with
+  pinned Ed25519 identities, mutual TLS over TCP 7381, and directional
+  ChaCha20-Poly1305 keys for the UDP pointer fast path (7383). LAN discovery
+  (UDP 7384) is only a candidate hint and never grants trust.
+- **Linux, including headless setups** — the node runs as the dedicated
+  unprivileged `limina` system user; `limina-helper` runs as the unprivileged
+  `limina-helper` user with an empty capability set and owns `evdev`/`uinput`
+  through udev. KDE Plasma (KWin script), GNOME Wayland (Shell extension +
+  bridge), X11, and wlroots/compatible compositors are supported through the
+  runtime-selected `limina-bridge`. A keyboard-less SSH host can be configured
+  with the CLI.
+- **Windows** — the MSI installs a `LiminaNode` service (Session 0, LocalSystem)
+  plus a per-session `limina-helper` and a medium-integrity tray agent.
+  Portable/script mode embeds the ordinary-user helper in the node process.
+  UIPI and secure-desktop boundaries fail closed by default; lock-screen and
+  UAC secure-desktop input are explicit opt-ins on the installed service.
+- **Symmetric capture model** — “Capture” controls whether a node's own
+  keyboard and mouse may leave it; it does not block inbound input or the
+  return edge. Per-target leases, conflict modes, emergency watchdog, and a
+  configurable edge-suppress shortcut keep multi-machine setups recoverable.
+- **Opt-in clipboard** — Linux supports text, PNG images, and `text/uri-list`
+  files through the reliable mesh lane; Windows supports bounded Unicode text
+  and PNG images. Clipboard transports are off by default on Linux/portable
+  installs and can be excluded from the Windows MSI feature tree.
+- **Tray UI and CLI** — a light/dark `egui` desktop UI covers pairing,
+  networks, topology, status, diagnostics, settings, and shortcuts; `limina`
+  exposes status, discovery, pairing, topology, leases, and diagnostics.
 
-The `limina-agent` window and tray UI render `egui` through a `winit` +
-`glutin` + `egui_glow` stack rather than `eframe`.
-
-Flow: every node's helper grabs local input → `limina-node` resolves the active
-outbound target → target accepts the claim and injects through uinput → the
-source sends input only while the lease is active. Reaching the entry edge from
-inside the target releases the lease and returns input locally.
 
 ## Install
+
+### Linux
 
 One-line install from a published GitHub release (POSIX `sh`, works over SSH
 without a GUI):
@@ -72,186 +75,241 @@ curl -fsSL https://github.com/GuNanOvO/limina/releases/latest/download/get-limin
   | LIMINA_VERSION=0.4.0 sh
 ```
 
-Or use a local checkout:
+Or install from a local checkout:
 
 ```sh
 LIMINA_VERSION=0.4.0 ./packaging/get-limina.sh
 ```
 
 The installer detects APT/DNF/pacman distributions, downloads the matching
-package plus `SHA256SUMS`, verifies the checksum, installs it, and offers
-`limina setup` only when a controlling terminal is available. Immutable
-ostree/NixOS/SteamOS systems are detected and receive layering instructions
-instead of a forced `/usr` write. `LIMINA_REPO_BASE` can point at a mirror or
-the static repository described in `packaging/README.md`.
+package plus `SHA256SUMS`, verifies the checksum, installs it, and offers setup
+when a controlling terminal is available. Immutable ostree/NixOS/SteamOS
+systems receive layering instructions instead of a forced `/usr` write.
+`LIMINA_REPO_BASE` can point at a mirror or a static repository described in
+[`packaging/README.md`](packaging/README.md).
 
-### Static APT/RPM repository
+Local builds produce `.deb`, `.rpm`, and Arch `.pkg.tar.zst` packages from
+[`packaging/nfpm.yaml`](packaging/nfpm.yaml):
 
-The release workflow publishes signed-or-clearly-unsigned APT metadata under
-`apt/` and RPM `repodata` under `rpm/` on GitHub Pages when Pages deployment is
-enabled. Configure your client with the URL printed by your fork's Pages
-deployment; the repository never hardcodes an owner or domain.
+```sh
+packaging/nfpm/build.sh
+sudo apt install ./dist/packages/limina_0.4.0_amd64.deb
+sudo limina-setup
+```
 
-## Pair and run
+The Linux packages install a dedicated `limina` system user, the
+`limina-helper` user, root-owned configuration at `/etc/limina/limina.env`,
+systemd units, udev rules, desktop entry, and per-user agent/bridge units. No
+autostart entry is active by default; the Settings page can create one.
 
-All machines use the same configuration. Install, run `sudo limina-setup` once,
-then open the tray:
+### Windows
 
-- **Add device**: any member of the active network can show a code; the joining
-  device enters the address and code and is admitted to the whole network.
-  Pairing v2 runs SPAKE2 with role/session-bound confirmations, then exchanges
-  the self-signed Ed25519 certificate, network/device metadata, and explicit
-  join/create/auto intent in ChaCha20-Poly1305-encrypted metadata followed by an
-  encrypted acknowledgement.
-- **Network & devices**: each machine is a card with Left/Right/Top/Bottom
-  neighbours. The graph is network-wide and synchronized; a node can edit any
-  member's sides.
-- **Networks**: a node can keep multiple networks, but only one is active.
-  *Pause capture* stops local capture and forwarding but keeps inbound input and
-  the return edge available. *Away from network* ends links touching this node
-  and temporarily pauses this node's participation without dropping membership. *Leave network*
-  removes this node's membership.
-  *Remove device* lets any member remove another member from the active network
-  (equal-member authority). The removal is tombstoned, propagates through a
-  higher-epoch snapshot, and the removed device disconnects and must be added
-  again. *Dissolve network* removes it for every connected member (a tombstone
-  prevents an old invitation from resurrecting it).
-- Capture is opt-in per session; there is no per-boot Enable step.
+Download the MSI or portable ZIP from
+[GitHub Releases](https://github.com/GuNanOvO/limina/releases). Current
+public builds are **unsigned development packages** unless a release was
+signed; Windows code signing is not required to evaluate the app, but
+SmartScreen may warn on an unsigned download.
 
-The CLI can query status, discovery, pairing, and topology:
+The MSI installs `limina-node.exe` as the `LiminaNode` service with
+Domain/Private firewall rules, a Start Menu shortcut, per-machine autostart,
+and an optional clipboard feature (`Clipboard` is selected by default in the
+interactive feature tree and can be deselected). It launches the
+medium-integrity agent through Explorer after interactive installation or
+upgrade. The portable ZIP/script path uses the same four binaries without
+installing a service; see [`packaging/windows/README.md`](packaging/windows/README.md)
+for WiX/manifest details.
 
-```bash
+## Quick start
+
+1. **Install** on each computer and complete the one-time system setup
+   (`sudo limina-setup` on Linux; the Windows MSI configures the service).
+2. **Pair a device** — on any member, open **Add device** (or run
+   `limina pair start --wait`) to show a one-time 8-digit code for 120 seconds;
+   on the joining computer enter the member's address and code (or use the
+   tray's staged pairing flow). Pairing exchanges pinned Ed25519 certificates
+   and joins the whole network.
+3. **Arrange topology** — in the network layout view, each machine is a card
+   with Left/Right/Top/Bottom neighbours. The graph is network-wide and
+   synchronized; edits converge by Lamport revision/author. Enable **Capture**
+   on the machine whose keyboard and mouse you are using, then cross a shared
+   edge to operate a neighbour.
+
+Useful CLI commands:
+
+```sh
 limina status
 limina discover
 limina pair join 192.0.2.20:7382 12345678
 limina discover --interface tailscale0 --target 100.64.0.2:7384
 ```
 
-Discovery skips loopback and default container bridges. Overlay/VPN interfaces
-can be selected explicitly with `--interface PATTERN` or
-`LIMINA_DISCOVERY_INCLUDE`; `LIMINA_DISCOVERY_EXCLUDE` removes interfaces.
-Because Tailscale/WireGuard/TUN are usually point-to-point, use
-`--target IP:PORT` (or `LIMINA_DISCOVERY_TARGET`) for directed discovery.
-The agent UI follows the same environment configuration. The main status view
-shows capture blockers and effective-capture state, online device counts, and
-peer or snapshot-sync errors; long-running control requests and Windows UAC
-prompts run outside the worker loop so status updates, navigation, and exit
-remain responsive.
+`192.0.2.0/24` and `100.64.0.0/10` are documentation/example addresses. See
+[`docs/NETWORKS.md`](docs/NETWORKS.md) for pairing intents, network actions,
+lease semantics, topology convergence, and persistence.
 
-An edge crossing is resolved locally by the node producing physical input; it
-claims the peer on that side. In exclusive mode the target admits one inbound
-source and rejects a conflicting claim; blend mode admits multiple sources and
-lets local input coexist. Capture-off targets still accept injected input and
-can return it through their entry edge.
+### Capture, away, and recovery
 
-To play a full-screen game without accidental edge switching, pause edge
-switching temporarily with `limina suppress on` (resume with
-`limina suppress off`) or the configurable shortcut, default
-`Ctrl+Alt+Shift+Pause` (configurable). Change it with
-`limina suppress-shortcut set --shortcut "Ctrl+Alt+Shift+Pause"` (query with
-`limina suppress-shortcut get`). When input is remote, pressing the shortcut
-toggles the pause on the currently controlled device. The remote feedback is
-an in-window toast in `limina-agent`, so it is not guaranteed visible while the
-agent window is hidden or minimized to the tray. The pause is memory-only:
-it is never saved, and disconnect, watchdog recovery, lock/sleep/secure-desktop
-blocking, reconnect, or the pull-input-back shortcut clears it and returns
-local control. The pause blocks edge-triggered switching only; manual
-`limina operate`/`limina focus` remains available.
+- **Pause capture** stops local input capture and forwarding while keeping the
+  node connected; inbound input and the return edge remain available.
+- **Away from network** ends links touching this node and pauses its
+  participation without dropping membership. **Reconnect** rebuilds mesh
+  sessions but does not create a link.
+- **Control modes** support an exclusive default (one inbound source) and
+  blend mode (multiple sources with local input coexistence).
+- **Emergency focus** returns control to the local physical keyboard/mouse and
+  cancels every link touching this node. The default pull-back chord is
+  `Ctrl+Alt+Shift+F12`.
+- **Temporary edge switching pause** is `limina suppress on` / `off`, or the
+  configurable shortcut (default `Ctrl+Alt+Shift+Pause`). The pause is
+  memory-only and clears on disconnect, watchdog recovery, lock/sleep/secure
+  desktop blocking, reconnect, or the pull-input-back shortcut. The shortcut's
+  remote feedback is an in-window toast and is not guaranteed visible while
+  the agent window is hidden; the default is configurable in Settings.
 
-Clipboard sync remains off by default on Linux and for Windows script, portable,
-and archive installs: start `liminad --clipboard` and `limina-bridge --clipboard`,
-or use `install-service.ps1 -Clipboard` on Windows. The Windows MSI's
-default-enabled `Clipboard` feature appends `--clipboard` to the service; it
-can be deselected in the interactive feature tree or excluded from unattended
-installs with feature properties. Clipboard text, PNG images, and `text/uri-list` files are
-chunked over the reliable TCP mesh; the UDP pointer path is never used. The
-Windows clipboard sync supports plain Unicode text (`CF_UNICODETEXT`) and
-bounded PNG images, reading a native PNG format when present or converting an
-uncompressed 24/32-bit CF_DIB to PNG; remote images are written back as CF_DIB
-plus PNG. Windows file clipboard transfer (`CF_HDROP`) is not implemented and
-file formats are not advertised (Linux helpers support text, PNG images, and
-`text/uri-list` files). Coexistence with external Windows clipboard managers
-under rapid alternating copies remains a real-desktop validation boundary.
-Offers
-mentioning `x-kde-passwordManagerHint` are abandoned before any data is read,
-and received
-files are written only to a private `$XDG_RUNTIME_DIR/limina/clipboard/`
-directory after path/hash validation.
+### Clipboard
 
-## Installation
+Linux clipboard sync is off by default: start `liminad --clipboard` and
+`limina-bridge --clipboard`, or use the install script's opt-in path. The
+Windows MSI's default-enabled `Clipboard` feature appends `--clipboard` to the
+service; deselect it in the interactive feature tree or use feature
+properties for unattended installs. Transfers are chunked over the reliable
+TCP mesh and never use the UDP pointer path.
 
-See `packaging/README.md`. The tarball installer creates the `limina` system
-user and groups, installs root-owned `/etc/limina/limina.env`, the system
-daemon/helper units, the udev rules, and the per-user agent/bridge units.
+Linux supports Unicode text, PNG images, and `text/uri-list` files; received
+files stay under a private `$XDG_RUNTIME_DIR/limina/clipboard/` directory with
+path validation, and offers carrying `x-kde-passwordManagerHint` are
+abandoned before any data is read. Windows supports bounded Unicode text
+(`CF_UNICODETEXT`) and PNG images (reading native PNG or converting 24/32-bit
+`CF_DIB`; writing `CF_DIB` plus PNG). Windows file clipboard transfer
+(`CF_HDROP`) is not implemented and file formats are not advertised.
+Clipboard transfer is gated to an active network, an allowed session, and no
+lock-down or sleep state; see [`docs/PLATFORMS.md`](docs/PLATFORMS.md) for the
+full platform matrix and validation boundaries.
 
-For Debian/Ubuntu, `packaging/nfpm/build.sh` builds `.deb`, `.rpm`, and Arch
-`.pkg.tar.zst` packages from one config, and `packaging/deb/make-repo.sh`
-creates a local file:// APT repository from the nfpm-built `.deb`. Release
-builds run on an Ubuntu 22.04 glibc baseline. No autostart entry is active
-by default; the Settings page can enable a per-user one, and packages ship
-`/usr/share/limina/autostart/limina.desktop` as an opt-in template. The unit
-chowns the control socket to the desktop UID; no group re-login is needed. The
-**Limina** application-menu entry opens the tray window.
-`sudo /usr/local/bin/limina-setup` is the explicit setup step: it preserves an
-existing `/etc/limina/limina.env`, installs the KWin edge plugin for KDE
-Plasma, and starts the services.
+## Platform support
 
-Set `LIMINA_TARGET_UID` to each desktop user's UID; every node uses
-`--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery`.
+| Platform | Status |
+|---|---|
+| **Linux** | KDE Plasma 6 Wayland, GNOME Wayland, X11, and wlroots/compatible Wayland compositors are implemented. Input uses the unprivileged `limina-helper` (`evdev`/`uinput`); the edge bridge is selected at runtime. Some paths are unit-tested and still await physical/compositor verification — check [`docs/PLATFORMS.md`](docs/PLATFORMS.md). |
+| **Windows** | Ordinary interactive desktop is implemented with an installed Session 0 service or portable mode. Opt-in lock-screen/UAC secure-desktop input is available only in installed service mode with `limina admin-windows on` and `limina remote-unlock on`; physical-hardware acceptance and signed release packaging remain unverified boundaries. |
+| **macOS** | **Unsupported / not started.** No macOS functionality or signing is claimed. |
 
-Closing the Limina window asks whether to hide it in the tray or quit when a
-tray can hide the window. Hiding only hides the window; capture and networking
-continue. Native Wayland and tray-less sessions offer quit or cancel instead,
-because the toplevel cannot be hidden there. A service-backed agent quit only
-exits the tray UI and leaves the system daemon/helper running; a portable agent
-quit sends `Shutdown` and stops its child node. The portable node embeds the
-ordinary-user helper, so a portable install runs two processes (agent + node)
-and leaves no helper process behind. A signal from
-a logout or user-unit restart only sends `Suspend`, so the system services
-survive the session. On a single-keyboard setup,
-`Ctrl+Alt+Shift+F12` is consumed locally even when this node is not the
-outbound owner; it cancels every link touching this node and returns input
-locally.
+The public capability matrix, including what is implemented versus what still
+requires hardware acceptance, is maintained in [`docs/PLATFORMS.md`](docs/PLATFORMS.md).
 
-## Security invariants
+## Security model
 
-- Inter-node input is sent only to the node that accepted the sender's active
-  outbound lease.
-- A target injects only while its inbound lease names that source and epoch;
-  claims, releases, and session changes clear stale grants.
-- Lease claims, acknowledgements, and releases carry epochs; stale or
-  mismatched messages are rejected and do not restore a lease.
-- Pairing is SPAKE2 v2 with role/session-bound directional confirmations and a
-  single-use code. After both confirmations succeed, the self-signed Ed25519
-  certificate (whose SPKI derives the peer id), network metadata, and explicit
-  pairing intent travel in ChaCha20-Poly1305-encrypted metadata authenticated by
-  the transcript, followed by an encrypted acknowledgement; pairing hello frames
-  carry no separate Ed25519 proof.
-- Mesh transport is mutual TLS requiring valid self-signed Ed25519 peer
-  certificates whose derived peer ids match trusted paired members.
-- The helper starts disarmed, owns evdev/uinput, and never decides links.
-- The daemon runs as the dedicated `limina` user; the control socket is owned by
-  `LIMINA_TARGET_UID` and other UIDs are rejected via `SO_PEERCRED`.
-- The helper is further restricted to the exact `limina-system.service` cgroup.
+- **Pairing is explicit and short-lived** — a one-time 8-digit SPAKE2 v2 code,
+  role/session-bound confirmations, encrypted certificate/network metadata,
+  and rate-limited pairing endpoints; discovery never grants trust.
+- **Every mesh connection is pinned** — mutual TLS requires a valid self-signed
+  Ed25519 certificate whose SPKI-derived `PeerId` is a trusted member.
+  UDP pointer frames use TLS-exported role-separated keys and monotonic
+  replay-protected sequence numbers.
+- **Least privilege on Linux** — `liminad` runs as the dedicated `limina` user;
+  `limina-helper` runs as `limina-helper` with no network capability and is
+  reachable only through its systemd socket with executable/UID checks. The
+  control socket is restricted to the configured desktop UID and allowed
+  executables.
+- **Session boundaries fail closed** — lock, sleep, user switch, unknown
+  session state, and Windows UIPI/secure-desktop boundaries stop capture and
+  release grants. Remote lock-screen/UAC input is default-off and requires
+  both installed service mode and explicit local opt-ins.
+- **No keystroke logging** — logs, diagnostics, and persisted configuration do
+  not record typed key contents or clipboard payloads.
+- **Clipboard is gated and opt-in** — sensitive offers are dropped before
+  reading; transfer size and path validation are enforced.
+
+Report vulnerabilities privately through GitHub Security Advisories; see
+[`SECURITY.md`](SECURITY.md). The detailed trust model and platform
+capabilities are in [`docs/PLATFORMS.md`](docs/PLATFORMS.md),
+[`docs/NETWORKS.md`](docs/NETWORKS.md), and [`packaging/README.md`](packaging/README.md).
+
+## Architecture
+
+Limina is a 14-crate Rust workspace (Rust stable ≥ 1.85, edition 2024):
+
+| Crate | Purpose | Platform |
+|---|---|---|
+| `limina-proto` | Keymap tables, input event frames, clipboard validation | Cross-platform |
+| `limina-tls` | Ed25519 identity, self-signed certificates, pinned mTLS verification | Cross-platform |
+| `limina-pair` | SPAKE2 v2 one-time-code pairing and encrypted metadata exchange | Cross-platform |
+| `limina-config` | Identity/certificate storage, peers, networks, settings, paths | Cross-platform |
+| `limina-layout` | Validated 2D topology, outer-edge projection, seam geometry | Cross-platform |
+| `limina-discovery` | LAN UDP discovery and interface filters | Cross-platform |
+| `limina-mesh` | mTLS/TCP session engine and UDP pointer fast path | Cross-platform |
+| `limina-ipc` | Control protocol and transports (Unix socket / Windows named pipe) | Cross-platform |
+| `limina-node` | Peer node daemon: capture policy, leases, routing, clipboard, service | Cross-platform |
+| `limina-input` | Input capture/injection and shortcut filtering | Cross-platform |
+| `limina-helper` | Isolated input executor for Linux and Windows | Cross-platform |
+| `limina-bridge` | Linux desktop edge bridge and Wayland clipboard worker | Linux only |
+| `limina-agent` | Tray, pairing, networks, topology, status, settings UI | Cross-platform |
+| `limina-cli` | Headless `limina` command-line interface | Cross-platform |
+
+Flow: a node's input layer captures local devices → the node resolves the
+active outbound lease → the target validates the claim and injects through its
+helper → reaching the entry edge from inside the target releases the lease and
+returns input locally. The `limina-agent` window and tray use `egui` through a
+`winit` + `glutin` + `egui_glow` stack rather than `eframe`.
+
+## Documentation
+
+- [`docs/PLATFORMS.md`](docs/PLATFORMS.md) — public platform/capability matrix
+  and hardware-verification boundaries
+- [`docs/NETWORKS.md`](docs/NETWORKS.md) — networks, pairing flow, leases,
+  topology algorithm, persistence, and compatibility limits
+- [`packaging/README.md`](packaging/README.md) — Linux packaging, systemd/udev,
+  setup, upgrade, and uninstall behavior
+- [`packaging/windows/README.md`](packaging/windows/README.md) — Windows ZIP/MSI
+  layout, WiX requirements, and acceptance scripts
+- [`SECURITY.md`](SECURITY.md) — vulnerability reporting and security boundaries
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — local development, checks, and PR rules
+- [`README.zh-CN.md`](README.zh-CN.md) — 简体中文说明
 
 ## Development
 
-Rust stable ≥ 1.85 (edition 2024) is required.
-
-```bash
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-targets
-cargo clippy --workspace --all-targets --all-features
-cargo fmt --check
+python3 tools/arch_report.py --check
 ```
 
-The uinput smoke test is ignored by default because `/dev/uinput` is normally
-root- or group-restricted. After temporarily adding your test user to
-`limina-helper`:
+Additional repository checks:
 
-```bash
+```sh
+python3 tools/test_arch_report.py
+python3 tools/test_check_windows_resources.py
+sh packaging/test-get-limina.sh
+cargo audit
+cargo deny check
+```
+
+The `limina-bridge` crate is Linux-only and is excluded from Windows target
+checks. The Windows workflows cross-build the Windows-capable crates, validate
+bilingual PE resources, build the unsigned MSI, and run the PowerShell/WiX
+checks. The Linux CI runs formatting, Clippy, unit/integration tests, installer
+checks, dependency audit/policy checks, and optional CycloneDX SBOM generation.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contribution workflow.
+
+The uinput smoke test is ignored by default because `/dev/uinput` is normally
+restricted. After temporarily adding your test user to `limina-helper`:
+
+```sh
 sudo -u <user> sg limina-helper -c 'cargo test -p limina-input -- --ignored'
 ```
 
+## License
+
+Limina is dual-licensed under either the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option. The workspace
+metadata and package manifests use `MIT OR Apache-2.0`; the crate version is
+`0.4.0`.
+
+The bundled Inter font files in `crates/limina-agent/assets/` are distributed
+under the SIL Open Font License 1.1; see
+[`crates/limina-agent/assets/LICENSE.txt`](crates/limina-agent/assets/LICENSE.txt).
+
 ## Name
 
-*Limina* is the plural of Latin *limen* ("threshold").
+*Limina* is the plural of Latin *limen* (“threshold”).

@@ -1,0 +1,99 @@
+name: Bug report
+description: Report a reproducible problem with Limina
+title: "[Bug] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please remove device names, IP addresses,
+        clipboard contents, keystrokes, tokens, and other private data from
+        logs, screenshots, and command output before submitting.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest reliable sequence and whether pairing or capture was active.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Limina version
+      description: Output of `limina --version`
+      placeholder: "0.4.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - Windows
+        - macOS (unsupported)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Desktop session or mode
+      options:
+        - KDE Plasma (Wayland)
+        - GNOME (Wayland)
+        - X11 desktop
+        - wlroots / compatible Wayland compositor
+        - Windows interactive desktop
+        - Windows portable mode
+        - Headless / SSH / CLI only
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation type
+      options:
+        - Linux package (.deb / .rpm / .pkg.tar.zst)
+        - Linux installer script
+        - Windows MSI
+        - Windows portable ZIP / script
+        - Local cargo build
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Relevant status or diagnostic output
+      description: Run `limina status` or `limina diag` where possible and redact private data.
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Logs, screenshots, related issues, or workarounds. Do not include secrets or private data.
+    validations:
+      required: false
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed private device names, addresses, clipboard contents, keystrokes, and credentials.
+          required: true
