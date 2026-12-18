@@ -64,9 +64,9 @@ impl AgentApp {
         } else {
             t(Key::TitleSessionActive)
         };
-        let has_minimize = true;
+        let has_minimize = !native_wayland;
         let button = 36.0;
-        let controls_width = button * 2.0;
+        let controls_width = button * if has_minimize { 2.0 } else { 1.0 };
         let brand_left = rect.left() + 2.0;
         ui.painter().galley(
             egui::pos2(brand_left, rect.center().y - brand_galley.size().y / 2.0),

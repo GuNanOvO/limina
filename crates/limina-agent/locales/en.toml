@@ -555,6 +555,7 @@ edge_resumed = "Edge switching resumed"
 
 [error]
 status_stream_closed = "Connection to Limina was lost; retrying…"
+quit_internal = "Could not finish quitting Limina. Try again."
 quit_failed = "Could not finish quitting Limina: {error}"
 admin_settings_failed = "Administrator settings were not changed. Try again and allow administrator access."
 portable_start_failed = "The portable app did not start. Check that all files are present and try again."

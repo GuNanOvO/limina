@@ -555,6 +555,7 @@ edge_resumed = "边缘切换已恢复"
 
 [error]
 status_stream_closed = "与 Limina 的连接已断开，正在重试…"
+quit_internal = "没能完全退出 Limina，请重试。"
 quit_failed = "没能完全退出 Limina：{error}"
 admin_settings_failed = "管理员设置没有修改。请重新尝试，并允许管理员授权。"
 portable_start_failed = "便携版没有启动。请确认文件完整后再试。"

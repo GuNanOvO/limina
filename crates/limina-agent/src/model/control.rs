@@ -163,14 +163,58 @@ async fn prepare_service_quit(client: &mut ControlClient) -> Result<(), String> 
     }
 }
 
+struct DaemonStopError {
+    message: String,
+    #[cfg(windows)]
+    scm_attempted: bool,
+}
+
+impl DaemonStopError {
+    fn before_scm(message: String) -> Self {
+        Self {
+            message,
+            #[cfg(windows)]
+            scm_attempted: false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn after_scm(message: String) -> Self {
+        Self {
+            message,
+            scm_attempted: true,
+        }
+    }
+}
+
+/// A daemon that was never connected or was explicitly portable has no
+/// service to stop. A remembered service backend remains an error until SCM
+/// confirms the stop.
+fn accepts_missing_daemon(known: Option<ControlBackend>) -> bool {
+    known.is_none() || known == Some(ControlBackend::Portable)
+}
+
+/// Windows may stop an installed service through the SCM when its control
+/// pipe is unavailable, but never retry after `stop_node` already ran.
+#[cfg(any(windows, test))]
+fn should_try_scm_stop(
+    known: Option<ControlBackend>,
+    service_installed: bool,
+    scm_attempted: bool,
+) -> bool {
+    !scm_attempted
+        && (known == Some(ControlBackend::Service) || (known.is_none() && service_installed))
+}
+
 /// Stop a daemon that the agent owns, or one that exits cleanly on Shutdown.
 /// Linux's system daemon and all portable daemons accept Shutdown; the Windows
 /// service is stopped through the SCM after capture is released.
-async fn stop_daemon(socket: &Path) -> Result<ControlBackend, String> {
-    let (mut client, backend) =
+async fn stop_daemon(socket: &Path) -> Result<ControlBackend, DaemonStopError> {
+    let connected =
         tokio::time::timeout(command_timeout(&Command::Shutdown), connect_control(socket))
             .await
-            .map_err(|_| t(Key::ErrorDaemonTimeout).to_owned())??;
+            .map_err(|_| DaemonStopError::before_scm(t(Key::ErrorDaemonTimeout).to_owned()))?;
+    let (mut client, backend) = connected.map_err(DaemonStopError::before_scm)?;
     match backend {
         ControlBackend::Portable => {
             // The daemon exits without a reply once it has released the
@@ -184,13 +228,18 @@ async fn stop_daemon(socket: &Path) -> Result<ControlBackend, String> {
         ControlBackend::Service => {
             #[cfg(windows)]
             {
-                prepare_service_quit(&mut client).await?;
+                prepare_service_quit(&mut client)
+                    .await
+                    .map_err(DaemonStopError::before_scm)?;
                 drop(client);
                 tokio::task::spawn_blocking(crate::platform::service::stop_node)
                     .await
-                    .map_err(|_| t(Key::ErrorQuitFailed).to_owned())?
+                    .map_err(|_| DaemonStopError::after_scm(t(Key::ErrorQuitInternal).to_owned()))?
                     .map_err(|err| {
-                        i18n::format(Key::ErrorQuitFailed, &[("error", &err.to_string())])
+                        DaemonStopError::after_scm(i18n::format(
+                            Key::ErrorQuitFailed,
+                            &[("error", &err.to_string())],
+                        ))
                     })?;
             }
             #[cfg(not(windows))]
@@ -228,15 +277,13 @@ where
             Ok(backend) => (Some(backend), Ok(())),
             Err(err) => {
                 // A Windows service may still be stoppable even when its
-                // control pipe is unavailable. A portable daemon that is no
-                // longer reachable is already gone.
+                // control pipe is unavailable. Do not retry SCM after
+                // stop_node already ran and failed.
                 #[cfg(windows)]
-                if known == Some(ControlBackend::Service)
-                    || (known.is_none() && _windows_service_installed)
-                {
+                if should_try_scm_stop(known, _windows_service_installed, err.scm_attempted) {
                     let stopped = tokio::task::spawn_blocking(crate::platform::service::stop_node)
                         .await
-                        .map_err(|_| t(Key::ErrorQuitFailed).to_owned())?
+                        .map_err(|_| t(Key::ErrorQuitInternal).to_owned())?
                         .map_err(|err| {
                             i18n::format(Key::ErrorQuitFailed, &[("error", &err.to_string())])
                         });
@@ -244,10 +291,10 @@ where
                 } else {
                     (
                         None,
-                        if known == Some(ControlBackend::Portable) {
+                        if accepts_missing_daemon(known) {
                             Ok(())
                         } else {
-                            Err(err)
+                            Err(err.message)
                         },
                     )
                 }
@@ -255,10 +302,10 @@ where
                 {
                     (
                         None,
-                        if known == Some(ControlBackend::Portable) || known.is_none() {
+                        if accepts_missing_daemon(known) {
                             Ok(())
                         } else {
-                            Err(err)
+                            Err(err.message)
                         },
                     )
                 }
@@ -299,6 +346,40 @@ mod tests {
         let raw = Reply::error("internal protocol text");
         assert_eq!(reply_error_text(&raw), t(Key::ErrorInvalidReply));
         crate::i18n::set_lang(crate::i18n::Lang::En);
+    }
+
+    #[test]
+    fn internal_quit_error_has_no_unfilled_placeholder() {
+        assert!(!t(Key::ErrorQuitInternal).contains("{error}"));
+    }
+
+    #[test]
+    fn missing_daemon_accepts_unknown_and_portable_only() {
+        assert!(accepts_missing_daemon(None));
+        assert!(accepts_missing_daemon(Some(ControlBackend::Portable)));
+        assert!(!accepts_missing_daemon(Some(ControlBackend::Service)));
+    }
+
+    #[cfg(any(windows, test))]
+    #[test]
+    fn scm_stop_is_only_used_before_it_was_attempted() {
+        assert!(should_try_scm_stop(
+            Some(ControlBackend::Service),
+            false,
+            false
+        ));
+        assert!(should_try_scm_stop(None, true, false));
+        assert!(!should_try_scm_stop(None, false, false));
+        assert!(!should_try_scm_stop(
+            Some(ControlBackend::Portable),
+            true,
+            false
+        ));
+        assert!(!should_try_scm_stop(
+            Some(ControlBackend::Service),
+            true,
+            true
+        ));
     }
 
     #[tokio::test]
@@ -570,6 +651,8 @@ pub(super) fn apply_status_disconnect(model: &mut Model, err: String) {
     model.server.status.capture.clear();
     model.server.status.capture_effective = false;
     model.server.status.capture_block_reason = None;
+    model.server.status.outbound = None;
+    model.server.status.inbounds.clear();
     model.server.status.last_peer_error = None;
     model.server.status.network_sync_error = None;
     model.server.status.layout_warning = None;

@@ -4844,6 +4844,22 @@ mod tests {
         model.server.status.capture_effective = false;
         model.server.status.capture_block_reason = Some("admin_window".to_owned());
         model.server.status.layout_warning = Some("display changed".to_owned());
+        model.server.status.outbound = Some(limina_ipc::LeaseView {
+            target: "peer".to_owned(),
+            source: "local".to_owned(),
+            epoch: 1,
+            remaining_ms: 1,
+            policy: "exclusive".to_owned(),
+            state: "active".to_owned(),
+        });
+        model.server.status.inbounds.push(limina_ipc::LeaseView {
+            target: "local".to_owned(),
+            source: "peer".to_owned(),
+            epoch: 1,
+            remaining_ms: 1,
+            policy: "exclusive".to_owned(),
+            state: "active".to_owned(),
+        });
 
         apply_status_disconnect(&mut model, "stream closed".to_owned());
 
@@ -4852,6 +4868,8 @@ mod tests {
         assert!(!model.server.status.capture_effective);
         assert!(model.server.status.capture_block_reason.is_none());
         assert!(model.server.status.layout_warning.is_none());
+        assert!(model.server.status.outbound.is_none());
+        assert!(model.server.status.inbounds.is_empty());
         assert!(model.server.status.local_peer_id.is_empty());
     }
 }
