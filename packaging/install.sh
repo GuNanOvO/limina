@@ -63,6 +63,19 @@ sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
 sudo install -Dm644 packaging/desktop/limina-agent.desktop /usr/share/applications/limina-agent.desktop
 sudo install -Dm644 assets/branding/limina-logo.svg /usr/share/icons/hicolor/scalable/apps/limina.svg
 sudo install -Dm755 packaging/limina-askpass.sh /usr/lib/limina/limina-askpass
+sudo install -Dm644 README.md /usr/local/share/doc/limina/README.md
+sudo install -Dm644 README.zh-CN.md /usr/local/share/doc/limina/README.zh-CN.md
+sudo install -Dm644 LICENSE-MIT /usr/local/share/doc/limina/LICENSE-MIT
+sudo install -Dm644 LICENSE-APACHE /usr/local/share/doc/limina/LICENSE-APACHE
+sudo install -Dm644 crates/limina-agent/assets/LICENSE.txt \
+    /usr/local/share/doc/limina/crates/limina-agent/assets/LICENSE.txt
+sudo install -Dm644 SECURITY.md /usr/local/share/doc/limina/SECURITY.md
+sudo install -Dm644 CONTRIBUTING.md /usr/local/share/doc/limina/CONTRIBUTING.md
+sudo install -Dm644 docs/PLATFORMS.md /usr/local/share/doc/limina/docs/PLATFORMS.md
+sudo install -Dm644 docs/NETWORKS.md /usr/local/share/doc/limina/docs/NETWORKS.md
+sudo install -Dm644 packaging/README.md /usr/local/share/doc/limina/packaging/README.md
+sudo install -Dm644 packaging/windows/README.md \
+    /usr/local/share/doc/limina/packaging/windows/README.md
 sudo install -d -m755 /usr/share/gnome-shell/extensions/limina@limina.dev
 sudo install -m644 assets/gnome-shell/limina@limina.dev/metadata.json \
     assets/gnome-shell/limina@limina.dev/extension.js \

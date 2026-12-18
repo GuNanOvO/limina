@@ -166,6 +166,11 @@
                      Action="set"
                      System="yes" />
       </Component>
+      <Component Id="LicenseFiles" Guid="850CB374-14DC-4619-973D-F5B4F4ACB2F3">
+        <File Id="LicenseMit" Source="$(var.StageDir)\LICENSE-MIT" KeyPath="yes" />
+        <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" />
+        <File Id="LicenseInter" Source="$(var.StageDir)\crates\limina-agent\assets\LICENSE.txt" Name="LICENSE-INTER.txt" />
+      </Component>
     </ComponentGroup>
 
     <Component Id="NodeService" Directory="APPLICATIONFOLDER" Guid="$(var.ServiceComponentGuid)">

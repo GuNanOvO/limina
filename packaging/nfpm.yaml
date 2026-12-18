@@ -131,6 +131,46 @@ contents:
     dst: /usr/share/doc/limina/README.md
     file_info:
       mode: 0644
+  - src: README.zh-CN.md
+    dst: /usr/share/doc/limina/README.zh-CN.md
+    file_info:
+      mode: 0644
+  - src: LICENSE-MIT
+    dst: /usr/share/doc/limina/LICENSE-MIT
+    file_info:
+      mode: 0644
+  - src: LICENSE-APACHE
+    dst: /usr/share/doc/limina/LICENSE-APACHE
+    file_info:
+      mode: 0644
+  - src: crates/limina-agent/assets/LICENSE.txt
+    dst: /usr/share/doc/limina/crates/limina-agent/assets/LICENSE.txt
+    file_info:
+      mode: 0644
+  - src: SECURITY.md
+    dst: /usr/share/doc/limina/SECURITY.md
+    file_info:
+      mode: 0644
+  - src: CONTRIBUTING.md
+    dst: /usr/share/doc/limina/CONTRIBUTING.md
+    file_info:
+      mode: 0644
+  - src: docs/PLATFORMS.md
+    dst: /usr/share/doc/limina/docs/PLATFORMS.md
+    file_info:
+      mode: 0644
+  - src: docs/NETWORKS.md
+    dst: /usr/share/doc/limina/docs/NETWORKS.md
+    file_info:
+      mode: 0644
+  - src: packaging/README.md
+    dst: /usr/share/doc/limina/packaging/README.md
+    file_info:
+      mode: 0644
+  - src: packaging/windows/README.md
+    dst: /usr/share/doc/limina/packaging/windows/README.md
+    file_info:
+      mode: 0644
 
   # KWin edge plugin, copied by limina-setup into the target user's KWin
   # scripts directory. Keep the source tree layout under the package path.

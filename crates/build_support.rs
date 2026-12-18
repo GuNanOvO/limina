@@ -163,7 +163,7 @@ fn resource_script(
         let _ = writeln!(rc, "      VALUE \"FileDescription\", \"{description}\"");
         let _ = writeln!(rc, "      VALUE \"FileVersion\", \"{version}\"");
         let _ = writeln!(rc, "      VALUE \"InternalName\", \"{internal}\"");
-        rc.push_str("      VALUE \"LegalCopyright\", \"MIT OR Apache-2.0\"\n");
+        rc.push_str("      VALUE \"LegalCopyright\", \"Copyright (c) 2026 Limina contributors; MIT OR Apache-2.0\"\n");
         let _ = writeln!(rc, "      VALUE \"OriginalFilename\", \"{internal}.exe\"");
         rc.push_str("      VALUE \"ProductName\", \"Limina\"\n");
         let _ = writeln!(rc, "      VALUE \"ProductVersion\", \"{version}\"");

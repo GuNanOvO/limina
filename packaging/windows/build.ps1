@@ -89,6 +89,13 @@ try {
     } else {
         Write-Warning "No LICENSE* files exist in the repository root; the archive will not contain any."
     }
+    $interLicense = Join-Path $root "crates/limina-agent/assets/LICENSE.txt"
+    if (-not (Test-Path $interLicense -PathType Leaf)) {
+        throw "Inter font license is missing: $interLicense"
+    }
+    $interLicenseDir = Join-Path $stage "crates/limina-agent/assets"
+    New-Item -ItemType Directory -Force -Path $interLicenseDir | Out-Null
+    Copy-Item $interLicense (Join-Path $interLicenseDir "LICENSE.txt") -Force
 
     $scriptDir = Join-Path $stage "scripts"
     New-Item -ItemType Directory -Force -Path $scriptDir | Out-Null
