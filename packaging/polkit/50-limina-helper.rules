@@ -1,0 +1,11 @@
+// Limina: allow a locally active graphical session to start or stop the
+// socket-activated helper. Do not broaden this to other units, other verbs,
+// remote sessions, or inactive users.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "limina-helper.service" &&
+        (action.lookup("verb") == "start" || action.lookup("verb") == "stop") &&
+        subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

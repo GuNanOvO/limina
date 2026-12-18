@@ -212,6 +212,68 @@ fn limina_service_running() -> bool {
 }
 
 #[cfg(windows)]
+fn wait_limina_service_running() -> Result<(), crate::platform::ActionError> {
+    for _ in 0..50 {
+        if limina_service_running() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(crate::platform::ActionError::ServiceNotRunning)
+}
+
+#[cfg(any(windows, test))]
+const SERVICE_START_ACCESS_DENIED: i32 = 5;
+#[cfg(any(windows, test))]
+const SERVICE_START_ALREADY_RUNNING: i32 = 1056;
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceStartDisposition {
+    Wait,
+    Elevate,
+    Fail,
+}
+
+#[cfg(any(windows, test))]
+fn service_start_disposition(code: Option<i32>) -> ServiceStartDisposition {
+    match code {
+        Some(0) | Some(SERVICE_START_ALREADY_RUNNING) => ServiceStartDisposition::Wait,
+        Some(SERVICE_START_ACCESS_DENIED) => ServiceStartDisposition::Elevate,
+        _ => ServiceStartDisposition::Fail,
+    }
+}
+
+/// Start the installed service without elevation. The MSI/install script
+/// grants Console Logon users SERVICE_START, so this succeeds for the normal
+/// desktop session; access-denied falls back to the existing one-time UAC
+/// path for older installs or restricted ACLs.
+#[cfg(windows)]
+fn start_limina_service() -> Result<(), crate::platform::ActionError> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let system_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let sc = system_root.join("System32").join("sc.exe");
+    if !sc.is_file() {
+        return Err(crate::platform::ActionError::CommandMissing);
+    }
+    let output = Command::new(&sc)
+        .args(["start", LIMINA_NODE_SERVICE])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|_| crate::platform::ActionError::CommandFailed)?;
+    match service_start_disposition(output.status.code()) {
+        ServiceStartDisposition::Wait => wait_limina_service_running(),
+        ServiceStartDisposition::Elevate => start_limina_service_elevated(),
+        ServiceStartDisposition::Fail => Err(crate::platform::ActionError::ServiceStartFailed),
+    }
+}
+
+#[cfg(windows)]
 fn start_limina_service_elevated() -> Result<(), crate::platform::ActionError> {
     use std::path::PathBuf;
     use windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
@@ -227,13 +289,7 @@ fn start_limina_service_elevated() -> Result<(), crate::platform::ActionError> {
     if code != 0 && code != ERROR_SERVICE_ALREADY_RUNNING {
         return Err(crate::platform::ActionError::ServiceStartFailed);
     }
-    for _ in 0..50 {
-        if limina_service_running() {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    Err(crate::platform::ActionError::ServiceNotRunning)
+    wait_limina_service_running()
 }
 
 #[cfg(windows)]
@@ -831,7 +887,7 @@ pub(crate) mod setup {
 
     #[cfg(windows)]
     pub(crate) async fn run() -> Result<String, SetupError> {
-        match tokio::task::spawn_blocking(super::start_limina_service_elevated).await {
+        match tokio::task::spawn_blocking(super::start_limina_service).await {
             Ok(Ok(())) => Ok(String::new()),
             Ok(Err(error)) => Err(SetupError::SudoFailed(error.code().to_owned())),
             Err(_) => Err(SetupError::SudoFailed(
@@ -1342,6 +1398,35 @@ mod quoting_tests {
         assert_eq!(
             quote(r#"C:\Program Files\Limina \"quoted" dir\"#),
             r#""C:\Program Files\Limina \\\"quoted\" dir\\""#
+        );
+    }
+}
+
+#[cfg(test)]
+mod service_start_tests {
+    use super::{ServiceStartDisposition, service_start_disposition};
+
+    #[test]
+    fn service_start_disposition_uses_acl_then_uac_fallback() {
+        assert_eq!(
+            service_start_disposition(Some(0)),
+            ServiceStartDisposition::Wait
+        );
+        assert_eq!(
+            service_start_disposition(Some(1056)),
+            ServiceStartDisposition::Wait
+        );
+        assert_eq!(
+            service_start_disposition(Some(5)),
+            ServiceStartDisposition::Elevate
+        );
+        assert_eq!(
+            service_start_disposition(Some(1060)),
+            ServiceStartDisposition::Fail
+        );
+        assert_eq!(
+            service_start_disposition(None),
+            ServiceStartDisposition::Fail
         );
     }
 }

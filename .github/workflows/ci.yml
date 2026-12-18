@@ -41,7 +41,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Installer checks
-        run: sh packaging/test-get-limina.sh
+        run: |
+          sh packaging/test-get-limina.sh
+          python3 tools/check_packaging_security.py
       - name: Test
         run: cargo test --workspace --all-targets
 

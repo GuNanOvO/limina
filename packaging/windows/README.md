@@ -41,8 +41,10 @@ supplied by the release pipeline.
   while the default-enabled `Clipboard` feature is installed, including
   Modify/Repair). Also included: restart on all three service failures at
   5-second intervals (reset after one day), `LIMINA_LOG_FILE` in the service
-  key, inbound firewall rules grouped as `Limina` for TCP 7381/7382 and UDP
-  7383/7384 on Domain + Private only (Public is never opened), a default
+  key, a `PermissionEx` service ACL that adds query/start/stop for the
+  local Console Logon group while SYSTEM and Administrators keep full
+  control, inbound firewall rules grouped as `Limina` for TCP 7381/7382 and
+  UDP 7383/7384 on Domain + Private only (Public is never opened), a default
   Start Menu shortcut, an optional desktop shortcut, default per-machine
   autostart under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`, and a
   post-install/upgrade/repair launch of `limina-agent.exe` through the
@@ -68,7 +70,9 @@ supplied by the release pipeline.
   fully quoted `ImagePath` directly into the service key, stores
   `LIMINA_LOG_FILE` in the service `Environment` value, configures automatic
   restart (all three failures restart after 5 seconds, reset after one day),
-  creates the same Domain + Private firewall rules in group `Limina`, and protects
+  applies the same Console Logon query/start/stop service ACL used by the MSI
+  (`sc.exe sdset`, SID `S-1-2-1`; SYSTEM and Administrators retain full
+  control), creates the same Domain + Private firewall rules in group `Limina`, and protects
   `%ProgramData%\Limina`, `config`, and `runtime` with an explicit
   SYSTEM + Administrators DACL using well-known SIDs. `-Upgrade` stops the
   existing service, waits for `Stopped`, takes ownership of data files that
@@ -79,15 +83,18 @@ supplied by the release pipeline.
   Pass `-Clipboard` to opt into clipboard sharing by appending `--clipboard`
   to the service command line; it is off by default. The script registers the
   service and per-session helper but does not install or autostart the tray
-  agent. Unsigned development ZIPs require `-RequireSignature:$false` after
-  reviewing the binaries; signed releases use the default signature check.
+  agent. The ACL is reapplied when `-Upgrade` recreates the service, so the
+  tray can start/stop it without another UAC prompt; the agent first tries a
+  non-elevated SCM start and only falls back to UAC when the ACL is missing. Unsigned development ZIPs
+  require `-RequireSignature:$false` after reviewing the binaries; signed
+  releases use the default signature check.
 - `uninstall-service.ps1` waits for `Stopped` before deleting the service,
   waits for the service to disappear, and removes all firewall rules in the
   `Limina` group.
 - `service-status.ps1` lists the control and helper named pipes, attempts a
   short connection to the control pipe, reports `limina-helper` processes
-  with PID, session, start time, and path, and shows whether the service
-  command line has `--clipboard` enabled.
+  with PID, session, start time, and path, shows the effective service SDDL,
+  and shows whether the service command line has `--clipboard` enabled.
 
 ## Paths and private files
 
@@ -148,7 +155,8 @@ MSI, run:
 ```
 
 The script installs silently, asserts the service, binaries, data directories,
-and Domain/Private firewall rules, then uninstalls and asserts their removal.
+the Console Logon service ACL (before and after a same-version upgrade), and
+Domain/Private firewall rules, then uninstalls and asserts their removal.
 It refuses to run when a Limina service or firewall rules already exist. The
 Windows CI workflow runs this smoke test and the release workflow gates
 Windows packages on the Windows format, clippy, and test job.

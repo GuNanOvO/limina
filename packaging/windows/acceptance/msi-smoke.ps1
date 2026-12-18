@@ -64,6 +64,31 @@ function Get-LiminaRuleSummary {
     @($items)
 }
 
+function Assert-ServiceAcl {
+    $output = (& sc.exe sdshow LiminaNode 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) {
+        throw "sc.exe sdshow LiminaNode failed: $output"
+    }
+    if ($output -notmatch ';;;SY\)' -or $output -notmatch ';;;BA\)') {
+        throw "LiminaNode ACL is missing SYSTEM or Administrators: $output"
+    }
+    $match = [regex]::Match($output, '\(A;;([^;]*);;;S-1-2-1\)')
+    if (-not $match.Success) {
+        throw "LiminaNode ACL is missing the Console Logon ACE: $output"
+    }
+    $rights = $match.Groups[1].Value
+    foreach ($right in @('CC', 'LC', 'SW', 'RP', 'WP', 'LO', 'CR', 'RC')) {
+        if ($rights -notmatch $right) {
+            throw "LiminaNode Console Logon ACE is missing $right`: $rights"
+        }
+    }
+    foreach ($forbidden in @('DC', 'WD', 'WO', 'SD')) {
+        if ($rights -match $forbidden) {
+            throw "LiminaNode Console Logon ACE grants forbidden $forbidden`: $rights"
+        }
+    }
+}
+
 function Get-MsiProductVersion([string]$Path) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $database = $installer.OpenDatabase($Path, 0)
@@ -157,6 +182,7 @@ try {
             throw "service ImagePath missing $token`: $($service.PathName)"
         }
     }
+    Assert-ServiceAcl
 
     $rules = Get-LiminaRuleSummary
     foreach ($port in @('7381', '7382', '7383', '7384')) {
@@ -201,6 +227,7 @@ try {
         Wait-Until { -not (Get-Process -Id $oldAgentPid -ErrorAction SilentlyContinue) } $closeTimeoutSeconds 'old limina-agent.exe close during same-version upgrade'
     }
     Wait-Until { (Get-Service -Name LiminaNode -ErrorAction SilentlyContinue).Status -eq 'Running' } $TimeoutSeconds 'LiminaNode service Running after same-version upgrade'
+    Assert-ServiceAcl
     $remainingAgents = Get-InstalledAgentProcesses $installDir
     if ($remainingAgents.Count -gt 0) {
         $detail = ($remainingAgents | ForEach-Object { "$($_.ProcessId):$($_.ExecutablePath)" }) -join ', '

@@ -183,6 +183,12 @@
                       Start="auto"
                       ErrorControl="normal"
                       Arguments="--service --discovery --config-dir &quot;[CommonAppDataFolder]Limina\config&quot; --runtime-dir &quot;[CommonAppDataFolder]Limina\runtime&quot; $(var.ServiceExtraArguments) [LiminaClipboardArgs]">
+        <!-- Keep in sync with install-service.ps1. Console Logon only (not
+             RDP/interactive network logons); SYSTEM and Administrators keep
+             full control. The service needs start/stop/query for the tray
+             lifecycle, but not change-config or delete. -->
+        <PermissionEx Id="LiminaNodeServiceAcl"
+                      Sddl="D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;S-1-2-1)" />
         <util:ServiceConfig ServiceName="LiminaNode"
                             FirstFailureActionType="restart"
                             SecondFailureActionType="restart"

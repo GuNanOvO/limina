@@ -41,6 +41,8 @@ if (-not $service) {
         $clipboard = [regex]::IsMatch($imagePath, '(?i)(^|\s)--clipboard(?=\s|$)')
         Write-Output "clipboard: $(if ($clipboard) { 'enabled' } else { 'disabled' })"
     }
+    $sddl = (& sc.exe sdshow $ServiceName 2>$null | Where-Object { $_ -match '^D:' } | Select-Object -First 1)
+    if ($sddl) { Write-Output "security: $sddl" }
 }
 
 $control = @(Get-LiminaPipeName 'limina-control')

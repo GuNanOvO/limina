@@ -219,6 +219,14 @@ if ($LASTEXITCODE -ne 0) { throw "could not configure the service restart policy
 & sc.exe description $ServiceName "Limina input service (opt-in lock/UAC secure-desktop input)" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "could not set the service description" }
 
+# Keep in sync with PermissionEx in limina.wxs. Only members of Console Logon
+# (the local physical console, not RDP) may query, start, and stop this
+# service; SYSTEM and Administrators retain full control. IU/AU would also
+# cover remote interactive logons and is deliberately not granted.
+$serviceSddl = 'D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;S-1-2-1)'
+& sc.exe sdset $ServiceName $serviceSddl | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "could not set the service security descriptor" }
+
 Set-LiminaFirewallRules
 
 Start-Service -Name $ServiceName
@@ -232,5 +240,6 @@ Write-Output "config:  $configDir"
 Write-Output "runtime: $runtimeDir"
 Write-Output "log:     $logFile"
 Write-Output "firewall: inbound TCP 7381/7382 and UDP 7383/7384 on Domain + Private only"
+Write-Output "service ACL: console users may query/start/stop; SYSTEM and Administrators retain full control"
 Write-Output "clipboard: $(if ($Clipboard) { 'enabled (opt-in)' } else { 'disabled (opt-in with -Clipboard)' })"
 Write-Output "lock-screen/UAC input: opt-in via 'limina admin-windows on' and 'limina remote-unlock on' (installed service only)"

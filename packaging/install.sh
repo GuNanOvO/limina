@@ -59,6 +59,8 @@ sudo install -Dm644 packaging/modules-load/limina.conf /etc/modules-load.d/limin
 sudo install -Dm644 packaging/systemd/limina-helper.service /etc/systemd/system/limina-helper.service
 sudo install -Dm644 packaging/systemd/limina-helper.socket /etc/systemd/system/limina-helper.socket
 sudo install -Dm644 packaging/systemd/limina-system.service /etc/systemd/system/limina-system.service
+sudo install -Dm644 packaging/polkit/50-limina-helper.rules \
+    /usr/share/polkit-1/rules.d/50-limina-helper.rules
 sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
 sudo install -Dm644 packaging/desktop/limina-agent.desktop /usr/share/applications/limina-agent.desktop
 sudo install -Dm644 assets/branding/limina-logo.svg /usr/share/icons/hicolor/scalable/apps/limina.svg
@@ -161,6 +163,7 @@ if [ -S "/run/user/$TARGET_UID/bus" ]; then
 fi
 
 sudo systemctl daemon-reload
+sudo systemctl reload polkit >/dev/null 2>&1 || true
 
 cat <<EOF
 

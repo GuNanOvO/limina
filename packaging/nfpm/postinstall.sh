@@ -177,6 +177,9 @@ fi
 
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
+    # Rules are read at polkitd startup or on reload; package scripts cannot
+    # rely on the daemon watching the vendor rules directory.
+    systemctl reload polkit >/dev/null 2>&1 || true
 
     # Preserve the pre-upgrade state. A fresh package install must not enable
     # or start anything; limina-setup performs the explicit first-run step.

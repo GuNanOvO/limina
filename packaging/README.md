@@ -18,6 +18,12 @@ This tree contains the system integration for the current build.
 - The desktop user owns `/run/limina/control.sock` (the unit chowns it to
   `LIMINA_TARGET_UID`) and may use it for status, pairing, enable/disable, and
   edge hints. The helper socket itself requires the `limina` system-user uid.
+- `/usr/share/polkit-1/rules.d/50-limina-helper.rules` grants only a locally
+  active graphical session permission to start or stop
+  `limina-helper.service` through systemd's `manage-units` action. The rule
+  does not cover other units, other verbs, remote sessions, inactive users,
+  or the daemon/helper's control channels. The user-level `limina-agent` and
+  `limina-bridge` units continue to use direct `systemctl --user`.
 
 ## Transport
 
@@ -164,6 +170,9 @@ sudo apt install ./dist/packages/limina_0.4.0_amd64.deb
 The package restarts only components that were running before the upgrade:
 an active daemon and helper socket, a running helper process, bridge, and
 tray are stopped, replaced, and started again from the new package binaries.
+The post-install hook also installs/reloads the narrow helper polkit rule so
+existing sessions can start or stop the helper without broadening systemd
+unit management.
 If no Limina process was running, the install leaves every service stopped
 and does not open the GUI. Manual tray or bridge processes are detected as
 running too. The hook recursively fixes `/var/lib/limina` ownership, removes
