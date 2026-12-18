@@ -21,6 +21,7 @@ pub(crate) fn side_aligned_position(
 #[derive(Clone, Debug)]
 pub(crate) struct DeviceShape {
     pub(crate) outputs: Vec<(i32, i32, u16, u16)>,
+    pub(crate) ids: Vec<u16>,
     pub(crate) width: i32,
     pub(crate) height: i32,
 }
@@ -72,7 +73,7 @@ pub(crate) fn canvas_shapes(
     let mut shapes = BTreeMap::new();
     for node in nodes {
         let hex_peer = peer_hex(node.peer);
-        let mut outputs: Vec<(i32, i32, u16, u16)> = peer_outputs
+        let mut records: Vec<(u16, i32, i32, u16, u16)> = peer_outputs
             .iter()
             .find(|report| report.peer_id == hex_peer)
             .map(|report| {
@@ -80,19 +81,20 @@ pub(crate) fn canvas_shapes(
                     .outputs
                     .iter()
                     .filter(|output| output.width > 0 && output.height > 0)
-                    .map(|output| (output.x, output.y, output.width, output.height))
+                    .map(|output| (output.id, output.x, output.y, output.width, output.height))
                     .collect()
             })
             .unwrap_or_default();
-        if outputs.is_empty() {
-            outputs.push((0, 0, 1920, 1080));
+        if records.is_empty() {
+            records.push((0, 0, 0, 1920, 1080));
         }
-        let min_x = outputs.iter().map(|(x, _, _, _)| *x).min().unwrap_or(0);
-        let min_y = outputs.iter().map(|(_, y, _, _)| *y).min().unwrap_or(0);
-        for output in &mut outputs {
-            output.0 -= min_x;
-            output.1 -= min_y;
-        }
+        let min_x = records.iter().map(|(_, x, _, _, _)| *x).min().unwrap_or(0);
+        let min_y = records.iter().map(|(_, _, y, _, _)| *y).min().unwrap_or(0);
+        let ids = records.iter().map(|(id, _, _, _, _)| *id).collect();
+        let outputs: Vec<(i32, i32, u16, u16)> = records
+            .into_iter()
+            .map(|(_, x, y, width, height)| (x - min_x, y - min_y, width, height))
+            .collect();
         let width = outputs
             .iter()
             .map(|(x, _, w, _)| x + i32::from(*w))
@@ -109,6 +111,7 @@ pub(crate) fn canvas_shapes(
             node.peer.0,
             DeviceShape {
                 outputs,
+                ids,
                 width,
                 height,
             },

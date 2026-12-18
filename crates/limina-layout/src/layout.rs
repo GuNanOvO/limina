@@ -48,7 +48,7 @@ impl Layout {
             if !ids.contains(&edge.from_output) {
                 return Err(LayoutError::UnknownOutput(edge.from_output));
             }
-            if !seen.insert((edge.from_output, edge.side)) {
+            if !seen.insert((edge.from_output, edge.side, edge.to_peer, edge.to_output)) {
                 return Err(LayoutError::DuplicateEdge {
                     from_output: edge.from_output,
                     side: edge.side,
@@ -92,6 +92,14 @@ impl Layout {
             .iter()
             .find(|edge| edge.from_output == from_output && edge.side == side)
             .map(|edge| (edge.to_peer, edge.to_output))
+    }
+
+    /// All neighbours sharing one physical output side. Calibration ranges
+    /// select one of them from the pointer coordinate.
+    pub fn resolve_all(&self, from_output: u16, side: Side) -> impl Iterator<Item = &LayoutEdge> {
+        self.edges
+            .iter()
+            .filter(move |edge| edge.from_output == from_output && edge.side == side)
     }
 }
 

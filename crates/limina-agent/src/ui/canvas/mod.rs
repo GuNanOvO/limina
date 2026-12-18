@@ -340,6 +340,7 @@ mod canvas_tests {
                 peer,
                 DeviceShape {
                     outputs: vec![(0, 0, 100, 100)],
+                    ids: vec![0],
                     width: 100,
                     height: 100,
                 },

@@ -307,6 +307,98 @@ impl Topology {
         Ok(Some(self.announcement()))
     }
 
+    /// Derive seams from every node's real output rectangles. The node
+    /// position is the desktop origin and each output is relative to it.
+    /// Every adjacent output pair becomes one seam, so a single remote edge
+    /// can border two local outputs and each local output can face a
+    /// different neighbour.
+    pub fn sync_edges_from_outputs(
+        &mut self,
+        local: PeerId,
+        outputs: &[(PeerId, Vec<OutputAnnounce>)],
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        use std::collections::HashMap;
+        let mut geometry: HashMap<PeerId, Vec<OutputAnnounce>> = HashMap::new();
+        for node in &self.announce.nodes {
+            let fallback = OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: String::new(),
+            };
+            let mut node_outputs = outputs
+                .iter()
+                .find(|(peer, _)| *peer == node.peer)
+                .map(|(_, outputs)| outputs.clone())
+                .filter(|outputs| !outputs.is_empty())
+                .unwrap_or_else(|| vec![fallback]);
+            for output in &mut node_outputs {
+                output.x = output.x.saturating_add(node.x);
+                output.y = output.y.saturating_add(node.y);
+                if output.width == 0 {
+                    output.width = 1;
+                }
+                if output.height == 0 {
+                    output.height = 1;
+                }
+            }
+            geometry.insert(node.peer, node_outputs);
+        }
+
+        let peers: Vec<PeerId> = self.announce.nodes.iter().map(|node| node.peer).collect();
+        let mut seams = Vec::new();
+        for (index, from) in peers.iter().enumerate() {
+            for to in peers.iter().skip(index + 1) {
+                let (Some(from_outputs), Some(to_outputs)) = (geometry.get(from), geometry.get(to))
+                else {
+                    continue;
+                };
+                for from_output in from_outputs {
+                    for to_output in to_outputs {
+                        for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+                            if !output_gap(from_output, side, to_output).is_some_and(|gap| gap >= 0)
+                                || perpendicular_overlap(from_output, side, to_output).is_none()
+                            {
+                                continue;
+                            }
+                            seams.push(TopologyEdge {
+                                from: *from,
+                                from_output: from_output.id,
+                                side,
+                                to: *to,
+                                to_output: to_output.id,
+                            });
+                            seams.push(TopologyEdge {
+                                from: *to,
+                                from_output: to_output.id,
+                                side: side.opposite(),
+                                to: *from,
+                                to_output: from_output.id,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        seams.sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
+        seams.dedup();
+        if self.announce.edges == seams {
+            return Ok(None);
+        }
+        let previous = self.announce.clone();
+        self.announce.edges = seams;
+        self.announce.author = local;
+        self.bump();
+        if let Err(err) = validate_topology(&self.announce) {
+            self.announce = previous;
+            return Err(err);
+        }
+        Ok(Some(self.announcement()))
+    }
+
     /// Preview the geometric edge set without mutating or persisting it.
     /// Confirmation is an explicit second step (the caller applies the
     /// returned announcement); cancellation is simply dropping it.
@@ -590,6 +682,13 @@ impl Topology {
         side: Side,
         to: PeerId,
     ) -> Result<TopologyAnnounce, LayoutError> {
+        if from == to {
+            return Err(LayoutError::SelfEdge(from));
+        }
+        // The legacy single-output editor assigns a whole side. Replace every
+        // seam on that slot; per-output callers use set_edge_outputs instead.
+        self.remove_slot(from, 0, side);
+        self.remove_slot(to, 0, side.opposite());
         self.set_edge_outputs(local, from, 0, side, to, 0)
     }
 
@@ -616,11 +715,8 @@ impl Topology {
         }
         let reciprocal = side.opposite();
         let previous = self.announce.clone();
-        self.remove_slot(from, from_output, side);
-        self.remove_slot(to, to_output, reciprocal);
-        self.announce.edges.retain(|edge| {
-            !((edge.from == from && edge.to == to) || (edge.from == to && edge.to == from))
-        });
+        self.remove_seam(from, from_output, side, to, to_output);
+        self.remove_seam(to, to_output, reciprocal, from, from_output);
         self.announce.edges.push(TopologyEdge {
             from,
             side,
@@ -647,9 +743,32 @@ impl Topology {
         Ok(self.announcement())
     }
 
+    /// Drop one exact seam and its reciprocal, leaving other seams on the
+    /// same physical edge intact.
+    fn remove_seam(
+        &mut self,
+        from: PeerId,
+        from_output: u16,
+        side: Side,
+        to: PeerId,
+        to_output: u16,
+    ) {
+        self.announce.edges.retain(|edge| {
+            !((edge.from == from
+                && edge.from_output == from_output
+                && edge.side == side
+                && edge.to == to
+                && edge.to_output == to_output)
+                || (edge.from == to
+                    && edge.from_output == to_output
+                    && edge.side == side.opposite()
+                    && edge.to == from
+                    && edge.to_output == from_output))
+        });
+    }
+
     /// Drop every edge occupying one output side, including its reciprocal.
-    /// A new link replaces a conflicting neighbour instead of leaving two
-    /// addresses on the same physical edge.
+    /// Used when a caller explicitly clears a slot rather than one seam.
     fn remove_slot(&mut self, from: PeerId, from_output: u16, side: Side) {
         while let Some(edge) = self
             .announce
@@ -685,22 +804,11 @@ impl Topology {
         from_output: u16,
         side: Side,
     ) -> Result<Option<TopologyAnnounce>, LayoutError> {
-        let Some(edge) = self
-            .announce
-            .edges
-            .iter()
-            .find(|edge| edge.from == from && edge.from_output == from_output && edge.side == side)
-            .copied()
-        else {
+        let before = self.announce.edges.len();
+        self.remove_slot(from, from_output, side);
+        if self.announce.edges.len() == before {
             return Ok(None);
-        };
-        self.announce.edges.retain(|candidate| *candidate != edge);
-        self.announce.edges.retain(|candidate| {
-            !(candidate.from == edge.to
-                && candidate.to_output == edge.from_output
-                && candidate.side == side.opposite()
-                && candidate.to == from)
-        });
+        }
         self.announce.author = local;
         self.bump();
         Ok(Some(self.announcement()))
@@ -822,6 +930,19 @@ impl Topology {
     }
 }
 
+fn output_gap(from: &OutputAnnounce, side: Side, to: &OutputAnnounce) -> Option<i32> {
+    let from_right = from.x.saturating_add(i32::from(from.width));
+    let from_bottom = from.y.saturating_add(i32::from(from.height));
+    let to_right = to.x.saturating_add(i32::from(to.width));
+    let to_bottom = to.y.saturating_add(i32::from(to.height));
+    Some(match side {
+        Side::Right => to.x.checked_sub(from_right)?,
+        Side::Left => from.x.checked_sub(to_right)?,
+        Side::Bottom => to.y.checked_sub(from_bottom)?,
+        Side::Top => from.y.checked_sub(to_bottom)?,
+    })
+}
+
 fn node_output(node: &TopologyNode) -> OutputAnnounce {
     OutputAnnounce {
         id: 0,
@@ -872,9 +993,7 @@ fn validate_topology(announce: &TopologyAnnounce) -> Result<(), LayoutError> {
             return Err(LayoutError::DuplicateNode(node.peer));
         }
     }
-    let mut sides = std::collections::HashSet::new();
-    let mut neighbours: std::collections::HashMap<PeerId, std::collections::HashSet<PeerId>> =
-        std::collections::HashMap::new();
+    let mut directed = std::collections::HashSet::new();
     for edge in &announce.edges {
         if !nodes.contains(&edge.from) {
             return Err(LayoutError::UnknownNode(edge.from));
@@ -885,11 +1004,17 @@ fn validate_topology(announce: &TopologyAnnounce) -> Result<(), LayoutError> {
         if edge.from == edge.to {
             return Err(LayoutError::SelfEdge(edge.from));
         }
-        if !sides.insert((edge.from, edge.from_output, edge.side)) {
-            return Err(LayoutError::DuplicateSide(edge.from, edge.side));
-        }
-        if !neighbours.entry(edge.from).or_default().insert(edge.to) {
-            return Err(LayoutError::DuplicateNeighbour(edge.from, edge.to));
+        if !directed.insert((
+            edge.from,
+            edge.from_output,
+            edge.side,
+            edge.to,
+            edge.to_output,
+        )) {
+            return Err(LayoutError::DuplicateEdge {
+                from_output: edge.from_output,
+                side: edge.side,
+            });
         }
         let reciprocal = announce.edges.iter().any(|candidate| {
             candidate.from == edge.to

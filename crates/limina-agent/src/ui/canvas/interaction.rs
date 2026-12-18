@@ -223,7 +223,29 @@ pub(super) fn commit_positions(
             positions.insert(node.peer.0, egui::pos2(x as f32, y as f32));
         }
     }
-    let synced = match edited.sync_edges_from_positions(author, release.sizes) {
+    let node_outputs: Vec<(limina_proto::PeerId, Vec<limina_proto::OutputAnnounce>)> = release
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            let shape = release.shapes.get(&node.peer.0)?;
+            let outputs = shape
+                .ids
+                .iter()
+                .zip(shape.outputs.iter())
+                .map(|(id, (x, y, width, height))| limina_proto::OutputAnnounce {
+                    id: *id,
+                    x: *x,
+                    y: *y,
+                    width: *width,
+                    height: *height,
+                    scale_milli: 1000,
+                    seat: "seat0".to_owned(),
+                })
+                .collect();
+            Some((node.peer, outputs))
+        })
+        .collect();
+    let synced = match edited.sync_edges_from_outputs(author, &node_outputs) {
         Ok(Some(announce)) => announce,
         Ok(None) => edited.announcement(),
         Err(err) => {

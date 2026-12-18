@@ -69,11 +69,19 @@ mod tests {
             }),
             Err(LayoutError::StaleRevision)
         );
-        assert!(matches!(
-            layout.apply(LayoutAnnounce {
+        layout
+            .apply(LayoutAnnounce {
                 revision: 2,
                 outputs: vec![output(0)],
                 edges: vec![edge(0, Side::Right, 2), edge(0, Side::Right, 3)],
+            })
+            .expect("two neighbours share a side");
+        assert_eq!(layout.resolve_all(0, Side::Right).count(), 2);
+        assert!(matches!(
+            layout.apply(LayoutAnnounce {
+                revision: 3,
+                outputs: vec![output(0)],
+                edges: vec![edge(0, Side::Right, 2), edge(0, Side::Right, 2)],
             }),
             Err(LayoutError::DuplicateEdge { .. })
         ));
@@ -123,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn topology_rejects_half_edges_and_duplicate_neighbours() {
+    fn topology_allows_multiple_edges_between_the_same_nodes() {
         let a = peer(1);
         let b = peer(2);
         let half = TopologyAnnounce {
@@ -166,7 +174,7 @@ mod tests {
         topology.upsert_node(b, "b").expect("add");
         topology.set_edge(a, a, Side::Right, b).expect("right");
         assert!(topology.set_edge(a, a, Side::Left, b).is_ok());
-        assert_eq!(topology.edges().len(), 2);
+        assert_eq!(topology.edges().len(), 4);
     }
 
     #[test]
