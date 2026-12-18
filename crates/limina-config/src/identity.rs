@@ -934,9 +934,7 @@ mod tests {
         );
         assert_eq!(
             private_acl_sddl(owner, true),
-            format!(
-                "O:{owner}D:P(A;OICI;FA;;;{owner})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-            )
+            format!("O:{owner}D:P(A;OICI;FA;;;{owner})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
         );
     }
 }
