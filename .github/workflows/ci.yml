@@ -8,11 +8,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -38,3 +44,43 @@ jobs:
         run: sh packaging/test-get-limina.sh
       - name: Test
         run: cargo test --workspace --all-targets
+
+  security:
+    name: Dependency audit and policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-audit and cargo-deny
+        run: |
+          cargo install --locked cargo-audit --version 0.23.0
+          cargo install --locked cargo-deny --version 0.22.3
+      - name: Audit dependencies
+        run: cargo audit
+      - name: Check dependency and license policy
+        run: cargo deny check
+
+  sbom:
+    name: CycloneDX SBOM (optional)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-cyclonedx
+        run: cargo install --locked cargo-cyclonedx --version 0.5.10
+      - name: Generate SBOMs
+        run: |
+          cargo cyclonedx --format json --spec-version 1.5 \
+            --override-filename limina-sbom.cdx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cyclonedx-sbom
+          path: crates/*/limina-sbom.cdx.json
+          if-no-files-found: error
