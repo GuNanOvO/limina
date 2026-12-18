@@ -60,6 +60,10 @@ impl Paths {
     pub fn settings_path(&self) -> PathBuf {
         self.config_dir.join(SETTINGS_FILE)
     }
+
+    pub fn alignment_path(&self) -> PathBuf {
+        self.config_dir.join(crate::alignment::ALIGNMENT_FILE)
+    }
 }
 
 /// Default configuration directory without requiring a runtime directory.

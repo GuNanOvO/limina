@@ -717,6 +717,7 @@ impl Runtime {
             tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, "ignoring topology that disagrees with known membership; awaiting snapshot");
             return;
         }
+        let topology_for_store = topology.clone();
         let applied = {
             let mut state = self
                 .network
@@ -736,6 +737,7 @@ impl Runtime {
             applied
         };
         if applied {
+            self.persist_alignments(&network, &topology_for_store);
             refresh_network_status(
                 &self.shared_status,
                 &self.network.network_state,
@@ -1598,6 +1600,28 @@ impl Runtime {
         let _ = reply.send(Reply::ok(format!("network {network} closed"), None));
     }
 
+    fn persist_alignments(&self, network: &str, topology: &TopologyAnnounce) {
+        let path = self
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .path()
+            .parent()
+            .map(|parent| parent.join(limina_config::ALIGNMENT_FILE));
+        let Some(path) = path else {
+            return;
+        };
+        match limina_config::AlignmentStore::load(path) {
+            Ok(mut store) => {
+                let _ = store.replace(network, topology.alignments.clone());
+            }
+            Err(err) => {
+                tracing::warn!(%err, "could not load the alignment store");
+            }
+        }
+    }
+
     pub(super) async fn on_set_topology(
         &mut self,
         topology: TopologyAnnounce,
@@ -1720,6 +1744,7 @@ impl Runtime {
         };
         match stored {
             Ok(()) => {
+                self.persist_alignments(&network, &topology);
                 self.mesh
                     .broadcast(MeshMessage::Topology {
                         network: network.clone(),
@@ -3331,75 +3356,53 @@ fn merge_same_epoch_topology(
     }
 
     let mut edges: Vec<TopologyEdge> = Vec::new();
-    let mut accepted_pairs: HashSet<(PeerId, PeerId)> = HashSet::new();
-    let mut used_sides: HashSet<(PeerId, u16, u8)> = HashSet::new();
-    let mut used_neighbors: HashSet<(PeerId, PeerId)> = HashSet::new();
+    let mut seen_edges: HashSet<(PeerId, u16, u8, PeerId, u16)> = HashSet::new();
     for topology in [winner, loser].into_iter().flatten() {
-        let mut candidates = topology.edges.clone();
-        candidates.sort_by_key(|edge| {
-            (
-                edge.from.0,
-                edge.from_output,
-                edge.side as u8,
-                edge.to.0,
-                edge.to_output,
-            )
-        });
-        let mut reverse_by_key: HashMap<(PeerId, PeerId, u16, u16, u8), TopologyEdge> =
-            HashMap::new();
-        for candidate in &topology.edges {
-            reverse_by_key.insert(
-                (
-                    candidate.from,
-                    candidate.to,
-                    candidate.from_output,
-                    candidate.to_output,
-                    candidate.side as u8,
-                ),
-                *candidate,
-            );
-        }
-        for edge in candidates {
-            let pair = if edge.from.0 <= edge.to.0 {
-                (edge.from, edge.to)
-            } else {
-                (edge.to, edge.from)
-            };
-            if accepted_pairs.contains(&pair)
-                || !nodes.contains_key(&edge.from)
+        for edge in &topology.edges {
+            if !nodes.contains_key(&edge.from)
                 || !nodes.contains_key(&edge.to)
                 || edge.from == edge.to
             {
                 continue;
             }
-            let Some(reverse) = reverse_by_key.get(&(
-                edge.to,
-                edge.from,
-                edge.to_output,
-                edge.from_output,
-                edge.side.opposite() as u8,
-            )) else {
-                continue;
-            };
-            let reverse = *reverse;
-            let side_key = (edge.from, edge.from_output, edge.side as u8);
-            let reverse_side_key = (reverse.from, reverse.from_output, reverse.side as u8);
-            if used_sides.contains(&side_key)
-                || used_sides.contains(&reverse_side_key)
-                || used_neighbors.contains(&(edge.from, edge.to))
-                || used_neighbors.contains(&(edge.to, edge.from))
+            let reverse = topology.edges.iter().any(|candidate| {
+                candidate.from == edge.to
+                    && candidate.from_output == edge.to_output
+                    && candidate.side == edge.side.opposite()
+                    && candidate.to == edge.from
+                    && candidate.to_output == edge.from_output
+            });
+            if !reverse
+                || !seen_edges.insert((
+                    edge.from,
+                    edge.from_output,
+                    edge.side as u8,
+                    edge.to,
+                    edge.to_output,
+                ))
             {
                 continue;
             }
-            used_sides.insert(side_key);
-            used_sides.insert(reverse_side_key);
-            used_neighbors.insert((edge.from, edge.to));
-            used_neighbors.insert((edge.to, edge.from));
-            edges.push(edge);
-            if reverse != edge {
-                edges.push(reverse);
+            edges.push(*edge);
+        }
+    }
+    edges.sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
+    let mut alignments = Vec::new();
+    let mut seen_keys = HashSet::new();
+    for topology in [winner, loser].into_iter().flatten() {
+        for calibration in &topology.alignments {
+            if seen_keys.insert(calibration.key.clone())
+                && edges.iter().any(|edge| {
+                    edge.from == calibration.key.first.peer
+                        && edge.from_output == calibration.key.first.output
+                        && edge.side == calibration.key.first.side
+                        && edge.to == calibration.key.second.peer
+                        && edge.to_output == calibration.key.second.output
+                        && edge.side.opposite() == calibration.key.second.side
+                })
+            {
+                alignments.push(calibration.clone());
             }
-            accepted_pairs.insert(pair);
         }
     }
 
@@ -3409,6 +3412,7 @@ fn merge_same_epoch_topology(
         nodes: sorted_nodes(&nodes),
         edges,
         aligned,
+        alignments,
     };
     limina_layout::Topology::from_announcement(merged.clone())
         .ok()

@@ -257,6 +257,8 @@ pub struct TopologyAnnounce {
     /// instead of proportional 0..1000 mapping.
     #[serde(default)]
     pub aligned: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alignments: Vec<SeamCalibration>,
 }
 
 /// Clipboard payload limits. Large images/files are chunked and never use
@@ -714,6 +716,8 @@ pub struct SeamCalibration {
     pub v0: f64,
     pub v1: f64,
 }
+
+impl Eq for SeamCalibration {}
 
 impl SeamCalibration {
     pub fn new(

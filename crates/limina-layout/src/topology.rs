@@ -3,8 +3,8 @@
 use std::fmt;
 
 use limina_proto::{
-    LayoutAnnounce, LayoutEdge, NodePresence, OutputAnnounce, PeerId, Side, TopologyAnnounce,
-    TopologyEdge, TopologyNode,
+    LayoutAnnounce, LayoutEdge, NodePresence, OutputAnnounce, PeerId, SeamCalibration, SeamKey,
+    Side, TopologyAnnounce, TopologyEdge, TopologyNode,
 };
 
 use crate::edge::perpendicular_overlap;
@@ -28,6 +28,7 @@ pub enum LayoutError {
     DuplicateSide(PeerId, Side),
     MissingReciprocal(PeerId, Side),
     DuplicateNeighbour(PeerId, PeerId),
+    InvalidCalibration,
     TopologyRevisionOverflow,
 }
 
@@ -102,6 +103,7 @@ impl Topology {
                 }],
                 edges: Vec::new(),
                 aligned: false,
+                alignments: Vec::new(),
             },
         }
     }
@@ -129,6 +131,98 @@ impl Topology {
 
     pub fn edges(&self) -> &[TopologyEdge] {
         &self.announce.edges
+    }
+
+    pub fn calibrations(&self) -> &[SeamCalibration] {
+        &self.announce.alignments
+    }
+
+    pub fn calibration(&self, key: &SeamKey) -> Option<&SeamCalibration> {
+        self.announce
+            .alignments
+            .iter()
+            .find(|calibration| &calibration.key == key)
+    }
+
+    /// Replace the calibration for one seam. The seam must exist in the
+    /// current edge set; stale geometry is validated by the runtime, not
+    /// silently rewritten here.
+    pub fn set_calibration(
+        &mut self,
+        local: PeerId,
+        calibration: SeamCalibration,
+    ) -> Result<TopologyAnnounce, LayoutError> {
+        if !self.seam_exists(&calibration.key) {
+            return Err(LayoutError::InvalidCalibration);
+        }
+        let previous = self.announce.clone();
+        self.announce
+            .alignments
+            .retain(|candidate| candidate.key != calibration.key);
+        self.announce.alignments.push(calibration);
+        self.announce.alignments.sort_by(|left, right| {
+            (
+                left.key.first.peer.0,
+                left.key.first.output,
+                left.key.second.peer.0,
+                left.key.second.output,
+            )
+                .cmp(&(
+                    right.key.first.peer.0,
+                    right.key.first.output,
+                    right.key.second.peer.0,
+                    right.key.second.output,
+                ))
+        });
+        self.announce.author = local;
+        self.bump();
+        if let Err(err) = validate_topology(&self.announce) {
+            self.announce = previous;
+            return Err(err);
+        }
+        Ok(self.announcement())
+    }
+
+    pub fn clear_calibration(
+        &mut self,
+        local: PeerId,
+        key: &SeamKey,
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        let before = self.announce.alignments.len();
+        self.announce
+            .alignments
+            .retain(|calibration| &calibration.key != key);
+        if before == self.announce.alignments.len() {
+            return Ok(None);
+        }
+        self.announce.author = local;
+        self.bump();
+        Ok(Some(self.announcement()))
+    }
+
+    fn seam_exists(&self, key: &SeamKey) -> bool {
+        self.announce.edges.iter().any(|edge| {
+            edge.from == key.first.peer
+                && edge.from_output == key.first.output
+                && edge.side == key.first.side
+                && edge.to == key.second.peer
+                && edge.to_output == key.second.output
+                && edge.side.opposite() == key.second.side
+        })
+    }
+
+    fn prune_alignments(&mut self) {
+        let edges = self.announce.edges.clone();
+        self.announce.alignments.retain(|calibration| {
+            edges.iter().any(|edge| {
+                edge.from == calibration.key.first.peer
+                    && edge.from_output == calibration.key.first.output
+                    && edge.side == calibration.key.first.side
+                    && edge.to == calibration.key.second.peer
+                    && edge.to_output == calibration.key.second.output
+                    && edge.side.opposite() == calibration.key.second.side
+            })
+        });
     }
 
     pub fn contains(&self, peer: PeerId) -> bool {
@@ -302,6 +396,7 @@ impl Topology {
             return Ok(None);
         }
         self.announce.edges = edges;
+        self.prune_alignments();
         self.announce.author = local;
         self.bump();
         Ok(Some(self.announcement()))
@@ -390,6 +485,7 @@ impl Topology {
         }
         let previous = self.announce.clone();
         self.announce.edges = seams;
+        self.prune_alignments();
         self.announce.author = local;
         self.bump();
         if let Err(err) = validate_topology(&self.announce) {
@@ -694,6 +790,30 @@ impl Topology {
 
     /// Assign one output side of `from` to one output of `to`. Output ids are
     /// the compositor's real output ids; 0 is the legacy/primary output.
+    pub fn assign_edge_outputs(
+        &mut self,
+        local: PeerId,
+        from: PeerId,
+        from_output: u16,
+        side: Side,
+        to: PeerId,
+        to_output: u16,
+    ) -> Result<TopologyAnnounce, LayoutError> {
+        if from == to {
+            return Err(LayoutError::SelfEdge(from));
+        }
+        if !self.contains(from) || !self.contains(to) {
+            return Err(LayoutError::UnknownNode(if self.contains(from) {
+                to
+            } else {
+                from
+            }));
+        }
+        self.remove_slot(from, from_output, side);
+        self.remove_slot(to, to_output, side.opposite());
+        self.set_edge_outputs(local, from, from_output, side, to, to_output)
+    }
+
     pub fn set_edge_outputs(
         &mut self,
         local: PeerId,
@@ -734,6 +854,7 @@ impl Topology {
         self.announce
             .edges
             .sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
+        self.prune_alignments();
         self.announce.author = local;
         self.bump();
         if let Err(err) = validate_topology(&self.announce) {
@@ -809,6 +930,7 @@ impl Topology {
         if self.announce.edges.len() == before {
             return Ok(None);
         }
+        self.prune_alignments();
         self.announce.author = local;
         self.bump();
         Ok(Some(self.announcement()))
@@ -1029,6 +1151,32 @@ fn validate_topology(announce: &TopologyAnnounce) -> Result<(), LayoutError> {
                 edge.side.opposite(),
             ));
         }
+    }
+    let mut calibration_keys = std::collections::HashSet::new();
+    for calibration in &announce.alignments {
+        if !calibration_keys.insert(calibration.key.clone()) {
+            return Err(LayoutError::InvalidCalibration);
+        }
+        let seam_exists = announce.edges.iter().any(|edge| {
+            edge.from == calibration.key.first.peer
+                && edge.from_output == calibration.key.first.output
+                && edge.side == calibration.key.first.side
+                && edge.to == calibration.key.second.peer
+                && edge.to_output == calibration.key.second.output
+                && edge.side.opposite() == calibration.key.second.side
+        });
+        if !seam_exists {
+            return Err(LayoutError::InvalidCalibration);
+        }
+        SeamCalibration::new(
+            calibration.key.clone(),
+            calibration.geometry.clone(),
+            calibration.u0,
+            calibration.u1,
+            calibration.v0,
+            calibration.v1,
+        )
+        .map_err(|_| LayoutError::InvalidCalibration)?;
     }
     Ok(())
 }

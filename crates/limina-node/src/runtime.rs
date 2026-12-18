@@ -8565,6 +8565,122 @@ mod runtime_event_tests {
         assert_eq!(runtime.focus_state.focus, runtime.local);
     }
 
+    #[tokio::test]
+    async fn calibrated_edge_maps_coordinates_and_protects_the_outer_range() {
+        use limina_layout::{GeometryFingerprint, SeamCalibration, SeamEnd, SeamKey};
+        let target = PeerId([0xc1; 16]);
+        let fake = fake_helper();
+        let FakeHelper { handle, .. } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        let local_output = OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        };
+        let target_output = OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        };
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![local_output.clone()],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: target,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        runtime
+            .network
+            .peer_outputs
+            .insert(target, (1, vec![target_output.clone()]));
+        let local_end = SeamEnd {
+            peer: runtime.local,
+            output: 0,
+            side: Side::Right,
+        };
+        let target_end = SeamEnd {
+            peer: target,
+            output: 0,
+            side: Side::Left,
+        };
+        let key = SeamKey::new(local_end, target_end);
+        let (first, second) = if key.first.peer == runtime.local {
+            (local_output.clone(), target_output.clone())
+        } else {
+            (target_output.clone(), local_output.clone())
+        };
+        let geometry = GeometryFingerprint::new("", &first, &second);
+        let (u0, u1, v0, v1) = if key.first.peer == runtime.local {
+            (100.0, 900.0, 200.0, 1200.0)
+        } else {
+            (200.0, 1200.0, 100.0, 900.0)
+        };
+        let calibration = SeamCalibration::new(key, geometry, u0, u1, v0, v1).expect("calibration");
+        let mut topology = limina_layout::Topology::empty(runtime.local, "local");
+        topology.upsert_node(target, "remote").expect("target node");
+        topology
+            .set_edge_outputs(runtime.local, runtime.local, 0, Side::Right, target, 0)
+            .expect("seam");
+        let announce = topology
+            .set_calibration(runtime.local, calibration)
+            .expect("calibration set");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .replace_topology(announce)
+            .expect("topology");
+        let resolved = runtime
+            .resolve_seam(0, Side::Right, Some(500), 260)
+            .expect("calibrated target");
+        assert_eq!(resolved.target, target);
+        assert!((resolved.mapped_coordinate.expect("mapped") - 700.0).abs() <= 1.0);
+        assert!(
+            runtime.resolve_seam(0, Side::Right, Some(50), 0).is_none(),
+            "protected range must reject the crossing"
+        );
+        let mut stale = local_output.clone();
+        stale.scale_milli = 1500;
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![stale],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: target,
+                    to_output: 0,
+                }],
+            )
+            .expect("stale layout");
+        let fallback = runtime
+            .resolve_seam(0, Side::Right, Some(500), 260)
+            .expect("stale geometry falls back");
+        assert_eq!(fallback.target, target);
+        assert!(fallback.mapped_coordinate.is_none());
+    }
+
     fn configure_return_geometry(
         runtime: &mut Runtime,
         target: PeerId,

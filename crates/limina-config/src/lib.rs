@@ -200,11 +200,13 @@ pub(crate) fn encode_config_toml<T: Serialize>(
     })
 }
 
+mod alignment;
 mod identity;
 mod paths;
 mod peers;
 mod settings;
 
+pub use alignment::*;
 pub use identity::*;
 pub use paths::*;
 pub use peers::*;

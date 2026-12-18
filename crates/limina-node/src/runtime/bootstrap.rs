@@ -139,6 +139,21 @@ pub(super) async fn run_inner(
         let store = Arc::new(Mutex::new(PeerStore::load(paths.peers_path())?));
         let mut network_state =
             NetworkState::load(NetworkStore::load(paths.networks_path())?, local)?;
+        let alignment_store = limina_config::AlignmentStore::load(paths.alignment_path())?;
+        if network_state.active() == Some(alignment_store.network_id())
+            && !alignment_store.seams().is_empty()
+            && let Some(mut topology) = network_state.topology().cloned()
+        {
+            let mut changed = false;
+            for calibration in alignment_store.seams() {
+                if topology.set_calibration(local, calibration.clone()).is_ok() {
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = network_state.replace_topology(topology.announcement());
+            }
+        }
         network_state.set_local_name(&name);
         let _ = project_layout_from_topology(&network_state, &layout, local);
         (store, network_state)

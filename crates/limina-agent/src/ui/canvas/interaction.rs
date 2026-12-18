@@ -184,7 +184,6 @@ pub(super) struct CanvasRelease<'a> {
     pub(super) topology: &'a limina_layout::Topology,
     pub(super) network: &'a str,
     pub(super) shapes: &'a BTreeMap<[u8; 16], DeviceShape>,
-    pub(super) sizes: &'a [(limina_proto::PeerId, i32, i32)],
     pub(super) local: Option<limina_proto::PeerId>,
     pub(super) actions: &'a UnboundedSender<Action>,
 }

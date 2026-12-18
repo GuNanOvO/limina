@@ -95,6 +95,7 @@ pub(crate) fn topology_graph() -> TopologyAnnounce {
         ],
         edges: Vec::new(),
         aligned: true,
+        alignments: Vec::new(),
     }
 }
 

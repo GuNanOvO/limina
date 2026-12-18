@@ -91,3 +91,61 @@ fn geometric_sync_derives_two_top_seams_under_a_centered_display() {
         2
     );
 }
+
+fn calibration(a: PeerId, b: PeerId) -> limina_layout::SeamCalibration {
+    let key = limina_layout::SeamKey::new(
+        limina_layout::SeamEnd {
+            peer: a,
+            output: 0,
+            side: Side::Top,
+        },
+        limina_layout::SeamEnd {
+            peer: b,
+            output: 0,
+            side: Side::Bottom,
+        },
+    );
+    let geometry = limina_layout::GeometryFingerprint::new(
+        "network",
+        &output(0, 0, 0, 1920, 1080),
+        &output(0, 960, 1080, 3840, 1080),
+    );
+    limina_layout::SeamCalibration::new(key, geometry, 100.0, 900.0, 200.0, 800.0)
+        .expect("calibration")
+}
+
+#[test]
+fn calibration_round_trips_and_is_pruned_with_its_seam() {
+    let a = peer(1);
+    let b = peer(2);
+    let mut topology = Topology::empty(a, "a");
+    topology.upsert_node(b, "b").expect("b");
+    topology
+        .set_edge_outputs(a, a, 0, Side::Top, b, 0)
+        .expect("seam");
+    let calibration = calibration(a, b);
+    let key = calibration.key.clone();
+    let announce = topology
+        .set_calibration(a, calibration)
+        .expect("set calibration");
+    assert_eq!(announce.alignments.len(), 1);
+    let decoded = Topology::from_announcement(announce).expect("valid topology");
+    assert!(decoded.calibration(&key).is_some());
+    topology
+        .clear_edge_output(a, a, 0, Side::Top)
+        .expect("clear seam");
+    assert!(topology.calibrations().is_empty());
+}
+
+#[test]
+fn calibration_for_a_missing_seam_is_rejected() {
+    let a = peer(1);
+    let b = peer(2);
+    let mut topology = Topology::empty(a, "a");
+    topology.upsert_node(b, "b").expect("b");
+    let calibration = calibration(a, b);
+    assert!(matches!(
+        topology.set_calibration(a, calibration),
+        Err(limina_layout::LayoutError::InvalidCalibration)
+    ));
+}

@@ -135,6 +135,7 @@ fn base_status() -> Status {
             },
         ],
         aligned: true,
+        alignments: Vec::new(),
     };
     Status {
         local_peer_id: "01".repeat(16),

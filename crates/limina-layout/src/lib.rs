@@ -164,6 +164,7 @@ mod tests {
                 to_output: 0,
             }],
             aligned: false,
+            alignments: Vec::new(),
         };
         assert!(matches!(
             Topology::from_announcement(half),
@@ -942,6 +943,7 @@ mod failover_tests {
                 },
             ],
             aligned: false,
+            alignments: Vec::new(),
         };
         let topology = Topology::from_announcement(announce).expect("cyclic graph");
         let layout = topology.local_layout_with_outputs(a, &local_outputs(0, 0));

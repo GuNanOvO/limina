@@ -341,6 +341,7 @@ mod wire_golden_tests {
                 to_output: 0,
             }],
             aligned: true,
+            alignments: Vec::new(),
         }
     }
 

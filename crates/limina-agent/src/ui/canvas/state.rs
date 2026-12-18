@@ -82,6 +82,7 @@ pub(super) fn merge_undo_topology(
         nodes,
         edges,
         aligned: previous.aligned,
+        alignments: previous.alignments.clone(),
     }
 }
 

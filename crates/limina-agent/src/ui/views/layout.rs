@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
@@ -46,9 +48,9 @@ impl LayoutErrorCode {
             Error::UnknownNode(_) => Self::DeviceMissing,
             Error::SelfEdge(_) => Self::SelfEdge,
             Error::DuplicateSide(_, _) => Self::SideDuplicate,
-            Error::MissingReciprocal(_, _) | Error::DuplicateNeighbour(_, _) => {
-                Self::ConnectionInvalid
-            }
+            Error::MissingReciprocal(_, _)
+            | Error::DuplicateNeighbour(_, _)
+            | Error::InvalidCalibration => Self::ConnectionInvalid,
         }
     }
 
@@ -620,6 +622,19 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             actions,
             &mut model.error,
         );
+        calibration_panel(
+            ui,
+            &topology,
+            local,
+            &names,
+            CalibrationContext {
+                network_id: &network.id,
+                peer_outputs: &model.server.status.peer_outputs,
+                local_layout: model.server.status.layout.as_ref(),
+            },
+            actions,
+            &mut model.error,
+        );
         ui.add_space(10.0);
         for node in &nodes {
             let is_local = local == Some(node.peer);
@@ -831,6 +846,293 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             }
         }
     }
+}
+
+#[derive(Clone)]
+struct CalibrationUi {
+    open: bool,
+    seam: usize,
+    initialized: Option<usize>,
+    values: [f32; 4],
+    last: Instant,
+}
+
+impl Default for CalibrationUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            seam: 0,
+            initialized: None,
+            values: [0.0; 4],
+            last: Instant::now(),
+        }
+    }
+}
+
+fn side_extent(output: &limina_proto::OutputAnnounce, side: limina_proto::Side) -> f32 {
+    match side {
+        limina_proto::Side::Left | limina_proto::Side::Right => f32::from(output.height),
+        limina_proto::Side::Top | limina_proto::Side::Bottom => f32::from(output.width),
+    }
+}
+
+struct CalibrationContext<'a> {
+    network_id: &'a str,
+    peer_outputs: &'a [limina_ipc::PeerOutputs],
+    local_layout: Option<&'a limina_proto::LayoutAnnounce>,
+}
+
+fn calibration_panel(
+    ui: &mut egui::Ui,
+    topology: &limina_layout::Topology,
+    local: Option<limina_proto::PeerId>,
+    names: &DeviceDirectory,
+    context: CalibrationContext<'_>,
+    actions: &UnboundedSender<Action>,
+    error: &mut Option<String>,
+) {
+    let Some(local) = local else {
+        return;
+    };
+    let mut state: CalibrationUi = ui
+        .data(|data| data.get_temp(egui::Id::new("limina-calibration-ui")))
+        .unwrap_or_default();
+    let mut edges: Vec<limina_proto::TopologyEdge> = topology
+        .edges()
+        .iter()
+        .filter(|edge| edge.from == local)
+        .copied()
+        .collect();
+    edges.sort_by_key(|edge| (edge.from_output, edge.side as u8, edge.to.0));
+    if !state.open {
+        if AgentApp::secondary_button_enabled(ui, t(Key::LayoutCalibrate), 170.0, !edges.is_empty())
+            .clicked()
+        {
+            state.open = true;
+            state.seam = 0;
+            state.initialized = None;
+            state.last = Instant::now();
+        }
+        ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
+        return;
+    }
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.open = false;
+        state.initialized = None;
+        ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
+        return;
+    }
+    if state.last.elapsed() >= Duration::from_secs(600) {
+        state.open = false;
+        state.initialized = None;
+        ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
+        return;
+    }
+    if ui.input(|input| input.pointer.any_down()) {
+        state.last = Instant::now();
+    }
+    if edges.is_empty() {
+        ui.label(body(t(Key::LayoutCalibrationNoSeam)));
+        ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
+        return;
+    }
+    if state.seam >= edges.len() {
+        state.seam = 0;
+    }
+    let edge = edges[state.seam];
+    let local_output = context.local_layout.and_then(|layout| {
+        layout
+            .outputs
+            .iter()
+            .find(|output| output.id == edge.from_output)
+            .cloned()
+    });
+    let remote_output = context
+        .peer_outputs
+        .iter()
+        .find(|report| report.peer_id == peer_hex(edge.to))
+        .and_then(|report| {
+            report
+                .outputs
+                .iter()
+                .find(|output| output.id == edge.to_output)
+                .cloned()
+        });
+    let local_end = limina_layout::SeamEnd {
+        peer: local,
+        output: edge.from_output,
+        side: edge.side,
+    };
+    let remote_end = limina_layout::SeamEnd {
+        peer: edge.to,
+        output: edge.to_output,
+        side: edge.side.opposite(),
+    };
+    let key = limina_layout::SeamKey::new(local_end, remote_end);
+    let local_extent = local_output
+        .as_ref()
+        .map(|output| side_extent(output, edge.side))
+        .unwrap_or(1080.0);
+    let remote_extent = remote_output
+        .as_ref()
+        .map(|output| side_extent(output, edge.side.opposite()))
+        .unwrap_or(1080.0);
+    if state.initialized != Some(state.seam) {
+        if let Some(calibration) = topology.calibration(&key) {
+            let (u0, u1) = calibration.range(key.first());
+            let (v0, v1) = calibration.range(key.second());
+            let local_first = key.first().peer == local;
+            state.values = if local_first {
+                [u0 as f32, u1 as f32, v0 as f32, v1 as f32]
+            } else {
+                [v0 as f32, v1 as f32, u0 as f32, u1 as f32]
+            };
+        } else {
+            let local_min = (local_extent * 0.1).max(80.0);
+            let remote_min = (remote_extent * 0.1).max(80.0);
+            state.values = [
+                local_min.min(local_extent - 1.0),
+                (local_extent - local_min).max(1.0),
+                remote_min.min(remote_extent - 1.0),
+                (remote_extent - remote_min).max(1.0),
+            ];
+        }
+        state.initialized = Some(state.seam);
+    }
+    card_frame()
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(semibold(t(Key::LayoutCalibrationTitle), BODY_SIZE));
+            ui.add_space(6.0);
+            egui::ComboBox::from_id_salt("limina-calibration-seam")
+                .selected_text(format!(
+                    "{} {} #{} ↔ {} #{}",
+                    t(Key::LayoutCalibrationSeam),
+                    edge.from_output,
+                    edge.side.as_str(),
+                    names.label(&peer_hex(edge.to)),
+                    edge.to_output
+                ))
+                .show_ui(ui, |ui| {
+                    for (index, candidate) in edges.iter().enumerate() {
+                        if ui
+                            .selectable_label(
+                                index == state.seam,
+                                format!(
+                                    "{} {} #{} ↔ {} #{}",
+                                    candidate.from_output,
+                                    candidate.side.as_str(),
+                                    candidate.to_output,
+                                    names.label(&peer_hex(candidate.to)),
+                                    candidate.to_output
+                                ),
+                            )
+                            .clicked()
+                        {
+                            state.seam = index;
+                            state.initialized = None;
+                        }
+                    }
+                });
+            ui.add_space(8.0);
+            for (index, label_key) in [
+                (0, Key::LayoutCalibrationStart),
+                (1, Key::LayoutCalibrationEnd),
+                (2, Key::LayoutCalibrationStart),
+                (3, Key::LayoutCalibrationEnd),
+            ] {
+                let max = if index < 2 {
+                    local_extent
+                } else {
+                    remote_extent
+                };
+                ui.horizontal(|ui| {
+                    ui.label(label(t(label_key)));
+                    ui.add(egui::Slider::new(&mut state.values[index], 0.0..=max).show_value(true));
+                });
+            }
+            let valid =
+                state.values[0] + 1.0 < state.values[1] && state.values[2] + 1.0 < state.values[3];
+            if !valid {
+                ui.label(egui::RichText::new(t(Key::LayoutCalibrationInvalid)).color(error_tone()));
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if AgentApp::primary_button_enabled(ui, t(Key::LayoutCalibrationSave), 110.0, valid)
+                    .clicked()
+                    && let (Some(local_output), Some(remote_output)) =
+                        (local_output.as_ref(), remote_output.as_ref())
+                {
+                    let geometry = if key.first().peer == local {
+                        limina_layout::GeometryFingerprint::new(
+                            context.network_id,
+                            local_output,
+                            remote_output,
+                        )
+                    } else {
+                        limina_layout::GeometryFingerprint::new(
+                            context.network_id,
+                            remote_output,
+                            local_output,
+                        )
+                    };
+                    let (u0, u1, v0, v1) = if key.first().peer == local {
+                        (
+                            f64::from(state.values[0]),
+                            f64::from(state.values[1]),
+                            f64::from(state.values[2]),
+                            f64::from(state.values[3]),
+                        )
+                    } else {
+                        (
+                            f64::from(state.values[2]),
+                            f64::from(state.values[3]),
+                            f64::from(state.values[0]),
+                            f64::from(state.values[1]),
+                        )
+                    };
+                    match limina_layout::SeamCalibration::new(key.clone(), geometry, u0, u1, v0, v1)
+                    {
+                        Ok(calibration) => {
+                            let mut edited = topology.clone();
+                            if let Ok(announce) = edited.set_calibration(local, calibration) {
+                                let _ = actions.send(topology_edit_action(
+                                    announce,
+                                    context.network_id,
+                                    topology.revision(),
+                                ));
+                                state.open = false;
+                                state.initialized = None;
+                            } else {
+                                *error = Some(t(Key::LayoutCalibrationInvalid).to_owned());
+                            }
+                        }
+                        Err(_) => {
+                            *error = Some(t(Key::LayoutCalibrationInvalid).to_owned());
+                        }
+                    }
+                }
+                if AgentApp::secondary_button(ui, t(Key::LayoutCalibrationReset), 140.0).clicked() {
+                    let mut edited = topology.clone();
+                    if let Ok(Some(announce)) = edited.clear_calibration(local, &key) {
+                        let _ = actions.send(topology_edit_action(
+                            announce,
+                            context.network_id,
+                            topology.revision(),
+                        ));
+                    }
+                    state.open = false;
+                    state.initialized = None;
+                }
+                if AgentApp::secondary_button(ui, t(Key::LayoutCalibrationCancel), 110.0).clicked()
+                {
+                    state.open = false;
+                    state.initialized = None;
+                }
+            });
+        });
+    ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
 }
 
 #[cfg(test)]
@@ -1722,6 +2024,10 @@ mod tests {
             ),
             (
                 limina_layout::LayoutError::MissingReciprocal(peer, side),
+                "layout_connection_invalid",
+            ),
+            (
+                limina_layout::LayoutError::InvalidCalibration,
                 "layout_connection_invalid",
             ),
         ];

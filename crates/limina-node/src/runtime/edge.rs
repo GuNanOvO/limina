@@ -192,7 +192,167 @@ impl EdgeCoordinator {
     }
 }
 
+pub(super) struct ResolvedSeam {
+    pub(super) target: PeerId,
+    pub(super) target_output: u16,
+    pub(super) mapped_coordinate: Option<f64>,
+    pub(super) target_origin: Option<(i32, i32)>,
+    pub(super) target_extent: Option<f64>,
+}
+
 impl Runtime {
+    /// Resolve one output side with the stored seam calibrations. A
+    /// calibration only selects a target while its geometry fingerprint still
+    /// matches; stale calibrations fall back to the overlapping geometry.
+    pub(super) fn resolve_seam(
+        &self,
+        output: u16,
+        side: Side,
+        position: Option<i32>,
+        along: u16,
+    ) -> Option<ResolvedSeam> {
+        let (local_output, edges) = {
+            let layout = self.network.layout.lock().expect("layout mutex");
+            let local_output = layout
+                .outputs()
+                .iter()
+                .find(|candidate| candidate.id == output)
+                .cloned();
+            let edges: Vec<limina_layout::LayoutEdge> =
+                layout.resolve_all(output, side).cloned().collect();
+            (local_output, edges)
+        };
+        if edges.is_empty() {
+            return None;
+        }
+        let (calibrations, network_id, origins) = {
+            let state = self
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            let calibrations = state
+                .topology()
+                .map(|topology| topology.calibrations().to_vec())
+                .unwrap_or_default();
+            let network_id = state.active().unwrap_or("").to_owned();
+            let origins: HashMap<PeerId, (i32, i32)> = state
+                .topology()
+                .map(|topology| {
+                    topology
+                        .nodes()
+                        .iter()
+                        .map(|node| (node.peer, (node.x, node.y)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (calibrations, network_id, origins)
+        };
+        let coordinate = local_output.as_ref().map(|local| {
+            position.map(f64::from).unwrap_or_else(|| {
+                let extent = match side {
+                    Side::Left | Side::Right => f64::from(local.height),
+                    Side::Top | Side::Bottom => f64::from(local.width),
+                };
+                f64::from(along.min(1000)) * extent / 1000.0
+            })
+        });
+        let default = |edge: &limina_layout::LayoutEdge| ResolvedSeam {
+            target: edge.to_peer,
+            target_output: edge.to_output,
+            mapped_coordinate: None,
+            target_origin: origins.get(&edge.to_peer).copied(),
+            target_extent: None,
+        };
+        let mut fallback = None;
+        let mut live_calibration = false;
+        for edge in &edges {
+            let Some(local) = local_output.as_ref() else {
+                fallback.get_or_insert_with(|| default(edge));
+                continue;
+            };
+            let remote = self
+                .network
+                .peer_outputs
+                .get(&edge.to_peer)
+                .and_then(|(_, outputs)| {
+                    outputs
+                        .iter()
+                        .find(|candidate| candidate.id == edge.to_output)
+                        .cloned()
+                });
+            let local_end = limina_layout::SeamEnd {
+                peer: self.local,
+                output: local.id,
+                side,
+            };
+            let remote_end = limina_layout::SeamEnd {
+                peer: edge.to_peer,
+                output: edge.to_output,
+                side: side.opposite(),
+            };
+            let key = limina_layout::SeamKey::new(local_end, remote_end);
+            let Some(calibration) = calibrations.iter().find(|candidate| candidate.key == key)
+            else {
+                fallback.get_or_insert_with(|| default(edge));
+                continue;
+            };
+            let Some(remote) = remote else {
+                fallback.get_or_insert_with(|| default(edge));
+                continue;
+            };
+            let output_for = |end: limina_layout::SeamEnd| {
+                if end.peer == self.local {
+                    Some(local.clone())
+                } else if end.peer == edge.to_peer && end.output == remote.id {
+                    Some(remote.clone())
+                } else {
+                    None
+                }
+            };
+            let (Some(first), Some(second)) = (output_for(key.first), output_for(key.second))
+            else {
+                fallback.get_or_insert_with(|| default(edge));
+                continue;
+            };
+            let geometry = limina_layout::GeometryFingerprint::new(&network_id, &first, &second);
+            if calibration.is_stale(&geometry) {
+                fallback.get_or_insert_with(|| default(edge));
+                continue;
+            }
+            live_calibration = true;
+            let Some(source_coordinate) = coordinate else {
+                fallback.get_or_insert_with(|| default(edge));
+                continue;
+            };
+            let Some(mapped) = calibration.map_from(local_end, source_coordinate) else {
+                // This seam's protected interval rejects the crossing. Keep
+                // looking for another calibrated output on the same side.
+                continue;
+            };
+            return Some(ResolvedSeam {
+                target: edge.to_peer,
+                target_output: edge.to_output,
+                mapped_coordinate: Some(mapped),
+                target_origin: origins.get(&edge.to_peer).copied(),
+                target_extent: Some(match side {
+                    Side::Left | Side::Right => f64::from(remote.height),
+                    Side::Top | Side::Bottom => f64::from(remote.width),
+                }),
+            });
+        }
+        fallback.or_else(|| {
+            // No calibrated candidate accepted the crossing. A calibrated
+            // seam that owns this side must protect the whole edge rather
+            // than silently routing through a different neighbour.
+            if live_calibration {
+                None
+            } else {
+                edges.first().map(default)
+            }
+        })
+    }
+
     /// A Windows corner can report more than one outer edge at once. Choose
     /// the first candidate that is not in the corner deadzone and is eligible
     /// for the current entry-edge/session context; an unusable first candidate
@@ -208,13 +368,12 @@ impl Runtime {
                 saw_deadzone = true;
                 continue;
             }
-            let resolved = self
-                .network
-                .layout
-                .lock()
-                .expect("layout mutex")
-                .resolve(candidate.output, candidate.side);
-            let Some((target, _)) = resolved else {
+            let Some(ResolvedSeam { target, .. }) = self.resolve_seam(
+                candidate.output,
+                candidate.side,
+                Some(candidate.position),
+                candidate.along,
+            ) else {
                 continue;
             };
             if target == self.local || !self.network.connected.contains(&target) {
@@ -267,7 +426,7 @@ impl Runtime {
         &mut self,
         output: u16,
         side: Side,
-        along: u16,
+        mut along: u16,
         position: Option<i32>,
         reply: oneshot::Sender<Reply>,
         allow_dwell: bool,
@@ -316,13 +475,7 @@ impl Runtime {
             ));
             return;
         }
-        let target = self
-            .network
-            .layout
-            .lock()
-            .expect("layout mutex")
-            .resolve(output, side);
-        let Some((target, target_output)) = target else {
+        let Some(resolved) = self.resolve_seam(output, side, position, along) else {
             let _ = reply.send(
                 Reply::coded(ReplyCode::NoPeerOnEdge, "no peer on that edge")
                     .with_param("output", output.to_string())
@@ -330,6 +483,8 @@ impl Runtime {
             );
             return;
         };
+        let target = resolved.target;
+        let target_output = resolved.target_output;
         if target == self.local || !self.network.connected.contains(&target) {
             let _ = reply.send(
                 Reply::coded(
@@ -555,11 +710,41 @@ impl Runtime {
             Side::Right => source_x + source_output.0 + i32::from(source_output.2),
             Side::Top | Side::Bottom => source_x + source_output.0 + local_x,
         };
-        let global_y = match side {
+        let mut global_y = match side {
             Side::Top => source_y + source_output.1,
             Side::Bottom => source_y + source_output.1 + i32::from(source_output.3),
             Side::Left | Side::Right => source_y + source_output.1 + local_y,
         };
+        let mut global_x = global_x;
+        if let (Some(mapped), Some(origin), Some(extent)) = (
+            resolved.mapped_coordinate,
+            resolved.target_origin,
+            resolved.target_extent,
+        ) {
+            if extent > 0.0 {
+                along = ((mapped / extent) * 1000.0).round().clamp(0.0, 1000.0) as u16;
+            }
+            let target_output_rect =
+                self.network
+                    .peer_outputs
+                    .get(&target)
+                    .and_then(|(_, outputs)| {
+                        outputs
+                            .iter()
+                            .find(|candidate| candidate.id == target_output)
+                    });
+            if let Some(target_output_rect) = target_output_rect {
+                let mapped = mapped.round() as i32;
+                match side {
+                    Side::Left | Side::Right => {
+                        global_y = origin.1 + target_output_rect.y + mapped;
+                    }
+                    Side::Top | Side::Bottom => {
+                        global_x = origin.0 + target_output_rect.x + mapped;
+                    }
+                }
+            }
+        }
         let epoch = next_generation(self.focus_state.generation);
         if let Err(reason) = self
             .leases

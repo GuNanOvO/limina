@@ -198,7 +198,6 @@ pub(crate) fn topology_canvas_with_reset(
             topology,
             network,
             shapes: &shapes,
-            sizes: &sizes,
             local,
             actions,
         };

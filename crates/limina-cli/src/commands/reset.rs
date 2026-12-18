@@ -9,6 +9,7 @@ const STALE_STATE_FILES: &[&str] = &[
     "peers.toml",
     "networks.toml",
     "settings.toml",
+    "alignment.toml",
     "layout.json",
     "tls.cert",
     "tls.key",

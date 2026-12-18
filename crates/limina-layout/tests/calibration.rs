@@ -91,16 +91,16 @@ fn four_sides_map_both_directions_without_drift() {
             1200.0,
         )
         .expect("valid calibration");
-        assert_eq!(calibration.map_from(&a, 100.0), Some(200.0));
-        assert_eq!(calibration.map_from(&a, 900.0), Some(1200.0));
-        assert_eq!(calibration.map_from(&b, 200.0), Some(100.0));
-        assert_eq!(calibration.map_from(&b, 1200.0), Some(900.0));
-        let mid = calibration.map_from(&a, 500.0).expect("inside range");
+        assert_eq!(calibration.map_from(a, 100.0), Some(200.0));
+        assert_eq!(calibration.map_from(a, 900.0), Some(1200.0));
+        assert_eq!(calibration.map_from(b, 200.0), Some(100.0));
+        assert_eq!(calibration.map_from(b, 1200.0), Some(900.0));
+        let mid = calibration.map_from(a, 500.0).expect("inside range");
         assert!((mid - 700.0).abs() <= 1.0, "{side:?}: {mid}");
-        let back = calibration.map_from(&b, mid).expect("inside range");
+        let back = calibration.map_from(b, mid).expect("inside range");
         assert!((back - 500.0).abs() <= 1.0, "{side:?}: {back}");
-        assert_eq!(calibration.map_from(&a, 99.0), None);
-        assert_eq!(calibration.map_from(&a, 901.0), None);
+        assert_eq!(calibration.map_from(a, 99.0), None);
+        assert_eq!(calibration.map_from(a, 901.0), None);
     }
 }
 

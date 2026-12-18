@@ -578,6 +578,7 @@ mod tests {
             }],
             edges: Vec::new(),
             aligned: false,
+            alignments: Vec::new(),
         });
         let report = diag_report(
             "GNOME",

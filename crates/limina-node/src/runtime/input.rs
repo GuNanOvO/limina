@@ -226,7 +226,7 @@ fn return_warp_entry(
         scale_milli: source_output.scale_milli,
         seat: source_output.seat.clone(),
     };
-    let target_global = target_output.map(|output| OutputAnnounce {
+    let target_global = target_output.clone().map(|output| OutputAnnounce {
         id: output.id,
         x: target_node_x + output.x,
         y: target_node_y + output.y,
@@ -239,6 +239,52 @@ fn return_warp_entry(
         Side::Left | Side::Right => global_y,
         Side::Top | Side::Bottom => global_x,
     };
+    let calibrated = target_output.as_ref().and_then(|target_local| {
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        let topology = state.topology()?;
+        let active = state.active().unwrap_or("");
+        let source_end = limina_layout::SeamEnd {
+            peer: runtime.local,
+            output: source_output.id,
+            side: source_side,
+        };
+        let target_end = limina_layout::SeamEnd {
+            peer: target,
+            output: target_local.id,
+            side: target_side,
+        };
+        let key = limina_layout::SeamKey::new(source_end, target_end);
+        let calibration = topology.calibration(&key)?;
+        let output_for = |end: limina_layout::SeamEnd| {
+            if end.peer == runtime.local {
+                Some(source_output.clone())
+            } else if end.peer == target && end.output == target_local.id {
+                Some(target_local.clone())
+            } else {
+                None
+            }
+        };
+        let (first, second) = (output_for(key.first)?, output_for(key.second)?);
+        let geometry = limina_layout::GeometryFingerprint::new(active, &first, &second);
+        if calibration.is_stale(&geometry) {
+            return None;
+        }
+        let target_coordinate = match source_side {
+            Side::Left | Side::Right => global_y - target_node_y - target_local.y,
+            Side::Top | Side::Bottom => global_x - target_node_x - target_local.x,
+        } as f64;
+        let source_coordinate = calibration.map_from(target_end, target_coordinate)?;
+        let origin = match source_side {
+            Side::Left | Side::Right => source_node_y + source_output.y,
+            Side::Top | Side::Bottom => source_node_x + source_output.x,
+        };
+        Some(origin + source_coordinate.round() as i32)
+    });
+    let perpendicular = calibrated.unwrap_or(perpendicular);
     let (source_start, source_end) = match source_side {
         Side::Left | Side::Right => (
             source_node_y + source_output.y,
@@ -826,19 +872,15 @@ impl Runtime {
             ));
             return;
         }
-        let target = self
-            .network
-            .layout
-            .lock()
-            .expect("layout mutex")
-            .resolve(output, side);
-        let Some((target, target_output)) = target else {
+        let Some(resolved) = self.resolve_seam(output, side, edge.position, edge.along) else {
             let _ = reply.send(Reply::coded(
                 ReplyCode::NoPeerOnEdge,
                 "no peer on that edge after the attribution hold",
             ));
             return;
         };
+        let target = resolved.target;
+        let target_output = resolved.target_output;
         if target == self.local || !self.network.connected.contains(&target) {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EdgePeerDisconnected,
@@ -880,6 +922,12 @@ impl Runtime {
             ));
             return;
         }
+        let along = resolved
+            .mapped_coordinate
+            .zip(resolved.target_extent)
+            .filter(|(_, extent)| *extent > 0.0)
+            .map(|(mapped, extent)| ((mapped / extent) * 1000.0).round().clamp(0.0, 1000.0) as u16)
+            .unwrap_or(edge.along);
         self.request_target_handoff(
             reply,
             lease,
@@ -887,7 +935,7 @@ impl Runtime {
             target_output,
             output,
             side,
-            edge.along,
+            along,
             edge.position,
         )
         .await;

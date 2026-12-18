@@ -569,6 +569,7 @@ fn layout_error_text(err: &LayoutError) -> String {
             hex(&from.0),
             hex(&to.0)
         ),
+        LayoutError::InvalidCalibration => "a seam calibration is invalid".to_owned(),
         LayoutError::TopologyRevisionOverflow => {
             "the topology revision is at its maximum".to_owned()
         }
@@ -610,7 +611,7 @@ fn link_topology_outputs(
         ));
     }
     graph
-        .set_edge_outputs(local, local, from_output, side, target, to_output)
+        .assign_edge_outputs(local, local, from_output, side, target, to_output)
         .map_err(|err| layout_error_text(&err))
 }
 
@@ -1246,27 +1247,15 @@ mod tests {
             },
         ];
         let updated = link_topology(&graph, local, target, Side::Left).expect("link");
-        assert_eq!(
-            updated.edges,
-            vec![
-                TopologyEdge {
-                    from: local,
-                    side: Side::Left,
-                    to: target,
-
-                    from_output: 0,
-                    to_output: 0,
-                },
-                TopologyEdge {
-                    from: target,
-                    side: Side::Right,
-                    to: local,
-
-                    from_output: 0,
-                    to_output: 0,
-                },
-            ]
-        );
+        assert_eq!(updated.edges.len(), 4);
+        for edge in [
+            topology_edge(local, Side::Left, target, 0, 0),
+            topology_edge(target, Side::Right, local, 0, 0),
+            topology_edge(local, Side::Bottom, target, 0, 0),
+            topology_edge(target, Side::Top, local, 0, 0),
+        ] {
+            assert!(updated.edges.contains(&edge), "{updated:?}");
+        }
         assert_eq!(updated.author, local);
         assert_eq!(updated.revision, graph.revision + 1);
         assert_eq!(updated.nodes, graph.nodes);
@@ -1366,11 +1355,11 @@ mod tests {
         duplicate_side.edges = vec![
             topology_edge(local, Side::Right, target, 0, 0),
             topology_edge(target, Side::Left, local, 0, 0),
-            topology_edge(local, Side::Right, other, 0, 0),
-            topology_edge(other, Side::Left, local, 0, 0),
+            topology_edge(local, Side::Right, target, 0, 0),
+            topology_edge(target, Side::Left, local, 0, 0),
         ];
         let err = link_topology_outputs(&duplicate_side, local, target, Side::Left, 0, 0)
-            .expect_err("duplicate side");
+            .expect_err("duplicate seam");
         assert!(err.contains("invalid topology"));
         assert!(err.contains("more than one link"));
         assert!(err.contains("right"));
@@ -1389,12 +1378,15 @@ mod tests {
             topology_edge(local, Side::Top, target, 0, 0),
             topology_edge(target, Side::Bottom, local, 0, 0),
         ];
-        let err = link_topology_outputs(&duplicate_neighbour, local, target, Side::Left, 0, 0)
-            .expect_err("duplicate neighbour");
-        assert!(err.contains("invalid topology"));
-        assert!(err.contains("more than once"));
-        assert!(err.contains(&hex(&local.0)));
-        assert!(err.contains(&hex(&target.0)));
+        let updated = link_topology_outputs(&duplicate_neighbour, local, target, Side::Left, 0, 0)
+            .expect("parallel seams are allowed");
+        assert_eq!(updated.edges.len(), 6);
+        assert!(
+            updated
+                .edges
+                .iter()
+                .any(|edge| edge.from == local && edge.side == Side::Left && edge.to == target)
+        );
 
         let mut duplicate_output_side = base.clone();
         duplicate_output_side.edges = vec![
@@ -1403,11 +1395,10 @@ mod tests {
             topology_edge(local, Side::Right, other, 2, 0),
             topology_edge(other, Side::Left, local, 0, 2),
         ];
-        let err = link_topology_outputs(&duplicate_output_side, local, target, Side::Left, 0, 0)
-            .expect_err("duplicate side at output 2");
-        assert!(err.contains("invalid topology"));
-        assert!(err.contains("more than one link"));
-        assert!(err.contains("right"));
+        let updated =
+            link_topology_outputs(&duplicate_output_side, local, target, Side::Left, 0, 0)
+                .expect("different outputs may share a side");
+        assert_eq!(updated.edges.len(), 6);
     }
 
     #[test]

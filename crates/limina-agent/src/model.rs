@@ -4082,6 +4082,7 @@ mod tests {
             ],
             edges: Vec::new(),
             aligned: false,
+            alignments: Vec::new(),
         });
         assert_eq!(paired_device_count(&with_topology), 1);
     }

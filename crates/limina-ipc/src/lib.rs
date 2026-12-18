@@ -820,6 +820,7 @@ mod tests {
                 to_output: 0,
             }],
             aligned: false,
+            alignments: Vec::new(),
         }
     }
 
