@@ -558,6 +558,249 @@ pub fn clipboard_offer_is_sensitive(mimes: &[String]) -> bool {
     mimes.iter().any(|mime| is_sensitive_clipboard_mime(mime))
 }
 
+/// One physical output edge participating in a seam. `side` is the outer
+/// side of the output, so the two endpoints of a seam use opposite sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SeamEnd {
+    pub peer: PeerId,
+    pub output: u16,
+    pub side: Side,
+}
+
+impl From<&SeamEnd> for SeamEnd {
+    fn from(value: &SeamEnd) -> Self {
+        *value
+    }
+}
+
+impl SeamEnd {
+    fn order_key(self) -> (u128, u16, u8) {
+        (
+            u128::from_be_bytes(self.peer.0),
+            self.output,
+            side_order(self.side),
+        )
+    }
+
+    pub const fn opposite(self) -> Self {
+        Self {
+            peer: self.peer,
+            output: self.output,
+            side: self.side.opposite(),
+        }
+    }
+}
+
+fn side_order(side: Side) -> u8 {
+    match side {
+        Side::Left => 0,
+        Side::Right => 1,
+        Side::Top => 2,
+        Side::Bottom => 3,
+    }
+}
+
+/// Canonical, undirected identity of one physical seam. The two endpoints are
+/// sorted by peer, output, and side so both machines derive the same key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SeamKey {
+    pub first: SeamEnd,
+    pub second: SeamEnd,
+}
+
+impl SeamKey {
+    pub fn new(a: SeamEnd, b: SeamEnd) -> Self {
+        if b.order_key() < a.order_key() {
+            Self {
+                first: b,
+                second: a,
+            }
+        } else {
+            Self {
+                first: a,
+                second: b,
+            }
+        }
+    }
+
+    pub const fn first(&self) -> SeamEnd {
+        self.first
+    }
+
+    pub const fn second(&self) -> SeamEnd {
+        self.second
+    }
+}
+
+/// The output facts that make a seam calibration valid. Coordinates and sizes
+/// are logical pixels; the scale is informational but changing it invalidates
+/// a calibration because the compositor may also change the logical size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputFingerprint {
+    pub x: i32,
+    pub y: i32,
+    pub width: u16,
+    pub height: u16,
+    pub scale_milli: u16,
+}
+
+impl OutputFingerprint {
+    pub const fn from_output(output: &OutputAnnounce) -> Self {
+        Self {
+            x: output.x,
+            y: output.y,
+            width: output.width,
+            height: output.height,
+            scale_milli: output.scale_milli,
+        }
+    }
+
+    pub const fn along_extent(self, side: Side) -> f64 {
+        match side {
+            Side::Left | Side::Right => self.height as f64,
+            Side::Top | Side::Bottom => self.width as f64,
+        }
+    }
+}
+
+/// Geometry captured when a seam calibration was saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeometryFingerprint {
+    pub network_id: String,
+    pub first: OutputFingerprint,
+    pub second: OutputFingerprint,
+}
+
+impl GeometryFingerprint {
+    pub fn new(
+        network_id: impl Into<String>,
+        first: &OutputAnnounce,
+        second: &OutputAnnounce,
+    ) -> Self {
+        Self {
+            network_id: network_id.into(),
+            first: OutputFingerprint::from_output(first),
+            second: OutputFingerprint::from_output(second),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalibrationError {
+    EndpointMismatch,
+    NonFinite,
+    NotMonotonic,
+    RangeTooSmall,
+    OutOfBounds,
+}
+
+impl core::fmt::Display for CalibrationError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for CalibrationError {}
+
+/// Two-degree-of-freedom affine calibration for one seam. `u` is measured on
+/// the first endpoint's edge and `v` on the second endpoint's edge, in local
+/// logical pixels from the top/left corner of that output.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeamCalibration {
+    pub key: SeamKey,
+    pub geometry: GeometryFingerprint,
+    pub u0: f64,
+    pub u1: f64,
+    pub v0: f64,
+    pub v1: f64,
+}
+
+impl SeamCalibration {
+    pub fn new(
+        key: SeamKey,
+        geometry: GeometryFingerprint,
+        u0: f64,
+        u1: f64,
+        v0: f64,
+        v1: f64,
+    ) -> Result<Self, CalibrationError> {
+        if key.first.side.opposite() != key.second.side || key.first.peer == key.second.peer {
+            return Err(CalibrationError::EndpointMismatch);
+        }
+        for value in [u0, u1, v0, v1] {
+            if !value.is_finite() {
+                return Err(CalibrationError::NonFinite);
+            }
+        }
+        if u0 < 0.0
+            || v0 < 0.0
+            || u1 > geometry.first.along_extent(key.first.side)
+            || v1 > geometry.second.along_extent(key.second.side)
+        {
+            return Err(CalibrationError::OutOfBounds);
+        }
+        if u0 >= u1 || v0 >= v1 {
+            return Err(CalibrationError::NotMonotonic);
+        }
+        let u_min = (geometry.first.along_extent(key.first.side) * 0.1).max(80.0);
+        let v_min = (geometry.second.along_extent(key.second.side) * 0.1).max(80.0);
+        if u1 - u0 < u_min || v1 - v0 < v_min {
+            return Err(CalibrationError::RangeTooSmall);
+        }
+        Ok(Self {
+            key,
+            geometry,
+            u0,
+            u1,
+            v0,
+            v1,
+        })
+    }
+
+    pub fn is_stale(&self, current: &GeometryFingerprint) -> bool {
+        &self.geometry != current
+    }
+
+    pub const fn key(&self) -> &SeamKey {
+        &self.key
+    }
+
+    pub fn range(&self, end: impl Into<SeamEnd>) -> (f64, f64) {
+        let end = end.into();
+        if end == self.key.first {
+            (self.u0, self.u1)
+        } else {
+            (self.v0, self.v1)
+        }
+    }
+
+    pub fn contains(&self, end: impl Into<SeamEnd>, coordinate: f64) -> bool {
+        let (start, finish) = self.range(end);
+        coordinate.is_finite() && coordinate >= start && coordinate <= finish
+    }
+
+    /// Map one endpoint's edge coordinate to the other endpoint, or reject a
+    /// protected-zone coordinate. The two endpoints are symmetric.
+    pub fn map_from(&self, end: impl Into<SeamEnd>, coordinate: f64) -> Option<f64> {
+        let end = end.into();
+        if !self.contains(end, coordinate) {
+            return None;
+        }
+        if end == self.key.first {
+            Some(map_linear(coordinate, self.u0, self.u1, self.v0, self.v1))
+        } else if end == self.key.second {
+            Some(map_linear(coordinate, self.v0, self.v1, self.u0, self.u1))
+        } else {
+            None
+        }
+    }
+}
+
+fn map_linear(value: f64, from0: f64, from1: f64, to0: f64, to1: f64) -> f64 {
+    let t = (value - from0) / (from1 - from0);
+    to0 + t * (to1 - to0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
