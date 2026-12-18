@@ -912,6 +912,12 @@ fn calibration_panel(
             state.seam = 0;
             state.initialized = None;
             state.last = Instant::now();
+            if let Some(edge) = edges.first() {
+                let _ = actions.send(Action::IdentifyScreen {
+                    peer: peer_hex(local),
+                    output: edge.from_output,
+                });
+            }
         }
         ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
         return;
