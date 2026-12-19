@@ -31,6 +31,14 @@ pub struct MemberInfo {
     pub session_port: u16,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationCloseAction {
+    Save,
+    Reset,
+    Cancel,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum MeshMessage {
@@ -219,6 +227,43 @@ pub enum MeshMessage {
         network: String,
         session: u64,
         action: String,
+    },
+    /// A network-wide calibration session opened by one online member.
+    CalibrationOpen {
+        network: String,
+        session: u64,
+        opened_by: String,
+    },
+    /// Canonical seam draft serialized by the session opener.
+    CalibrationDraft {
+        network: String,
+        session: u64,
+        seq: u64,
+        owner: String,
+        seam: SeamKey,
+        u0: u16,
+        u1: u16,
+        v0: u16,
+        v1: u16,
+        active: bool,
+    },
+    /// Normalized active pointer position on one physical output.
+    CalibrationPointer {
+        network: String,
+        session: u64,
+        owner: String,
+        seq: u64,
+        output: u16,
+        x_norm: u16,
+        y_norm: u16,
+        active: bool,
+    },
+    /// Close request or final result for a network-wide calibration session.
+    CalibrationClose {
+        network: String,
+        session: u64,
+        by: String,
+        action: CalibrationCloseAction,
     },
     /// One node's current monitor geometry. Advisory metadata, not topology.
     Outputs {

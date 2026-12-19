@@ -2968,6 +2968,16 @@ impl Runtime {
                     );
                 }
             }
+            MeshMessage::CalibrationOpen { .. }
+            | MeshMessage::CalibrationDraft { .. }
+            | MeshMessage::CalibrationPointer { .. }
+            | MeshMessage::CalibrationClose { .. } => {
+                tracing::debug!(
+                    target: "limina_node::runtime",
+                    peer = %hex(&peer.0),
+                    "global calibration message received before the coordinator is wired"
+                );
+            }
             MeshMessage::Ping | MeshMessage::Hello { .. } | MeshMessage::Reject { .. } => {}
         }
         dispatch::enforce_clipboard_gate(self);
