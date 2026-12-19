@@ -31,6 +31,8 @@ use crate::{edge_cancel_payload, edge_payload, screens_payload};
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const SCREEN_POLL: Duration = Duration::from_millis(250);
 const STATUS_POLL: Duration = Duration::from_millis(50);
+/// Follow live calibration at the mesh cadence instead of 20 Hz.
+const CALIBRATION_STATUS_POLL: Duration = Duration::from_millis(33);
 const REPORT_RETRY: Duration = Duration::from_millis(1000);
 /// Opaque pink used by the passive visual-cue overlay.
 const VISUAL_CUE_RGB: (u8, u8, u8) = (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE);
@@ -1178,7 +1180,6 @@ fn run_loop(
         }
 
         if now >= next_status {
-            next_status = now + STATUS_POLL;
             let status = read_status(&socket, &mut status_connection);
             if let Some(status) = status.as_ref() {
                 cue_state.observe(
@@ -1187,6 +1188,18 @@ fn run_loop(
                     Instant::now(),
                 );
             }
+            let calibration = status.as_ref().is_some_and(|status| {
+                status
+                    .visual_cue
+                    .as_ref()
+                    .is_some_and(|cue| cue.kind == VisualCueKind::Calibration)
+            });
+            next_status = now
+                + if calibration {
+                    CALIBRATION_STATUS_POLL
+                } else {
+                    STATUS_POLL
+                };
             let remote = status
                 .as_ref()
                 .map(|status| status.enabled && status.peer.is_some());

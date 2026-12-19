@@ -20,6 +20,7 @@ use crate::{calibration_pointer_payload, edge_payload, screens_payload};
 
 const BUS_NAME: &str = "org.limina.GnomeShell";
 const STATUS_POLL: Duration = Duration::from_millis(100);
+const CALIBRATION_STATUS_POLL: Duration = Duration::from_millis(33);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
@@ -668,8 +669,7 @@ where
 {
     let (outputs, edges, edge_leaves, pointers) = signals;
     let mut status = StatusPoller::new(socket);
-    let mut ticker = tokio::time::interval(STATUS_POLL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next_status = tokio::time::Instant::now();
     let mut cursor = CursorState::default();
     let mut cursor_log = RateLimit::new(LOG_INTERVAL);
     let mut visual = VisualCueState::default();
@@ -681,7 +681,7 @@ where
                 restore_cursor(proxy, &mut cursor, &mut cursor_log).await;
                 return SessionEnd::Shutdown(result);
             }
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep_until(next_status) => {
                 forwarding.retry_outputs().await;
                 let status = status.poll().await;
                 let remote = status
@@ -689,10 +689,20 @@ where
                     .map(|status| status.enabled && status.peer.is_some());
                 let action = cursor.update(remote);
                 apply_cursor(proxy, &mut cursor, action, &mut cursor_log).await;
+                let mut calibration = false;
                 if let Some(status) = status.as_ref() {
+                    calibration = status.visual_cue.as_ref().is_some_and(|cue| {
+                        cue.kind == VisualCueKind::Calibration
+                    });
                     let action = visual.update(status.visual_cues, status.visual_cue.as_ref());
                     apply_visual(proxy, action, &mut visual_log).await;
                 }
+                next_status = tokio::time::Instant::now()
+                    + if calibration {
+                        CALIBRATION_STATUS_POLL
+                    } else {
+                        STATUS_POLL
+                    };
             }
             signal = outputs.next() => {
                 match signal {

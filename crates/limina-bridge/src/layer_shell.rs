@@ -60,6 +60,7 @@ use crate::{edge_cancel_payload, edge_payload, screens_payload};
 /// repeats, and the shutdown flag.
 const TICK: Duration = Duration::from_millis(16);
 const STATUS_POLL: Duration = Duration::from_millis(50);
+const CALIBRATION_STATUS_POLL: Duration = Duration::from_millis(33);
 const REBUILD_THROTTLE: Duration = Duration::from_millis(100);
 const REPORT_RETRY: Duration = Duration::from_millis(1000);
 const EDGE_REQUEST_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -490,6 +491,12 @@ struct VisualCueState {
 }
 
 impl VisualCueState {
+    fn is_calibration(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.cue.kind == VisualCueKind::Calibration)
+    }
+
     /// Observe one successful status snapshot. Disabled settings or a missing
     /// cue cancel an active overlay immediately; repeated sequences are
     /// ignored between status polls.
@@ -1059,8 +1066,13 @@ impl LayerShellState {
     fn tick(&mut self, qh: &QueueHandle<Self>) -> Result<(), LayerShellError> {
         let now = Instant::now();
         if now >= self.next_status {
-            self.next_status = now + STATUS_POLL;
             self.poll_status();
+            self.next_status = Instant::now()
+                + if self.visual.is_calibration() {
+                    CALIBRATION_STATUS_POLL
+                } else {
+                    STATUS_POLL
+                };
         }
         if self.outputs_dirty || self.force_rebuild {
             let current = self.collect_outputs();
