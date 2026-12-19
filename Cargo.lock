@@ -2067,6 +2067,7 @@ dependencies = [
  "tracing-subscriber",
  "windows-service",
  "windows-sys 0.61.2",
+ "x11rb",
  "zbus",
 ]
 

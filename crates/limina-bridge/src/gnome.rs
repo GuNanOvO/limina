@@ -16,7 +16,7 @@ use limina_ipc::{Status, VisualCue, VisualCueKind};
 use serde_json::{Map, Value, json};
 
 use crate::control::{ControlLink, StatusConnection, read_status};
-use crate::{edge_payload, screens_payload};
+use crate::{calibration_pointer_payload, edge_payload, screens_payload};
 
 const BUS_NAME: &str = "org.limina.GnomeShell";
 const STATUS_POLL: Duration = Duration::from_millis(100);
@@ -83,6 +83,9 @@ trait GnomeShellBridge {
 
     #[zbus(signal)]
     fn edge_leave(&self) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn pointer(&self, output: u16, x: i32, y: i32) -> zbus::Result<()>;
 }
 
 /// One output rectangle as reported by the extension.
@@ -612,9 +615,27 @@ async fn connect_and_serve(socket: &Path, shutdown: &mut Shutdown) -> SessionEnd
         Ok(stream) => stream,
         Err(end) => return end,
     };
+    let mut pointers = match connect_step(
+        shutdown,
+        SIGNAL_TIMEOUT,
+        "Pointer subscription",
+        proxy.receive_pointer(),
+    )
+    .await
+    {
+        Ok(stream) => stream,
+        Err(end) => return end,
+    };
     let mut forwarding = Forwarding::new(socket);
-    if let Err(end) =
-        wait_for_service(&mut forwarding, &proxy, &mut outputs, &mut edges, shutdown).await
+    if let Err(end) = wait_for_service(
+        &mut forwarding,
+        &proxy,
+        &mut outputs,
+        &mut edges,
+        &mut pointers,
+        shutdown,
+    )
+    .await
     {
         return end;
     }
@@ -625,21 +646,17 @@ async fn connect_and_serve(socket: &Path, shutdown: &mut Shutdown) -> SessionEnd
     serve(
         socket,
         &proxy,
-        &mut outputs,
-        &mut edges,
-        &mut edge_leaves,
+        (&mut outputs, &mut edges, &mut edge_leaves, &mut pointers),
         shutdown,
         &mut forwarding,
     )
     .await
 }
 
-async fn serve<O, E, L>(
+async fn serve<O, E, L, P>(
     socket: &Path,
     proxy: &GnomeShellBridgeProxy<'_>,
-    outputs: &mut O,
-    edges: &mut E,
-    edge_leaves: &mut L,
+    signals: (&mut O, &mut E, &mut L, &mut P),
     shutdown: &mut Shutdown,
     forwarding: &mut Forwarding,
 ) -> SessionEnd
@@ -647,7 +664,9 @@ where
     O: Stream<Item = Outputs> + Unpin,
     E: Stream<Item = Edge> + Unpin,
     L: Stream<Item = EdgeLeave> + Unpin,
+    P: Stream<Item = Pointer> + Unpin,
 {
+    let (outputs, edges, edge_leaves, pointers) = signals;
     let mut status = StatusPoller::new(socket);
     let mut ticker = tokio::time::interval(STATUS_POLL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -704,6 +723,15 @@ where
                     None => {
                         restore_cursor(proxy, &mut cursor, &mut cursor_log).await;
                         return SessionEnd::unavailable(true, "EdgeLeave signal stream ended");
+                    }
+                }
+            }
+            signal = pointers.next() => {
+                match signal {
+                    Some(signal) => forwarding.pointer(signal).await,
+                    None => {
+                        restore_cursor(proxy, &mut cursor, &mut cursor_log).await;
+                        return SessionEnd::unavailable(true, "Pointer signal stream ended");
                     }
                 }
             }
@@ -771,6 +799,32 @@ impl Forwarding {
             log_rate_limited(
                 &mut self.forward_log,
                 format_args!("could not cancel GNOME edge dwell"),
+            );
+        }
+    }
+
+    async fn pointer(&mut self, signal: Pointer) {
+        let args = match signal.args() {
+            Ok(args) => args,
+            Err(err) => {
+                log_rate_limited(
+                    &mut self.protocol_log,
+                    format_args!("could not decode GNOME Pointer signal: {err}"),
+                );
+                return;
+            }
+        };
+        if args.x < 0 || args.y < 0 {
+            return;
+        }
+        if !self
+            .forwarder
+            .send(calibration_pointer_payload(args.output, args.x, args.y))
+            .await
+        {
+            log_rate_limited(
+                &mut self.forward_log,
+                format_args!("could not forward GNOME pointer to the daemon"),
             );
         }
     }
@@ -852,16 +906,18 @@ impl Forwarding {
 /// Recreating them after every failed `Ping` would lose the `Outputs` signal
 /// the extension emits when it acquires the name, so the probe is retried with
 /// bounded backoff while buffered signals stay deliverable.
-async fn wait_for_service<O, E>(
+async fn wait_for_service<O, E, P>(
     forwarding: &mut Forwarding,
     proxy: &GnomeShellBridgeProxy<'_>,
     outputs: &mut O,
     edges: &mut E,
+    pointers: &mut P,
     shutdown: &mut Shutdown,
 ) -> Result<(), SessionEnd>
 where
     O: Stream<Item = Outputs> + Unpin,
     E: Stream<Item = Edge> + Unpin,
+    P: Stream<Item = Pointer> + Unpin,
 {
     let mut backoff = RETRY_INITIAL;
     let mut announced = false;
@@ -893,6 +949,20 @@ where
                         return Err(SessionEnd::unavailable(
                             false,
                             "Edge signal stream ended before the extension was reachable",
+                        ));
+                    }
+                }
+            }
+            signal = pointers.next() => {
+                match signal {
+                    Some(signal) => {
+                        forwarding.pointer(signal).await;
+                        return Ok(());
+                    }
+                    None => {
+                        return Err(SessionEnd::unavailable(
+                            false,
+                            "Pointer signal stream ended before the extension was reachable",
                         ));
                     }
                 }

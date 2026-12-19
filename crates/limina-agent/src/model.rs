@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use limina_ipc::{Command, PairingInfo, Reply, ReplyCode, SettingsPatch, Status};
 use limina_proto::PeerId;
@@ -139,6 +139,64 @@ impl UiDraftState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CalibrationUi {
+    pub(crate) open: bool,
+    pub(crate) seam: usize,
+    pub(crate) initialized: Option<usize>,
+    pub(crate) values: [f32; 4],
+    pub(crate) session: u64,
+    pub(crate) seq: u64,
+    pub(crate) previewed: Option<[u16; 4]>,
+    pub(crate) last_preview: Instant,
+    pub(crate) last: Instant,
+    next_session: u64,
+}
+
+impl Default for CalibrationUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            seam: 0,
+            initialized: None,
+            values: [0.0; 4],
+            session: 0,
+            seq: 0,
+            previewed: None,
+            last_preview: Instant::now(),
+            last: Instant::now(),
+            next_session: 1,
+        }
+    }
+}
+
+impl CalibrationUi {
+    pub(crate) fn begin(&mut self) {
+        self.next_session = self.next_session.saturating_add(1);
+        self.open = true;
+        self.seam = 0;
+        self.initialized = None;
+        self.session = self.next_session;
+        self.seq = 0;
+        self.previewed = None;
+        self.last_preview = Instant::now() - Duration::from_secs(1);
+        self.last = Instant::now();
+    }
+
+    /// End the live draft. Sends the cleanup exactly once.
+    pub(crate) fn finish(&mut self, actions: &tokio::sync::mpsc::UnboundedSender<Action>) {
+        if self.session != 0 {
+            let _ = actions.send(Action::CalibrationEnd {
+                session: self.session,
+            });
+            self.session = 0;
+        }
+        self.open = false;
+        self.initialized = None;
+        self.previewed = None;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Model {
     pub server: ServerState,
@@ -184,6 +242,7 @@ pub struct Model {
     pub topology_reset_generation: u64,
     pub topology_reset_network: Option<String>,
     pub topology_reset_revision: Option<u64>,
+    pub(crate) calibration: CalibrationUi,
 }
 
 pub(crate) fn pretty_key(name: &str) -> String {
@@ -1046,6 +1105,7 @@ impl Default for Model {
             topology_reset_generation: 0,
             topology_reset_network: None,
             topology_reset_revision: None,
+            calibration: CalibrationUi::default(),
         }
     }
 }

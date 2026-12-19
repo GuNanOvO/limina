@@ -1,12 +1,11 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
 use crate::model::{
-    Action, ConfirmKind, DeviceDirectory, Model, action_enabled, editable_network_name,
-    local_input_missing, normalized_network_name, topology_edit_action,
+    Action, CalibrationUi, ConfirmKind, DeviceDirectory, Model, action_enabled,
+    editable_network_name, local_input_missing, normalized_network_name, topology_edit_action,
 };
 
 pub(crate) use crate::model::peer_hex;
@@ -632,9 +631,10 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 network_id: &network.id,
                 peer_outputs: &model.server.status.peer_outputs,
                 local_layout: model.server.status.layout.as_ref(),
+                error: &mut model.error,
             },
+            &mut model.calibration,
             actions,
-            &mut model.error,
         );
         ui.add_space(10.0);
         for node in &nodes {
@@ -849,41 +849,6 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     }
 }
 
-#[derive(Clone)]
-struct CalibrationUi {
-    open: bool,
-    seam: usize,
-    initialized: Option<usize>,
-    values: [f32; 4],
-    session: u64,
-    seq: u64,
-    previewed: Option<[u16; 4]>,
-    last_preview: Instant,
-    last: Instant,
-}
-
-static NEXT_CALIBRATION_SESSION: AtomicU64 = AtomicU64::new(1);
-
-fn calibration_session() -> u64 {
-    NEXT_CALIBRATION_SESSION.fetch_add(1, Ordering::Relaxed)
-}
-
-impl Default for CalibrationUi {
-    fn default() -> Self {
-        Self {
-            open: false,
-            seam: 0,
-            initialized: None,
-            values: [0.0; 4],
-            session: 0,
-            seq: 0,
-            previewed: None,
-            last_preview: Instant::now(),
-            last: Instant::now(),
-        }
-    }
-}
-
 fn side_extent(output: &limina_proto::OutputAnnounce, side: limina_proto::Side) -> f32 {
     match side {
         limina_proto::Side::Left | limina_proto::Side::Right => f32::from(output.height),
@@ -895,20 +860,11 @@ fn default_calibration_values(local_extent: f32, remote_extent: f32) -> [f32; 4]
     [0.0, local_extent.max(1.0), 0.0, remote_extent.max(1.0)]
 }
 
-fn end_calibration(state: &mut CalibrationUi, actions: &UnboundedSender<Action>) {
-    if state.session != 0 {
-        let _ = actions.send(Action::CalibrationEnd {
-            session: state.session,
-        });
-        state.session = 0;
-        state.previewed = None;
-    }
-}
-
 struct CalibrationContext<'a> {
     network_id: &'a str,
     peer_outputs: &'a [limina_ipc::PeerOutputs],
     local_layout: Option<&'a limina_proto::LayoutAnnounce>,
+    error: &'a mut Option<String>,
 }
 
 fn calibration_panel(
@@ -917,15 +873,13 @@ fn calibration_panel(
     local: Option<limina_proto::PeerId>,
     names: &DeviceDirectory,
     context: CalibrationContext<'_>,
+    calibration: &mut CalibrationUi,
     actions: &UnboundedSender<Action>,
-    error: &mut Option<String>,
 ) {
     let Some(local) = local else {
         return;
     };
-    let mut state: CalibrationUi = ui
-        .data(|data| data.get_temp(egui::Id::new("limina-calibration-ui")))
-        .unwrap_or_default();
+    let state = calibration;
     let mut edges: Vec<limina_proto::TopologyEdge> = topology
         .edges()
         .iter()
@@ -937,41 +891,24 @@ fn calibration_panel(
         if AgentApp::secondary_button_enabled(ui, t(Key::LayoutCalibrate), 170.0, !edges.is_empty())
             .clicked()
         {
-            state.open = true;
-            state.seam = 0;
-            state.initialized = None;
-            state.session = calibration_session();
-            state.seq = 0;
-            state.previewed = None;
-            state.last_preview = Instant::now() - Duration::from_secs(1);
-            state.last = Instant::now();
+            state.begin();
         }
-        ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
         return;
     }
     if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-        end_calibration(&mut state, actions);
-        state.open = false;
-        state.initialized = None;
-        ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
+        state.finish(actions);
         return;
     }
     if state.last.elapsed() >= Duration::from_secs(600) {
-        end_calibration(&mut state, actions);
-        state.open = false;
-        state.initialized = None;
-        ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
+        state.finish(actions);
         return;
     }
-    if ui.input(|input| input.pointer.any_down() || input.key_pressed(egui::Key::Escape)) {
+    if ui.input(|input| input.pointer.any_down()) {
         state.last = Instant::now();
     }
     if edges.is_empty() {
-        end_calibration(&mut state, actions);
-        state.open = false;
-        state.initialized = None;
+        state.finish(actions);
         ui.label(body(t(Key::LayoutCalibrationNoSeam)));
-        ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
         return;
     }
     if state.seam >= edges.len() {
@@ -1213,15 +1150,13 @@ fn calibration_panel(
                                     context.network_id,
                                     topology.revision(),
                                 ));
-                                end_calibration(&mut state, actions);
-                                state.open = false;
-                                state.initialized = None;
+                                state.finish(actions);
                             } else {
-                                *error = Some(t(Key::LayoutCalibrationInvalid).to_owned());
+                                *context.error = Some(t(Key::LayoutCalibrationInvalid).to_owned());
                             }
                         }
                         Err(_) => {
-                            *error = Some(t(Key::LayoutCalibrationInvalid).to_owned());
+                            *context.error = Some(t(Key::LayoutCalibrationInvalid).to_owned());
                         }
                     }
                 }
@@ -1234,25 +1169,37 @@ fn calibration_panel(
                             topology.revision(),
                         ));
                     }
-                    end_calibration(&mut state, actions);
-                    state.open = false;
-                    state.initialized = None;
+                    state.finish(actions);
                 }
                 if AgentApp::secondary_button(ui, t(Key::LayoutCalibrationCancel), 110.0).clicked()
                 {
-                    end_calibration(&mut state, actions);
-                    state.open = false;
-                    state.initialized = None;
+                    state.finish(actions);
                 }
             });
         });
-    ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::ServerState;
+
+    #[test]
+    fn calibration_finish_clears_state_and_sends_cleanup_once() {
+        let mut state = CalibrationUi::default();
+        state.begin();
+        let (actions, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let session = state.session;
+        state.finish(&actions);
+        state.finish(&actions);
+        assert!(!state.open);
+        assert_eq!(state.session, 0);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Action::CalibrationEnd { session: ended }) if ended == session
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
 
     #[test]
     fn uncalibrated_seam_defaults_to_the_full_edge() {

@@ -15,6 +15,8 @@ pub(super) struct CalibrationCoordinator {
     local: Option<LocalPreview>,
     peers: HashMap<PeerId, (u64, u64)>,
     next_seq: u64,
+    #[cfg(target_os = "linux")]
+    x11: Option<(x11rb::rust_connection::RustConnection, u32)>,
 }
 
 pub(super) struct PreviewDraft {
@@ -50,6 +52,7 @@ struct LocalPreview {
     u1: u16,
     v0: u16,
     v1: u16,
+    cursor: Option<u16>,
 }
 
 impl CalibrationCoordinator {
@@ -164,19 +167,172 @@ fn mapped_cursor(
     )
 }
 
+fn preview_cursor(
+    current: Option<&LocalPreview>,
+    session: u64,
+    seam: &SeamKey,
+    cursor: Option<u16>,
+) -> Option<u16> {
+    if let Some(cursor) = cursor {
+        return Some(cursor.min(1000));
+    }
+    current
+        .filter(|preview| preview.session == session && &preview.seam == seam)
+        .and_then(|preview| preview.cursor)
+}
+
+fn normalized_cursor(raw: i32, extent: u16) -> (u16, i32) {
+    let extent = i32::from(extent.max(1));
+    let raw = raw.clamp(0, extent - 1);
+    let along = ((i64::from(raw) * 1000) / i64::from(extent)).clamp(0, 1000) as u16;
+    (along, raw)
+}
+
+#[cfg(target_os = "windows")]
+impl CalibrationCoordinator {
+    fn cursor_position(&mut self) -> Option<(i32, i32)> {
+        limina_input::windows::display::cursor_position()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CalibrationCoordinator {
+    fn cursor_position(&mut self) -> Option<(i32, i32)> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+
+        // Wayland's security model has no global pointer query. KWin/GNOME
+        // bridges report the pointer instead, so never trust XWayland here.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return None;
+        }
+        if self.x11.is_none() {
+            let (connection, screen) = x11rb::connect(None).ok()?;
+            let root = connection.setup().roots.get(screen)?.root;
+            self.x11 = Some((connection, root));
+        }
+        let (connection, root) = self.x11.as_ref()?;
+        let pointer = connection.query_pointer(*root).ok()?.reply().ok()?;
+        if !pointer.same_screen {
+            return None;
+        }
+        Some((i32::from(pointer.root_x), i32::from(pointer.root_y)))
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+impl CalibrationCoordinator {
+    fn cursor_position(&mut self) -> Option<(i32, i32)> {
+        None
+    }
+}
+
+/// Sample the local desktop cursor while a calibration draft is active.
+pub(super) async fn tick(runtime: &mut Runtime) {
+    if !runtime.calibration.active() {
+        return;
+    }
+    let Some((x, y)) = runtime.calibration.cursor_position() else {
+        return;
+    };
+    global_pointer(runtime, x, y).await;
+}
+
+#[cfg(target_os = "windows")]
+async fn global_pointer(runtime: &mut Runtime, x: i32, y: i32) {
+    let Some((output, x, y)) = windows_cursor_in_output(runtime, x, y) else {
+        return;
+    };
+    pointer(runtime, output, x, y).await;
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cursor_in_output(runtime: &Runtime, x: i32, y: i32) -> Option<(u16, i32, i32)> {
+    let monitors = limina_input::windows::display::monitors();
+    let (id, monitor) = monitors.iter().enumerate().find(|(_, monitor)| {
+        x >= monitor.x
+            && x < monitor.x + monitor.width
+            && y >= monitor.y
+            && y < monitor.y + monitor.height
+    })?;
+    let id = u16::try_from(id).ok()?;
+    let output_id = {
+        let layout = runtime.network.layout.lock().expect("layout mutex");
+        layout
+            .outputs()
+            .iter()
+            .find(|output| output.id == id)
+            .map(|output| output.id)
+    }?;
+    Some((
+        output_id,
+        limina_proto::physical_to_logical(x - monitor.x, monitor.scale_milli),
+        limina_proto::physical_to_logical(y - monitor.y, monitor.scale_milli),
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn global_pointer(runtime: &mut Runtime, x: i32, y: i32) {
+    let Some(local) = runtime
+        .calibration
+        .local
+        .as_ref()
+        .and_then(|preview| local_end(runtime, &preview.seam))
+    else {
+        return;
+    };
+    let Some(output) = ({
+        let layout = runtime.network.layout.lock().expect("layout mutex");
+        layout
+            .outputs()
+            .iter()
+            .find(|output| output.id == local.output)
+            .cloned()
+    }) else {
+        return;
+    };
+    pointer(
+        runtime,
+        local.output,
+        x.saturating_sub(output.x),
+        y.saturating_sub(output.y),
+    )
+    .await;
+}
+
+/// Consume a pointer position reported by a resident desktop bridge.
+pub(super) async fn pointer(runtime: &mut Runtime, output: u16, x: i32, y: i32) {
+    let Some(local) = runtime
+        .calibration
+        .local
+        .as_ref()
+        .and_then(|preview| local_end(runtime, &preview.seam))
+    else {
+        return;
+    };
+    if local.output != output {
+        return;
+    }
+    let Some(extent) = output_extent(runtime, local) else {
+        return;
+    };
+    let raw = match local.side {
+        Side::Left | Side::Right => y,
+        Side::Top | Side::Bottom => x,
+    };
+    let (along, raw) = normalized_cursor(raw, extent);
+    runtime
+        .on_calibration_cursor(output, local.side, along, Some(raw))
+        .await;
+}
+
 impl Runtime {
-    fn publish_calibration(
-        &mut self,
-        seam: &SeamKey,
-        cursor: Option<u16>,
-        force: bool,
-    ) -> Option<VisualCue> {
+    fn publish_calibration(&mut self, seam: &SeamKey) -> Option<VisualCue> {
         let local = local_end(self, seam)?;
-        let (start, end) = if seam.first.peer == self.local {
-            let preview = self.calibration.local.as_ref()?;
+        let preview = self.calibration.local.as_ref()?;
+        let (start, end) = if local.peer == seam.first.peer {
             (preview.u0, preview.u1)
         } else {
-            let preview = self.calibration.local.as_ref()?;
             (preview.v0, preview.v1)
         };
         let cue = VisualCue::calibration(
@@ -186,14 +342,10 @@ impl Runtime {
             VisualCalibration {
                 start: start.min(1000),
                 end: end.min(1000),
-                cursor,
+                cursor: preview.cursor,
             },
         );
-        if force {
-            visual::publish_calibration(self, cue.clone());
-        } else {
-            visual::publish(self, cue.clone());
-        }
+        visual::publish_calibration(self, cue.clone());
         Some(cue)
     }
 
@@ -212,6 +364,7 @@ impl Runtime {
         }
         // The daemon owns the preview sequence so a cursor update from the
         // edge path cannot be overwritten by a lower editor sequence.
+        let cursor = preview_cursor(self.calibration.local.as_ref(), session, &seam, cursor);
         self.calibration.next_seq = self.calibration.next_seq.saturating_add(1);
         let seq = self.calibration.next_seq;
         self.calibration.local = Some(LocalPreview {
@@ -222,12 +375,12 @@ impl Runtime {
             u1,
             v0,
             v1,
+            cursor,
         });
         let Some(other) = peer_end(self, &seam) else {
             return;
         };
-        let local_cursor = cursor;
-        self.publish_calibration(&seam, local_cursor, true);
+        self.publish_calibration(&seam);
         let network = active_network(self);
         self.mesh
             .send(
@@ -410,26 +563,17 @@ impl Runtime {
                 ((i32::from(position) * 1000) / extent).clamp(0, 1000) as u16
             })
             .unwrap_or(along.min(1000));
+        if preview.cursor == Some(cursor) {
+            return;
+        }
         self.calibration.next_seq = self.calibration.next_seq.saturating_add(1);
         let seq = self.calibration.next_seq;
         self.calibration.local = Some(LocalPreview {
             seq,
+            cursor: Some(cursor),
             ..preview.clone()
         });
-        let peer_cursor = if local.peer == preview.seam.first.peer {
-            Some(cursor)
-        } else {
-            mapped_cursor(
-                &preview.seam,
-                local.peer,
-                preview.u0,
-                preview.u1,
-                preview.v0,
-                preview.v1,
-                cursor,
-            )
-        };
-        self.publish_calibration(&preview.seam, Some(cursor), true);
+        self.publish_calibration(&preview.seam);
         if let Some(other) = peer_end(self, &preview.seam) {
             let network = active_network(self);
             self.mesh
@@ -445,7 +589,7 @@ impl Runtime {
                         u1: preview.u1,
                         v0: preview.v0,
                         v1: preview.v1,
-                        cursor: peer_cursor,
+                        cursor: Some(cursor),
                         active: true,
                     },
                 )
@@ -479,6 +623,37 @@ mod tests {
         assert!(!valid_range(5, 5, 0, 1000));
         assert!(!valid_range(0, 1001, 0, 1000));
         assert!(!valid_range(0, 1000, 900, 100));
+    }
+
+    #[test]
+    fn heartbeat_keeps_the_last_cursor_until_the_seam_or_session_changes() {
+        let seam = seam();
+        let current = LocalPreview {
+            session: 7,
+            seq: 3,
+            seam: seam.clone(),
+            u0: 0,
+            u1: 1000,
+            v0: 0,
+            v1: 1000,
+            cursor: Some(420),
+        };
+        assert_eq!(preview_cursor(Some(&current), 7, &seam, None), Some(420));
+        assert_eq!(preview_cursor(Some(&current), 8, &seam, None), None);
+        assert_eq!(
+            preview_cursor(Some(&current), 7, &seam, Some(1200)),
+            Some(1000)
+        );
+    }
+
+    #[test]
+    fn pointer_coordinates_normalize_and_clamp_to_the_output() {
+        assert_eq!(normalized_cursor(0, 1000), (0, 0));
+        assert_eq!(normalized_cursor(500, 1000), (500, 500));
+        assert_eq!(normalized_cursor(999, 1000), (999, 999));
+        assert_eq!(normalized_cursor(1000, 1000), (999, 999));
+        assert_eq!(normalized_cursor(-4, 1000), (0, 0));
+        assert_eq!(normalized_cursor(50, 0), (0, 0));
     }
 
     #[test]

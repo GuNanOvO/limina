@@ -799,6 +799,7 @@ enum Wake {
     Watchdog,
     FocusTick,
     OutputsTick,
+    CalibrationTick,
     Control(Option<Event>),
     Mesh(Option<MeshEvent>),
     Input(Option<InputEvent>),
@@ -859,6 +860,8 @@ impl Runtime {
         mut helper_restart: Option<HelperRestart>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut last_status_refresh: Option<Instant> = None;
+        let mut calibration_tick = tokio::time::interval(Duration::from_millis(33));
+        calibration_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if self
                 .shutdown
@@ -875,6 +878,9 @@ impl Runtime {
                 _ = self.watchdog.tick() => Wake::Watchdog,
                 _ = self.focus_announce.tick() => Wake::FocusTick,
                 _ = self.outputs_announce.tick() => Wake::OutputsTick,
+                _ = calibration_tick.tick(), if self.calibration.active() => {
+                    Wake::CalibrationTick
+                },
                 event = self.events_rx.recv() => Wake::Control(event),
                 event = self.mesh_rx.recv() => Wake::Mesh(event),
                 event = self.input_rx.recv() => Wake::Input(event),
@@ -893,6 +899,7 @@ impl Runtime {
                 }
                 Wake::FocusTick => self.on_focus_tick().await,
                 Wake::OutputsTick => dispatch::on_outputs_tick(self).await,
+                Wake::CalibrationTick => calibration::tick(self).await,
                 Wake::Control(None) | Wake::Mesh(None) => break,
                 Wake::Control(Some(event)) => {
                     dispatch::on_control_event(self, event).await;

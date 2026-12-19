@@ -16,8 +16,8 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 use crate::{
-    FORWARD_ATTEMPTS, STATUS_FRAME, edge_cancel_payload, edge_payload, encode_frame,
-    final_forward_attempt, hello_frame, layer_shell::VisualOverlay, parse_edge_side,
+    FORWARD_ATTEMPTS, STATUS_FRAME, calibration_pointer_payload, edge_cancel_payload, edge_payload,
+    encode_frame, final_forward_attempt, hello_frame, layer_shell::VisualOverlay, parse_edge_side,
     parse_output_id, parse_reply, parse_screens_json, screens_payload,
 };
 
@@ -68,6 +68,15 @@ impl Bridge {
             )
             .await;
         Ok(reply.is_some_and(|reply| reply.ok))
+    }
+
+    /// Report the output-relative pointer position during calibration.
+    async fn pointer(&self, output: i32, x: i32, y: i32) -> zbus::fdo::Result<()> {
+        let output = parse_output_id(output).map_err(zbus::fdo::Error::InvalidArgs)?;
+        let _ = self
+            .forward_on(&self.control, calibration_pointer_payload(output, x, y))
+            .await;
+        Ok(())
     }
 
     async fn screens(&self, json: String) -> zbus::fdo::Result<bool> {

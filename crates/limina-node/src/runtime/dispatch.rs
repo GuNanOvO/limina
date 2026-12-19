@@ -268,6 +268,9 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         Event::CalibrationEnd { session } => {
             runtime.on_calibration_end(session).await;
         }
+        Event::CalibrationPointer { output, x, y } => {
+            calibration::pointer(runtime, output, x, y).await;
+        }
         Event::IdentifyScreen {
             target,
             output,

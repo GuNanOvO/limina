@@ -635,6 +635,11 @@ fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) {
         &before.topology_reset_revision,
         &after.topology_reset_revision,
     );
+    merge_changed(
+        &mut real.calibration,
+        &before.calibration,
+        &after.calibration,
+    );
 }
 
 impl AgentApp {
@@ -653,6 +658,9 @@ impl AgentApp {
         let model_arc = Arc::clone(&self.model);
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if let Ok(mut real) = model_arc.lock() {
+                real.calibration.finish(&self.actions);
+            }
             #[cfg(windows)]
             {
                 // The custom title-bar close button applies the configured
@@ -685,6 +693,7 @@ impl AgentApp {
             };
             if guard.close_request {
                 guard.close_request = false;
+                guard.calibration.finish(&self.actions);
                 self.close_prompt = true;
             }
             if guard.quit_confirm {
@@ -706,6 +715,12 @@ impl AgentApp {
         } else if self.shortcuts_modal_open && model.view != View::Settings {
             self.close_shortcuts_modal(ctx, &mut model);
         }
+        if model.view != View::Layout && model.calibration.open {
+            if let Ok(mut real) = model_arc.lock() {
+                real.calibration.finish(&self.actions);
+                model.calibration = real.calibration.clone();
+            }
+        }
         let before = model.clone();
         if model.visible != self.was_visible {
             if model.visible {
@@ -725,6 +740,9 @@ impl AgentApp {
             self.was_visible = model.visible;
         }
         if !model.visible {
+            if let Ok(mut real) = model_arc.lock() {
+                real.calibration.finish(&self.actions);
+            }
             return;
         }
         self.sync_toasts(ctx, &mut model);

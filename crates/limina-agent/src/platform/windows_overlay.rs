@@ -843,6 +843,7 @@ fn draw_cue(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use limina_ipc::VisualCalibration;
     use windows_sys::Win32::UI::WindowsAndMessaging::WS_VISIBLE;
 
     fn rect() -> VisualRect {
@@ -908,6 +909,36 @@ mod tests {
         assert_eq!(outside_band, [0, 0, 0, 0]);
         let right_edge = pixel(&data, rect, rect.x + rect.width - 1, rect.y + 40);
         assert_eq!(right_edge, [0, 0, 0, 0]);
+        let center = pixel(
+            &data,
+            rect,
+            rect.x + rect.width / 2,
+            rect.y + rect.height / 2,
+        );
+        assert_eq!(center, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn calibration_draws_protected_zones_band_and_laser() {
+        let cue = VisualCue::calibration(
+            9,
+            0,
+            Side::Right,
+            VisualCalibration {
+                start: 200,
+                end: 800,
+                cursor: Some(500),
+            },
+        );
+        let (rect, data) = render(&cue, 0);
+        let protected = pixel(&data, rect, rect.x + rect.width - 1, rect.y + 5);
+        assert!(protected[3] > 0);
+        let band = pixel(&data, rect, rect.x + rect.width - 4, rect.y + 45);
+        assert!(band[3] > 0);
+        let outside_band = pixel(&data, rect, rect.x + rect.width - 4, rect.y + 2);
+        assert_eq!(outside_band, [0, 0, 0, 0]);
+        let laser = pixel(&data, rect, rect.x + rect.width - 8, rect.y + 65);
+        assert!(laser[3] > 0);
         let center = pixel(
             &data,
             rect,
