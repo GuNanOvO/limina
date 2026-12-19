@@ -1662,6 +1662,7 @@ mod tests {
             0,
             Side::Right,
             limina_ipc::VisualCalibration {
+                session: 0,
                 start: 250,
                 end: 750,
                 cursor: Some(500),

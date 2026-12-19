@@ -2681,6 +2681,7 @@ mod tests {
             0,
             CueSide::Left,
             limina_ipc::VisualCalibration {
+                session: 0,
                 start: 200,
                 end: 800,
                 cursor: Some(500),

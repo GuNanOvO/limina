@@ -157,6 +157,7 @@ pub(crate) struct RemoteCalibration {
     pub(crate) cursor: Option<u16>,
     pub(crate) sequence: u64,
     pub(crate) key: limina_layout::SeamKey,
+    pub(crate) geometry: limina_proto::GeometryFingerprint,
     pub(crate) session: u64,
     pub(crate) local: limina_proto::PeerId,
     pub(crate) local_extent: f32,

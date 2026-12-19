@@ -59,6 +59,10 @@ impl CalibrationCoordinator {
         self.local.is_some()
     }
 
+    pub(super) fn local_session(&self) -> Option<u64> {
+        self.local.as_ref().map(|preview| preview.session)
+    }
+
     pub(super) fn dragging(&self) -> bool {
         self.dragging.is_some()
     }
@@ -225,6 +229,7 @@ impl Runtime {
             local.output,
             local.side,
             VisualCalibration {
+                session: preview.session,
                 start: start.min(1000),
                 end: end.min(1000),
                 cursor: preview.cursor,
@@ -425,6 +430,7 @@ impl Runtime {
             local.output,
             local.side,
             VisualCalibration {
+                session,
                 start,
                 end,
                 cursor: local_cursor,

@@ -34,6 +34,10 @@ pub enum VisualCueKind {
 /// protected zone outside it, and a laser line at `cursor` when present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisualCalibration {
+    /// Calibration draft session that produced this cue. Zero for passive
+    /// renderer fixtures and older producers.
+    #[serde(default)]
+    pub session: u64,
     pub start: u16,
     pub end: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +303,7 @@ mod tests {
             2,
             Side::Right,
             VisualCalibration {
+                session: 1,
                 start: 120,
                 end: 880,
                 cursor: Some(500),
@@ -311,6 +316,7 @@ mod tests {
         assert!(json.contains("\"calibration\""));
         let mut invalid = cue.clone();
         invalid.calibration = Some(VisualCalibration {
+            session: 1,
             start: 900,
             end: 100,
             cursor: None,
@@ -319,6 +325,7 @@ mod tests {
         });
         assert!(!invalid.valid());
         invalid.calibration = Some(VisualCalibration {
+            session: 1,
             start: 100,
             end: 900,
             cursor: Some(1001),
