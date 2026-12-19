@@ -737,7 +737,7 @@ impl Runtime {
             applied
         };
         if applied {
-            self.persist_alignments(&network, &topology_for_store);
+            let _ = self.persist_alignments(&network, &topology_for_store);
             refresh_network_status(
                 &self.shared_status,
                 &self.network.network_state,
@@ -1600,7 +1600,11 @@ impl Runtime {
         let _ = reply.send(Reply::ok(format!("network {network} closed"), None));
     }
 
-    pub(super) fn persist_alignments(&self, network: &str, topology: &TopologyAnnounce) {
+    pub(super) fn persist_alignments(
+        &self,
+        network: &str,
+        topology: &TopologyAnnounce,
+    ) -> Result<(), String> {
         let path = self
             .network
             .peer_store
@@ -1610,16 +1614,12 @@ impl Runtime {
             .parent()
             .map(|parent| parent.join(limina_config::ALIGNMENT_FILE));
         let Some(path) = path else {
-            return;
+            return Ok(());
         };
-        match limina_config::AlignmentStore::load(path) {
-            Ok(mut store) => {
-                let _ = store.replace(network, topology.alignments.clone());
-            }
-            Err(err) => {
-                tracing::warn!(%err, "could not load the alignment store");
-            }
-        }
+        let mut store = limina_config::AlignmentStore::load(path).map_err(|err| err.to_string())?;
+        store
+            .replace(network, topology.alignments.clone())
+            .map_err(|err| err.to_string())
     }
 
     pub(super) async fn on_set_topology(
@@ -1744,7 +1744,7 @@ impl Runtime {
         };
         match stored {
             Ok(()) => {
-                self.persist_alignments(&network, &topology);
+                let _ = self.persist_alignments(&network, &topology);
                 self.mesh
                     .broadcast(MeshMessage::Topology {
                         network: network.clone(),

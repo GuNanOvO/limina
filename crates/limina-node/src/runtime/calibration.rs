@@ -455,13 +455,16 @@ impl Runtime {
             .set_calibrations(self.local, calibrations)
             .map_err(|_| CalibrationCloseError::InvalidRange)?;
         let revision = edited.revision;
+        if let Err(err) = self.persist_alignments(&network, &edited) {
+            tracing::warn!(%err, "could not persist alignment.toml; keeping calibration open");
+            return Err(CalibrationCloseError::Conflict);
+        }
         self.network
             .network_state
             .lock()
             .expect("network state mutex")
             .replace_topology(edited.clone())
             .map_err(|_| CalibrationCloseError::Conflict)?;
-        self.persist_alignments(&network, &edited);
         self.mesh
             .broadcast(MeshMessage::Topology {
                 network,
