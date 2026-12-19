@@ -21,8 +21,9 @@ pub(crate) use unix::{
 #[cfg(windows)]
 pub(crate) use windows::{
     autostart, control, diagnostics, enable_dwm_shadow, limina_service_installed,
-    open_network_settings, paths, public_network_active, run_elevated_cli, service, setup,
-    shortcuts_inhibitor::ShortcutsInhibitor, shutdown, start_portable_node,
+    open_network_settings, paths, public_network_active, run_elevated_cli, service,
+    set_dwm_transparent, setup, shortcuts_inhibitor::ShortcutsInhibitor, shutdown,
+    start_portable_node,
 };
 #[cfg(windows)]
 pub(crate) use windows_clipboard::run as run_clipboard;

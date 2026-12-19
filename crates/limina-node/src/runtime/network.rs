@@ -2931,11 +2931,17 @@ impl Runtime {
             } => {
                 if matches!(action.as_str(), "save" | "reset" | "cancel")
                     && self.calibration.local_session() == Some(session)
-                    && let Ok(mut status) = self.shared_status.lock()
                 {
-                    status.calibration_request =
-                        Some(limina_ipc::CalibrationRequest { session, action });
-                    drop(status);
+                    if let Ok(mut status) = self.shared_status.lock() {
+                        status.calibration_request = Some(limina_ipc::CalibrationRequest {
+                            session,
+                            action: action.clone(),
+                        });
+                    }
+                    if action == "cancel" {
+                        self.calibration.stop_local();
+                        visual::clear_calibration(self);
+                    }
                     self.shared_status.mark_dirty();
                 }
             }

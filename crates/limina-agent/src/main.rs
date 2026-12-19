@@ -148,6 +148,8 @@ struct WinitApp {
     pending_show: bool,
     focused: bool,
     system_dark: bool,
+    #[cfg(windows)]
+    overlay_transparent: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -375,6 +377,8 @@ impl WinitApp {
             pending_show: initially_visible,
             focused: false,
             system_dark: false,
+            #[cfg(windows)]
+            overlay_transparent: false,
         }
     }
 
@@ -435,9 +439,16 @@ impl WinitApp {
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
             .with_window_attributes(Some(window_attributes));
         let (window, gl_config) = display_builder
-            .build(event_loop, config_template, |mut configs| {
+            .build(event_loop, config_template, |configs| {
                 configs
-                    .next()
+                    .max_by_key(|config| {
+                        (
+                            config.supports_transparency() == Some(true),
+                            config.alpha_size() > 0,
+                            config.num_samples() == 0,
+                            config.alpha_size(),
+                        )
+                    })
                     .expect("failed to find a matching OpenGL configuration")
             })
             .map_err(|err| format!("OpenGL display setup failed: {err}"))?;
@@ -596,12 +607,17 @@ impl WinitApp {
         let clipped_primitives = self.egui_ctx.tessellate(shapes, pixels_per_point);
         let screen_size: [u32; 2] = window.inner_size().into();
         if let Some(gl) = self.gl.as_mut() {
-            let clear = if self
+            let overlay_active = self
                 .model
                 .lock()
                 .map(|model| model.calibration.open || model.calibration.remote.is_some())
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            #[cfg(windows)]
+            if overlay_active != self.overlay_transparent {
+                platform::set_dwm_transparent(&window, overlay_active);
+                self.overlay_transparent = overlay_active;
+            }
+            let clear = if overlay_active {
                 [0.0, 0.0, 0.0, 0.0]
             } else {
                 crate::ui::canvas_clear_color()
@@ -668,7 +684,12 @@ impl WinitApp {
     }
 
     fn update_resize_cursor(&mut self, window: &Window) {
-        let edge = if window.is_maximized() || window.fullscreen().is_some() {
+        let overlay_active = self
+            .model
+            .lock()
+            .map(|model| model.calibration.open || model.calibration.remote.is_some())
+            .unwrap_or(false);
+        let edge = if overlay_active || window.is_maximized() || window.fullscreen().is_some() {
             None
         } else {
             self.cursor_pos.and_then(|position| {
@@ -699,10 +720,19 @@ impl WinitApp {
     }
 
     fn handle_resize_press(&mut self, window: &Window) -> bool {
+        let overlay_active = self
+            .model
+            .lock()
+            .map(|model| model.calibration.open || model.calibration.remote.is_some())
+            .unwrap_or(false);
         let Some(edge) = self.resize_edge else {
             return false;
         };
-        if window.is_maximized() || window.fullscreen().is_some() || !window.has_focus() {
+        if overlay_active
+            || window.is_maximized()
+            || window.fullscreen().is_some()
+            || !window.has_focus()
+        {
             return false;
         }
         match window.drag_resize_window(edge.resize_direction()) {

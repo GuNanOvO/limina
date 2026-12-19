@@ -66,6 +66,11 @@ impl CalibrationCoordinator {
     pub(super) fn dragging(&self) -> bool {
         self.dragging.is_some()
     }
+
+    pub(super) fn stop_local(&mut self) {
+        self.local = None;
+        self.dragging = None;
+    }
 }
 
 fn valid_range(u0: u16, u1: u16, v0: u16, v1: u16) -> bool {
@@ -167,13 +172,14 @@ fn mapped_cursor(
         return None;
     }
     let t = (f64::from(cursor) - source_start) / (source_end - source_start);
-    Some(
-        (target_start + t * (target_end - target_start))
-            .round()
-            .clamp(0.0, 1000.0) as u16,
-    )
+    let mapped = target_start + t * (target_end - target_start);
+    if !(-0.5..=1000.5).contains(&mapped) {
+        return None;
+    }
+    Some(mapped.round().clamp(0.0, 1000.0) as u16)
 }
 
+#[cfg(test)]
 fn preview_cursor(
     current: Option<&LocalPreview>,
     session: u64,
@@ -197,8 +203,16 @@ pub(super) async fn action(runtime: &mut Runtime, session: u64, action: String) 
         .calibration
         .local
         .as_ref()
+        .filter(|preview| preview.session == session)
         .and_then(|preview| peer_end(runtime, &preview.seam).map(|end| end.peer))
-        .or_else(|| runtime.calibration.peers.keys().next().copied());
+        .or_else(|| {
+            runtime
+                .calibration
+                .peers
+                .iter()
+                .find(|(_, (known_session, _))| *known_session == session)
+                .map(|(peer, _)| *peer)
+        });
     let Some(peer) = peer else {
         return;
     };
@@ -254,9 +268,17 @@ impl Runtime {
         if session == 0 || !valid_range(u0, u1, v0, v1) || !seam_exists(self, &seam) {
             return;
         }
-        // The daemon owns the preview sequence so a cursor update from the
-        // edge path cannot be overwritten by a lower editor sequence.
-        let cursor = preview_cursor(self.calibration.local.as_ref(), session, &seam, cursor);
+        let wire_cursor = cursor.map(|cursor| cursor.min(1000));
+        let Some(other) = peer_end(self, &seam) else {
+            return;
+        };
+        let previous = self.calibration.local.clone();
+        let stored_cursor = wire_cursor.or_else(|| {
+            previous
+                .as_ref()
+                .filter(|prev| prev.session == session && prev.seam == seam)
+                .and_then(|prev| prev.cursor)
+        });
         self.calibration.next_seq = self.calibration.next_seq.saturating_add(1);
         let seq = self.calibration.next_seq;
         self.calibration.local = Some(LocalPreview {
@@ -267,13 +289,33 @@ impl Runtime {
             u1,
             v0,
             v1,
-            cursor,
+            cursor: stored_cursor,
         });
-        let Some(other) = peer_end(self, &seam) else {
-            return;
-        };
-        self.publish_calibration(&seam);
         let network = active_network(self);
+        if let Some(prev) = previous
+            && let Some(prev_other) = peer_end(self, &prev.seam)
+            && prev_other.peer != other.peer
+        {
+            self.mesh
+                .send(
+                    prev_other.peer,
+                    MeshMessage::CalibrationPreview {
+                        network: network.clone(),
+                        session: prev.session,
+                        seq: prev.seq.saturating_add(1),
+                        owner: hex(&self.local.0),
+                        seam: prev.seam,
+                        u0: prev.u0,
+                        u1: prev.u1,
+                        v0: prev.v0,
+                        v1: prev.v1,
+                        cursor: None,
+                        active: false,
+                    },
+                )
+                .await;
+        }
+        self.publish_calibration(&seam);
         self.mesh
             .send(
                 other.peer,
@@ -287,7 +329,7 @@ impl Runtime {
                     u1,
                     v0,
                     v1,
-                    cursor,
+                    cursor: wire_cursor,
                     active: true,
                 },
             )
@@ -295,6 +337,7 @@ impl Runtime {
     }
 
     pub(super) async fn clear_calibration_drafts(&mut self) {
+        self.calibration.peers.clear();
         let Some(preview) = self.calibration.local.take() else {
             self.calibration.dragging = None;
             visual::clear_calibration(self);
@@ -329,18 +372,37 @@ impl Runtime {
     }
 
     pub(super) async fn on_calibration_end(&mut self, session: u64) {
+        let mut cleared_peer = false;
+        self.calibration.peers.retain(|_, (known_session, _)| {
+            let keep = *known_session != session;
+            if !keep {
+                cleared_peer = true;
+            }
+            keep
+        });
+        if let Ok(mut status) = self.shared_status.lock()
+            && status
+                .calibration_request
+                .as_ref()
+                .is_some_and(|req| req.session == session)
+        {
+            status.calibration_request = None;
+        }
         let Some(preview) = self.calibration.local.take() else {
             self.calibration.dragging = None;
+            if cleared_peer {
+                visual::clear_calibration(self);
+            }
             return;
         };
         if preview.session != session {
             self.calibration.local = Some(preview);
+            if cleared_peer {
+                visual::clear_calibration(self);
+            }
             return;
         }
         self.calibration.dragging = None;
-        if let Ok(mut status) = self.shared_status.lock() {
-            status.calibration_request = None;
-        }
         visual::clear_calibration(self);
         if let Some(other) = peer_end(self, &preview.seam) {
             let network = active_network(self);
@@ -389,6 +451,25 @@ impl Runtime {
                 self.calibration.peers.remove(&peer);
                 visual::clear_calibration(self);
             }
+            if self
+                .calibration
+                .local
+                .as_ref()
+                .is_some_and(|preview| preview.session == session)
+            {
+                self.calibration.local = None;
+                self.calibration.dragging = None;
+                if let Ok(mut status) = self.shared_status.lock()
+                    && status.calibration_request.is_none()
+                {
+                    status.calibration_request = Some(limina_ipc::CalibrationRequest {
+                        session,
+                        action: "cancel".to_owned(),
+                    });
+                }
+                visual::clear_calibration(self);
+                self.shared_status.mark_dirty();
+            }
             return;
         }
         if !valid_range(u0, u1, v0, v1) || !seam_exists(self, &seam) {
@@ -420,6 +501,13 @@ impl Runtime {
         };
         let local_cursor =
             cursor.and_then(|cursor| mapped_cursor(&seam, peer, u0, u1, v0, v1, cursor));
+        if let Some(local_preview) = self.calibration.local.as_mut()
+            && local_preview.session == session
+            && local_preview.seam == seam
+            && cursor.is_some()
+        {
+            local_preview.cursor = local_cursor;
+        }
         let (start, end, peer_start, peer_end) = if local.peer == seam.first.peer {
             (u0, u1, v0, v1)
         } else {

@@ -164,8 +164,13 @@ pub(crate) struct RemoteCalibration {
     pub(crate) remote_extent: f32,
     pub(crate) drag: Option<CalibrationDrag>,
     pub(crate) drag_last: Option<f32>,
+    pub(crate) grabbed: Option<CalibrationDrag>,
+    pub(crate) grab_origin: Option<[u16; 2]>,
     pub(crate) gesture_sent: bool,
     pub(crate) last_send: Instant,
+    pub(crate) local_cursor: Option<f32>,
+    pub(crate) local_owns_cursor: bool,
+    pub(crate) last_sent_cursor: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,12 +179,21 @@ pub(crate) struct OverlayRestore {
     pub(crate) position: Option<[f32; 2]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SavedCalibrationAnchors {
+    pub(crate) span: [f64; 4],
+    pub(crate) anchors: [f32; 4],
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CalibrationUi {
     pub(crate) open: bool,
     pub(crate) seam: usize,
     pub(crate) initialized: Option<usize>,
+    pub(crate) initialized_key: Option<(limina_layout::SeamKey, limina_proto::GeometryFingerprint)>,
     pub(crate) values: [f32; 4],
+    pub(crate) saved_anchors:
+        std::collections::HashMap<limina_layout::SeamKey, SavedCalibrationAnchors>,
     pub(crate) session: u64,
     pub(crate) seq: u64,
     pub(crate) previewed: Option<[u16; 4]>,
@@ -188,12 +202,17 @@ pub(crate) struct CalibrationUi {
     pub(crate) dirty: bool,
     pub(crate) drag: Option<CalibrationDrag>,
     pub(crate) drag_last: Option<f32>,
+    pub(crate) grabbed: Option<CalibrationDrag>,
+    pub(crate) grab_origin: Option<[f32; 2]>,
     pub(crate) gesture_sent: bool,
     pub(crate) last_send: Instant,
+    pub(crate) local_cursor: Option<f32>,
+    pub(crate) local_owns_cursor: bool,
     pub(crate) last_ranges: Option<[u16; 4]>,
     pub(crate) last_cursor: Option<u16>,
     pub(crate) last_cue_sequence: u64,
     pub(crate) overlay_applied: bool,
+    pub(crate) overlay_target: Option<(u16, i32, i32, u16, u16)>,
     pub(crate) restore: Option<OverlayRestore>,
     pub(crate) restore_attempts: u8,
     pub(crate) remote: Option<RemoteCalibration>,
@@ -207,7 +226,9 @@ impl Default for CalibrationUi {
             open: false,
             seam: 0,
             initialized: None,
+            initialized_key: None,
             values: [0.0; 4],
+            saved_anchors: std::collections::HashMap::new(),
             session: 0,
             seq: 0,
             previewed: None,
@@ -216,12 +237,17 @@ impl Default for CalibrationUi {
             dirty: false,
             drag: None,
             drag_last: None,
+            grabbed: None,
+            grab_origin: None,
             gesture_sent: false,
             last_send: Instant::now(),
+            local_cursor: None,
+            local_owns_cursor: false,
             last_ranges: None,
             last_cursor: None,
             last_cue_sequence: 0,
             overlay_applied: false,
+            overlay_target: None,
             restore: None,
             restore_attempts: 0,
             remote: None,
@@ -235,8 +261,8 @@ impl CalibrationUi {
     pub(crate) fn begin(&mut self) {
         self.next_session = self.next_session.saturating_add(1);
         self.open = true;
-        self.seam = 0;
         self.initialized = None;
+        self.initialized_key = None;
         self.session = self.next_session;
         self.seq = 0;
         self.previewed = None;
@@ -245,12 +271,17 @@ impl CalibrationUi {
         self.dirty = false;
         self.drag = None;
         self.drag_last = None;
+        self.grabbed = None;
+        self.grab_origin = None;
         self.gesture_sent = false;
         self.last_send = Instant::now() - Duration::from_secs(1);
+        self.local_cursor = None;
+        self.local_owns_cursor = false;
         self.last_ranges = None;
         self.last_cursor = None;
         self.last_cue_sequence = 0;
         self.overlay_applied = false;
+        self.overlay_target = None;
         self.restore = None;
         self.restore_attempts = 0;
         self.remote = None;
@@ -266,11 +297,16 @@ impl CalibrationUi {
         }
         self.open = false;
         self.initialized = None;
+        self.initialized_key = None;
         self.previewed = None;
         self.dirty = false;
         self.drag = None;
         self.drag_last = None;
+        self.grabbed = None;
+        self.grab_origin = None;
         self.gesture_sent = false;
+        self.local_cursor = None;
+        self.local_owns_cursor = false;
         self.last_ranges = None;
         self.last_cursor = None;
         self.remote = None;
@@ -1719,6 +1755,10 @@ pub fn action_clears_notice(action: &Action) -> bool {
             | Action::StatusUpdate { .. }
             | Action::StatusSubscriptionError(_)
             | Action::PendingControlDone
+            | Action::CalibrationPreview { .. }
+            | Action::CalibrationGesture { .. }
+            | Action::CalibrationEnd { .. }
+            | Action::RelayCalibration { .. }
     )
 }
 

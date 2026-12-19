@@ -662,6 +662,9 @@ fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) {
     if real.calibration.overlay_applied != after.calibration.overlay_applied {
         real.calibration.overlay_applied = after.calibration.overlay_applied;
     }
+    if real.calibration.overlay_target != after.calibration.overlay_target {
+        real.calibration.overlay_target = after.calibration.overlay_target;
+    }
     if real.calibration.restore != after.calibration.restore {
         real.calibration.restore = after.calibration.restore.clone();
     }
@@ -735,6 +738,7 @@ impl AgentApp {
             }
             guard.clone()
         };
+        let before = model.clone();
         views::layout::sync_remote_calibration(&mut model, &self.actions);
         if model.calibration.remote.is_some() && !model.visible {
             model.visible = true;
@@ -758,7 +762,6 @@ impl AgentApp {
                 model.calibration = real.calibration.clone();
             }
         }
-        let before = model.clone();
         if model.visible != self.was_visible {
             if model.visible {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));

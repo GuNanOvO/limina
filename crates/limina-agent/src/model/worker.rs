@@ -202,6 +202,20 @@ fn apply_status_update(
         .lock()
         .map(|mut model| {
             apply_server_status(&mut model, *status, backend);
+            let incoming_remote_calibration = model
+                .server
+                .status
+                .visual_cue
+                .as_ref()
+                .is_some_and(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration)
+                && !model.calibration.open
+                && !model
+                    .calibration
+                    .remote_ignore_until
+                    .is_some_and(|until| std::time::Instant::now() < until);
+            if incoming_remote_calibration && !model.visible {
+                model.visible = true;
+            }
             model.auto_resume_pending
                 && !model.server.status.enabled
                 && model.link_error.is_none()

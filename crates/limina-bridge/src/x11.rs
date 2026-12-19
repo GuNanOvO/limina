@@ -403,94 +403,6 @@ fn push_band(frame: &mut CueFrame, output: VisualRect, side: Side) -> Option<()>
     Some(())
 }
 
-fn calibration_band(
-    output: VisualRect,
-    side: Side,
-    start: u16,
-    end: u16,
-    thickness: i32,
-) -> Option<VisualRect> {
-    if !output.is_valid() || start >= end || end > 1000 {
-        return None;
-    }
-    let (extent, offset) = match side {
-        Side::Left | Side::Right => (output.height, output.y),
-        Side::Top | Side::Bottom => (output.width, output.x),
-    };
-    let extent = extent.max(1);
-    let begin = offset + i32::from(start) * extent / 1000;
-    let length = (offset + i32::from(end) * extent / 1000 - begin).max(1);
-    let thickness = thickness.min(output.width.min(output.height)).max(1);
-    Some(match side {
-        Side::Left => VisualRect {
-            x: output.x,
-            y: begin,
-            width: thickness,
-            height: length,
-        },
-        Side::Right => VisualRect {
-            x: output.x + output.width - thickness,
-            y: begin,
-            width: thickness,
-            height: length,
-        },
-        Side::Top => VisualRect {
-            x: begin,
-            y: output.y,
-            width: length,
-            height: thickness,
-        },
-        Side::Bottom => VisualRect {
-            x: begin,
-            y: output.y + output.height - thickness,
-            width: length,
-            height: thickness,
-        },
-    })
-}
-
-fn calibration_laser(
-    output: VisualRect,
-    side: Side,
-    cursor: u16,
-    thickness: i32,
-) -> Option<VisualRect> {
-    if !output.is_valid() || cursor > 1000 {
-        return None;
-    }
-    let thickness = thickness.clamp(1, output.width.min(output.height));
-    let length = 34.min(match side {
-        Side::Left | Side::Right => output.width,
-        Side::Top | Side::Bottom => output.height,
-    });
-    Some(match side {
-        Side::Left => VisualRect {
-            x: output.x,
-            y: output.y + i32::from(cursor) * output.height.max(1) / 1000,
-            width: length,
-            height: thickness,
-        },
-        Side::Right => VisualRect {
-            x: output.x + output.width - length,
-            y: output.y + i32::from(cursor) * output.height.max(1) / 1000,
-            width: length,
-            height: thickness,
-        },
-        Side::Top => VisualRect {
-            x: output.x + i32::from(cursor) * output.width.max(1) / 1000,
-            y: output.y,
-            width: thickness,
-            height: length,
-        },
-        Side::Bottom => VisualRect {
-            x: output.x + i32::from(cursor) * output.width.max(1) / 1000,
-            y: output.y + output.height - length,
-            width: thickness,
-            height: length,
-        },
-    })
-}
-
 /// Compute the root-coordinate shapes for one animation frame of a cue.
 /// Enter cues draw both the edge band on the entry side and the expanding ring.
 pub fn cue_frame(cue: &VisualCue, output: VisualRect, elapsed_ms: u32) -> Option<CueFrame> {
@@ -524,18 +436,7 @@ pub fn cue_frame(cue: &VisualCue, output: VisualRect, elapsed_ms: u32) -> Option
         calibration: None,
     };
     match cue.kind {
-        VisualCueKind::Calibration => {
-            let side = cue.side?;
-            let calibration = cue.calibration?;
-            frame.alpha = VISUAL_CUE_MAX_ALPHA;
-            frame.calibration = Some(CalibrationShape {
-                protected: edge_flash_rect(output, side, 2)?,
-                band: calibration_band(output, side, calibration.start, calibration.end, 8)?,
-                laser: calibration
-                    .cursor
-                    .and_then(|cursor| calibration_laser(output, side, cursor, 2)),
-            });
-        }
+        VisualCueKind::Calibration => return None,
         VisualCueKind::EdgeFlash => {
             push_band(&mut frame, output, cue.side?)?;
         }
@@ -1655,7 +1556,7 @@ mod tests {
     }
 
     #[test]
-    fn calibration_frame_draws_range_band_and_laser() {
+    fn calibration_cue_is_skipped_by_x11_bridge() {
         let rect = visual_rect(100, 50, 1920, 1080);
         let cue = VisualCue::calibration(
             1,
@@ -1670,11 +1571,7 @@ mod tests {
                 peer_end: None,
             },
         );
-        let frame = cue_frame(&cue, rect, 0).expect("calibration frame at start");
-        assert_eq!(frame.alpha, VISUAL_CUE_MAX_ALPHA);
-        let calibration = frame.calibration.expect("calibration shapes");
-        assert_eq!(calibration.band.width, 8);
-        assert!(calibration.laser.is_some());
+        assert!(cue_frame(&cue, rect, 0).is_none());
     }
 
     #[test]
