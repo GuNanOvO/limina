@@ -107,15 +107,6 @@ fn edge_payload(
     })
 }
 
-fn calibration_pointer_payload(output: u16, x: i32, y: i32) -> serde_json::Value {
-    json!({
-        "cmd": "calibration_pointer",
-        "output": output,
-        "x": x,
-        "y": y,
-    })
-}
-
 fn screens_payload(outputs: serde_json::Value) -> serde_json::Value {
     json!({ "cmd": "report_outputs", "outputs": outputs })
 }
@@ -352,19 +343,6 @@ mod tests {
                 "y": 1079,
                 "width": 1920,
                 "height": 1080,
-            })
-        );
-    }
-
-    #[test]
-    fn calibration_pointer_payload_serializes_output_relative_coordinates() {
-        assert_eq!(
-            calibration_pointer_payload(2, 123, 456),
-            json!({
-                "cmd": "calibration_pointer",
-                "output": 2,
-                "x": 123,
-                "y": 456,
             })
         );
     }

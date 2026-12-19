@@ -16,11 +16,10 @@ use limina_ipc::{Status, VisualCue, VisualCueKind};
 use serde_json::{Map, Value, json};
 
 use crate::control::{ControlLink, StatusConnection, read_status};
-use crate::{calibration_pointer_payload, edge_payload, screens_payload};
+use crate::{edge_payload, screens_payload};
 
 const BUS_NAME: &str = "org.limina.GnomeShell";
 const STATUS_POLL: Duration = Duration::from_millis(100);
-const CALIBRATION_STATUS_POLL: Duration = Duration::from_millis(33);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
@@ -84,9 +83,6 @@ trait GnomeShellBridge {
 
     #[zbus(signal)]
     fn edge_leave(&self) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    fn pointer(&self, output: u16, x: i32, y: i32) -> zbus::Result<()>;
 }
 
 /// One output rectangle as reported by the extension.
@@ -616,27 +612,9 @@ async fn connect_and_serve(socket: &Path, shutdown: &mut Shutdown) -> SessionEnd
         Ok(stream) => stream,
         Err(end) => return end,
     };
-    let mut pointers = match connect_step(
-        shutdown,
-        SIGNAL_TIMEOUT,
-        "Pointer subscription",
-        proxy.receive_pointer(),
-    )
-    .await
-    {
-        Ok(stream) => stream,
-        Err(end) => return end,
-    };
     let mut forwarding = Forwarding::new(socket);
-    if let Err(end) = wait_for_service(
-        &mut forwarding,
-        &proxy,
-        &mut outputs,
-        &mut edges,
-        &mut pointers,
-        shutdown,
-    )
-    .await
+    if let Err(end) =
+        wait_for_service(&mut forwarding, &proxy, &mut outputs, &mut edges, shutdown).await
     {
         return end;
     }
@@ -647,17 +625,21 @@ async fn connect_and_serve(socket: &Path, shutdown: &mut Shutdown) -> SessionEnd
     serve(
         socket,
         &proxy,
-        (&mut outputs, &mut edges, &mut edge_leaves, &mut pointers),
+        &mut outputs,
+        &mut edges,
+        &mut edge_leaves,
         shutdown,
         &mut forwarding,
     )
     .await
 }
 
-async fn serve<O, E, L, P>(
+async fn serve<O, E, L>(
     socket: &Path,
     proxy: &GnomeShellBridgeProxy<'_>,
-    signals: (&mut O, &mut E, &mut L, &mut P),
+    outputs: &mut O,
+    edges: &mut E,
+    edge_leaves: &mut L,
     shutdown: &mut Shutdown,
     forwarding: &mut Forwarding,
 ) -> SessionEnd
@@ -665,11 +647,10 @@ where
     O: Stream<Item = Outputs> + Unpin,
     E: Stream<Item = Edge> + Unpin,
     L: Stream<Item = EdgeLeave> + Unpin,
-    P: Stream<Item = Pointer> + Unpin,
 {
-    let (outputs, edges, edge_leaves, pointers) = signals;
     let mut status = StatusPoller::new(socket);
-    let mut next_status = tokio::time::Instant::now();
+    let mut ticker = tokio::time::interval(STATUS_POLL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut cursor = CursorState::default();
     let mut cursor_log = RateLimit::new(LOG_INTERVAL);
     let mut visual = VisualCueState::default();
@@ -681,7 +662,7 @@ where
                 restore_cursor(proxy, &mut cursor, &mut cursor_log).await;
                 return SessionEnd::Shutdown(result);
             }
-            _ = tokio::time::sleep_until(next_status) => {
+            _ = ticker.tick() => {
                 forwarding.retry_outputs().await;
                 let status = status.poll().await;
                 let remote = status
@@ -689,20 +670,10 @@ where
                     .map(|status| status.enabled && status.peer.is_some());
                 let action = cursor.update(remote);
                 apply_cursor(proxy, &mut cursor, action, &mut cursor_log).await;
-                let mut calibration = false;
                 if let Some(status) = status.as_ref() {
-                    calibration = status.visual_cue.as_ref().is_some_and(|cue| {
-                        cue.kind == VisualCueKind::Calibration
-                    });
                     let action = visual.update(status.visual_cues, status.visual_cue.as_ref());
                     apply_visual(proxy, action, &mut visual_log).await;
                 }
-                next_status = tokio::time::Instant::now()
-                    + if calibration {
-                        CALIBRATION_STATUS_POLL
-                    } else {
-                        STATUS_POLL
-                    };
             }
             signal = outputs.next() => {
                 match signal {
@@ -733,15 +704,6 @@ where
                     None => {
                         restore_cursor(proxy, &mut cursor, &mut cursor_log).await;
                         return SessionEnd::unavailable(true, "EdgeLeave signal stream ended");
-                    }
-                }
-            }
-            signal = pointers.next() => {
-                match signal {
-                    Some(signal) => forwarding.pointer(signal).await,
-                    None => {
-                        restore_cursor(proxy, &mut cursor, &mut cursor_log).await;
-                        return SessionEnd::unavailable(true, "Pointer signal stream ended");
                     }
                 }
             }
@@ -809,32 +771,6 @@ impl Forwarding {
             log_rate_limited(
                 &mut self.forward_log,
                 format_args!("could not cancel GNOME edge dwell"),
-            );
-        }
-    }
-
-    async fn pointer(&mut self, signal: Pointer) {
-        let args = match signal.args() {
-            Ok(args) => args,
-            Err(err) => {
-                log_rate_limited(
-                    &mut self.protocol_log,
-                    format_args!("could not decode GNOME Pointer signal: {err}"),
-                );
-                return;
-            }
-        };
-        if args.x < 0 || args.y < 0 {
-            return;
-        }
-        if !self
-            .forwarder
-            .send(calibration_pointer_payload(args.output, args.x, args.y))
-            .await
-        {
-            log_rate_limited(
-                &mut self.forward_log,
-                format_args!("could not forward GNOME pointer to the daemon"),
             );
         }
     }
@@ -916,18 +852,16 @@ impl Forwarding {
 /// Recreating them after every failed `Ping` would lose the `Outputs` signal
 /// the extension emits when it acquires the name, so the probe is retried with
 /// bounded backoff while buffered signals stay deliverable.
-async fn wait_for_service<O, E, P>(
+async fn wait_for_service<O, E>(
     forwarding: &mut Forwarding,
     proxy: &GnomeShellBridgeProxy<'_>,
     outputs: &mut O,
     edges: &mut E,
-    pointers: &mut P,
     shutdown: &mut Shutdown,
 ) -> Result<(), SessionEnd>
 where
     O: Stream<Item = Outputs> + Unpin,
     E: Stream<Item = Edge> + Unpin,
-    P: Stream<Item = Pointer> + Unpin,
 {
     let mut backoff = RETRY_INITIAL;
     let mut announced = false;
@@ -959,20 +893,6 @@ where
                         return Err(SessionEnd::unavailable(
                             false,
                             "Edge signal stream ended before the extension was reachable",
-                        ));
-                    }
-                }
-            }
-            signal = pointers.next() => {
-                match signal {
-                    Some(signal) => {
-                        forwarding.pointer(signal).await;
-                        return Ok(());
-                    }
-                    None => {
-                        return Err(SessionEnd::unavailable(
-                            false,
-                            "Pointer signal stream ended before the extension was reachable",
                         ));
                     }
                 }
@@ -1059,11 +979,17 @@ struct VisualCueState {
 
 impl VisualCueState {
     fn update(&mut self, visual_cues: bool, cue: Option<&VisualCue>) -> VisualAction {
-        let cue = if visual_cues || cue.is_some_and(|cue| cue.kind == VisualCueKind::Calibration) {
-            cue
-        } else {
-            None
-        };
+        if cue.is_some_and(|cue| cue.kind == VisualCueKind::Calibration) {
+            let was_showing = self.showing;
+            self.showing = false;
+            self.last_sequence = None;
+            return if was_showing {
+                VisualAction::Clear
+            } else {
+                VisualAction::None
+            };
+        }
+        let cue = if visual_cues { cue } else { None };
         let Some(cue) = cue else {
             let was_showing = self.showing;
             self.showing = false;

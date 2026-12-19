@@ -44,11 +44,6 @@ const INTERFACE_XML = `
       <arg name="width" type="i"/>
       <arg name="height" type="i"/>
     </signal>
-    <signal name="Pointer">
-      <arg name="output" type="q"/>
-      <arg name="x" type="i"/>
-      <arg name="y" type="i"/>
-    </signal>
     <signal name="EdgeLeave"/>
     <method name="SetCursorHidden">
       <arg name="hidden" type="b" direction="in"/>
@@ -95,7 +90,6 @@ export default class LiminaEdgeBridgeExtension extends Extension {
     _calibrationParts = null;
     _calibrationKey = "";
     _calibrationTimeoutId = 0;
-    _pointerTimerId = 0;
 
     enable() {
         this._teardown();
@@ -128,7 +122,6 @@ export default class LiminaEdgeBridgeExtension extends Extension {
 
     ShowCalibration(output, side, start, end, cursor, durationMs) {
         this._showCalibration(output, side, start, end, cursor, durationMs);
-        this._startPointerTracking();
     }
 
     ClearVisualCue() {
@@ -148,7 +141,6 @@ export default class LiminaEdgeBridgeExtension extends Extension {
         this._disconnectMonitors();
         this._destroyBarriers();
         this._clearVisualCue();
-        this._clearCalibration();
         this._unexportDbus();
         this._restoreCursor();
     }
@@ -486,48 +478,7 @@ export default class LiminaEdgeBridgeExtension extends Extension {
             });
     }
 
-    _startPointerTracking() {
-        if (this._pointerTimerId !== 0)
-            return;
-        this._pointerTimerId = GLib.timeout_add(
-            GLib.PRIORITY_DEFAULT, 33, () => this._emitPointer());
-    }
-
-    _stopPointerTracking() {
-        if (this._pointerTimerId === 0)
-            return;
-        try {
-            GLib.source_remove(this._pointerTimerId);
-        } catch (error) {
-            // The source already ran.
-        }
-        this._pointerTimerId = 0;
-    }
-
-    _emitPointer() {
-        try {
-            const [x, y] = global.get_pointer();
-            for (const output of this._outputs) {
-                if (x < output.x || y < output.y ||
-                    x >= output.x + output.width ||
-                    y >= output.y + output.height)
-                    continue;
-                const localX = Math.min(output.width - 1,
-                    Math.max(0, Math.round(x - output.x)));
-                const localY = Math.min(output.height - 1,
-                    Math.max(0, Math.round(y - output.y)));
-                this._dbus?.emit_signal(
-                    'Pointer', new GLib.Variant('(qii)', [output.id, localX, localY]));
-                break;
-            }
-        } catch (error) {
-            logError(error, 'Limina: cannot report the pointer position');
-        }
-        return GLib.SOURCE_CONTINUE;
-    }
-
     _clearCalibration() {
-        this._stopPointerTracking();
         if (this._calibrationTimeoutId !== 0) {
             try {
                 GLib.source_remove(this._calibrationTimeoutId);

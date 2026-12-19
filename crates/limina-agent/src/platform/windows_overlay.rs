@@ -803,7 +803,6 @@ fn draw_cue(
 ) {
     canvas.clear();
     if cue.kind == VisualCueKind::Calibration {
-        draw_calibration(canvas, rect, cue);
         return;
     }
     let envelope = cue_alpha(elapsed_ms, duration_ms);

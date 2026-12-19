@@ -21,7 +21,6 @@ const APPROACH_REPEAT_MS = 250;
 const EDGE_PENDING_MS = 1500;
 
 let lastEdgeAt = 0;
-let lastPointerAt = 0;
 let lastEdgeSide = "";
 let edgeArmed = true;
 let lastApproachAt = 0;
@@ -163,25 +162,6 @@ function screenIdFor(screen) {
     return 0;
 }
 
-function reportPointer(screen, point) {
-    const now = Date.now();
-    if (now - lastPointerAt < 33) {
-        return;
-    }
-    lastPointerAt = now;
-    const g = screen.geometry;
-    callDBus(
-        SERVICE,
-        PATH,
-        INTERFACE,
-        "Pointer",
-        screenIdFor(screen),
-        Math.round(point.x - g.x),
-        Math.round(point.y - g.y),
-        function () {}
-    );
-}
-
 function onCursorChanged() {
     // Retry a report the bridge missed at startup, but only when the output
     // geometry actually changed; never contend with Edge every five seconds.
@@ -191,7 +171,6 @@ function onCursorChanged() {
     if (!screen) {
         return;
     }
-    reportPointer(screen, point);
     const near = nearSide(screen, point);
     if (near !== "") {
         const approachNow = Date.now();

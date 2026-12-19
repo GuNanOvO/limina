@@ -92,12 +92,6 @@ pub(crate) enum Event {
     CalibrationEnd {
         session: u64,
     },
-    /// Output-relative pointer position from a resident desktop bridge.
-    CalibrationPointer {
-        output: u16,
-        x: i32,
-        y: i32,
-    },
     /// Local request to flash one output's outer edges.
     IdentifyScreen {
         target: Option<String>,

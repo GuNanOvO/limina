@@ -300,14 +300,6 @@ pub enum Command {
     CalibrationEnd {
         session: u64,
     },
-    /// A resident desktop bridge reports the pointer inside one local output.
-    /// Coordinates are output-relative; the daemon only uses this while a
-    /// calibration draft is active and never persists it.
-    CalibrationPointer {
-        output: u16,
-        x: i32,
-        y: i32,
-    },
     /// Ask passive local overlays to identify one output screen.
     IdentifyScreen {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1304,18 +1296,6 @@ mod tests {
     #[test]
     fn edge_cancel_round_trips() {
         round_trip_json(&Command::EdgeCancel, r#"{"cmd":"edge_cancel"}"#);
-    }
-
-    #[test]
-    fn calibration_pointer_round_trips() {
-        round_trip_json(
-            &Command::CalibrationPointer {
-                output: 2,
-                x: 123,
-                y: 456,
-            },
-            r#"{"cmd":"calibration_pointer","output":2,"x":123,"y":456}"#,
-        );
     }
 
     #[test]

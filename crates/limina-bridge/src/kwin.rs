@@ -16,8 +16,8 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 use crate::{
-    FORWARD_ATTEMPTS, STATUS_FRAME, calibration_pointer_payload, edge_cancel_payload, edge_payload,
-    encode_frame, final_forward_attempt, hello_frame, layer_shell::VisualOverlay, parse_edge_side,
+    FORWARD_ATTEMPTS, STATUS_FRAME, edge_cancel_payload, edge_payload, encode_frame,
+    final_forward_attempt, hello_frame, layer_shell::VisualOverlay, parse_edge_side,
     parse_output_id, parse_reply, parse_screens_json, screens_payload,
 };
 
@@ -39,7 +39,6 @@ struct Bridge {
     control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
     screens_control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
     approach_control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
-    pointer_control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
 }
 
 #[zbus::interface(name = "org.limina.Bridge")]
@@ -69,18 +68,6 @@ impl Bridge {
             )
             .await;
         Ok(reply.is_some_and(|reply| reply.ok))
-    }
-
-    /// Report the output-relative pointer position during calibration.
-    async fn pointer(&self, output: i32, x: i32, y: i32) -> zbus::fdo::Result<()> {
-        let output = parse_output_id(output).map_err(zbus::fdo::Error::InvalidArgs)?;
-        let _ = self
-            .forward_on(
-                &self.pointer_control,
-                calibration_pointer_payload(output, x, y),
-            )
-            .await;
-        Ok(())
     }
 
     async fn screens(&self, json: String) -> zbus::fdo::Result<bool> {
@@ -611,7 +598,6 @@ pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::err
                 control: Arc::new(Mutex::new(None)),
                 screens_control: Arc::new(Mutex::new(None)),
                 approach_control: Arc::new(Mutex::new(None)),
-                pointer_control: Arc::new(Mutex::new(None)),
             },
         )?
         .build()

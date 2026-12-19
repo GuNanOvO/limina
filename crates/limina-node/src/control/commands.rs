@@ -234,13 +234,6 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             let _ = context.events.send(Event::CalibrationEnd { session }).await;
             Outcome::Reply(Reply::ok("calibration preview ended", None))
         }
-        Command::CalibrationPointer { output, x, y } => {
-            let _ = context
-                .events
-                .send(Event::CalibrationPointer { output, x, y })
-                .await;
-            Outcome::Reply(Reply::ok("calibration pointer", None))
-        }
 
         // Clipboard.
         Command::ClipboardSubscribe => {

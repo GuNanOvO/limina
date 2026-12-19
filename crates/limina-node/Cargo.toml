@@ -33,9 +33,6 @@ tracing-subscriber.workspace = true
 sd-notify.workspace = true
 zbus.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-x11rb.workspace = true
-
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-service = "0.7"
 socket2.workspace = true
