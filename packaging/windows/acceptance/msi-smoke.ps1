@@ -178,7 +178,9 @@ try {
     # the same-version MSI upgrade, but skip only the live-agent hand-off.
     $agentPath = Join-Path $installDir 'limina-agent.exe'
     $oldAgentPid = $null
-    $exerciseAgent = [bool](Get-Process -Name explorer -ErrorAction SilentlyContinue)
+    # GitHub-hosted Windows runners set CI and do not provide a desktop tray
+    # host for the GUI agent; keep this check for interactive local runs.
+    $exerciseAgent = $env:CI -ne 'true' -and [bool](Get-Process -Name explorer -ErrorAction SilentlyContinue)
     if ($exerciseAgent) {
         $oldAgent = Start-Process -FilePath $agentPath -ArgumentList @('--minimized') -PassThru
         Start-Sleep -Seconds 2
