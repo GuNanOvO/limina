@@ -1311,6 +1311,25 @@ pub async fn worker(
                 if let Some(delay) = reschedule {
                     spawn_discovery_round(&actions_tx, token, delay);
                 }
+                if token == commute_token {
+                    let keep_scanning = model.lock().ok().is_some_and(|model| {
+                        model
+                            .server
+                            .status
+                            .networks
+                            .iter()
+                            .find(|network| {
+                                Some(network.id.as_str())
+                                    == model.server.status.active_network.as_deref()
+                            })
+                            .is_some_and(|network| {
+                                !network.members.iter().any(|member| member.connected)
+                            })
+                    });
+                    if keep_scanning {
+                        spawn_discovery_round(&actions_tx, token, Duration::from_secs(30));
+                    }
+                }
             }
             Action::Submit { address, code } => {
                 cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
