@@ -56,6 +56,14 @@ const INTERFACE_XML = `
       <arg name="y" type="i" direction="in"/>
       <arg name="duration_ms" type="u" direction="in"/>
     </method>
+    <method name="ShowCalibration">
+      <arg name="output" type="q" direction="in"/>
+      <arg name="side" type="s" direction="in"/>
+      <arg name="start" type="q" direction="in"/>
+      <arg name="end" type="q" direction="in"/>
+      <arg name="cursor" type="i" direction="in"/>
+      <arg name="duration_ms" type="u" direction="in"/>
+    </method>
     <method name="ClearVisualCue"/>
     <method name="Ping">
       <arg name="result" type="u" direction="out"/>
@@ -78,6 +86,10 @@ export default class LiminaEdgeBridgeExtension extends Extension {
     _visualOverlay = null;
     _visualCue = null;
     _visualTimeoutId = 0;
+    _calibrationOverlay = null;
+    _calibrationParts = null;
+    _calibrationKey = "";
+    _calibrationTimeoutId = 0;
 
     enable() {
         this._teardown();
@@ -108,8 +120,13 @@ export default class LiminaEdgeBridgeExtension extends Extension {
         this._showVisualCue(kind, output, side, x, y, durationMs);
     }
 
+    ShowCalibration(output, side, start, end, cursor, durationMs) {
+        this._showCalibration(output, side, start, end, cursor, durationMs);
+    }
+
     ClearVisualCue() {
         this._clearVisualCue();
+        this._clearCalibration();
     }
 
     Ping() {
@@ -389,6 +406,99 @@ export default class LiminaEdgeBridgeExtension extends Extension {
         }
     }
 
+    _showCalibration(output, side, start, end, cursor, durationMs) {
+        const geometry = this._outputById.get(output);
+        if (!geometry)
+            return;
+        const width = Math.round(geometry.width);
+        const height = Math.round(geometry.height);
+        if (width < 1 || height < 1 || start >= end || end > 1000)
+            return;
+        const duration = Math.max(1, Math.min(5000, Number(durationMs) || 1000));
+        const key = `${output}:${side}`;
+        if (this._calibrationKey !== key || !this._calibrationOverlay) {
+            this._clearCalibration();
+            const overlay = new St.Widget({
+                reactive: false,
+                can_focus: false,
+                track_hover: false,
+            });
+            overlay.set_position(Math.round(geometry.x), Math.round(geometry.y));
+            overlay.set_size(width, height);
+            const make = style => new St.Widget({
+                reactive: false,
+                can_focus: false,
+                track_hover: false,
+                style,
+            });
+            const protectedStyle = 'background-color: rgba(145, 150, 165, 0.28);';
+            const bandStyle = 'background-color: rgba(80, 210, 255, 0.86);';
+            const laserStyle = 'background-color: rgba(80, 210, 255, 0.95);';
+            const before = make(protectedStyle);
+            const after = make(protectedStyle);
+            const band = make(bandStyle);
+            const laser = make(laserStyle);
+            overlay.add_child(before);
+            overlay.add_child(after);
+            overlay.add_child(band);
+            overlay.add_child(laser);
+            try {
+                Main.layoutManager.uiGroup.add_child(overlay);
+            } catch (error) {
+                logError(error, 'Limina: cannot add the calibration overlay');
+                return;
+            }
+            this._calibrationOverlay = overlay;
+            this._calibrationParts = {before, after, band, laser};
+            this._calibrationKey = key;
+        }
+        const parts = this._calibrationParts;
+        const range = rangeBand(side, width, height, start, end, 8);
+        if (!range)
+            return;
+        const before = edgeBandRange(side, width, height, 0, start, 2);
+        const after = edgeBandRange(side, width, height, end, 1000, 2);
+        setWidget(parts.before, before);
+        setWidget(parts.after, after);
+        setWidget(parts.band, range.rect);
+        const laser = laserBand(side, width, height, cursor, 2);
+        setWidget(parts.laser, laser);
+        if (this._calibrationTimeoutId !== 0) {
+            try {
+                GLib.source_remove(this._calibrationTimeoutId);
+            } catch (error) {
+                // already fired
+            }
+        }
+        this._calibrationTimeoutId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, duration + 200, () => {
+                this._calibrationTimeoutId = 0;
+                this._clearCalibration();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _clearCalibration() {
+        if (this._calibrationTimeoutId !== 0) {
+            try {
+                GLib.source_remove(this._calibrationTimeoutId);
+            } catch (error) {
+                // already fired
+            }
+            this._calibrationTimeoutId = 0;
+        }
+        if (this._calibrationOverlay) {
+            try {
+                this._calibrationOverlay.destroy();
+            } catch (error) {
+                logError(error, 'Limina: cannot destroy the calibration overlay');
+            }
+            this._calibrationOverlay = null;
+        }
+        this._calibrationParts = null;
+        this._calibrationKey = "";
+    }
+
     _showVisualCue(kind, output, side, x, y, durationMs) {
         this._clearVisualCue();
 
@@ -627,6 +737,73 @@ function cueAlpha(elapsedMs, durationMs) {
 function ringRadius(phase) {
     const clamped = Math.max(0, Math.min(1, phase));
     return Math.round(VISUAL_RING_RADIUS * (0.55 + 0.65 * clamped));
+}
+
+function setWidget(widget, rect) {
+    if (!widget || !rect) {
+        if (widget)
+            widget.visible = false;
+        return;
+    }
+    widget.visible = true;
+    widget.set_position(Math.round(rect.x), Math.round(rect.y));
+    widget.set_size(Math.max(1, Math.round(rect.width)), Math.max(1, Math.round(rect.height)));
+}
+
+function rangeExtent(side, width, height) {
+    return side === 'left' || side === 'right' ? height : width;
+}
+
+function edgeBandRange(side, width, height, start, end, thickness) {
+    if (start >= end || end > 1000)
+        return null;
+    const extent = rangeExtent(side, width, height);
+    const begin = Math.round(start * extent / 1000);
+    const length = Math.max(1, Math.round((end - start) * extent / 1000));
+    const size = Math.min(thickness, width, height);
+    switch (side) {
+    case 'left':
+        return {x: 0, y: begin, width: size, height: length};
+    case 'right':
+        return {x: width - size, y: begin, width: size, height: length};
+    case 'top':
+        return {x: begin, y: 0, width: length, height: size};
+    case 'bottom':
+        return {x: begin, y: height - size, width: length, height: size};
+    default:
+        return null;
+    }
+}
+
+function rangeBand(side, width, height, start, end, thickness) {
+    const rect = edgeBandRange(side, width, height, start, end, thickness);
+    if (!rect)
+        return null;
+    const extent = rangeExtent(side, width, height);
+    return {
+        rect,
+        alongStart: Math.round(start * extent / 1000),
+        alongEnd: Math.round(end * extent / 1000),
+    };
+}
+
+function laserBand(side, width, height, cursor, thickness) {
+    if (cursor < 0 || cursor > 1000)
+        return null;
+    const size = Math.min(thickness, width, height);
+    const length = Math.min(34, side === 'left' || side === 'right' ? width : height);
+    switch (side) {
+    case 'left':
+        return {x: 0, y: Math.round(cursor * height / 1000), width: length, height: size};
+    case 'right':
+        return {x: width - length, y: Math.round(cursor * height / 1000), width: length, height: size};
+    case 'top':
+        return {x: Math.round(cursor * width / 1000), y: 0, width: size, height: length};
+    case 'bottom':
+        return {x: Math.round(cursor * width / 1000), y: height - length, width: size, height: length};
+    default:
+        return null;
+    }
 }
 
 function edgeBand(side, width, height) {

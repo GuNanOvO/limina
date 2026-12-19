@@ -51,6 +51,7 @@ use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter}
 use limina_node::watchdog::FocusWatchdog;
 
 mod bootstrap;
+mod calibration;
 mod clipboard;
 mod dispatch;
 mod edge;
@@ -712,6 +713,7 @@ struct Runtime {
     conflict_pointer_preempts: bool,
     conflict_mode: limina_config::ConflictMode,
     clipboard: clipboard::ClipboardCoordinator,
+    calibration: calibration::CalibrationCoordinator,
     shutdown_requested: bool,
     shutdown: Option<Arc<AtomicBool>>,
     drained: Option<Arc<AtomicBool>>,
@@ -1842,6 +1844,7 @@ mod runtime_event_tests {
                 clipboard_tx,
                 clipboard_gate_tx,
             ),
+            calibration: calibration::CalibrationCoordinator::default(),
             shutdown_requested: false,
             shutdown: None,
             drained: None,

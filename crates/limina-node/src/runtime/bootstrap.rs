@@ -590,6 +590,7 @@ pub(super) async fn run_inner(
             clipboard_tx,
             clipboard_gate_tx,
         ),
+        calibration: calibration::CalibrationCoordinator::default(),
         shutdown_requested: false,
         shutdown,
         drained,

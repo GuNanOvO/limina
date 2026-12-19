@@ -3,8 +3,8 @@
   "comment": "Only-down size budget checked by `python3 tools/arch_report.py --check`. Production lines exclude standalone #[cfg(test)] mod blocks; metric syntax and lexical heuristics are documented at the top of tools/arch_report.py. Lower values as refactors land; raising one is a deliberate, reviewed change.",
   "metrics": {
     "production_lines:crates/limina-node/src/runtime.rs": 1267,
-    "struct_fields:Runtime": 43,
-    "impl_methods:Runtime": 95,
+    "struct_fields:Runtime": 44,
+    "impl_methods:Runtime": 101,
     "function_lines:helper_loop": 3,
     "allow_too_many_arguments": 18,
     "allow_dead_code": 3

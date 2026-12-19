@@ -2893,6 +2893,37 @@ impl Runtime {
                 self.on_remote_network_closed(peer, network, epoch, by)
                     .await
             }
+            MeshMessage::CalibrationPreview {
+                network: _network,
+                session,
+                seq,
+                owner,
+                seam,
+                u0,
+                u1,
+                v0,
+                v1,
+                cursor,
+                active,
+            } => {
+                self.on_remote_calibration(
+                    peer,
+                    calibration::RemotePreview {
+                        network: _network,
+                        session,
+                        seq,
+                        owner,
+                        seam,
+                        u0,
+                        u1,
+                        v0,
+                        v1,
+                        cursor,
+                        active,
+                    },
+                )
+                .await
+            }
             MeshMessage::Outputs {
                 peer: reported,
                 revision,
@@ -3180,6 +3211,7 @@ impl Runtime {
     /// injected keys and the physical grab, and tell the mesh this was an
     pub(super) async fn reclaim_local_focus(&mut self) {
         suppress::clear(self);
+        self.clear_calibration_drafts().await;
         self.session_state.local_capture = false;
         self.leases
             .cool_down(Self::now_ms(), self.conflict_cooldown_ms);

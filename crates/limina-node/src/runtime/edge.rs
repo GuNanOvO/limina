@@ -438,6 +438,8 @@ impl Runtime {
             ));
             return;
         }
+        self.on_calibration_cursor(output, side, along, position)
+            .await;
         if self.edge_state.suppress.active() {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EdgeSuppressed,

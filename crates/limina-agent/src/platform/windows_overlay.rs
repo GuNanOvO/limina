@@ -37,6 +37,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const PINK: [u8; 3] = [VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE];
+const CALIBRATION_CYAN: [u8; 3] = [80, 210, 255];
+const CALIBRATION_PROTECTED: [u8; 3] = [145, 150, 165];
 const EDGE_MAX_OPACITY: f32 = 0.95;
 const RING_MAX_OPACITY: f32 = 0.95;
 const MAX_CUE_DURATION_MS: u32 = 1000;
@@ -154,7 +156,12 @@ fn worker(receiver: Receiver<OverlayCommand>) {
                 }
                 Ok(OverlayCommand::Cue(cue)) => {
                     if cue.valid() && sequences.accept(cue.sequence) {
-                        queued.push_back(cue);
+                        if cue.kind == VisualCueKind::Calibration {
+                            queued.clear();
+                            overlay.apply(&cue);
+                        } else {
+                            queued.push_back(cue);
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -185,6 +192,20 @@ struct Overlay {
 }
 
 impl Overlay {
+    fn apply(&mut self, cue: &VisualCue) -> bool {
+        if let Some(active) = self.active.as_mut()
+            && active.cue.kind == VisualCueKind::Calibration
+            && cue.kind == VisualCueKind::Calibration
+            && active.cue.output == cue.output
+        {
+            active.cue = cue.clone();
+            active.duration_ms = cue_duration_ms(cue);
+            active.started = Instant::now();
+            return true;
+        }
+        self.start(cue)
+    }
+
     fn start(&mut self, cue: &VisualCue) -> bool {
         self.hide();
         let Some(rect) = target_monitor_rect(cue.output) else {
@@ -664,6 +685,115 @@ fn draw_edge(canvas: &mut Canvas<'_>, rect: VisualRect, side: Side, alpha: u8) {
     }
 }
 
+fn calibration_band(
+    rect: VisualRect,
+    side: Side,
+    start: u16,
+    end: u16,
+    thickness: i32,
+) -> Option<VisualRect> {
+    if !rect.is_valid() || start >= end || end > 1000 {
+        return None;
+    }
+    let (extent, offset) = match side {
+        Side::Left | Side::Right => (rect.height, rect.y),
+        Side::Top | Side::Bottom => (rect.width, rect.x),
+    };
+    let extent = extent.max(1);
+    let begin = offset + i32::from(start) * extent / 1000;
+    let finish = offset + i32::from(end) * extent / 1000;
+    let length = (finish - begin).max(1);
+    let thickness = thickness.min(rect.width.min(rect.height)).max(1);
+    Some(match side {
+        Side::Left => VisualRect {
+            x: rect.x,
+            y: begin,
+            width: thickness,
+            height: length,
+        },
+        Side::Right => VisualRect {
+            x: rect.x + rect.width - thickness,
+            y: begin,
+            width: thickness,
+            height: length,
+        },
+        Side::Top => VisualRect {
+            x: begin,
+            y: rect.y,
+            width: length,
+            height: thickness,
+        },
+        Side::Bottom => VisualRect {
+            x: begin,
+            y: rect.y + rect.height - thickness,
+            width: length,
+            height: thickness,
+        },
+    })
+}
+
+fn calibration_laser(
+    rect: VisualRect,
+    side: Side,
+    cursor: u16,
+    thickness: i32,
+) -> Option<VisualRect> {
+    if !rect.is_valid() || cursor > 1000 {
+        return None;
+    }
+    let thickness = thickness.clamp(1, rect.width.min(rect.height));
+    let length = 34.min(match side {
+        Side::Left | Side::Right => rect.width,
+        Side::Top | Side::Bottom => rect.height,
+    });
+    Some(match side {
+        Side::Left => VisualRect {
+            x: rect.x,
+            y: rect.y + i32::from(cursor) * rect.height.max(1) / 1000,
+            width: length,
+            height: thickness,
+        },
+        Side::Right => VisualRect {
+            x: rect.x + rect.width - length,
+            y: rect.y + i32::from(cursor) * rect.height.max(1) / 1000,
+            width: length,
+            height: thickness,
+        },
+        Side::Top => VisualRect {
+            x: rect.x + i32::from(cursor) * rect.width.max(1) / 1000,
+            y: rect.y,
+            width: thickness,
+            height: length,
+        },
+        Side::Bottom => VisualRect {
+            x: rect.x + i32::from(cursor) * rect.width.max(1) / 1000,
+            y: rect.y + rect.height - length,
+            width: thickness,
+            height: length,
+        },
+    })
+}
+
+fn draw_calibration(canvas: &mut Canvas<'_>, rect: VisualRect, cue: &VisualCue) {
+    let (Some(side), Some(calibration)) = (cue.side, cue.calibration) else {
+        return;
+    };
+    if let Some(protected) = edge_flash_rect(rect, side, 2) {
+        canvas.fill_rect(protected, CALIBRATION_PROTECTED, 70);
+    }
+    if let Some(band) = calibration_band(rect, side, calibration.start, calibration.end, 8) {
+        canvas.fill_rect(band, CALIBRATION_CYAN, 210);
+    }
+    if let Some(cursor) = calibration.cursor {
+        if let Some(glow) = calibration_laser(rect, side, cursor, 4) {
+            canvas.fill_rect(glow, CALIBRATION_CYAN, 70);
+        }
+        if let Some(laser) = calibration_laser(rect, side, cursor, 2) {
+            canvas.fill_rect(laser, CALIBRATION_CYAN, 255);
+        }
+    }
+}
+
 fn draw_cue(
     canvas: &mut Canvas<'_>,
     rect: VisualRect,
@@ -672,6 +802,10 @@ fn draw_cue(
     duration_ms: u32,
 ) {
     canvas.clear();
+    if cue.kind == VisualCueKind::Calibration {
+        draw_calibration(canvas, rect, cue);
+        return;
+    }
     let envelope = cue_alpha(elapsed_ms, duration_ms);
     if envelope.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return;
@@ -689,6 +823,7 @@ fn draw_cue(
                 draw_edge(canvas, rect, side, edge_alpha);
             }
         }
+        VisualCueKind::Calibration => {}
         VisualCueKind::Enter => {
             if let Some(side) = cue.side {
                 draw_edge(canvas, rect, side, edge_alpha);

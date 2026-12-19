@@ -4,7 +4,7 @@ use std::fmt;
 use std::io;
 
 use limina_proto::{
-    ClipboardMessage, InputEvent, LastPeerError, OutputAnnounce, PeerErrorCode, PeerId,
+    ClipboardMessage, InputEvent, LastPeerError, OutputAnnounce, PeerErrorCode, PeerId, SeamKey,
     TopologyAnnounce,
 };
 use serde::{Deserialize, Serialize};
@@ -197,6 +197,22 @@ pub enum MeshMessage {
     Topology {
         network: String,
         topology: TopologyAnnounce,
+    },
+    /// Live, non-persisted seam calibration draft. The owner is the member
+    /// holding the pointer; ranges are normalized 0..=1000 along each edge.
+    CalibrationPreview {
+        network: String,
+        session: u64,
+        seq: u64,
+        owner: String,
+        seam: SeamKey,
+        u0: u16,
+        u1: u16,
+        v0: u16,
+        v1: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<u16>,
+        active: bool,
     },
     /// One node's current monitor geometry. Advisory metadata, not topology.
     Outputs {

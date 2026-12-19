@@ -28,6 +28,19 @@ enum ControlJob {
         peer: String,
         output: u16,
     },
+    CalibrationPreview {
+        session: u64,
+        seq: u64,
+        seam: limina_layout::SeamKey,
+        u0: u16,
+        u1: u16,
+        v0: u16,
+        v1: u16,
+        cursor: Option<u16>,
+    },
+    CalibrationEnd {
+        session: u64,
+    },
     SetEdgeSuppress(bool),
     Capture {
         enabled: bool,
@@ -173,9 +186,10 @@ fn apply_status_update(
 ) -> bool {
     #[cfg(windows)]
     let visual_cue = status
-        .visual_cues
-        .then(|| status.visual_cue.clone())
-        .flatten();
+        .visual_cue
+        .as_ref()
+        .filter(|cue| status.visual_cues || cue.kind == limina_ipc::VisualCueKind::Calibration)
+        .cloned();
     let retry_resume = model
         .lock()
         .map(|mut model| {
@@ -399,6 +413,34 @@ async fn run_control_task(
                         Err(err) => model.error = Some(err),
                     }
                 }
+            }
+            ControlJob::CalibrationPreview {
+                session,
+                seq,
+                seam,
+                u0,
+                u1,
+                v0,
+                v1,
+                cursor,
+            } => {
+                let _ = control(
+                    &socket,
+                    &Command::CalibrationPreview {
+                        session,
+                        seq,
+                        seam,
+                        u0,
+                        u1,
+                        v0,
+                        v1,
+                        cursor,
+                    },
+                )
+                .await;
+            }
+            ControlJob::CalibrationEnd { session } => {
+                let _ = control(&socket, &Command::CalibrationEnd { session }).await;
             }
             ControlJob::SetEdgeSuppress(suppressed) => {
                 let result = control(&socket, &Command::SetEdgeSuppress { suppressed }).await;
@@ -985,6 +1027,30 @@ pub async fn worker(
             }
             Action::IdentifyScreen { peer, output } => {
                 let _ = control_tx.send(ControlJob::IdentifyScreen { peer, output });
+            }
+            Action::CalibrationPreview {
+                session,
+                seq,
+                seam,
+                u0,
+                u1,
+                v0,
+                v1,
+                cursor,
+            } => {
+                let _ = control_tx.send(ControlJob::CalibrationPreview {
+                    session,
+                    seq,
+                    seam,
+                    u0,
+                    u1,
+                    v0,
+                    v1,
+                    cursor,
+                });
+            }
+            Action::CalibrationEnd { session } => {
+                let _ = control_tx.send(ControlJob::CalibrationEnd { session });
             }
             Action::SetEdgeSuppress(suppressed) => {
                 let _ = control_tx.send(ControlJob::SetEdgeSuppress(suppressed));

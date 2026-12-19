@@ -206,6 +206,34 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             Outcome::Reply(Reply::ok("edge cancel acknowledged", None))
         }
         command @ Command::Edge { .. } => edge(command, context).await,
+        Command::CalibrationPreview {
+            session,
+            seq: _,
+            seam,
+            u0,
+            u1,
+            v0,
+            v1,
+            cursor,
+        } => {
+            let _ = context
+                .events
+                .send(Event::CalibrationPreview {
+                    session,
+                    seam,
+                    u0,
+                    u1,
+                    v0,
+                    v1,
+                    cursor,
+                })
+                .await;
+            Outcome::Reply(Reply::ok("calibration preview", None))
+        }
+        Command::CalibrationEnd { session } => {
+            let _ = context.events.send(Event::CalibrationEnd { session }).await;
+            Outcome::Reply(Reply::ok("calibration preview ended", None))
+        }
 
         // Clipboard.
         Command::ClipboardSubscribe => {

@@ -1087,6 +1087,19 @@ pub enum Action {
         peer: String,
         output: u16,
     },
+    CalibrationPreview {
+        session: u64,
+        seq: u64,
+        seam: limina_layout::SeamKey,
+        u0: u16,
+        u1: u16,
+        v0: u16,
+        v1: u16,
+        cursor: Option<u16>,
+    },
+    CalibrationEnd {
+        session: u64,
+    },
     SetEdgeSuppress(bool),
     SetTopology {
         topology: limina_proto::TopologyAnnounce,

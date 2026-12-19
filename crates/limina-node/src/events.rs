@@ -2,7 +2,9 @@
 //! and the helper bridge.
 
 use limina_ipc::{Reply, SettingsPatch};
-use limina_proto::{ClipboardMessage, InputEvent, OutputAnnounce, PeerId, Side, TopologyAnnounce};
+use limina_proto::{
+    ClipboardMessage, InputEvent, OutputAnnounce, PeerId, SeamKey, Side, TopologyAnnounce,
+};
 use tokio::sync::oneshot;
 
 use limina_node::session::LogindState;
@@ -76,6 +78,20 @@ pub(crate) enum Event {
     },
     /// Latest helper descriptor/handle sample for diagnostics.
     HelperMetrics(limina_ipc::HelperMetrics),
+    /// Live seam-calibration draft from the editor.
+    CalibrationPreview {
+        session: u64,
+        seam: SeamKey,
+        u0: u16,
+        u1: u16,
+        v0: u16,
+        v1: u16,
+        cursor: Option<u16>,
+    },
+    /// Clear one live seam-calibration draft.
+    CalibrationEnd {
+        session: u64,
+    },
     /// Local request to flash one output's outer edges.
     IdentifyScreen {
         target: Option<String>,

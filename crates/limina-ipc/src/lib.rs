@@ -3,7 +3,8 @@
 #![deny(unsafe_code)]
 
 use limina_proto::{
-    ClipboardMessage, LastPeerError, LayoutAnnounce, OutputAnnounce, PeerId, Side, TopologyAnnounce,
+    ClipboardMessage, LastPeerError, LayoutAnnounce, OutputAnnounce, PeerId, SeamKey, Side,
+    TopologyAnnounce,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Version of the daemon/client control protocol. Clients send
 /// [`Command::Hello`] before any operational command on every new connection.
-pub const IPC_PROTOCOL_VERSION: u16 = 3;
+pub const IPC_PROTOCOL_VERSION: u16 = 4;
 
 /// Human-readable message returned when an upgraded or stale client speaks a
 /// different control protocol version.
@@ -58,9 +59,10 @@ pub use transport::{
 #[cfg(windows)]
 pub use transport::{connect_privileged, connect_user, verify_authenticode};
 pub use visual::{
-    VISUAL_CUE_BLUE, VISUAL_CUE_GREEN, VISUAL_CUE_RED, VISUAL_EDGE_FLASH_MS, VISUAL_EDGE_THICKNESS,
-    VISUAL_RING_MS, VISUAL_RING_RADIUS, VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect,
-    cue_alpha, edge_flash_rect, edge_point, ring_radius,
+    VISUAL_CALIBRATION_MS, VISUAL_CUE_BLUE, VISUAL_CUE_GREEN, VISUAL_CUE_RED, VISUAL_EDGE_FLASH_MS,
+    VISUAL_EDGE_THICKNESS, VISUAL_RING_MS, VISUAL_RING_RADIUS, VISUAL_RING_STROKE,
+    VisualCalibration, VisualCue, VisualCueKind, VisualRect, cue_alpha, edge_flash_rect,
+    edge_point, ring_radius,
 };
 
 /// Resolve the daemon control endpoint. `LIMINA_CONTROL_SOCKET` overrides
@@ -279,6 +281,24 @@ pub enum Command {
     /// authenticated local diagnostics.
     ReadNodeLog {
         max_lines: u16,
+    },
+    /// Live draft for a seam editor. Values are normalized 0..=1000 along the
+    /// two edges. The daemon publishes a passive local cue and relays the
+    /// draft over the encrypted mesh; it never persists these values.
+    CalibrationPreview {
+        session: u64,
+        seq: u64,
+        seam: SeamKey,
+        u0: u16,
+        u1: u16,
+        v0: u16,
+        v1: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<u16>,
+    },
+    /// End a live calibration draft and clear its overlays.
+    CalibrationEnd {
+        session: u64,
     },
     /// Ask passive local overlays to identify one output screen.
     IdentifyScreen {

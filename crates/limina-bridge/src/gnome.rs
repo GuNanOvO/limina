@@ -53,6 +53,16 @@ trait GnomeShellBridge {
         duration_ms: u32,
     ) -> zbus::Result<()>;
 
+    fn show_calibration(
+        &self,
+        output: u16,
+        side: &str,
+        start: u16,
+        end: u16,
+        cursor: i32,
+        duration_ms: u32,
+    ) -> zbus::Result<()>;
+
     fn clear_visual_cue(&self) -> zbus::Result<()>;
 
     fn ping(&self) -> zbus::Result<u32>;
@@ -969,7 +979,11 @@ struct VisualCueState {
 
 impl VisualCueState {
     fn update(&mut self, visual_cues: bool, cue: Option<&VisualCue>) -> VisualAction {
-        let cue = if visual_cues { cue } else { None };
+        let cue = if visual_cues || cue.is_some_and(|cue| cue.kind == VisualCueKind::Calibration) {
+            cue
+        } else {
+            None
+        };
         let Some(cue) = cue else {
             let was_showing = self.showing;
             self.showing = false;
@@ -1000,10 +1014,37 @@ async fn apply_visual(
     match action {
         VisualAction::None => {}
         VisualAction::Show(cue) => {
+            if cue.kind == VisualCueKind::Calibration {
+                let Some(calibration) = cue.calibration else {
+                    return;
+                };
+                let side = cue.side.map(|side| side.as_str()).unwrap_or("");
+                match tokio::time::timeout(
+                    VISUAL_TIMEOUT,
+                    proxy.show_calibration(
+                        cue.output,
+                        side,
+                        calibration.start,
+                        calibration.end,
+                        calibration.cursor.map(i32::from).unwrap_or(-1),
+                        cue.duration_ms,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        log_rate_limited(log, format_args!("could not show calibration: {err}"));
+                    }
+                    Err(_) => log_rate_limited(log, format_args!("showing calibration timed out")),
+                }
+                return;
+            }
             let kind = match cue.kind {
                 VisualCueKind::EdgeFlash => "edge_flash",
                 VisualCueKind::Enter => "enter",
                 VisualCueKind::IdentifyScreen => "identify_screen",
+                VisualCueKind::Calibration => unreachable!(),
             };
             let side = cue.side.map(|side| side.as_str()).unwrap_or("");
             let x = cue.x.unwrap_or(0);
@@ -1397,6 +1438,7 @@ mod tests {
             side: None,
             x: None,
             y: None,
+            calibration: None,
             duration_ms: 350,
         };
         assert_eq!(state.update(true, Some(&invalid)), VisualAction::None);

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -854,7 +855,17 @@ struct CalibrationUi {
     seam: usize,
     initialized: Option<usize>,
     values: [f32; 4],
+    session: u64,
+    seq: u64,
+    previewed: Option<[u16; 4]>,
+    last_preview: Instant,
     last: Instant,
+}
+
+static NEXT_CALIBRATION_SESSION: AtomicU64 = AtomicU64::new(1);
+
+fn calibration_session() -> u64 {
+    NEXT_CALIBRATION_SESSION.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Default for CalibrationUi {
@@ -864,6 +875,10 @@ impl Default for CalibrationUi {
             seam: 0,
             initialized: None,
             values: [0.0; 4],
+            session: 0,
+            seq: 0,
+            previewed: None,
+            last_preview: Instant::now(),
             last: Instant::now(),
         }
     }
@@ -873,6 +888,20 @@ fn side_extent(output: &limina_proto::OutputAnnounce, side: limina_proto::Side) 
     match side {
         limina_proto::Side::Left | limina_proto::Side::Right => f32::from(output.height),
         limina_proto::Side::Top | limina_proto::Side::Bottom => f32::from(output.width),
+    }
+}
+
+fn default_calibration_values(local_extent: f32, remote_extent: f32) -> [f32; 4] {
+    [0.0, local_extent.max(1.0), 0.0, remote_extent.max(1.0)]
+}
+
+fn end_calibration(state: &mut CalibrationUi, actions: &UnboundedSender<Action>) {
+    if state.session != 0 {
+        let _ = actions.send(Action::CalibrationEnd {
+            session: state.session,
+        });
+        state.session = 0;
+        state.previewed = None;
     }
 }
 
@@ -911,33 +940,36 @@ fn calibration_panel(
             state.open = true;
             state.seam = 0;
             state.initialized = None;
+            state.session = calibration_session();
+            state.seq = 0;
+            state.previewed = None;
+            state.last_preview = Instant::now() - Duration::from_secs(1);
             state.last = Instant::now();
-            if let Some(edge) = edges.first() {
-                let _ = actions.send(Action::IdentifyScreen {
-                    peer: peer_hex(local),
-                    output: edge.from_output,
-                });
-            }
         }
         ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
         return;
     }
     if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        end_calibration(&mut state, actions);
         state.open = false;
         state.initialized = None;
         ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
         return;
     }
     if state.last.elapsed() >= Duration::from_secs(600) {
+        end_calibration(&mut state, actions);
         state.open = false;
         state.initialized = None;
         ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
         return;
     }
-    if ui.input(|input| input.pointer.any_down()) {
+    if ui.input(|input| input.pointer.any_down() || input.key_pressed(egui::Key::Escape)) {
         state.last = Instant::now();
     }
     if edges.is_empty() {
+        end_calibration(&mut state, actions);
+        state.open = false;
+        state.initialized = None;
         ui.label(body(t(Key::LayoutCalibrationNoSeam)));
         ui.data_mut(|data| data.insert_temp(egui::Id::new("limina-calibration-ui"), state));
         return;
@@ -994,14 +1026,10 @@ fn calibration_panel(
                 [v0 as f32, v1 as f32, u0 as f32, u1 as f32]
             };
         } else {
-            let local_min = (local_extent * 0.1).max(80.0);
-            let remote_min = (remote_extent * 0.1).max(80.0);
-            state.values = [
-                local_min.min(local_extent - 1.0),
-                (local_extent - local_min).max(1.0),
-                remote_min.min(remote_extent - 1.0),
-                (remote_extent - remote_min).max(1.0),
-            ];
+            // An uncalibrated seam is the whole physical edge. Applying a
+            // 10% inset here would silently create dead zones just by opening
+            // and saving the editor.
+            state.values = default_calibration_values(local_extent, remote_extent);
         }
         state.initialized = Some(state.seam);
     }
@@ -1011,55 +1039,132 @@ fn calibration_panel(
             ui.set_width(ui.available_width());
             ui.label(semibold(t(Key::LayoutCalibrationTitle), BODY_SIZE));
             ui.add_space(6.0);
+            let local_name = names.label(&peer_hex(local));
+            let peer_name = names.label(&peer_hex(edge.to));
+            let local_label = format!(
+                "{} · {} · {} {}({})",
+                t(Key::LayoutCalibrationLocalGroup),
+                local_name,
+                t(Key::LayoutCalibrationScreen),
+                edge.from_output + 1,
+                t(side_display(edge.side))
+            );
+            let peer_label = format!(
+                "{} · {} · {} {}({})",
+                t(Key::LayoutCalibrationPeerGroup),
+                peer_name,
+                t(Key::LayoutCalibrationScreen),
+                edge.to_output + 1,
+                t(side_display(edge.side.opposite()))
+            );
             egui::ComboBox::from_id_salt("limina-calibration-seam")
-                .selected_text(format!(
-                    "{} {} #{} ↔ {} #{}",
-                    t(Key::LayoutCalibrationSeam),
-                    edge.from_output,
-                    edge.side.as_str(),
-                    names.label(&peer_hex(edge.to)),
-                    edge.to_output
-                ))
+                .selected_text(format!("{local_label} ↔ {peer_label}"))
                 .show_ui(ui, |ui| {
                     for (index, candidate) in edges.iter().enumerate() {
+                        let candidate_local = format!(
+                            "{} · {} · {} {}({})",
+                            t(Key::LayoutCalibrationLocalGroup),
+                            local_name,
+                            t(Key::LayoutCalibrationScreen),
+                            candidate.from_output + 1,
+                            t(side_display(candidate.side))
+                        );
+                        let candidate_peer = format!(
+                            "{} · {} · {} {}({})",
+                            t(Key::LayoutCalibrationPeerGroup),
+                            names.label(&peer_hex(candidate.to)),
+                            t(Key::LayoutCalibrationScreen),
+                            candidate.to_output + 1,
+                            t(side_display(candidate.side.opposite()))
+                        );
                         if ui
                             .selectable_label(
                                 index == state.seam,
-                                format!(
-                                    "{} {} #{} ↔ {} #{}",
-                                    candidate.from_output,
-                                    candidate.side.as_str(),
-                                    candidate.to_output,
-                                    names.label(&peer_hex(candidate.to)),
-                                    candidate.to_output
-                                ),
+                                format!("{candidate_local} ↔ {candidate_peer}"),
                             )
                             .clicked()
                         {
                             state.seam = index;
                             state.initialized = None;
+                            state.previewed = None;
+                            state.last_preview = Instant::now() - Duration::from_secs(1);
                         }
                     }
                 });
             ui.add_space(8.0);
-            for (index, label_key) in [
-                (0, Key::LayoutCalibrationStart),
-                (1, Key::LayoutCalibrationEnd),
-                (2, Key::LayoutCalibrationStart),
-                (3, Key::LayoutCalibrationEnd),
-            ] {
-                let max = if index < 2 {
-                    local_extent
-                } else {
-                    remote_extent
-                };
+            ui.label(semibold(local_label.clone(), BODY_SIZE));
+            for (index, value) in state.values[..2].iter_mut().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.label(label(t(label_key)));
-                    ui.add(egui::Slider::new(&mut state.values[index], 0.0..=max).show_value(true));
+                    ui.label(label(t(if index == 0 {
+                        Key::LayoutCalibrationStart
+                    } else {
+                        Key::LayoutCalibrationEnd
+                    })));
+                    ui.add(egui::Slider::new(value, 0.0..=local_extent.max(1.0)).show_value(true));
                 });
             }
-            let valid =
-                state.values[0] + 1.0 < state.values[1] && state.values[2] + 1.0 < state.values[3];
+            ui.add_space(6.0);
+            ui.label(semibold(peer_label.clone(), BODY_SIZE));
+            for (offset, value) in state.values[2..].iter_mut().enumerate() {
+                let index = offset + 2;
+                ui.horizontal(|ui| {
+                    ui.label(label(t(if index == 2 {
+                        Key::LayoutCalibrationStart
+                    } else {
+                        Key::LayoutCalibrationEnd
+                    })));
+                    ui.add(egui::Slider::new(value, 0.0..=remote_extent.max(1.0)).show_value(true));
+                });
+            }
+            let normalize = |value: f32, extent: f32| {
+                ((value.max(0.0) / extent.max(1.0)) * 1000.0)
+                    .round()
+                    .clamp(0.0, 1000.0) as u16
+            };
+            let (u0, u1, v0, v1) = if key.first().peer == local {
+                (
+                    normalize(state.values[0], local_extent),
+                    normalize(state.values[1], local_extent),
+                    normalize(state.values[2], remote_extent),
+                    normalize(state.values[3], remote_extent),
+                )
+            } else {
+                (
+                    normalize(state.values[2], remote_extent),
+                    normalize(state.values[3], remote_extent),
+                    normalize(state.values[0], local_extent),
+                    normalize(state.values[1], local_extent),
+                )
+            };
+            let ranges = [u0, u1, v0, v1];
+            let elapsed = state.last_preview.elapsed();
+            if state.session != 0
+                && state.initialized == Some(state.seam)
+                && ((state.previewed != Some(ranges) && elapsed >= Duration::from_millis(33))
+                    || elapsed >= Duration::from_millis(300))
+            {
+                state.seq = state.seq.saturating_add(1);
+                let _ = actions.send(Action::CalibrationPreview {
+                    session: state.session,
+                    seq: state.seq,
+                    seam: key.clone(),
+                    u0,
+                    u1,
+                    v0,
+                    v1,
+                    cursor: None,
+                });
+                state.previewed = Some(ranges);
+                state.last_preview = Instant::now();
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(300));
+            let min_span = |extent: f32| (extent * 0.1).max(80.0).min(extent.max(1.0));
+            let valid = state.values[0] >= 0.0
+                && state.values[1] <= local_extent.max(1.0)
+                && state.values[2] >= 0.0
+                && state.values[3] <= remote_extent.max(1.0)
+                && state.values[1] - state.values[0] >= min_span(local_extent)
+                && state.values[3] - state.values[2] >= min_span(remote_extent);
             if !valid {
                 ui.label(egui::RichText::new(t(Key::LayoutCalibrationInvalid)).color(error_tone()));
             }
@@ -1108,6 +1213,7 @@ fn calibration_panel(
                                     context.network_id,
                                     topology.revision(),
                                 ));
+                                end_calibration(&mut state, actions);
                                 state.open = false;
                                 state.initialized = None;
                             } else {
@@ -1128,11 +1234,13 @@ fn calibration_panel(
                             topology.revision(),
                         ));
                     }
+                    end_calibration(&mut state, actions);
                     state.open = false;
                     state.initialized = None;
                 }
                 if AgentApp::secondary_button(ui, t(Key::LayoutCalibrationCancel), 110.0).clicked()
                 {
+                    end_calibration(&mut state, actions);
                     state.open = false;
                     state.initialized = None;
                 }
@@ -1145,6 +1253,15 @@ fn calibration_panel(
 mod tests {
     use super::*;
     use crate::model::ServerState;
+
+    #[test]
+    fn uncalibrated_seam_defaults_to_the_full_edge() {
+        assert_eq!(
+            default_calibration_values(1920.0, 1080.0),
+            [0.0, 1920.0, 0.0, 1080.0]
+        );
+        assert_eq!(default_calibration_values(0.0, 0.0), [0.0, 1.0, 0.0, 1.0]);
+    }
 
     fn collect_shape_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
         match shape {

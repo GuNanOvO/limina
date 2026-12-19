@@ -244,6 +244,30 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 tracing::info!(available, "local input monitor health changed");
             }
         }
+        Event::CalibrationPreview {
+            session,
+            seam,
+            u0,
+            u1,
+            v0,
+            v1,
+            cursor,
+        } => {
+            runtime
+                .on_calibration_preview(calibration::PreviewDraft {
+                    session,
+                    seam,
+                    u0,
+                    u1,
+                    v0,
+                    v1,
+                    cursor,
+                })
+                .await;
+        }
+        Event::CalibrationEnd { session } => {
+            runtime.on_calibration_end(session).await;
+        }
         Event::IdentifyScreen {
             target,
             output,
