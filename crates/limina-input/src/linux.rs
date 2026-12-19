@@ -405,6 +405,8 @@ struct MonitorShared {
     relative_streams: Arc<AtomicUsize>,
     push_available: Arc<AtomicBool>,
     push_track: Arc<AtomicBool>,
+    last_relative_motion: Arc<StdMutex<Option<Instant>>>,
+    last_absolute_motion: Arc<StdMutex<Option<Instant>>>,
     known: Arc<StdMutex<BTreeMap<PathBuf, u64>>>,
     next_token: Arc<AtomicU64>,
     rescan: Arc<tokio::sync::Notify>,
@@ -500,6 +502,21 @@ fn reports_relative_motion(device: &Device) -> bool {
     })
 }
 
+fn refresh_push_availability(shared: &MonitorShared) -> Option<bool> {
+    let relative = shared.relative_streams.load(Ordering::Acquire) > 0;
+    let last_relative = *shared
+        .last_relative_motion
+        .lock()
+        .expect("relative motion mutex");
+    let last_absolute = *shared
+        .last_absolute_motion
+        .lock()
+        .expect("absolute motion mutex");
+    let available = relative
+        && last_relative.is_none_or(|last| last_absolute.is_none_or(|absolute| last >= absolute));
+    (shared.push_available.swap(available, Ordering::AcqRel) != available).then_some(available)
+}
+
 fn pointer_mask_from_state(keys: &AttributeSetRef<KeyCode>) -> u8 {
     let mut mask = 0;
     for (bit, code) in [
@@ -592,6 +609,12 @@ fn spawn_local_monitor_stream(
                     continue;
                 }
                 EV_REL => {
+                    if relative {
+                        *shared
+                            .last_relative_motion
+                            .lock()
+                            .expect("relative motion mutex") = Some(Instant::now());
+                    }
                     if shared.push_track.load(Ordering::Acquire)
                         && let Some((dx, dy)) = relative_pointer_delta(wire.code, wire.value)
                         && (dx != 0 || dy != 0)
@@ -604,8 +627,18 @@ fn spawn_local_monitor_stream(
                 // Absolute pointers (tablets, touchpads) count as local
                 // pointer activity too; `is_pointer_motion` treats EV_ABS the
                 // same way for remote injection.
-                EV_ABS => {}
+                EV_ABS => {
+                    *shared
+                        .last_absolute_motion
+                        .lock()
+                        .expect("absolute motion mutex") = Some(Instant::now());
+                }
                 _ => continue,
+            }
+            if let Some(available) = refresh_push_availability(&shared)
+                && !send_monitor_event(&shared, LocalMonitorEvent::PushSource { available }).await
+            {
+                break;
             }
             let due = {
                 let now = Instant::now();
@@ -750,6 +783,8 @@ impl LocalMonitor {
             relative_streams: Arc::new(AtomicUsize::new(0)),
             push_available: Arc::new(AtomicBool::new(false)),
             push_track: Arc::new(AtomicBool::new(false)),
+            last_relative_motion: Arc::new(StdMutex::new(None)),
+            last_absolute_motion: Arc::new(StdMutex::new(None)),
             known: Arc::new(StdMutex::new(BTreeMap::new())),
             next_token: Arc::new(AtomicU64::new(0)),
             rescan: Arc::new(tokio::sync::Notify::new()),
@@ -2738,6 +2773,8 @@ mod tests {
             relative_streams: Arc::new(AtomicUsize::new(0)),
             push_available: Arc::new(AtomicBool::new(false)),
             push_track: Arc::new(AtomicBool::new(false)),
+            last_relative_motion: Arc::new(StdMutex::new(None)),
+            last_absolute_motion: Arc::new(StdMutex::new(None)),
             known: Arc::new(StdMutex::new(BTreeMap::new())),
             next_token: Arc::new(AtomicU64::new(0)),
             rescan: Arc::new(tokio::sync::Notify::new()),
@@ -3234,5 +3271,34 @@ mod tests {
             ])
             .expect("inject");
         injector.release_all().expect("release");
+    }
+    #[test]
+    fn push_availability_follows_the_latest_pointer_source() {
+        let shared = MonitorShared {
+            sender: Arc::new(tokio::sync::Mutex::new(None)),
+            presence: Arc::new(tokio::sync::Mutex::new(MonitorPresence::default())),
+            pointer_activity: Arc::new(StdMutex::new(None)),
+            buttons: Arc::new(AtomicU8::new(0)),
+            relative_streams: Arc::new(AtomicUsize::new(1)),
+            push_available: Arc::new(AtomicBool::new(true)),
+            push_track: Arc::new(AtomicBool::new(false)),
+            last_relative_motion: Arc::new(StdMutex::new(None)),
+            last_absolute_motion: Arc::new(StdMutex::new(None)),
+            known: Arc::new(StdMutex::new(BTreeMap::new())),
+            next_token: Arc::new(AtomicU64::new(0)),
+            rescan: Arc::new(tokio::sync::Notify::new()),
+            tasks: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let base = Instant::now();
+        *shared.last_relative_motion.lock().expect("relative") =
+            Some(base + Duration::from_millis(10));
+        *shared.last_absolute_motion.lock().expect("absolute") =
+            Some(base + Duration::from_millis(20));
+        assert_eq!(refresh_push_availability(&shared), Some(false));
+        *shared.last_relative_motion.lock().expect("relative") =
+            Some(base + Duration::from_millis(30));
+        assert_eq!(refresh_push_availability(&shared), Some(true));
+        shared.relative_streams.store(0, Ordering::Release);
+        assert_eq!(refresh_push_availability(&shared), Some(false));
     }
 }

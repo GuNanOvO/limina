@@ -13637,4 +13637,97 @@ mod runtime_event_tests {
         drop(remote_mesh);
         let _ = runtime;
     }
+    #[tokio::test]
+    async fn barrier_cancel_releases_reply_and_resets_helper_latch() {
+        let FakeHelper {
+            handle,
+            apply: _,
+            critical,
+            warp: _,
+        } = fake_helper();
+        let mut critical = critical;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        let (reply, reply_rx) = oneshot::channel();
+        runtime.edge_state.pending_push = Some(PendingPush {
+            output: 0,
+            side: Side::Right,
+            along: 500,
+            position: None,
+            reply,
+            push: EdgePush::begin(Side::Right, 60, 0, Instant::now()),
+            helper_edge: true,
+        });
+        runtime.edge_state.push_tracking_armed = true;
+        runtime.cancel_pending_push(Reply::coded(ReplyCode::EdgeDwellCancelled, "test cancel"));
+        let reply = reply_rx.await.expect("held reply");
+        assert_eq!(reply.code, Some(ReplyCode::EdgeDwellCancelled));
+        let mut disarmed = false;
+        let mut reset = false;
+        while let Ok(command) = critical.try_recv() {
+            match command {
+                HelperCommand::PushTrack(false) => disarmed = true,
+                HelperCommand::ApplyNow(batch) if batch.events.is_empty() => reset = true,
+                _ => {}
+            }
+        }
+        assert!(disarmed, "cancel must disarm raw tracking");
+        assert!(reset, "helper-origin cancel must reset the edge latch");
+        assert!(!runtime.edge_state.push_tracking_armed);
+    }
+
+    #[tokio::test]
+    async fn barrier_button_release_resets_a_held_helper_edge() {
+        let FakeHelper {
+            handle,
+            apply: _,
+            critical,
+            warp: _,
+        } = fake_helper();
+        let mut critical = critical;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime.edge_state.helper_edge_held = true;
+        runtime.on_local_pointer_buttons(0);
+        assert!(!runtime.edge_state.helper_edge_held);
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::ApplyNow(batch)) if batch.events.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn barrier_inward_delta_cancels_the_held_attempt() {
+        let FakeHelper {
+            handle,
+            apply: _,
+            critical,
+            warp: _,
+        } = fake_helper();
+        let mut critical = critical;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        let (reply, reply_rx) = oneshot::channel();
+        runtime.edge_state.pending_push = Some(PendingPush {
+            output: 0,
+            side: Side::Right,
+            along: 500,
+            position: None,
+            reply,
+            push: EdgePush::begin(Side::Right, 60, 0, Instant::now()),
+            helper_edge: true,
+        });
+        runtime.edge_state.push_tracking_armed = true;
+        runtime.on_local_pointer_delta(-4, 0).await;
+        let reply = reply_rx.await.expect("cancelled reply");
+        assert_eq!(reply.code, Some(ReplyCode::EdgeDwellCancelled));
+        assert!(runtime.edge_state.pending_push.is_none());
+        let mut reset = false;
+        while let Ok(command) = critical.try_recv() {
+            if matches!(command, HelperCommand::ApplyNow(batch) if batch.events.is_empty()) {
+                reset = true;
+            }
+        }
+        assert!(reset);
+    }
 }
