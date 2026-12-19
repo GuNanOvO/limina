@@ -101,6 +101,8 @@ pub(crate) enum Event {
         v0: u16,
         v1: u16,
         cursor: Option<u16>,
+        x_norm: Option<u16>,
+        y_norm: Option<u16>,
     },
     /// Clear one live seam-calibration draft.
     CalibrationEnd {

@@ -107,8 +107,8 @@ impl AgentApp {
             .lock()
             .map(|model| {
                 model.calibration.open
-                    || model.calibration.remote.is_some()
-                    || model.calibration.overlay_applied
+                    || model.calibration.remotes_active()
+                    || model.calibration.fallback_applied
             })
             .unwrap_or(false)
     }
@@ -483,7 +483,7 @@ fn merge_receiver_changes(
     );
 }
 
-fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) {
+pub(crate) fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) {
     // Merge per field instead of dropping the whole draft on a background
     // version bump: worker-synced fields win (real != before), while untouched
     // fields keep same-frame user edits or rollbacks.
@@ -662,18 +662,18 @@ fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) {
         &before.calibration,
         &after.calibration,
     );
-    // The overlay viewport state is process-local and must survive the
-    // background status merge even when another calibration field changed.
-    if real.calibration.overlay_applied != after.calibration.overlay_applied {
-        real.calibration.overlay_applied = after.calibration.overlay_applied;
+    // The Wayland fallback viewport state is process-local and must survive
+    // the background status merge even when another calibration field changed.
+    if real.calibration.fallback_applied != after.calibration.fallback_applied {
+        real.calibration.fallback_applied = after.calibration.fallback_applied;
     }
-    if real.calibration.overlay_target != after.calibration.overlay_target {
-        real.calibration.overlay_target = after.calibration.overlay_target;
+    if real.calibration.fallback_target != after.calibration.fallback_target {
+        real.calibration.fallback_target = after.calibration.fallback_target;
     }
-    if real.calibration.restore != after.calibration.restore {
-        real.calibration.restore = after.calibration.restore.clone();
+    if real.calibration.fallback_restore != after.calibration.fallback_restore {
+        real.calibration.fallback_restore = after.calibration.fallback_restore.clone();
     }
-    real.calibration.restore_attempts = after.calibration.restore_attempts;
+    real.calibration.fallback_restore_attempts = after.calibration.fallback_restore_attempts;
 }
 
 impl AgentApp {
@@ -745,7 +745,7 @@ impl AgentApp {
         };
         let before = model.clone();
         views::layout::sync_remote_calibration(&mut model, &self.actions);
-        if model.calibration.remote.is_some() && !model.visible {
+        if model.calibration.remotes_active() && !model.visible {
             model.visible = true;
             self.was_visible = true;
             if let Ok(mut real) = model_arc.lock() {
@@ -790,15 +790,20 @@ impl AgentApp {
             }
             return;
         }
-        if model.calibration.open || model.calibration.remote.is_some() {
-            views::layout::calibration_overlay(ctx, &mut model, &self.actions, self.native_wayland);
+        if model.calibration.open || model.calibration.remotes_active() {
+            if self.native_wayland {
+                // Wayland cannot position independent overlay surfaces, so it
+                // keeps the single fullscreen main-window fallback. Windows
+                // and X11 render dedicated per-output windows from the shell.
+                views::layout::fallback_calibration_overlay(ctx, &mut model, &self.actions);
+            }
             if let Ok(mut real) = model_arc.lock() {
                 merge_ui_changes(&mut real, &before, &model);
             }
             return;
         }
-        if model.calibration.overlay_applied {
-            views::layout::restore_calibration_overlay(ctx, &mut model);
+        if model.calibration.fallback_applied {
+            views::layout::restore_fallback_overlay(ctx, &mut model);
         }
         self.sync_toasts(ctx, &mut model);
 
@@ -999,23 +1004,23 @@ mod tests {
     use limina_ipc::LeaseView;
 
     #[test]
-    fn merge_preserves_overlay_viewport_state() {
+    fn merge_preserves_wayland_fallback_viewport_state() {
         let before = Model::default();
         let mut after = before.clone();
-        after.calibration.overlay_applied = true;
-        after.calibration.restore = Some(crate::model::OverlayRestore {
+        after.calibration.fallback_applied = true;
+        after.calibration.fallback_restore = Some(crate::model::OverlayRestore {
             size: Some([620.0, 760.0]),
             position: Some([0.0, 0.0]),
         });
         let mut real = before.clone();
         // A concurrent calibration field differs from the snapshot, which
         // used to make the generic calibration merge skip the viewport fields.
-        real.calibration.seam = 1;
+        real.calibration.open = true;
         merge_ui_changes(&mut real, &before, &after);
-        assert!(real.calibration.overlay_applied);
+        assert!(real.calibration.fallback_applied);
         assert_eq!(
             real.calibration
-                .restore
+                .fallback_restore
                 .as_ref()
                 .and_then(|value| value.size),
             Some([620.0, 760.0])

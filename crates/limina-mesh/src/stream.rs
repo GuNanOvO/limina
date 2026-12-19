@@ -67,7 +67,10 @@ pub(crate) fn reliable_message(message: &MeshMessage) -> bool {
         | MeshMessage::NetworkMemberLeft { .. }
         | MeshMessage::NetworkSnapshot { .. }
         | MeshMessage::Topology { .. }
-        | MeshMessage::CalibrationPreview { .. }
+        | MeshMessage::CalibrationOpen { .. }
+        | MeshMessage::CalibrationDraft { .. }
+        | MeshMessage::CalibrationPointer { .. }
+        | MeshMessage::CalibrationClose { .. }
         | MeshMessage::Clipboard { .. }
         | MeshMessage::IdentifyScreen { .. }
         | MeshMessage::ToggleEdgeSuppress { .. } => true,

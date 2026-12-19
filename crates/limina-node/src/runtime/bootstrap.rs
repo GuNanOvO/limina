@@ -146,6 +146,9 @@ pub(super) async fn run_inner(
         {
             let mut changed = false;
             for calibration in alignment_store.seams() {
+                if topology.calibration(&calibration.key).is_some() {
+                    continue;
+                }
                 if topology.set_calibration(local, calibration.clone()).is_ok() {
                     changed = true;
                 }
@@ -209,6 +212,8 @@ pub(super) async fn run_inner(
         epoch: 0,
         enabled: false,
         calibration_request: None,
+        calibration_pointer: None,
+        calibration_error: None,
         clipboard_enabled: args.clipboard,
         visual_cues: settings.visual_cues,
         connected: false,

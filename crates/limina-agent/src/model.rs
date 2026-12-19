@@ -171,6 +171,11 @@ pub(crate) struct RemoteCalibration {
     pub(crate) local_cursor: Option<f32>,
     pub(crate) local_owns_cursor: bool,
     pub(crate) last_sent_cursor: Option<u16>,
+    pub(crate) pending_preview: bool,
+    pub(crate) last_pointer: Option<(u16, u16)>,
+    /// Last status snapshot that carried this seam's cue. Passive overlays
+    /// disappear if the source stops refreshing the seam.
+    pub(crate) last_seen: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,43 +184,89 @@ pub(crate) struct OverlayRestore {
     pub(crate) position: Option<[f32; 2]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct SavedCalibrationAnchors {
-    pub(crate) span: [f64; 4],
-    pub(crate) anchors: [f32; 4],
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CalibrationSeamDraft {
+    pub(crate) values: [f32; 4],
+    pub(crate) initialized_key: Option<limina_proto::GeometryFingerprint>,
+    pub(crate) drag: Option<CalibrationDrag>,
+    pub(crate) drag_last: Option<f32>,
+    pub(crate) grabbed: Option<CalibrationDrag>,
+    pub(crate) grab_origin: Option<[f32; 2]>,
+    pub(crate) last_ranges: Option<[u16; 4]>,
+    pub(crate) last_cursor: Option<u16>,
+    pub(crate) pending_preview: bool,
+    pub(crate) last_send: Instant,
+    pub(crate) local_cursor: Option<f32>,
+    pub(crate) local_owns_cursor: bool,
+    pub(crate) last_sent_cursor: Option<u16>,
+    pub(crate) last_pointer: Option<(u16, u16)>,
+}
+
+impl Default for CalibrationSeamDraft {
+    fn default() -> Self {
+        Self {
+            values: [0.0; 4],
+            initialized_key: None,
+            drag: None,
+            drag_last: None,
+            grabbed: None,
+            grab_origin: None,
+            last_ranges: None,
+            last_cursor: None,
+            pending_preview: false,
+            last_send: Instant::now() - Duration::from_secs(1),
+            local_cursor: None,
+            local_owns_cursor: false,
+            last_sent_cursor: None,
+            last_pointer: None,
+        }
+    }
+}
+
+impl CalibrationSeamDraft {
+    /// Drop interaction and preview bookkeeping while keeping the anchor
+    /// values that were just loaded.
+    pub(crate) fn reset_interaction(&mut self) {
+        self.drag = None;
+        self.drag_last = None;
+        self.grabbed = None;
+        self.grab_origin = None;
+        self.last_ranges = None;
+        self.last_cursor = None;
+        self.pending_preview = false;
+        self.last_send = Instant::now() - Duration::from_secs(1);
+        self.local_cursor = None;
+        self.local_owns_cursor = false;
+        self.last_sent_cursor = None;
+        self.last_pointer = None;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CalibrationUi {
     pub(crate) open: bool,
-    pub(crate) seam: usize,
-    pub(crate) initialized: Option<usize>,
-    pub(crate) initialized_key: Option<(limina_layout::SeamKey, limina_proto::GeometryFingerprint)>,
-    pub(crate) values: [f32; 4],
-    pub(crate) saved_anchors:
-        std::collections::HashMap<limina_layout::SeamKey, SavedCalibrationAnchors>,
+    /// Source drafts keyed by seam. Every overlay output draws only the seams
+    /// that touch it, and each seam keeps its own latest preview.
+    pub(crate) drafts: std::collections::HashMap<limina_layout::SeamKey, CalibrationSeamDraft>,
     pub(crate) session: u64,
-    pub(crate) seq: u64,
-    pub(crate) previewed: Option<[u16; 4]>,
-    pub(crate) last_preview: Instant,
     pub(crate) last: Instant,
-    pub(crate) dirty: bool,
-    pub(crate) drag: Option<CalibrationDrag>,
-    pub(crate) drag_last: Option<f32>,
-    pub(crate) grabbed: Option<CalibrationDrag>,
-    pub(crate) grab_origin: Option<[f32; 2]>,
-    pub(crate) gesture_sent: bool,
     pub(crate) last_send: Instant,
-    pub(crate) local_cursor: Option<f32>,
-    pub(crate) local_owns_cursor: bool,
-    pub(crate) last_ranges: Option<[u16; 4]>,
-    pub(crate) last_cursor: Option<u16>,
+    pub(crate) gesture_sent: bool,
+    /// Wayland cannot position independent top-level surfaces, so it keeps
+    /// one fullscreen main-window overlay. These fields hold that fallback's
+    /// viewport restoration state; Windows/X11 use dedicated per-output
+    /// windows and never touch them.
+    pub(crate) fallback_applied: bool,
+    pub(crate) fallback_target: Option<(u16, i32, i32, u16, u16)>,
+    pub(crate) fallback_restore: Option<OverlayRestore>,
+    pub(crate) fallback_restore_attempts: u8,
+    /// Passive drafts from the source editor, one per adjacent seam. The
+    /// daemon refreshes one seam cue at a time, so the target keeps every seam
+    /// it has seen and lets each local output show its own seams.
+    pub(crate) remotes: std::collections::HashMap<limina_layout::SeamKey, RemoteCalibration>,
+    /// Sequence of the status cue whose full seam snapshot was last applied.
     pub(crate) last_cue_sequence: u64,
-    pub(crate) overlay_applied: bool,
-    pub(crate) overlay_target: Option<(u16, i32, i32, u16, u16)>,
-    pub(crate) restore: Option<OverlayRestore>,
-    pub(crate) restore_attempts: u8,
-    pub(crate) remote: Option<RemoteCalibration>,
+    pub(crate) last_cue_seen: Instant,
     pub(crate) remote_ignore_until: Option<Instant>,
     next_session: u64,
 }
@@ -224,67 +275,73 @@ impl Default for CalibrationUi {
     fn default() -> Self {
         Self {
             open: false,
-            seam: 0,
-            initialized: None,
-            initialized_key: None,
-            values: [0.0; 4],
-            saved_anchors: std::collections::HashMap::new(),
+            drafts: std::collections::HashMap::new(),
             session: 0,
-            seq: 0,
-            previewed: None,
-            last_preview: Instant::now(),
             last: Instant::now(),
-            dirty: false,
-            drag: None,
-            drag_last: None,
-            grabbed: None,
-            grab_origin: None,
-            gesture_sent: false,
             last_send: Instant::now(),
-            local_cursor: None,
-            local_owns_cursor: false,
-            last_ranges: None,
-            last_cursor: None,
+            gesture_sent: false,
+            fallback_applied: false,
+            fallback_target: None,
+            fallback_restore: None,
+            fallback_restore_attempts: 0,
+            remotes: std::collections::HashMap::new(),
             last_cue_sequence: 0,
-            overlay_applied: false,
-            overlay_target: None,
-            restore: None,
-            restore_attempts: 0,
-            remote: None,
+            last_cue_seen: Instant::now(),
             remote_ignore_until: None,
-            next_session: 1,
+            next_session: session_nonce(),
         }
     }
 }
 
+fn session_nonce() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64 | 1)
+        .unwrap_or(1)
+}
+
 impl CalibrationUi {
     pub(crate) fn begin(&mut self) {
-        self.next_session = self.next_session.saturating_add(1);
-        self.open = true;
-        self.initialized = None;
-        self.initialized_key = None;
         self.session = self.next_session;
-        self.seq = 0;
-        self.previewed = None;
-        self.last_preview = Instant::now() - Duration::from_secs(1);
+        self.next_session = self.next_session.wrapping_add(1);
+        self.open = true;
         self.last = Instant::now();
-        self.dirty = false;
-        self.drag = None;
-        self.drag_last = None;
-        self.grabbed = None;
-        self.grab_origin = None;
-        self.gesture_sent = false;
         self.last_send = Instant::now() - Duration::from_secs(1);
-        self.local_cursor = None;
-        self.local_owns_cursor = false;
-        self.last_ranges = None;
-        self.last_cursor = None;
+        self.gesture_sent = false;
+        self.fallback_applied = false;
+        self.fallback_target = None;
+        self.fallback_restore = None;
+        self.fallback_restore_attempts = 0;
+        self.remotes.clear();
         self.last_cue_sequence = 0;
-        self.overlay_applied = false;
-        self.overlay_target = None;
-        self.restore = None;
-        self.restore_attempts = 0;
-        self.remote = None;
+        self.last_cue_seen = Instant::now();
+        self.drafts.clear();
+    }
+
+    pub(crate) fn draft_mut(&mut self, key: &limina_layout::SeamKey) -> &mut CalibrationSeamDraft {
+        self.drafts.entry(key.clone()).or_default()
+    }
+
+    pub(crate) fn draft(&self, key: &limina_layout::SeamKey) -> Option<&CalibrationSeamDraft> {
+        self.drafts.get(key)
+    }
+
+    /// True while any source handle is held or dragged. The passive target
+    /// manages its own gesture flag with the source session id.
+    pub(crate) fn any_gesture(&self) -> bool {
+        self.drafts
+            .values()
+            .any(|draft| draft.drag.is_some() || draft.grabbed.is_some())
+    }
+
+    pub(crate) fn any_previewed(&self) -> bool {
+        self.drafts
+            .values()
+            .any(|draft| draft.last_ranges.is_some())
+    }
+
+    pub(crate) fn remotes_active(&self) -> bool {
+        !self.remotes.is_empty()
     }
 
     /// End the live draft. Sends the cleanup exactly once.
@@ -296,20 +353,10 @@ impl CalibrationUi {
             self.session = 0;
         }
         self.open = false;
-        self.initialized = None;
-        self.initialized_key = None;
-        self.previewed = None;
-        self.dirty = false;
-        self.drag = None;
-        self.drag_last = None;
-        self.grabbed = None;
-        self.grab_origin = None;
+        self.drafts.clear();
         self.gesture_sent = false;
-        self.local_cursor = None;
-        self.local_owns_cursor = false;
-        self.last_ranges = None;
-        self.last_cursor = None;
-        self.remote = None;
+        self.remotes.clear();
+        self.last_cue_sequence = 0;
         self.remote_ignore_until = Some(Instant::now() + Duration::from_secs(1));
     }
 }
@@ -1283,13 +1330,14 @@ pub enum Action {
     },
     CalibrationPreview {
         session: u64,
-        seq: u64,
         seam: limina_layout::SeamKey,
         u0: u16,
         u1: u16,
         v0: u16,
         v1: u16,
         cursor: Option<u16>,
+        x_norm: Option<u16>,
+        y_norm: Option<u16>,
     },
     CalibrationEnd {
         session: u64,
