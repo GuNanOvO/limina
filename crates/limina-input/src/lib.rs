@@ -187,6 +187,50 @@ pub fn is_button(code: u16) -> bool {
     (BTN_FIRST..=BTN_LAST).contains(&code)
 }
 
+/// Wire codes of the three pointer buttons that suppress an edge crossing.
+pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_RIGHT: u16 = 0x111;
+pub const BTN_MIDDLE: u16 = 0x112;
+
+/// Bit mask of the pointer buttons currently held, shared by the Linux
+/// `evdev` monitor and the Windows hook so both feed the same node barrier.
+pub const POINTER_BUTTON_LEFT: u8 = 1 << 0;
+pub const POINTER_BUTTON_RIGHT: u8 = 1 << 1;
+pub const POINTER_BUTTON_MIDDLE: u8 = 1 << 2;
+
+/// Bit for one pointer button code, or `None` for keys and auxiliary buttons.
+pub const fn pointer_button_bit(code: u16) -> Option<u8> {
+    match code {
+        BTN_LEFT => Some(POINTER_BUTTON_LEFT),
+        BTN_RIGHT => Some(POINTER_BUTTON_RIGHT),
+        BTN_MIDDLE => Some(POINTER_BUTTON_MIDDLE),
+        _ => None,
+    }
+}
+
+/// Apply one left/right/middle transition to a held-button mask.
+pub fn update_pointer_buttons(mut mask: u8, code: u16, down: bool) -> u8 {
+    let Some(bit) = pointer_button_bit(code) else {
+        return mask;
+    };
+    if down {
+        mask |= bit;
+    } else {
+        mask &= !bit;
+    }
+    mask
+}
+
+/// Split one relative evdev event into a pointer displacement. Wheel and
+/// auxiliary axes are not displacement and return `None`.
+pub const fn relative_pointer_delta(code: u16, value: i32) -> Option<(i32, i32)> {
+    match code {
+        0 => Some((value, 0)),
+        1 => Some((0, value)),
+        _ => None,
+    }
+}
+
 /// Dangerous remote keys that can escape the desktop session or power off
 /// the machine. VT switches and Ctrl+Alt+Delete/Backspace are blocked in the
 /// Ctrl+Alt combination. Super+L is forwarded so a source can lock a remote
@@ -274,6 +318,40 @@ mod platform_tests {
                 .kind(),
             io::ErrorKind::Unsupported
         );
+    }
+}
+
+#[cfg(test)]
+mod pointer_button_tests {
+    use super::*;
+
+    #[test]
+    fn masks_track_only_left_right_middle() {
+        let mut mask = 0;
+        mask = update_pointer_buttons(mask, BTN_LEFT, true);
+        assert_eq!(mask, POINTER_BUTTON_LEFT);
+        mask = update_pointer_buttons(mask, BTN_RIGHT, true);
+        mask = update_pointer_buttons(mask, BTN_MIDDLE, true);
+        assert_eq!(
+            mask,
+            POINTER_BUTTON_LEFT | POINTER_BUTTON_RIGHT | POINTER_BUTTON_MIDDLE
+        );
+        mask = update_pointer_buttons(mask, BTN_LEFT, false);
+        assert_eq!(mask, POINTER_BUTTON_RIGHT | POINTER_BUTTON_MIDDLE);
+        // Side buttons and keyboard codes never affect edge suppression.
+        assert_eq!(update_pointer_buttons(mask, 0x113, true), mask);
+        assert_eq!(update_pointer_buttons(mask, 30, true), mask);
+        mask = update_pointer_buttons(mask, BTN_RIGHT, false);
+        mask = update_pointer_buttons(mask, BTN_MIDDLE, false);
+        assert_eq!(mask, 0);
+    }
+
+    #[test]
+    fn relative_delta_ignores_wheel_and_absolute_events() {
+        assert_eq!(relative_pointer_delta(0, 7), Some((7, 0)));
+        assert_eq!(relative_pointer_delta(1, -4), Some((0, -4)));
+        assert_eq!(relative_pointer_delta(8, 120), None);
+        assert_eq!(relative_pointer_delta(11, 120), None);
     }
 }
 

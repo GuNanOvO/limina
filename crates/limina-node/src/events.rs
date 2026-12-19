@@ -26,6 +26,20 @@ pub(crate) enum Event {
     LocalKey {
         event: InputEvent,
     },
+    /// Left/right/middle buttons currently held by a local pointer.
+    LocalPointerButtons {
+        buttons: u8,
+    },
+    /// One unthrottled post-edge relative displacement sample.
+    LocalPointerDelta {
+        dx: i32,
+        dy: i32,
+    },
+    /// Whether the helper monitor can supply relative displacement for the
+    /// push-through barrier.
+    LocalPointerCapability {
+        available: bool,
+    },
     InputDevicesUnavailable,
     LogindState(LogindState),
     PrepareForSleep {

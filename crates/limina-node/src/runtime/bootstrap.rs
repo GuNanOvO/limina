@@ -242,6 +242,7 @@ pub(super) async fn run_inner(
         blocked_shortcuts: settings.blocked_shortcuts.clone(),
         corner_deadzone_px: settings.corner_deadzone_px,
         edge_dwell_ms: settings.edge_dwell_ms,
+        edge_push_px: settings.edge_push_px,
         pointer_scale_milli: (settings.pointer_scale * 1000.0).round() as u16,
         edge_suppressed: false,
         edge_suppress_shortcut: settings.effective_edge_suppress_shortcut(),

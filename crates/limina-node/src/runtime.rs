@@ -47,6 +47,7 @@ use crate::helper_bridge::{
 use crate::pairing::PairingService;
 use crate::platform::libc_getuid;
 use crate::status_view::{network_views, peer_views, publish_peer_outputs, refresh_network_status};
+use limina_node::edge_push::EdgePush;
 use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::watchdog::FocusWatchdog;
 
@@ -746,6 +747,21 @@ struct PendingEdge {
     reply: oneshot::Sender<Reply>,
 }
 
+/// One local edge attempt waiting for outward raw displacement. The bridge
+/// reply stays held until the barrier is satisfied, cancelled, or times out.
+struct PendingPush {
+    output: u16,
+    side: Side,
+    along: u16,
+    position: Option<i32>,
+    reply: oneshot::Sender<Reply>,
+    push: EdgePush,
+    /// True when no client waits on `reply` (the Windows helper edge report).
+    /// A cancelled attempt must reset its edge latch so pushing again can
+    /// re-report the same physical edge.
+    helper_edge: bool,
+}
+
 #[derive(Default)]
 struct InputTelemetry {
     last_applied: Option<(PeerId, u64, u64)>,
@@ -799,10 +815,20 @@ enum Wake {
     Watchdog,
     FocusTick,
     OutputsTick,
+    EdgePushTimeout,
     Control(Option<Event>),
     Mesh(Option<MeshEvent>),
     Input(Option<InputEvent>),
     HelperRestart(Option<()>),
+}
+
+/// Sleep until an optional barrier deadline. `None` parks forever so the
+/// select arm costs nothing when no push is pending.
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        None => std::future::pending().await,
+    }
 }
 
 impl Runtime {
@@ -871,10 +897,12 @@ impl Runtime {
                 }
                 return Ok(());
             }
+            let push_deadline = self.push_deadline();
             let wake = tokio::select! {
                 _ = self.watchdog.tick() => Wake::Watchdog,
                 _ = self.focus_announce.tick() => Wake::FocusTick,
                 _ = self.outputs_announce.tick() => Wake::OutputsTick,
+                _ = wait_until(push_deadline) => Wake::EdgePushTimeout,
                 event = self.events_rx.recv() => Wake::Control(event),
                 event = self.mesh_rx.recv() => Wake::Mesh(event),
                 event = self.input_rx.recv() => Wake::Input(event),
@@ -893,6 +921,7 @@ impl Runtime {
                 }
                 Wake::FocusTick => self.on_focus_tick().await,
                 Wake::OutputsTick => dispatch::on_outputs_tick(self).await,
+                Wake::EdgePushTimeout => self.on_edge_push_timeout(),
                 Wake::Control(None) | Wake::Mesh(None) => break,
                 Wake::Control(Some(event)) => {
                     dispatch::on_control_event(self, event).await;
@@ -1512,6 +1541,7 @@ mod local_settings_tests {
             blocked_shortcuts: Some(vec!["Ctrl+Alt+K".to_owned(), "a+b+c".to_owned()]),
             corner_deadzone_px: Some(24),
             edge_dwell_ms: Some(250),
+            edge_push_px: Some(120),
             pointer_scale_milli: Some(1500),
             edge_suppress_shortcut: Some("Ctrl+Alt+Shift+Pause".to_owned()),
             remote_unlock: Some(true),

@@ -582,6 +582,7 @@ pub struct ReceiverSettings {
     pub emergency_allow_inactive: bool,
     pub corner_deadzone_px: u16,
     pub edge_dwell_ms: u64,
+    pub edge_push_px: u16,
     pub pointer_scale_milli: u16,
     pub allow_admin_windows: bool,
     pub visual_cues: bool,
@@ -680,8 +681,9 @@ impl Default for ReceiverSettings {
             emergency_hold_ms: 1200,
             emergency_double_tap_ms: 350,
             emergency_allow_inactive: false,
-            corner_deadzone_px: 0,
+            corner_deadzone_px: limina_config::DEFAULT_CORNER_DEADZONE_PX,
             edge_dwell_ms: 0,
+            edge_push_px: limina_config::DEFAULT_EDGE_PUSH_PX,
             pointer_scale_milli: 1000,
             allow_admin_windows: false,
             visual_cues: false,
@@ -718,6 +720,7 @@ impl ReceiverSettings {
             emergency_allow_inactive: status.emergency_allow_inactive,
             corner_deadzone_px: status.corner_deadzone_px,
             edge_dwell_ms: status.edge_dwell_ms,
+            edge_push_px: status.edge_push_px,
             pointer_scale_milli: status.pointer_scale_milli,
             allow_admin_windows: status.allow_admin_windows,
             visual_cues: status.visual_cues,
@@ -848,6 +851,9 @@ impl ReceiverSettings {
         if self.edge_dwell_ms > 5000 {
             return Some(t(Key::SettingsBoundaryDwellRange).to_owned());
         }
+        if !limina_config::EDGE_PUSH_LEVELS.contains(&self.edge_push_px) {
+            return Some(t(Key::SettingsBoundaryPushRange).to_owned());
+        }
         None
     }
 
@@ -962,6 +968,12 @@ impl ReceiverSettings {
             self.edge_dwell_ms = fresh.edge_dwell_ms;
         }
         if patch
+            .edge_push_px
+            .is_some_and(|value| self.edge_push_px == value)
+        {
+            self.edge_push_px = fresh.edge_push_px;
+        }
+        if patch
             .pointer_scale_milli
             .is_some_and(|value| self.pointer_scale_milli == value)
         {
@@ -1065,6 +1077,7 @@ impl ReceiverSettings {
         sync!(emergency_allow_inactive);
         sync!(corner_deadzone_px);
         sync!(edge_dwell_ms);
+        sync!(edge_push_px);
         sync!(pointer_scale_milli);
         sync!(allow_admin_windows);
         sync!(visual_cues);

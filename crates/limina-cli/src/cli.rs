@@ -598,6 +598,9 @@ pub(crate) enum TuningCommand {
         /// Edge dwell time in milliseconds (0–5000).
         #[arg(long, value_parser = clap::value_parser!(u64).range(0..=5000))]
         edge_dwell_ms: Option<u64>,
+        /// Edge anti-mistouch push distance: 0, 60, or 120 px.
+        #[arg(long, value_parser = parse_edge_push)]
+        edge_push_px: Option<u16>,
         /// Pointer sensitivity multiplier (0.2–5.0).
         #[arg(long, value_parser = parse_pointer_scale)]
         pointer_scale: Option<f64>,
@@ -605,6 +608,16 @@ pub(crate) enum TuningCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+fn parse_edge_push(value: &str) -> Result<u16, String> {
+    let px: u16 = value
+        .parse()
+        .map_err(|_| "edge push must be 0, 60, or 120".to_owned())?;
+    if !limina_config::EDGE_PUSH_LEVELS.contains(&px) {
+        return Err("edge push must be 0, 60, or 120".to_owned());
+    }
+    Ok(px)
 }
 
 fn parse_pointer_scale(value: &str) -> Result<f64, String> {
@@ -1189,6 +1202,7 @@ mod tests {
                 action: TuningCommand::Set {
                     corner_deadzone_px: Some(24),
                     edge_dwell_ms: Some(250),
+                    edge_push_px: None,
                     pointer_scale: Some(scale),
                     json: true,
                 }

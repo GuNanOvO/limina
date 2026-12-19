@@ -360,6 +360,12 @@ impl HelperSession {
                             GrabOutcome::Failed(_) => Flow::Reconnect,
                         }
                     }
+                    HelperCommand::PushTrack(enabled) => {
+                        if let Err(err) = self.client.push_track(enabled).await {
+                            tracing::debug!(%err, "helper push tracking update failed");
+                        }
+                        Flow::Continue
+                    }
                     HelperCommand::Shutdown => {
                         let _ = self.client.shutdown().await;
                         // The normal queue ends the task; a shutdown routed
@@ -520,6 +526,21 @@ impl HelperSession {
             }
             HelperEvent::LocalKey { event } => {
                 let _ = node_events.send(Event::LocalKey { event }).await;
+            }
+            HelperEvent::PointerState { buttons } => {
+                let _ = node_events
+                    .send(Event::LocalPointerButtons { buttons })
+                    .await;
+            }
+            HelperEvent::PointerDelta { dx, dy } => {
+                if self.monitor_available {
+                    let _ = node_events.send(Event::LocalPointerDelta { dx, dy }).await;
+                }
+            }
+            HelperEvent::PointerCapability { available } => {
+                let _ = node_events
+                    .send(Event::LocalPointerCapability { available })
+                    .await;
             }
             HelperEvent::MonitorLost => {
                 // Monitor loss invalidates any prior presence observation even

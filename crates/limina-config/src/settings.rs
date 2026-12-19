@@ -62,8 +62,16 @@ impl ConflictMode {
 #[serde(default)]
 pub struct LocalSettings {
     pub blocked_shortcuts: Vec<String>,
+    /// Corner deadzone that protects window close buttons and taskbar
+    /// corners. Missing fields migrate to [`DEFAULT_CORNER_DEADZONE_PX`];
+    /// an explicit user value (including zero) always wins.
+    #[serde(default = "default_corner_deadzone_px")]
     pub corner_deadzone_px: u16,
     pub edge_dwell_ms: u64,
+    /// Outward raw displacement required before a pinned pointer may cross an
+    /// outer edge. Only [`EDGE_PUSH_LEVELS`] are valid.
+    #[serde(default = "default_edge_push_px")]
+    pub edge_push_px: u16,
     pub pointer_scale: f64,
     /// Transient edge-switching pause shortcut. The pause state itself is
     /// memory-only and is never persisted in this file.
@@ -127,6 +135,46 @@ fn default_pointer_scale() -> f64 {
 
 pub const DEFAULT_EDGE_SUPPRESS_SHORTCUT: &str = "Ctrl+Alt+Shift+Pause";
 
+/// Default corner deadzone. Covers the usual 24–32 px window controls and
+/// taskbar corner target without making edges feel sticky.
+pub const DEFAULT_CORNER_DEADZONE_PX: u16 = 28;
+
+/// User-facing push-through barrier levels. The UI exposes names only; these
+/// are the internal distances the daemon measures.
+pub const EDGE_PUSH_OFF_PX: u16 = 0;
+pub const EDGE_PUSH_MEDIUM_PX: u16 = 60;
+pub const EDGE_PUSH_STRONG_PX: u16 = 120;
+pub const DEFAULT_EDGE_PUSH_PX: u16 = EDGE_PUSH_MEDIUM_PX;
+pub const EDGE_PUSH_LEVELS: [u16; 3] = [EDGE_PUSH_OFF_PX, EDGE_PUSH_MEDIUM_PX, EDGE_PUSH_STRONG_PX];
+
+/// Stable machine name for one barrier level.
+pub const fn edge_push_level_name(px: u16) -> Option<&'static str> {
+    match px {
+        EDGE_PUSH_OFF_PX => Some("off"),
+        EDGE_PUSH_MEDIUM_PX => Some("medium"),
+        EDGE_PUSH_STRONG_PX => Some("strong"),
+        _ => None,
+    }
+}
+
+/// Parse the three user-facing barrier level names.
+pub fn edge_push_level_px(level: &str) -> Option<u16> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(EDGE_PUSH_OFF_PX),
+        "medium" => Some(EDGE_PUSH_MEDIUM_PX),
+        "strong" => Some(EDGE_PUSH_STRONG_PX),
+        _ => None,
+    }
+}
+
+fn default_corner_deadzone_px() -> u16 {
+    DEFAULT_CORNER_DEADZONE_PX
+}
+
+fn default_edge_push_px() -> u16 {
+    DEFAULT_EDGE_PUSH_PX
+}
+
 fn default_edge_suppress_shortcut() -> String {
     DEFAULT_EDGE_SUPPRESS_SHORTCUT.to_owned()
 }
@@ -159,8 +207,9 @@ impl Default for LocalSettings {
     fn default() -> Self {
         Self {
             blocked_shortcuts: Vec::new(),
-            corner_deadzone_px: 0,
+            corner_deadzone_px: DEFAULT_CORNER_DEADZONE_PX,
             edge_dwell_ms: 0,
+            edge_push_px: DEFAULT_EDGE_PUSH_PX,
             pointer_scale: default_pointer_scale(),
             edge_suppress_shortcut: default_edge_suppress_shortcut(),
             device_name: None,
@@ -243,6 +292,11 @@ impl LocalSettings {
                 "edge_dwell_ms must be <= 5000".to_owned(),
             ));
         }
+        if !EDGE_PUSH_LEVELS.contains(&self.edge_push_px) {
+            return Err(ConfigError::InvalidSettings(
+                "edge_push_px must be one of 0 (off), 60 (medium), or 120 (strong)".to_owned(),
+            ));
+        }
         if let Some(name) = self.device_name.as_ref() {
             let name = name.trim();
             if name.is_empty() || name.len() > MAX_PEER_NAME || name.chars().any(char::is_control) {
@@ -317,6 +371,46 @@ impl LocalSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_edge_fields_migrate_and_explicit_values_survive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+
+        std::fs::write(&path, "schema_version = 2\n").expect("write blank settings");
+        let migrated = LocalSettings::load(&path).expect("load migrated");
+        assert_eq!(migrated.corner_deadzone_px, DEFAULT_CORNER_DEADZONE_PX);
+        assert_eq!(migrated.corner_deadzone_px, 28);
+        assert_eq!(migrated.edge_push_px, 60);
+
+        std::fs::write(
+            &path,
+            "schema_version = 2\ncorner_deadzone_px = 0\nedge_push_px = 120\n",
+        )
+        .expect("write explicit settings");
+        let explicit = LocalSettings::load(&path).expect("load explicit");
+        assert_eq!(explicit.corner_deadzone_px, 0);
+        assert_eq!(explicit.edge_push_px, EDGE_PUSH_STRONG_PX);
+
+        std::fs::write(&path, "schema_version = 2\nedge_push_px = 61\n")
+            .expect("write invalid push level");
+        assert!(LocalSettings::load(&path).is_err());
+    }
+
+    #[test]
+    fn edge_push_levels_round_trip_names() {
+        for (px, name) in [
+            (EDGE_PUSH_OFF_PX, "off"),
+            (EDGE_PUSH_MEDIUM_PX, "medium"),
+            (EDGE_PUSH_STRONG_PX, "strong"),
+        ] {
+            assert_eq!(edge_push_level_name(px), Some(name));
+            assert_eq!(edge_push_level_px(name), Some(px));
+        }
+        assert_eq!(edge_push_level_name(EDGE_PUSH_MEDIUM_PX + 1), None);
+        assert_eq!(edge_push_level_px("Medium"), Some(60));
+        assert_eq!(edge_push_level_px("MAX"), None);
+    }
 
     #[test]
     fn saved_settings_omit_focus_lock_and_transient_suppress_state() {

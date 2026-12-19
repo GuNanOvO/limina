@@ -10,7 +10,7 @@ use std::ffi::CStr;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ use tokio::io::unix::AsyncFd;
 use super::{
     DeviceClass, DeviceInfo, EV_ABS, EV_KEY, EV_REL, EV_SYN, HeldInput, InputBackend, InputCapture,
     InputInjector, SYN_DROPPED, SYN_REPORT, is_blocked_key, is_button, is_forwardable,
+    pointer_button_bit, relative_pointer_delta,
 };
 
 /// Enumerate monitorable input devices currently present.
@@ -352,6 +353,23 @@ fn pointer_activity_due(last: Option<Instant>, now: Instant) -> bool {
 pub enum LocalMonitorEvent {
     Key(WireEvent),
     Pointer,
+    /// Unthrottled relative displacement from one physical event. Emitted
+    /// only while push tracking is armed so an idle monitor costs nothing.
+    PointerMotion {
+        dx: i32,
+        dy: i32,
+    },
+    /// Left/right/middle button state changed. Sent on every transition so
+    /// the daemon can suppress edge crossings for window drags and resizes.
+    PointerButtons {
+        buttons: u8,
+    },
+    /// Whether a relative pointer device is currently watched. Absolute-only
+    /// touchpads cannot report post-edge displacement, so the daemon must not
+    /// require a push they cannot deliver.
+    PushSource {
+        available: bool,
+    },
     /// The set of watched physical devices changed. The activity channel stays
     /// live across hotplug, so listeners update presence without reinstalling
     /// the monitor or polling `/dev/input`.
@@ -362,6 +380,9 @@ pub enum LocalMonitorEvent {
 
 pub struct LocalMonitor {
     tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
+    buttons: Arc<AtomicU8>,
+    push_available: Arc<AtomicBool>,
+    push_track: Arc<AtomicBool>,
     activity: Option<tokio::sync::mpsc::Receiver<LocalMonitorEvent>>,
 }
 
@@ -378,6 +399,12 @@ struct MonitorShared {
     sender: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::Sender<LocalMonitorEvent>>>>,
     presence: Arc<tokio::sync::Mutex<MonitorPresence>>,
     pointer_activity: Arc<StdMutex<Option<Instant>>>,
+    /// Left/right/middle buttons held across every watched pointer device.
+    buttons: Arc<AtomicU8>,
+    /// Number of watched devices that report relative axes.
+    relative_streams: Arc<AtomicUsize>,
+    push_available: Arc<AtomicBool>,
+    push_track: Arc<AtomicBool>,
     known: Arc<StdMutex<BTreeMap<PathBuf, u64>>>,
     next_token: Arc<AtomicU64>,
     rescan: Arc<tokio::sync::Notify>,
@@ -401,7 +428,12 @@ async fn fail_monitor(shared: &MonitorShared) {
     sender.take();
 }
 
-async fn monitor_stream_added(shared: &MonitorShared, path: PathBuf, announce: bool) -> u64 {
+async fn monitor_stream_added(
+    shared: &MonitorShared,
+    path: PathBuf,
+    relative: bool,
+    announce: bool,
+) -> u64 {
     let token = shared
         .next_token
         .fetch_add(1, Ordering::AcqRel)
@@ -411,6 +443,14 @@ async fn monitor_stream_added(shared: &MonitorShared, path: PathBuf, announce: b
         .lock()
         .expect("monitor paths mutex")
         .insert(path, token);
+    if relative {
+        shared.relative_streams.fetch_add(1, Ordering::AcqRel);
+        let previous = shared.push_available.swap(true, Ordering::AcqRel);
+        if announce && !previous {
+            let _ =
+                send_monitor_event(shared, LocalMonitorEvent::PushSource { available: true }).await;
+        }
+    }
     let mut presence = shared.presence.lock().await;
     presence.active += 1;
     if !presence.present {
@@ -424,11 +464,23 @@ async fn monitor_stream_added(shared: &MonitorShared, path: PathBuf, announce: b
     token
 }
 
-async fn monitor_stream_finished(shared: &MonitorShared, path: &PathBuf, token: u64) {
+async fn monitor_stream_finished(
+    shared: &MonitorShared,
+    path: &PathBuf,
+    token: u64,
+    relative: bool,
+) {
     {
         let mut known = shared.known.lock().expect("monitor paths mutex");
         if known.get(path) == Some(&token) {
             known.remove(path);
+        }
+    }
+    if relative {
+        let previous = shared.relative_streams.fetch_sub(1, Ordering::AcqRel);
+        if previous <= 1 && shared.push_available.swap(false, Ordering::AcqRel) {
+            let _ = send_monitor_event(shared, LocalMonitorEvent::PushSource { available: false })
+                .await;
         }
     }
     let mut presence = shared.presence.lock().await;
@@ -445,6 +497,7 @@ async fn monitor_stream_finished(shared: &MonitorShared, path: &PathBuf, token: 
 fn spawn_local_monitor_stream(
     stream: evdev::EventStream,
     path: PathBuf,
+    relative: bool,
     shared: MonitorShared,
     token: u64,
 ) -> tokio::task::JoinHandle<()> {
@@ -452,42 +505,74 @@ fn spawn_local_monitor_stream(
         let mut stream = stream;
         while let Ok(event) = stream.next_event().await {
             let wire = to_wire(&event);
-            let event = match wire.kind {
-                EV_KEY => LocalMonitorEvent::Key(wire),
+            match wire.kind {
+                EV_KEY => {
+                    if let Some(bit) = pointer_button_bit(wire.code) {
+                        if wire.value == 0 {
+                            shared.buttons.fetch_and(!bit, Ordering::AcqRel);
+                        } else {
+                            shared.buttons.fetch_or(bit, Ordering::AcqRel);
+                        }
+                        let buttons = shared.buttons.load(Ordering::Acquire);
+                        if !send_monitor_event(
+                            &shared,
+                            LocalMonitorEvent::PointerButtons { buttons },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    } else if !send_monitor_event(&shared, LocalMonitorEvent::Key(wire)).await {
+                        break;
+                    }
+                    continue;
+                }
+                EV_REL => {
+                    if shared.push_track.load(Ordering::Acquire)
+                        && let Some((dx, dy)) = relative_pointer_delta(wire.code, wire.value)
+                        && (dx != 0 || dy != 0)
+                        && !send_monitor_event(&shared, LocalMonitorEvent::PointerMotion { dx, dy })
+                            .await
+                    {
+                        break;
+                    }
+                }
                 // Absolute pointers (tablets, touchpads) count as local
                 // pointer activity too; `is_pointer_motion` treats EV_ABS the
                 // same way for remote injection.
-                EV_REL | EV_ABS => {
-                    let now = Instant::now();
-                    let mut last = shared
-                        .pointer_activity
-                        .lock()
-                        .expect("pointer activity mutex");
-                    if !pointer_activity_due(*last, now) {
-                        continue;
-                    }
-                    *last = Some(now);
-                    drop(last);
-                    LocalMonitorEvent::Pointer
-                }
+                EV_ABS => {}
                 _ => continue,
+            }
+            let due = {
+                let now = Instant::now();
+                let mut last = shared
+                    .pointer_activity
+                    .lock()
+                    .expect("pointer activity mutex");
+                if pointer_activity_due(*last, now) {
+                    *last = Some(now);
+                    true
+                } else {
+                    false
+                }
             };
-            if !send_monitor_event(&shared, event).await {
+            if due && !send_monitor_event(&shared, LocalMonitorEvent::Pointer).await {
                 break;
             }
         }
-        monitor_stream_finished(&shared, &path, token).await;
+        monitor_stream_finished(&shared, &path, token, relative).await;
     })
 }
 
 async fn add_local_monitor_stream(
     stream: evdev::EventStream,
     path: PathBuf,
+    relative: bool,
     shared: MonitorShared,
     announce: bool,
 ) -> tokio::task::JoinHandle<()> {
-    let token = monitor_stream_added(&shared, path.clone(), announce).await;
-    spawn_local_monitor_stream(stream, path, shared, token)
+    let token = monitor_stream_added(&shared, path.clone(), relative, announce).await;
+    spawn_local_monitor_stream(stream, path, relative, shared, token)
 }
 
 async fn monitor_rescan(shared: &MonitorShared, removed: &BTreeSet<PathBuf>, reconcile: bool) {
@@ -543,7 +628,9 @@ async fn monitor_rescan(shared: &MonitorShared, removed: &BTreeSet<PathBuf>, rec
         {
             continue;
         }
-        let handle = add_local_monitor_stream(stream, info.path, shared.clone(), true).await;
+        let relative = info.class == DeviceClass::Pointer;
+        let handle =
+            add_local_monitor_stream(stream, info.path, relative, shared.clone(), true).await;
         shared
             .tasks
             .lock()
@@ -585,6 +672,10 @@ impl LocalMonitor {
             sender: Arc::new(tokio::sync::Mutex::new(Some(activity))),
             presence: Arc::new(tokio::sync::Mutex::new(MonitorPresence::default())),
             pointer_activity: Arc::new(StdMutex::new(None::<Instant>)),
+            buttons: Arc::new(AtomicU8::new(0)),
+            relative_streams: Arc::new(AtomicUsize::new(0)),
+            push_available: Arc::new(AtomicBool::new(false)),
+            push_track: Arc::new(AtomicBool::new(false)),
             known: Arc::new(StdMutex::new(BTreeMap::new())),
             next_token: Arc::new(AtomicU64::new(0)),
             rescan: Arc::new(tokio::sync::Notify::new()),
@@ -593,8 +684,15 @@ impl LocalMonitor {
         for info in infos {
             let device = Device::open(&info.path)?;
             let stream = device.into_event_stream()?;
-            let handle =
-                add_local_monitor_stream(stream, info.path.clone(), shared.clone(), false).await;
+            let relative = info.class == DeviceClass::Pointer;
+            let handle = add_local_monitor_stream(
+                stream,
+                info.path.clone(),
+                relative,
+                shared.clone(),
+                false,
+            )
+            .await;
             shared
                 .tasks
                 .lock()
@@ -611,13 +709,33 @@ impl LocalMonitor {
             .expect("monitor tasks mutex")
             .push(handle);
         Ok(Self {
-            tasks: shared.tasks,
+            tasks: shared.tasks.clone(),
+            buttons: shared.buttons,
+            push_available: shared.push_available,
+            push_track: shared.push_track,
             activity: Some(receiver),
         })
     }
 
     pub fn take_activity(&mut self) -> Option<tokio::sync::mpsc::Receiver<LocalMonitorEvent>> {
         self.activity.take()
+    }
+
+    /// Arm or disarm unthrottled relative-displacement reporting. Button
+    /// transitions are always delivered; displacement is only sampled while
+    /// a push-through barrier is waiting for it.
+    pub fn set_push_tracking(&self, enabled: bool) {
+        self.push_track.store(enabled, Ordering::Release);
+    }
+
+    /// Whether a watched physical device reports relative axes.
+    pub fn push_available(&self) -> bool {
+        self.push_available.load(Ordering::Acquire)
+    }
+
+    /// Left/right/middle buttons currently held on watched pointer devices.
+    pub fn buttons(&self) -> u8 {
+        self.buttons.load(Ordering::Acquire)
     }
 
     pub fn stop(&mut self) {
@@ -644,6 +762,9 @@ impl LocalMonitor {
     pub fn test_noop() -> Self {
         Self {
             tasks: Arc::new(StdMutex::new(Vec::new())),
+            buttons: Arc::new(AtomicU8::new(0)),
+            push_available: Arc::new(AtomicBool::new(false)),
+            push_track: Arc::new(AtomicBool::new(false)),
             activity: None,
         }
     }
@@ -2539,22 +2660,26 @@ mod tests {
             sender: Arc::new(tokio::sync::Mutex::new(Some(tx))),
             presence: Arc::new(tokio::sync::Mutex::new(MonitorPresence::default())),
             pointer_activity: Arc::new(StdMutex::new(None)),
+            buttons: Arc::new(AtomicU8::new(0)),
+            relative_streams: Arc::new(AtomicUsize::new(0)),
+            push_available: Arc::new(AtomicBool::new(false)),
+            push_track: Arc::new(AtomicBool::new(false)),
             known: Arc::new(StdMutex::new(BTreeMap::new())),
             next_token: Arc::new(AtomicU64::new(0)),
             rescan: Arc::new(tokio::sync::Notify::new()),
             tasks: Arc::new(StdMutex::new(Vec::new())),
         };
         let path = PathBuf::from("/dev/input/event0");
-        let first = monitor_stream_added(&shared, path.clone(), true).await;
+        let first = monitor_stream_added(&shared, path.clone(), false, true).await;
         assert_eq!(
             rx.recv().await,
             Some(LocalMonitorEvent::DevicesChanged { present: true })
         );
-        let second = monitor_stream_added(&shared, path.clone(), false).await;
+        let second = monitor_stream_added(&shared, path.clone(), false, false).await;
         assert!(rx.try_recv().is_err());
-        monitor_stream_finished(&shared, &path, first).await;
+        monitor_stream_finished(&shared, &path, first, false).await;
         assert!(rx.try_recv().is_err(), "still one live stream");
-        monitor_stream_finished(&shared, &path, second).await;
+        monitor_stream_finished(&shared, &path, second, false).await;
         assert_eq!(
             rx.recv().await,
             Some(LocalMonitorEvent::DevicesChanged { present: false })

@@ -404,6 +404,35 @@ pub(super) fn advanced_boundary_section(
                     }
                 });
                 ui.horizontal(|ui| {
+                    ui.label(muted(t(Key::SettingsEdgePush), SECONDARY_SIZE));
+                    let mut push = model.draft.receiver.edge_push_px;
+                    let mut changed = false;
+                    changed |= ui
+                        .selectable_value(&mut push, 0, t(Key::SettingsEdgePushOff))
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut push,
+                            limina_config::DEFAULT_EDGE_PUSH_PX,
+                            t(Key::SettingsEdgePushMedium),
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut push,
+                            limina_config::EDGE_PUSH_STRONG_PX,
+                            t(Key::SettingsEdgePushStrong),
+                        )
+                        .changed();
+                    if changed && limina_config::EDGE_PUSH_LEVELS.contains(&push) {
+                        model.draft.receiver.edge_push_px = push;
+                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                            edge_push_px: Some(push),
+                            ..Default::default()
+                        }));
+                    }
+                });
+                ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsEdgeDwell), SECONDARY_SIZE));
                     let mut dwell = model.draft.receiver.edge_dwell_ms;
                     let response = ui.add(

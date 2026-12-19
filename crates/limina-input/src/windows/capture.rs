@@ -103,6 +103,19 @@ impl Capture {
         self.shared.display_changed.swap(false, Ordering::AcqRel)
     }
 
+    /// Arm or disarm post-edge relative displacement reporting and return the
+    /// left/right/middle buttons currently held. The daemon drains already
+    /// queued local events before arming, so the first sample is fresh.
+    pub fn set_push_tracking(&self, enabled: bool) -> u8 {
+        self.shared.push_track.store(enabled, Ordering::Release);
+        self.shared.buttons.load(Ordering::Acquire)
+    }
+
+    /// Left/right/middle buttons currently held by physical mouse events.
+    pub fn buttons(&self) -> u8 {
+        self.shared.buttons.load(Ordering::Acquire)
+    }
+
     /// True once the low-level hook thread detected a silently removed hook.
     pub fn hook_lost(&self) -> bool {
         self.shared.hook_lost.load(Ordering::Acquire)

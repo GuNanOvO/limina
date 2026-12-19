@@ -429,6 +429,11 @@ shortcut_reason_reserved_ctrl_alt_f = "Ctrl+Alt+F1–F12 is reserved by the syst
 saved = "Settings saved"
 corner_deadzone = "Corner margin (px)"
 edge_dwell = "Edge pause (ms)"
+edge_push = "Edge anti-mistouch"
+edge_push_off = "Off"
+edge_push_medium = "Medium"
+edge_push_strong = "Strong"
+boundary_push_range = "Edge push strength is invalid"
 pointer_scale = "Mouse speed"
 receiver_offline = "Connect to Limina to change settings on this device."
 

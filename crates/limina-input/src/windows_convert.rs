@@ -142,6 +142,17 @@ pub fn mouse_button_event(message: u32, xbutton: u16) -> Option<WireEvent> {
     })
 }
 
+/// Relative displacement from one Raw Input mouse report. Absolute reports
+/// describe a virtual-desktop position rather than a delta and cannot feed the
+/// post-edge push barrier.
+pub const fn raw_relative_delta(flags: u16, last_x: i32, last_y: i32) -> Option<(i32, i32)> {
+    if flags & MOUSE_MOVE_ABSOLUTE != 0 || (last_x == 0 && last_y == 0) {
+        None
+    } else {
+        Some((last_x, last_y))
+    }
+}
+
 fn axis_event(code: u16, value: i32) -> Option<WireEvent> {
     (value != 0).then_some(WireEvent {
         kind: EV_REL,
@@ -560,6 +571,17 @@ mod tests {
         assert_eq!(key_event(0x38, true, 0xA5, true), Some(key(100, 1)));
         assert_eq!(key_event(0x38, true, 0xA5, false), Some(key(100, 0)));
         assert_eq!(key_event(0x5D, true, 0x5D, true), Some(key(127, 1)));
+    }
+
+    #[test]
+    fn raw_relative_delta_rejects_absolute_and_empty_reports() {
+        assert_eq!(raw_relative_delta(0, 4, -9), Some((4, -9)));
+        assert_eq!(
+            raw_relative_delta(MOUSE_MOVE_ABSOLUTE, 4, -9),
+            None,
+            "absolute virtual-desktop coordinates are not displacement"
+        );
+        assert_eq!(raw_relative_delta(0, 0, 0), None);
     }
 
     #[test]

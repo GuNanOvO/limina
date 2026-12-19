@@ -335,6 +335,10 @@ pub struct SettingsPatch {
     pub corner_deadzone_px: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_dwell_ms: Option<u64>,
+    /// Outward raw displacement before an edge crossing: 0 (off), 60
+    /// (medium), or 120 (strong).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_push_px: Option<u16>,
     /// Pointer sensitivity in thousandths (1000 = 1.0x).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer_scale_milli: Option<u16>,
@@ -707,6 +711,10 @@ pub struct Status {
     pub blocked_shortcuts: Vec<String>,
     pub corner_deadzone_px: u16,
     pub edge_dwell_ms: u64,
+    /// Outward raw displacement before an edge crossing: 0 (off), 60
+    /// (medium), or 120 (strong).
+    #[serde(default)]
+    pub edge_push_px: u16,
     /// Pointer sensitivity in thousandths (1000 = 1.0x).
     pub pointer_scale_milli: u16,
     /// Whether edge-triggered switching is temporarily paused on this node.
@@ -1081,6 +1089,7 @@ mod tests {
                 blocked_shortcuts: vec!["Power".to_owned()],
                 corner_deadzone_px: 24,
                 edge_dwell_ms: 250,
+                edge_push_px: 120,
                 pointer_scale_milli: 1500,
                 edge_suppress_shortcut: "Ctrl+Alt+Shift+F11".to_owned(),
                 edge_suppressed: true,
@@ -1257,7 +1266,7 @@ mod tests {
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"#,
                 r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","#,
                 r#""peers":[],"networks":[],"peer_outputs":[],"pairing_active":false,"#,
-                r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"#,
+                r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"edge_push_px":0,"#,
                 r#""pointer_scale_milli":1000,"edge_suppress_shortcut":"","presence":"","#,
                 r#""capture":"","capture_effective":false,"session":"","outbound":null,"#,
                 r#""inbounds":[],"reject":null,"remote_lock_allowed":false,"#,
@@ -1278,6 +1287,7 @@ mod tests {
                 blocked_shortcuts: Some(vec!["Super+L".to_owned()]),
                 corner_deadzone_px: Some(24),
                 edge_dwell_ms: Some(250),
+                edge_push_px: Some(120),
                 pointer_scale_milli: Some(1250),
                 edge_suppress_shortcut: Some("Ctrl+Alt+Shift+F11".to_owned()),
                 remote_unlock: Some(true),
@@ -1301,7 +1311,7 @@ mod tests {
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"edge_suppress_shortcut":"Ctrl+Alt+Shift+F11","remote_unlock":true,"allow_admin_windows":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"edge_push_px":120,"pointer_scale_milli":1250,"edge_suppress_shortcut":"Ctrl+Alt+Shift+F11","remote_unlock":true,"allow_admin_windows":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");

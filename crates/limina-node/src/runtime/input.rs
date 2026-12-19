@@ -545,13 +545,14 @@ impl Runtime {
         let Some(pending) = self.edge_state.pending_edge.take() else {
             return;
         };
-        self.on_edge_command_inner(
+        self.on_edge_command(
             pending.output,
             pending.side,
             pending.along,
             pending.position,
             pending.reply,
             false,
+            true,
         )
         .await;
     }
@@ -1136,6 +1137,10 @@ impl Runtime {
         if self.edge_state.pending_edge.is_some() {
             self.cancel_pending_edge();
         }
+        self.cancel_pending_push(Reply::coded(
+            ReplyCode::EdgeDwellCancelled,
+            "pointer left the edge",
+        ));
         if self
             .pending_lease
             .as_ref()

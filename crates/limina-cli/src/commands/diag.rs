@@ -159,8 +159,8 @@ fn print_daemon_status(status: Option<&Status>) {
             f64::from(status.pointer_scale_milli) / 1000.0
         );
         println!(
-            "deadzone/dwell:     {}px / {}ms",
-            status.corner_deadzone_px, status.edge_dwell_ms
+            "deadzone/dwell/push: {}px / {}ms / {}px",
+            status.corner_deadzone_px, status.edge_dwell_ms, status.edge_push_px
         );
         println!("peers:              {}", status.peers.len());
         if let Some(error) = status.last_peer_error.as_ref() {
@@ -327,6 +327,9 @@ fn diag_features(status: &Status) -> Vec<&'static str> {
     if status.edge_dwell_ms > 0 {
         features.push("edge-dwell");
     }
+    if status.edge_push_px > 0 {
+        features.push("edge-push");
+    }
     if status.pointer_scale_milli != 1000 {
         features.push("pointer-scale");
     }
@@ -415,6 +418,7 @@ fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
             "blocked_shortcuts": status.blocked_shortcuts.len(),
             "corner_deadzone_px": status.corner_deadzone_px,
             "edge_dwell_ms": status.edge_dwell_ms,
+            "edge_push_px": status.edge_push_px,
             "pointer_scale": f64::from(status.pointer_scale_milli) / 1000.0,
             "peers": status.peers.len(),
             "helper_metrics": status.helper_metrics,

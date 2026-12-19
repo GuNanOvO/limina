@@ -216,10 +216,19 @@ fn start_prewarm(tx: &mpsc::Sender<(Option<PreparedCapture>, bool)>) {
 /// Reply for a successful `monitor_local` request. The monitor-ready frame
 /// always precedes the presence observation so the daemon processes health
 /// and device state in wire order.
-fn monitor_local_ready_reply(message: &str, present: bool) -> Reply {
+fn monitor_local_ready_reply(
+    message: &str,
+    present: bool,
+    push_available: bool,
+    buttons: u8,
+) -> Reply {
     Reply::ok(message)
         .with_follow_up(WireMessage::MonitorReady)
         .with_follow_up(WireMessage::InputPresence { present })
+        .with_follow_up(WireMessage::PointerCapability {
+            available: push_available,
+        })
+        .with_follow_up(WireMessage::PointerState { buttons })
 }
 
 /// Frames a monitor presence transition must emit. A no-device transition
@@ -266,6 +275,8 @@ struct ClientState {
     monitor: Option<LocalMonitor>,
     local_activity: Option<mpsc::Receiver<LocalMonitorEvent>>,
     last_local_pointer_activity: Option<Instant>,
+    /// Whether the daemon asked for post-edge displacement samples.
+    push_track: bool,
     monitor_requested: bool,
     monitor_retry: Option<mpsc::Receiver<()>>,
     monitor_retry_attempt: u32,
@@ -312,6 +323,10 @@ impl HelperBackend for UnixBackend {
 
     async fn monitor_stop(&mut self) -> Reply {
         handle_monitor_stop(&mut self.state).await
+    }
+
+    async fn push_track(&mut self, enabled: bool) -> Reply {
+        handle_push_track(&mut self.state, enabled).await
     }
 
     async fn apply(&mut self, batch: &InputBatch) -> Reply {
@@ -454,7 +469,7 @@ fn schedule_monitor_retry(state: &mut ClientState) {
     });
 }
 
-async fn start_monitor_state(state: &mut ClientState) -> Result<bool, String> {
+async fn start_monitor_state(state: &mut ClientState) -> Result<(bool, bool), String> {
     match discover() {
         Ok(devices) => {
             let present = !devices.is_empty();
@@ -465,9 +480,11 @@ async fn start_monitor_state(state: &mut ClientState) -> Result<bool, String> {
                 Ok(mut new_monitor) => {
                     state.local_activity = new_monitor.take_activity();
                     state.last_local_pointer_activity = None;
+                    new_monitor.set_push_tracking(state.push_track);
+                    let push_available = new_monitor.push_available();
                     state.monitor = Some(new_monitor);
                     state.input_presence = Some(present);
-                    Ok(present)
+                    Ok((present, push_available))
                 }
                 Err(err) => Err(format!("monitor failed: {err}")),
             }
@@ -487,11 +504,17 @@ async fn retry_monitor_local(state: &mut ClientState, out: &mpsc::Sender<WireMes
     state.last_local_pointer_activity = None;
     state.input_presence = None;
     match start_monitor_state(state).await {
-        Ok(present) => {
+        Ok((present, push_available)) => {
             state.monitor_retry_attempt = 0;
             for frame in [
                 WireMessage::MonitorReady,
                 WireMessage::InputPresence { present },
+                WireMessage::PointerCapability {
+                    available: push_available,
+                },
+                WireMessage::PointerState {
+                    buttons: state.monitor.as_ref().map_or(0, LocalMonitor::buttons),
+                },
             ] {
                 if !matches!(
                     tokio::time::timeout(Duration::from_secs(2), out.send(frame)).await,
@@ -570,6 +593,7 @@ pub(crate) async fn handle_client(stream: UnixStream) -> io::Result<()> {
         monitor: None,
         local_activity: None,
         last_local_pointer_activity: None,
+        push_track: false,
         monitor_requested: false,
         monitor_retry: None,
         monitor_retry_attempt: 0,
@@ -746,18 +770,21 @@ async fn handle_monitor_local(state: &mut ClientState) -> Reply {
     }
     state.local_activity = None;
     state.last_local_pointer_activity = None;
+    state.push_track = false;
     state.monitor_requested = true;
     state.monitor_retry = None;
     state.monitor_retry_attempt = 0;
     state.input_presence = None;
     match start_monitor_state(state).await {
-        Ok(present) => monitor_local_ready_reply(
+        Ok((present, push_available)) => monitor_local_ready_reply(
             if present {
                 "monitoring local input"
             } else {
                 "monitor ready; no local devices"
             },
             present,
+            push_available,
+            state.monitor.as_ref().map_or(0, LocalMonitor::buttons),
         ),
         Err(message) => {
             schedule_monitor_retry(state);
@@ -770,6 +797,7 @@ async fn handle_monitor_stop(state: &mut ClientState) -> Reply {
     state.monitor_requested = false;
     state.monitor_retry = None;
     state.monitor_retry_attempt = 0;
+    state.push_track = false;
     if let Some(mut old) = state.monitor.take() {
         old.stop();
     }
@@ -777,6 +805,29 @@ async fn handle_monitor_stop(state: &mut ClientState) -> Reply {
     state.last_local_pointer_activity = None;
     state.input_presence = None;
     Reply::ok("monitor stopped")
+}
+
+async fn handle_push_track(state: &mut ClientState, enabled: bool) -> Reply {
+    if enabled {
+        // Requests are handled before queued activity, so draining here
+        // removes pre-edge samples. The monitor did not emit displacement
+        // while disarmed, so nothing after this point can pre-charge the
+        // barrier.
+        if let Some(activity) = state.local_activity.as_mut() {
+            while activity.try_recv().is_ok() {}
+        }
+    }
+    state.push_track = enabled;
+    if let Some(monitor) = state.monitor.as_ref() {
+        monitor.set_push_tracking(enabled);
+    }
+    let buttons = state.monitor.as_ref().map_or(0, LocalMonitor::buttons);
+    Reply::ok(if enabled {
+        "push tracking armed"
+    } else {
+        "push tracking disarmed"
+    })
+    .with_follow_up(WireMessage::PointerState { buttons })
 }
 
 async fn handle_apply(state: &mut ClientState, batch: &InputBatch) -> Reply {
@@ -996,6 +1047,40 @@ async fn handle_local_activity(
                 return false;
             }
         }
+        Some(LocalMonitorEvent::PointerMotion { dx, dy }) => {
+            if state.push_track
+                && tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    out.send(WireMessage::LocalPointerDelta { dx, dy }),
+                )
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        Some(LocalMonitorEvent::PointerButtons { buttons }) => {
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                out.send(WireMessage::LocalPointerButtons { buttons }),
+            )
+            .await
+            .is_err()
+            {
+                return false;
+            }
+        }
+        Some(LocalMonitorEvent::PushSource { available }) => {
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                out.send(WireMessage::PointerCapability { available }),
+            )
+            .await
+            .is_err()
+            {
+                return false;
+            }
+        }
         Some(LocalMonitorEvent::DevicesChanged { present }) => {
             if !state.monitor_requested {
                 return true;
@@ -1105,6 +1190,7 @@ mod tests {
                 monitor: None,
                 local_activity: None,
                 last_local_pointer_activity: None,
+                push_track: false,
                 monitor_requested: false,
                 monitor_retry: None,
                 monitor_retry_attempt: 0,
@@ -1423,7 +1509,7 @@ mod tests {
     #[tokio::test]
     async fn monitor_local_replies_emit_ready_then_presence_in_order() {
         let (tx, mut rx) = mpsc::channel(4);
-        monitor_local_ready_reply("monitor ready; no local devices", false)
+        monitor_local_ready_reply("monitor ready; no local devices", false, false, 0)
             .send(&tx)
             .await;
         assert_eq!(
@@ -1438,8 +1524,12 @@ mod tests {
             rx.recv().await,
             Some(WireMessage::InputPresence { present: false })
         );
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::PointerCapability { available: false })
+        );
 
-        monitor_local_ready_reply("monitoring local input", true)
+        monitor_local_ready_reply("monitoring local input", true, true, 0)
             .send(&tx)
             .await;
         assert_eq!(
@@ -1454,7 +1544,69 @@ mod tests {
             rx.recv().await,
             Some(WireMessage::InputPresence { present: true })
         );
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::PointerCapability { available: true })
+        );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn push_events_follow_arm_state_and_capability() {
+        let (mut state, _prewarm_rx) = test_state(false, false);
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(
+            handle_local_activity(
+                &mut state,
+                &tx,
+                Some(LocalMonitorEvent::PointerButtons { buttons: 5 })
+            )
+            .await
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Ok(WireMessage::LocalPointerButtons { buttons: 5 })
+        );
+
+        assert!(
+            handle_local_activity(
+                &mut state,
+                &tx,
+                Some(LocalMonitorEvent::PointerMotion { dx: 4, dy: -2 })
+            )
+            .await
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "disarmed displacement must not reach the daemon"
+        );
+
+        state.push_track = true;
+        assert!(
+            handle_local_activity(
+                &mut state,
+                &tx,
+                Some(LocalMonitorEvent::PointerMotion { dx: 4, dy: -2 })
+            )
+            .await
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Ok(WireMessage::LocalPointerDelta { dx: 4, dy: -2 })
+        );
+
+        assert!(
+            handle_local_activity(
+                &mut state,
+                &tx,
+                Some(LocalMonitorEvent::PushSource { available: false })
+            )
+            .await
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Ok(WireMessage::PointerCapability { available: false })
+        );
     }
 
     #[test]
