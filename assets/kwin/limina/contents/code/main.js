@@ -165,7 +165,7 @@ function screenIdFor(screen) {
 
 function reportPointer(screen, point) {
     const now = Date.now();
-    if (edgePending || now - lastPointerAt < 33) {
+    if (now - lastPointerAt < 33) {
         return;
     }
     lastPointerAt = now;

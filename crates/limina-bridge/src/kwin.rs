@@ -39,6 +39,7 @@ struct Bridge {
     control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
     screens_control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
     approach_control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
+    pointer_control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
 }
 
 #[zbus::interface(name = "org.limina.Bridge")]
@@ -74,7 +75,10 @@ impl Bridge {
     async fn pointer(&self, output: i32, x: i32, y: i32) -> zbus::fdo::Result<()> {
         let output = parse_output_id(output).map_err(zbus::fdo::Error::InvalidArgs)?;
         let _ = self
-            .forward_on(&self.control, calibration_pointer_payload(output, x, y))
+            .forward_on(
+                &self.pointer_control,
+                calibration_pointer_payload(output, x, y),
+            )
             .await;
         Ok(())
     }
@@ -607,6 +611,7 @@ pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::err
                 control: Arc::new(Mutex::new(None)),
                 screens_control: Arc::new(Mutex::new(None)),
                 approach_control: Arc::new(Mutex::new(None)),
+                pointer_control: Arc::new(Mutex::new(None)),
             },
         )?
         .build()
