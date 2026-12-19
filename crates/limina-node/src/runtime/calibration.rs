@@ -188,6 +188,29 @@ pub(super) fn gesture(runtime: &mut Runtime, session: u64, dragging: bool) {
     runtime.calibration.dragging = dragging.then_some(session);
 }
 
+pub(super) async fn action(runtime: &mut Runtime, session: u64, action: String) {
+    let peer = runtime
+        .calibration
+        .local
+        .as_ref()
+        .and_then(|preview| peer_end(runtime, &preview.seam).map(|end| end.peer))
+        .or_else(|| runtime.calibration.peers.keys().next().copied());
+    let Some(peer) = peer else {
+        return;
+    };
+    runtime
+        .mesh
+        .send(
+            peer,
+            MeshMessage::CalibrationAction {
+                network: active_network(runtime),
+                session,
+                action,
+            },
+        )
+        .await;
+}
+
 impl Runtime {
     fn publish_calibration(&mut self, seam: &SeamKey) -> Option<VisualCue> {
         let local = local_end(self, seam)?;
@@ -273,6 +296,9 @@ impl Runtime {
             return;
         };
         self.calibration.dragging = None;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.calibration_request = None;
+        }
         visual::clear_calibration(self);
         if let Some(other) = peer_end(self, &preview.seam) {
             let network = active_network(self);
@@ -307,6 +333,9 @@ impl Runtime {
             return;
         }
         self.calibration.dragging = None;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.calibration_request = None;
+        }
         visual::clear_calibration(self);
         if let Some(other) = peer_end(self, &preview.seam) {
             let network = active_network(self);

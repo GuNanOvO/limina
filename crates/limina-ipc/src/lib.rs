@@ -306,6 +306,11 @@ pub enum Command {
         session: u64,
         dragging: bool,
     },
+    /// Ask the peer's editor to save, reset, or cancel the shared draft.
+    CalibrationAction {
+        session: u64,
+        action: String,
+    },
     /// Ask passive local overlays to identify one output screen.
     IdentifyScreen {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -618,6 +623,12 @@ pub struct NetworkSyncError {
     pub timestamp_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationRequest {
+    pub session: u64,
+    pub action: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub local_peer_id: String,
@@ -656,6 +667,8 @@ pub struct Status {
     /// Most recent passive visual cue for local overlay renderers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_cue: Option<VisualCue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_request: Option<CalibrationRequest>,
     /// Latest helper-process descriptors/handles sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_metrics: Option<HelperMetrics>,
@@ -1027,6 +1040,7 @@ mod tests {
                 enabled: true,
                 connected: true,
                 clipboard_enabled: false,
+                calibration_request: None,
                 layout_revision: Some(3),
                 remote_unlock: true,
                 allow_admin_windows: true,

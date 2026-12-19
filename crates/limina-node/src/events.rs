@@ -97,6 +97,10 @@ pub(crate) enum Event {
         session: u64,
         dragging: bool,
     },
+    CalibrationAction {
+        session: u64,
+        action: String,
+    },
     /// Local request to flash one output's outer edges.
     IdentifyScreen {
         target: Option<String>,

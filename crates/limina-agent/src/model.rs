@@ -1241,6 +1241,10 @@ pub enum Action {
         session: u64,
         dragging: bool,
     },
+    RelayCalibration {
+        session: u64,
+        action: String,
+    },
     SetEdgeSuppress(bool),
     SetTopology {
         topology: limina_proto::TopologyAnnounce,

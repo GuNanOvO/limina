@@ -241,6 +241,16 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
                 .await;
             Outcome::Reply(Reply::ok("calibration gesture", None))
         }
+        Command::CalibrationAction { session, action } => {
+            if !matches!(action.as_str(), "save" | "reset" | "cancel") {
+                return Outcome::Reply(Reply::error("invalid calibration action"));
+            }
+            let _ = context
+                .events
+                .send(Event::CalibrationAction { session, action })
+                .await;
+            Outcome::Reply(Reply::ok("calibration action", None))
+        }
 
         // Clipboard.
         Command::ClipboardSubscribe => {

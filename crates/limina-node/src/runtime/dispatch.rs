@@ -271,6 +271,9 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         Event::CalibrationGesture { session, dragging } => {
             calibration::gesture(runtime, session, dragging);
         }
+        Event::CalibrationAction { session, action } => {
+            calibration::action(runtime, session, action).await;
+        }
         Event::IdentifyScreen {
             target,
             output,

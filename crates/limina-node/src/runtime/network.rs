@@ -2924,6 +2924,19 @@ impl Runtime {
                 )
                 .await
             }
+            MeshMessage::CalibrationAction {
+                network: _network,
+                session,
+                action,
+            } => {
+                if matches!(action.as_str(), "save" | "reset" | "cancel") {
+                    if let Ok(mut status) = self.shared_status.lock() {
+                        status.calibration_request =
+                            Some(limina_ipc::CalibrationRequest { session, action });
+                    }
+                    self.shared_status.mark_dirty();
+                }
+            }
             MeshMessage::Outputs {
                 peer: reported,
                 revision,

@@ -208,6 +208,7 @@ pub(super) async fn run_inner(
         peer: None,
         epoch: 0,
         enabled: false,
+        calibration_request: None,
         clipboard_enabled: args.clipboard,
         visual_cues: settings.visual_cues,
         connected: false,

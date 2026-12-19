@@ -214,6 +214,12 @@ pub enum MeshMessage {
         cursor: Option<u16>,
         active: bool,
     },
+    /// Ask the calibration editor on the peer to save, reset, or cancel.
+    CalibrationAction {
+        network: String,
+        session: u64,
+        action: String,
+    },
     /// One node's current monitor geometry. Advisory metadata, not topology.
     Outputs {
         peer: String,

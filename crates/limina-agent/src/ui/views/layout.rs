@@ -1639,6 +1639,103 @@ fn send_overlay_preview(
     }
 }
 
+fn save_overlay_calibration(
+    model: &mut Model,
+    source: &SourceOverlay,
+    actions: &UnboundedSender<Action>,
+) -> bool {
+    let geometry = if source.key.first().peer == source.local {
+        limina_layout::GeometryFingerprint::new(
+            &source.network_id,
+            &source.output,
+            &source.remote_output,
+        )
+    } else {
+        limina_layout::GeometryFingerprint::new(
+            &source.network_id,
+            &source.remote_output,
+            &source.output,
+        )
+    };
+    let (u0, u1, v0, v1) = if source.key.first().peer == source.local {
+        (
+            f64::from(model.calibration.values[0]),
+            f64::from(model.calibration.values[1]),
+            f64::from(model.calibration.values[2]),
+            f64::from(model.calibration.values[3]),
+        )
+    } else {
+        (
+            f64::from(model.calibration.values[2]),
+            f64::from(model.calibration.values[3]),
+            f64::from(model.calibration.values[0]),
+            f64::from(model.calibration.values[1]),
+        )
+    };
+    let Ok(calibration) =
+        limina_layout::SeamCalibration::new(source.key.clone(), geometry, u0, u1, v0, v1)
+    else {
+        return false;
+    };
+    let mut edited = source.topology.clone();
+    let Ok(announce) = edited.set_calibration(source.local, calibration) else {
+        return false;
+    };
+    let _ = actions.send(topology_edit_action(
+        announce,
+        &source.network_id,
+        source.topology.revision(),
+    ));
+    model.calibration.finish(actions);
+    true
+}
+
+fn reset_overlay_calibration(
+    model: &mut Model,
+    source: &SourceOverlay,
+    actions: &UnboundedSender<Action>,
+) {
+    let mut edited = source.topology.clone();
+    if let Ok(Some(announce)) = edited.clear_calibration(source.local, &source.key) {
+        let _ = actions.send(topology_edit_action(
+            announce,
+            &source.network_id,
+            source.topology.revision(),
+        ));
+    }
+    model.calibration.finish(actions);
+}
+
+fn remote_overlay_bar(ctx: &egui::Context, model: &Model, actions: &UnboundedSender<Action>) {
+    let Some(remote) = model.calibration.remote.as_ref() else {
+        return;
+    };
+    egui::Area::new(egui::Id::new("limina-calibration-remote-bar"))
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 12.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_black_alpha(190))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (label, action) in [
+                            (Key::LayoutCalibrationSave, "save"),
+                            (Key::LayoutCalibrationReset, "reset"),
+                            (Key::LayoutCalibrationCancel, "cancel"),
+                        ] {
+                            if ui.button(t(label)).clicked() {
+                                let _ = actions.send(Action::RelayCalibration {
+                                    session: remote.session,
+                                    action: action.to_owned(),
+                                });
+                            }
+                        }
+                    });
+                });
+        });
+}
+
 fn remote_overlay_interactions(
     ui: &mut egui::Ui,
     rect: egui::Rect,
@@ -1779,6 +1876,19 @@ pub(crate) fn calibration_overlay(
                 .cloned()
         })
     };
+    if model.calibration.open
+        && let Some(request) = model.server.status.calibration_request.clone()
+        && let Some(source) = source.as_ref()
+    {
+        match request.action.as_str() {
+            "save" => {
+                save_overlay_calibration(model, source, actions);
+            }
+            "reset" => reset_overlay_calibration(model, source, actions),
+            "cancel" => model.calibration.finish(actions),
+            _ => {}
+        }
+    }
     let Some(target_output) = target_output else {
         if model.calibration.open {
             model.calibration.finish(actions);
@@ -1968,6 +2078,11 @@ pub(crate) fn calibration_overlay(
         overlay_restore(ctx, &mut model.calibration);
         return;
     }
+    if remote.is_some() {
+        remote_overlay_bar(ctx, model, actions);
+        ctx.request_repaint_after(Duration::from_millis(16));
+        return;
+    }
     let Some(source) = source else {
         return;
     };
@@ -2024,67 +2139,10 @@ pub(crate) fn calibration_overlay(
                                 });
                         }
                         if ui.button(t(Key::LayoutCalibrationSave)).clicked() {
-                            let geometry = if source.key.first().peer == source.local {
-                                limina_layout::GeometryFingerprint::new(
-                                    &source.network_id,
-                                    &source.output,
-                                    &source.remote_output,
-                                )
-                            } else {
-                                limina_layout::GeometryFingerprint::new(
-                                    &source.network_id,
-                                    &source.remote_output,
-                                    &source.output,
-                                )
-                            };
-                            let (u0, u1, v0, v1) = if source.key.first().peer == source.local {
-                                (
-                                    f64::from(model.calibration.values[0]),
-                                    f64::from(model.calibration.values[1]),
-                                    f64::from(model.calibration.values[2]),
-                                    f64::from(model.calibration.values[3]),
-                                )
-                            } else {
-                                (
-                                    f64::from(model.calibration.values[2]),
-                                    f64::from(model.calibration.values[3]),
-                                    f64::from(model.calibration.values[0]),
-                                    f64::from(model.calibration.values[1]),
-                                )
-                            };
-                            if let Ok(calibration) = limina_layout::SeamCalibration::new(
-                                source.key.clone(),
-                                geometry,
-                                u0,
-                                u1,
-                                v0,
-                                v1,
-                            ) {
-                                let mut edited = source.topology.clone();
-                                if let Ok(announce) =
-                                    edited.set_calibration(source.local, calibration)
-                                {
-                                    let _ = actions.send(topology_edit_action(
-                                        announce,
-                                        &source.network_id,
-                                        source.topology.revision(),
-                                    ));
-                                    model.calibration.finish(actions);
-                                }
-                            }
+                            save_overlay_calibration(model, &source, actions);
                         }
                         if ui.button(t(Key::LayoutCalibrationReset)).clicked() {
-                            let mut edited = source.topology.clone();
-                            if let Ok(Some(announce)) =
-                                edited.clear_calibration(source.local, &source.key)
-                            {
-                                let _ = actions.send(topology_edit_action(
-                                    announce,
-                                    &source.network_id,
-                                    source.topology.revision(),
-                                ));
-                            }
-                            model.calibration.finish(actions);
+                            reset_overlay_calibration(model, &source, actions);
                         }
                         if ui.button(t(Key::LayoutCalibrationCancel)).clicked() {
                             model.calibration.finish(actions);
