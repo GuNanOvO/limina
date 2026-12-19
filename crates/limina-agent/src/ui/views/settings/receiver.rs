@@ -497,10 +497,12 @@ pub(super) fn advanced_boundary_section(
                     let defaults = ReceiverSettings::default();
                     model.draft.receiver.corner_deadzone_px = defaults.corner_deadzone_px;
                     model.draft.receiver.edge_dwell_ms = defaults.edge_dwell_ms;
+                    model.draft.receiver.edge_push_px = defaults.edge_push_px;
                     model.draft.receiver.pointer_scale_milli = defaults.pointer_scale_milli;
                     let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                         corner_deadzone_px: Some(defaults.corner_deadzone_px),
                         edge_dwell_ms: Some(defaults.edge_dwell_ms),
+                        edge_push_px: Some(defaults.edge_push_px),
                         pointer_scale_milli: Some(defaults.pointer_scale_milli),
                         ..Default::default()
                     }));

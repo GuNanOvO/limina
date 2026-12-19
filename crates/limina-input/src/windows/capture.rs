@@ -106,6 +106,10 @@ impl Capture {
     /// Arm or disarm post-edge relative displacement reporting and return the
     /// left/right/middle buttons currently held. The daemon drains already
     /// queued local events before arming, so the first sample is fresh.
+    pub fn push_available(&self) -> bool {
+        self.shared.raw_relative_seen.load(Ordering::Acquire)
+    }
+
     pub fn set_push_tracking(&self, enabled: bool) -> u8 {
         self.shared.push_track.store(enabled, Ordering::Release);
         self.shared.buttons.load(Ordering::Acquire)

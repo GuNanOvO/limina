@@ -745,6 +745,7 @@ struct PendingEdge {
     along: u16,
     position: Option<i32>,
     reply: oneshot::Sender<Reply>,
+    helper_edge: bool,
 }
 
 /// One local edge attempt waiting for outward raw displacement. The bridge
@@ -2828,6 +2829,7 @@ mod runtime_event_tests {
             along: 500,
             position: None,
             reply: dwell_tx,
+            helper_edge: false,
         });
         let mut reply_rx = operate(runtime, target).await;
         let reply = reply_rx.try_recv().expect("pending edge dwell is rejected");
@@ -3648,6 +3650,7 @@ mod runtime_event_tests {
             along: 250,
             position: None,
             reply: dwell_tx,
+            helper_edge: false,
         });
         let reply = release_target(runtime).await;
         assert!(reply.ok);
@@ -8347,6 +8350,7 @@ mod runtime_event_tests {
             along: 500,
             position: None,
             reply: reply_tx,
+            helper_edge: false,
         });
         dispatch::on_control_event(
             runtime,
@@ -11985,6 +11989,7 @@ mod runtime_event_tests {
             along: 500,
             position: None,
             reply: dwell_reply_tx,
+            helper_edge: false,
         });
 
         dispatch::on_control_event(runtime, Event::HelperDisconnected).await;

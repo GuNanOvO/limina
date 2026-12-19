@@ -494,6 +494,26 @@ async fn monitor_stream_finished(
     shared.rescan.notify_one();
 }
 
+fn reports_relative_motion(device: &Device) -> bool {
+    device.supported_relative_axes().is_some_and(|axes| {
+        axes.contains(RelativeAxisCode::REL_X) && axes.contains(RelativeAxisCode::REL_Y)
+    })
+}
+
+fn pointer_mask_from_state(keys: &AttributeSetRef<KeyCode>) -> u8 {
+    let mut mask = 0;
+    for (bit, code) in [
+        (1u8, KeyCode::BTN_LEFT),
+        (2u8, KeyCode::BTN_RIGHT),
+        (4u8, KeyCode::BTN_MIDDLE),
+    ] {
+        if keys.contains(code) {
+            mask |= bit;
+        }
+    }
+    mask
+}
+
 fn spawn_local_monitor_stream(
     stream: evdev::EventStream,
     path: PathBuf,
@@ -503,14 +523,58 @@ fn spawn_local_monitor_stream(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stream = stream;
+        let mut owned = stream
+            .device()
+            .get_key_state()
+            .map(|keys| pointer_mask_from_state(&keys))
+            .unwrap_or(0);
+        if owned != 0 {
+            shared.buttons.fetch_or(owned, Ordering::AcqRel);
+            let _ = send_monitor_event(
+                &shared,
+                LocalMonitorEvent::PointerButtons {
+                    buttons: shared.buttons.load(Ordering::Acquire),
+                },
+            )
+            .await;
+        }
+        let mut dropped = false;
         while let Ok(event) = stream.next_event().await {
             let wire = to_wire(&event);
+            if wire.kind == EV_SYN {
+                if wire.code == SYN_DROPPED {
+                    dropped = true;
+                } else if wire.code == SYN_REPORT && dropped {
+                    dropped = false;
+                    let fresh = stream
+                        .device()
+                        .get_key_state()
+                        .map(|keys| pointer_mask_from_state(&keys))
+                        .unwrap_or(owned);
+                    shared.buttons.fetch_and(!owned, Ordering::AcqRel);
+                    shared.buttons.fetch_or(fresh, Ordering::AcqRel);
+                    owned = fresh;
+                    if !send_monitor_event(
+                        &shared,
+                        LocalMonitorEvent::PointerButtons {
+                            buttons: shared.buttons.load(Ordering::Acquire),
+                        },
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                continue;
+            }
             match wire.kind {
                 EV_KEY => {
                     if let Some(bit) = pointer_button_bit(wire.code) {
                         if wire.value == 0 {
+                            owned &= !bit;
                             shared.buttons.fetch_and(!bit, Ordering::AcqRel);
                         } else {
+                            owned |= bit;
                             shared.buttons.fetch_or(bit, Ordering::AcqRel);
                         }
                         let buttons = shared.buttons.load(Ordering::Acquire);
@@ -559,6 +623,16 @@ fn spawn_local_monitor_stream(
             if due && !send_monitor_event(&shared, LocalMonitorEvent::Pointer).await {
                 break;
             }
+        }
+        if owned != 0 {
+            shared.buttons.fetch_and(!owned, Ordering::AcqRel);
+            let _ = send_monitor_event(
+                &shared,
+                LocalMonitorEvent::PointerButtons {
+                    buttons: shared.buttons.load(Ordering::Acquire),
+                },
+            )
+            .await;
         }
         monitor_stream_finished(&shared, &path, token, relative).await;
     })
@@ -617,6 +691,7 @@ async fn monitor_rescan(shared: &MonitorShared, removed: &BTreeSet<PathBuf>, rec
         {
             continue;
         }
+        let relative = reports_relative_motion(&device);
         let Ok(stream) = device.into_event_stream() else {
             continue;
         };
@@ -628,7 +703,6 @@ async fn monitor_rescan(shared: &MonitorShared, removed: &BTreeSet<PathBuf>, rec
         {
             continue;
         }
-        let relative = info.class == DeviceClass::Pointer;
         let handle =
             add_local_monitor_stream(stream, info.path, relative, shared.clone(), true).await;
         shared
@@ -683,8 +757,8 @@ impl LocalMonitor {
         };
         for info in infos {
             let device = Device::open(&info.path)?;
+            let relative = reports_relative_motion(&device);
             let stream = device.into_event_stream()?;
-            let relative = info.class == DeviceClass::Pointer;
             let handle = add_local_monitor_stream(
                 stream,
                 info.path.clone(),

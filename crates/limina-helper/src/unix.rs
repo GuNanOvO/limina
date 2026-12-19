@@ -808,15 +808,6 @@ async fn handle_monitor_stop(state: &mut ClientState) -> Reply {
 }
 
 async fn handle_push_track(state: &mut ClientState, enabled: bool) -> Reply {
-    if enabled {
-        // Requests are handled before queued activity, so draining here
-        // removes pre-edge samples. The monitor did not emit displacement
-        // while disarmed, so nothing after this point can pre-charge the
-        // barrier.
-        if let Some(activity) = state.local_activity.as_mut() {
-            while activity.try_recv().is_ok() {}
-        }
-    }
     state.push_track = enabled;
     if let Some(monitor) = state.monitor.as_ref() {
         monitor.set_push_tracking(enabled);

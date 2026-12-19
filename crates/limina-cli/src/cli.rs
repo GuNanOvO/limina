@@ -1209,6 +1209,16 @@ mod tests {
             } if (scale - 1.25).abs() < f64::EPSILON
         ));
         assert!(matches!(
+            parse_cli(&["limina", "tuning", "set", "--edge-push-px", "120"]),
+            CommandLine::Tuning {
+                action: TuningCommand::Set {
+                    edge_push_px: Some(120),
+                    ..
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["limina", "tuning", "set", "--edge-push-px", "61"]).is_err());
+        assert!(matches!(
             parse_cli(&[
                 "limina",
                 "tuning",

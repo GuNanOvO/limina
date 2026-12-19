@@ -28,6 +28,7 @@ pub(super) struct EdgeCoordinator {
     pub(super) emergency: Option<EmergencyRouter>,
     pub(super) pending_edge: Option<PendingEdge>,
     pub(super) pending_push: Option<PendingPush>,
+    pub(super) helper_edge_held: bool,
     /// Latest left/right/middle buttons held by a local pointer.
     pub(super) local_buttons: u8,
     /// Whether the helper monitor can report relative displacement.
@@ -62,6 +63,7 @@ impl EdgeCoordinator {
             emergency,
             pending_edge: None,
             pending_push: None,
+            helper_edge_held: false,
             local_buttons: 0,
             local_push_available: false,
             push_tracking_armed: false,
@@ -406,7 +408,7 @@ impl Runtime {
 
     /// Answer a helper edge report's synthetic reset batch so the same
     /// physical edge can report again after a cancelled push.
-    fn reset_helper_edge_latch(&mut self, helper_edge: bool) {
+    pub(super) fn reset_helper_edge_latch(&mut self, helper_edge: bool) {
         if !helper_edge {
             return;
         }
@@ -437,6 +439,7 @@ impl Runtime {
         along: u16,
         position: Option<i32>,
         reply: oneshot::Sender<Reply>,
+        helper_edge: bool,
     ) -> Option<oneshot::Sender<Reply>> {
         if !self.push_barrier_active() {
             return Some(reply);
@@ -451,7 +454,15 @@ impl Runtime {
         if !self.arm_push_tracking() {
             return Some(reply);
         }
-        let helper_edge = reply.is_closed();
+        if self.edge_state.edge_token.checked_add(1).is_some() {
+            self.edge_state.edge_token = self.edge_state.edge_token.wrapping_add(1);
+        }
+        if let Some(pending) = self.edge_state.pending_edge.take() {
+            let _ = pending.reply.send(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "edge push barrier superseded the dwell",
+            ));
+        }
         self.edge_state.pending_push = Some(PendingPush {
             output,
             side,
@@ -489,6 +500,10 @@ impl Runtime {
     pub(super) fn on_local_pointer_buttons(&mut self, buttons: u8) {
         self.edge_state.local_buttons = buttons;
         if buttons == 0 {
+            if self.edge_state.helper_edge_held {
+                self.edge_state.helper_edge_held = false;
+                self.reset_helper_edge_latch(true);
+            }
             return;
         }
         // A button pressed during a dwell or a push means the user is
@@ -503,11 +518,12 @@ impl Runtime {
     }
 
     pub(super) async fn on_local_pointer_delta(&mut self, dx: i32, dy: i32) {
-        if self
-            .edge_state
-            .pending_push
-            .as_ref()
-            .is_some_and(|pending| pending.push.suppressed())
+        if self.edge_state.local_buttons != 0
+            || self
+                .edge_state
+                .pending_push
+                .as_ref()
+                .is_some_and(|pending| pending.push.suppressed())
         {
             self.cancel_pending_push(Reply::coded(
                 ReplyCode::EdgeSuppressed,
@@ -518,7 +534,15 @@ impl Runtime {
         let Some(pending) = self.edge_state.pending_push.as_mut() else {
             return;
         };
-        if !pending.push.motion(dx, dy, Instant::now()) {
+        let crossed = pending.push.motion(dx, dy, Instant::now());
+        if pending.push.withdrew() {
+            self.cancel_pending_push(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "pointer moved back from the edge",
+            ));
+            return;
+        }
+        if !crossed {
             return;
         }
         let Some(pending) = self.edge_state.pending_push.take() else {
@@ -533,6 +557,7 @@ impl Runtime {
             pending.reply,
             true,
             true,
+            pending.helper_edge,
         )
         .await;
     }
@@ -602,6 +627,7 @@ impl Runtime {
                 Some(candidate.position),
                 reply,
                 true,
+                true,
             )
             .await;
             return;
@@ -621,6 +647,7 @@ impl Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn on_edge_command_inner(
         &mut self,
         output: u16,
@@ -629,9 +656,19 @@ impl Runtime {
         position: Option<i32>,
         reply: oneshot::Sender<Reply>,
         allow_dwell: bool,
+        helper_edge: bool,
     ) {
-        self.on_edge_command(output, side, along, position, reply, allow_dwell, false)
-            .await;
+        self.on_edge_command(
+            output,
+            side,
+            along,
+            position,
+            reply,
+            allow_dwell,
+            false,
+            helper_edge,
+        )
+        .await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -644,6 +681,7 @@ impl Runtime {
         reply: oneshot::Sender<Reply>,
         allow_dwell: bool,
         push_ready: bool,
+        helper_edge: bool,
     ) {
         if self.calibration.dragging() {
             let _ = reply.send(Reply::coded(ReplyCode::EdgeSuppressed, "calibration drag"));
@@ -862,10 +900,13 @@ impl Runtime {
                 ReplyCode::EdgeSuppressed,
                 "mouse button is down",
             ));
+            if helper_edge {
+                self.edge_state.helper_edge_held = true;
+            }
             return;
         }
         let reply = if allow_dwell && !push_ready {
-            match self.hold_for_edge_push(output, side, along, position, reply) {
+            match self.hold_for_edge_push(output, side, along, position, reply, helper_edge) {
                 Some(reply) => reply,
                 None => return,
             }
@@ -884,6 +925,7 @@ impl Runtime {
                 along,
                 position,
                 reply,
+                helper_edge,
             }) {
                 let _ = previous.reply.send(Reply::coded(
                     ReplyCode::EdgeDwellCancelled,

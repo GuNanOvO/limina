@@ -1175,7 +1175,9 @@ impl HelperBackend for WindowsState {
                 Reply::ok("monitoring local input")
                     .with_follow_up(WireMessage::MonitorReady)
                     .with_follow_up(WireMessage::InputPresence { present })
-                    .with_follow_up(WireMessage::PointerCapability { available: true })
+                    .with_follow_up(WireMessage::PointerCapability {
+                        available: self.capture.as_ref().is_some_and(Capture::push_available),
+                    })
                     .with_follow_up(WireMessage::PointerState {
                         buttons: self.capture.as_ref().map_or(0, Capture::buttons),
                     })
@@ -1192,11 +1194,6 @@ impl HelperBackend for WindowsState {
     }
 
     async fn push_track(&mut self, enabled: bool) -> Reply {
-        if enabled {
-            // Drop samples produced before the barrier existed; only motion
-            // after the edge may accumulate.
-            while self.local_events.try_recv().is_ok() {}
-        }
         let buttons = match self.capture.as_ref() {
             Some(capture) => capture.set_push_tracking(enabled),
             None => 0,
@@ -1465,6 +1462,10 @@ impl Session for WindowsState {
                     Some(WindowsMonitorEvent::PointerButtons { buttons }) => {
                         self.pending_frames
                             .push_back(WireMessage::LocalPointerButtons { buttons });
+                    }
+                    Some(WindowsMonitorEvent::PointerCapability { available }) => {
+                        self.pending_frames
+                            .push_back(WireMessage::PointerCapability { available });
                     }
                     None => return Ok(Step::Stop),
                 }

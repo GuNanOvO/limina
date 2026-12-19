@@ -253,10 +253,33 @@ impl Runtime {
         self.settings = settings.clone();
         self.pointer_scaler = next_scaler;
         if settings.edge_push_px != previous_push_px {
-            self.cancel_pending_push(Reply::coded(
-                ReplyCode::EdgeDwellCancelled,
-                "edge push level changed",
-            ));
+            if let Some(pending) = self.edge_state.pending_push.as_mut() {
+                pending.push.set_threshold(settings.edge_push_px);
+            }
+            let ready = self
+                .edge_state
+                .pending_push
+                .as_ref()
+                .is_some_and(|pending| pending.push.crossed());
+            if ready {
+                if let Some(pending) = self.edge_state.pending_push.take() {
+                    self.edge_state.push_tracking_armed = false;
+                    if let Some(helper) = self.helper.as_ref() {
+                        let _ = helper.critical.send(HelperCommand::PushTrack(false));
+                    }
+                    self.on_edge_command(
+                        pending.output,
+                        pending.side,
+                        pending.along,
+                        pending.position,
+                        pending.reply,
+                        true,
+                        true,
+                        pending.helper_edge,
+                    )
+                    .await;
+                }
+            }
         }
         if !settings.remote_sas {
             self.input_telemetry.sas_armed.clear();

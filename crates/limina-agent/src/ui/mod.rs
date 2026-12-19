@@ -422,6 +422,11 @@ fn merge_receiver_changes(
         &after.edge_dwell_ms,
     );
     merge_changed(
+        &mut real.edge_push_px,
+        &before.edge_push_px,
+        &after.edge_push_px,
+    );
+    merge_changed(
         &mut real.pointer_scale_milli,
         &before.pointer_scale_milli,
         &after.pointer_scale_milli,
@@ -1034,6 +1039,7 @@ mod tests {
         let mut after = before.clone();
         after.draft.receiver.conflict_mode = "blend".to_owned();
         after.draft.receiver.corner_deadzone_px = 10;
+        after.draft.receiver.edge_push_px = 120;
         let mut real = before.clone();
         real.draft.receiver_version = 7;
         real.draft.receiver.visual_cues = true;
@@ -1050,6 +1056,10 @@ mod tests {
         assert_eq!(
             real.draft.receiver.corner_deadzone_px, 5,
             "conflicting worker field must win over the stale local clone"
+        );
+        assert_eq!(
+            real.draft.receiver.edge_push_px, 120,
+            "edge push changes must merge from the worker snapshot"
         );
     }
 

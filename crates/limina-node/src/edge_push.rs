@@ -22,6 +22,7 @@ pub struct EdgePush {
     accumulated_px: i32,
     buttons: u8,
     last_motion: Instant,
+    withdrew: bool,
 }
 
 impl EdgePush {
@@ -32,6 +33,7 @@ impl EdgePush {
             accumulated_px: 0,
             buttons,
             last_motion: now,
+            withdrew: false,
         }
     }
 
@@ -66,6 +68,10 @@ impl EdgePush {
         self.threshold_px = threshold_px;
     }
 
+    pub const fn withdrew(&self) -> bool {
+        self.withdrew
+    }
+
     pub const fn crossed(&self) -> bool {
         self.threshold_px == 0 || self.accumulated_px >= self.threshold_px as i32
     }
@@ -80,15 +86,17 @@ impl EdgePush {
             return self.crossed();
         }
         let outward = match self.side {
-            Side::Left => -dx,
+            Side::Left => dx.saturating_neg(),
             Side::Right => dx,
-            Side::Top => -dy,
+            Side::Top => dy.saturating_neg(),
             Side::Bottom => dy,
         };
         if outward > 0 {
             self.accumulated_px = self.accumulated_px.saturating_add(outward);
+            self.withdrew = false;
         } else if outward < 0 {
             self.accumulated_px = 0;
+            self.withdrew = true;
         }
         self.last_motion = now;
         self.crossed()
@@ -107,6 +115,7 @@ impl EdgePush {
     /// The pointer left the edge; the next attempt starts from zero.
     pub fn leave(&mut self) {
         self.accumulated_px = 0;
+        self.withdrew = false;
     }
 }
 
@@ -153,6 +162,10 @@ mod tests {
                 "{side:?} inward motion must clear the charge"
             );
             assert_eq!(push.accumulated_px(), 0);
+            assert!(
+                push.withdrew(),
+                "{side:?} inward sample must cancel the attempt"
+            );
         }
     }
 

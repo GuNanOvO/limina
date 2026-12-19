@@ -194,6 +194,10 @@ pub enum WindowsMonitorEvent {
     PointerButtons {
         buttons: u8,
     },
+    /// A relative Raw Input report was observed, so push tracking is usable.
+    PointerCapability {
+        available: bool,
+    },
 }
 
 /// Covers every Linux `KEY_*` code used by the wire protocol.
@@ -223,6 +227,8 @@ pub(super) struct Shared {
     /// Emit raw relative displacement to the local monitor. Armed by the
     /// daemon only while an edge push barrier is pending.
     pub(super) push_track: AtomicBool,
+    /// False until a non-absolute Raw Input report proves relative motion.
+    pub(super) raw_relative_seen: AtomicBool,
     /// Set while a `WM_APP_DRAIN` wakeup is in flight so a burst of hook
     /// records posts at most one message.
     wake_pending: AtomicBool,
@@ -276,6 +282,7 @@ impl Shared {
             raw_absolute: Mutex::new(RawAbsoluteTracker::new()),
             buttons: AtomicU8::new(0),
             push_track: AtomicBool::new(false),
+            raw_relative_seen: AtomicBool::new(false),
             wake_pending: AtomicBool::new(false),
             pressed: std::array::from_fn(|_| AtomicU64::new(0)),
             preheld: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -1145,6 +1152,19 @@ fn handle_raw_input(lparam: LPARAM) {
                 return;
             }
             if shared.paused.load(Ordering::Relaxed) {
+                let relative =
+                    raw_relative_delta(mouse.usFlags, mouse.lLastX, mouse.lLastY).is_some();
+                if relative && !shared.raw_relative_seen.swap(true, Ordering::AcqRel) {
+                    enqueue_local(
+                        shared,
+                        WindowsMonitorEvent::PointerCapability { available: true },
+                    );
+                } else if !relative && shared.raw_relative_seen.swap(false, Ordering::AcqRel) {
+                    enqueue_local(
+                        shared,
+                        WindowsMonitorEvent::PointerCapability { available: false },
+                    );
+                }
                 // While the local desktop owns the cursor, Raw Input still
                 // reports device displacement after the pointer clamps at an
                 // outer edge. Feed it to the push barrier only while armed.

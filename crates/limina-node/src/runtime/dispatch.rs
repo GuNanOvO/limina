@@ -103,7 +103,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             reply,
         } => {
             runtime
-                .on_edge_command_inner(output, side, along, position, reply, true)
+                .on_edge_command_inner(output, side, along, position, reply, true, false)
                 .await
         }
         Event::HelperEdge { candidates } => {
