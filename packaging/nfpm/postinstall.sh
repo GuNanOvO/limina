@@ -243,6 +243,8 @@ if [ -n "$TARGET_USER" ]; then
         fi
         if command -v qdbus6 >/dev/null 2>&1; then
             run_as_target qdbus6 org.kde.KWin /Scripting unloadScript limina-edge >/dev/null 2>&1 || true
+            run_as_target qdbus6 org.kde.KWin /Scripting loadScript \
+                "$KWIN_DIR/contents/code/main.js" limina-edge >/dev/null 2>&1 || true
             run_as_target qdbus6 org.kde.KWin /Scripting start >/dev/null 2>&1 || true
             run_as_target qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1 || true
         fi

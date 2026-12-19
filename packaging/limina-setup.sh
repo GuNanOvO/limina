@@ -270,6 +270,8 @@ if [ -S "/run/user/$TARGET_UID/bus" ]; then
     fi
     if command -v qdbus6 >/dev/null 2>&1; then
         sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /Scripting unloadScript limina-edge || true
+        sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /Scripting loadScript \
+            "$TARGET_HOME/.local/share/kwin/scripts/limina-edge/contents/code/main.js" limina-edge || true
         sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /Scripting start || true
         sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure || true
     fi
