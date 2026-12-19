@@ -709,6 +709,17 @@ impl AgentApp {
             }
             guard.clone()
         };
+        views::layout::sync_remote_calibration(&mut model);
+        if model.calibration.remote.is_some() && !model.visible {
+            model.visible = true;
+            self.was_visible = true;
+            if let Ok(mut real) = model_arc.lock() {
+                real.visible = true;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
         if model.view != self.last_view {
             self.last_view = model.view;
             self.close_shortcuts_modal(ctx, &mut model);
@@ -744,6 +755,16 @@ impl AgentApp {
                 real.calibration.finish(&self.actions);
             }
             return;
+        }
+        if model.calibration.open || model.calibration.remote.is_some() {
+            views::layout::calibration_overlay(ctx, &mut model, &self.actions, self.native_wayland);
+            if let Ok(mut real) = model_arc.lock() {
+                merge_ui_changes(&mut real, &before, &model);
+            }
+            return;
+        }
+        if model.calibration.overlay_applied {
+            views::layout::restore_calibration_overlay(ctx, &mut model);
         }
         self.sync_toasts(ctx, &mut model);
 

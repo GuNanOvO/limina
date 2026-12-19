@@ -139,6 +139,29 @@ impl UiDraftState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalibrationDrag {
+    Start,
+    End,
+    Band,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RemoteCalibration {
+    pub(crate) output: u16,
+    pub(crate) side: limina_proto::Side,
+    pub(crate) start: u16,
+    pub(crate) end: u16,
+    pub(crate) cursor: Option<u16>,
+    pub(crate) sequence: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OverlayRestore {
+    pub(crate) size: Option<[f32; 2]>,
+    pub(crate) position: Option<[f32; 2]>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CalibrationUi {
     pub(crate) open: bool,
@@ -150,6 +173,16 @@ pub(crate) struct CalibrationUi {
     pub(crate) previewed: Option<[u16; 4]>,
     pub(crate) last_preview: Instant,
     pub(crate) last: Instant,
+    pub(crate) dirty: bool,
+    pub(crate) drag: Option<CalibrationDrag>,
+    pub(crate) drag_last: Option<f32>,
+    pub(crate) last_send: Instant,
+    pub(crate) last_ranges: Option<[u16; 4]>,
+    pub(crate) last_cursor: Option<u16>,
+    pub(crate) overlay_applied: bool,
+    pub(crate) restore: Option<OverlayRestore>,
+    pub(crate) remote: Option<RemoteCalibration>,
+    pub(crate) remote_ignore_until: Option<Instant>,
     next_session: u64,
 }
 
@@ -165,6 +198,16 @@ impl Default for CalibrationUi {
             previewed: None,
             last_preview: Instant::now(),
             last: Instant::now(),
+            dirty: false,
+            drag: None,
+            drag_last: None,
+            last_send: Instant::now(),
+            last_ranges: None,
+            last_cursor: None,
+            overlay_applied: false,
+            restore: None,
+            remote: None,
+            remote_ignore_until: None,
             next_session: 1,
         }
     }
@@ -181,6 +224,15 @@ impl CalibrationUi {
         self.previewed = None;
         self.last_preview = Instant::now() - Duration::from_secs(1);
         self.last = Instant::now();
+        self.dirty = false;
+        self.drag = None;
+        self.drag_last = None;
+        self.last_send = Instant::now() - Duration::from_secs(1);
+        self.last_ranges = None;
+        self.last_cursor = None;
+        self.overlay_applied = false;
+        self.restore = None;
+        self.remote = None;
     }
 
     /// End the live draft. Sends the cleanup exactly once.
@@ -194,6 +246,13 @@ impl CalibrationUi {
         self.open = false;
         self.initialized = None;
         self.previewed = None;
+        self.dirty = false;
+        self.drag = None;
+        self.drag_last = None;
+        self.last_ranges = None;
+        self.last_cursor = None;
+        self.remote = None;
+        self.remote_ignore_until = Some(Instant::now() + Duration::from_secs(1));
     }
 }
 

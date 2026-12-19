@@ -422,14 +422,15 @@ impl WinitApp {
             // AccessKit's winit adapter must be created before the first
             // show; the window is made visible after adapter initialization.
             .with_visible(false)
-            .with_active(self.initially_visible);
+            .with_active(self.initially_visible)
+            .with_transparent(true);
         let window_attributes =
             egui_winit::create_winit_window_attributes(&self.egui_ctx, viewport_builder.clone());
         let config_template = ConfigTemplateBuilder::new()
             .prefer_hardware_accelerated(None)
             .with_depth_size(0)
             .with_stencil_size(0)
-            .with_transparency(false);
+            .with_transparency(true);
         let display_builder = glutin_winit::DisplayBuilder::new()
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
             .with_window_attributes(Some(window_attributes));
@@ -595,8 +596,17 @@ impl WinitApp {
         let clipped_primitives = self.egui_ctx.tessellate(shapes, pixels_per_point);
         let screen_size: [u32; 2] = window.inner_size().into();
         if let Some(gl) = self.gl.as_mut() {
-            gl.painter
-                .clear(screen_size, crate::ui::canvas_clear_color());
+            let clear = if self
+                .model
+                .lock()
+                .map(|model| model.calibration.open || model.calibration.remote.is_some())
+                .unwrap_or(false)
+            {
+                [0.0, 0.0, 0.0, 0.0]
+            } else {
+                crate::ui::canvas_clear_color()
+            };
+            gl.painter.clear(screen_size, clear);
             gl.painter.paint_and_update_textures(
                 screen_size,
                 pixels_per_point,
