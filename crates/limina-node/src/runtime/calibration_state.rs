@@ -106,12 +106,12 @@ impl CalibrationState {
         if self.closed.contains(&id) {
             return Err(CalibrationStateError::SessionClosed);
         }
-        self.drafts.clear();
-        self.touched.clear();
-        self.next_seq = 0;
         if id.opened_by != opened_by {
             return Err(CalibrationStateError::SessionMismatch);
         }
+        self.drafts.clear();
+        self.touched.clear();
+        self.next_seq = 0;
         self.session = Some(Session {
             network: network.into(),
             id,
