@@ -173,21 +173,31 @@ try {
     }
 
     # Exercise the same-version major upgrade path with an already-running
-    # agent, matching the production updater hand-off.
+    # agent, matching the production updater hand-off. A headless CI runner has
+    # no Explorer tray host, so the agent exits cleanly there; still exercise
+    # the same-version MSI upgrade, but skip only the live-agent hand-off.
     $agentPath = Join-Path $installDir 'limina-agent.exe'
-    $oldAgent = Start-Process -FilePath $agentPath -ArgumentList @('--minimized') -PassThru
-    Start-Sleep -Seconds 2
-    if ($oldAgent.HasExited) {
-        throw "pre-started limina-agent.exe exited before upgrade (exit code $($oldAgent.ExitCode))"
-    }
-    $oldAgentPid = $oldAgent.Id
-    $oldAgentInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$oldAgentPid" -ErrorAction SilentlyContinue
-    if (-not $oldAgentInfo -or $oldAgentInfo.ExecutablePath -ne $agentPath) {
-        throw "pre-started limina-agent.exe was not running from $agentPath"
+    $oldAgentPid = $null
+    $exerciseAgent = [bool](Get-Process -Name explorer -ErrorAction SilentlyContinue)
+    if ($exerciseAgent) {
+        $oldAgent = Start-Process -FilePath $agentPath -ArgumentList @('--minimized') -PassThru
+        Start-Sleep -Seconds 2
+        if ($oldAgent.HasExited) {
+            throw "pre-started limina-agent.exe exited before upgrade (exit code $($oldAgent.ExitCode))"
+        }
+        $oldAgentPid = $oldAgent.Id
+        $oldAgentInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$oldAgentPid" -ErrorAction SilentlyContinue
+        if (-not $oldAgentInfo -or $oldAgentInfo.ExecutablePath -ne $agentPath) {
+            throw "pre-started limina-agent.exe was not running from $agentPath"
+        }
+    } else {
+        Write-Output "Non-interactive runner: skipping pre-started limina-agent.exe hand-off check"
     }
 
     Invoke-Msiexec @('/i', $resolved) $upgradeLog
-    Wait-Until { -not (Get-Process -Id $oldAgentPid -ErrorAction SilentlyContinue) } $closeTimeoutSeconds 'old limina-agent.exe close during same-version upgrade'
+    if ($oldAgentPid) {
+        Wait-Until { -not (Get-Process -Id $oldAgentPid -ErrorAction SilentlyContinue) } $closeTimeoutSeconds 'old limina-agent.exe close during same-version upgrade'
+    }
     Wait-Until { (Get-Service -Name LiminaNode -ErrorAction SilentlyContinue).Status -eq 'Running' } $TimeoutSeconds 'LiminaNode service Running after same-version upgrade'
     $remainingAgents = Get-InstalledAgentProcesses $installDir
     if ($remainingAgents.Count -gt 0) {
@@ -201,7 +211,11 @@ try {
         }
     }
     Assert-InstalledBinaryVersions $installDir $productVersion
-    Write-Output "MSI same-version upgrade closed old agent PID $oldAgentPid"
+    if ($oldAgentPid) {
+        Write-Output "MSI same-version upgrade closed old agent PID $oldAgentPid"
+    } else {
+        Write-Output "MSI same-version upgrade PASS without a live tray host"
+    }
 
     if ($KeepInstalled) {
         Write-Output "MSI install/upgrade smoke PASS (kept installed): $resolved"
