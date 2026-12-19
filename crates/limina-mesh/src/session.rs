@@ -217,6 +217,9 @@ where
     )
     .await;
     let _ = writer.flush().await;
+    // Send a TLS close_notify so the peer can read the rejection frame before
+    // the socket closes; a bare drop can surface as ECONNRESET on Windows.
+    let _ = writer.shutdown().await;
     emit_handshake_failure(events, peer, network, code, peer_version).await;
     StreamOutcome::HandshakeFailed(code)
 }
