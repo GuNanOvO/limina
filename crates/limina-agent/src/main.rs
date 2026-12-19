@@ -126,6 +126,52 @@ struct GlState {
     painter: egui_glow::Painter,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MonitorRect {
+    logical_x: f64,
+    logical_y: f64,
+    logical_width: f64,
+    logical_height: f64,
+    physical_x: i32,
+    physical_y: i32,
+    physical_width: u32,
+    physical_height: u32,
+}
+
+impl MonitorRect {
+    fn from_monitor(monitor: &winit::monitor::MonitorHandle) -> Self {
+        let scale = monitor.scale_factor();
+        let position = monitor.position().to_logical::<f64>(scale);
+        let size = monitor.size().to_logical::<f64>(scale);
+        Self {
+            logical_x: position.x,
+            logical_y: position.y,
+            logical_width: size.width,
+            logical_height: size.height,
+            physical_x: monitor.position().x,
+            physical_y: monitor.position().y,
+            physical_width: monitor.size().width,
+            physical_height: monitor.size().height,
+        }
+    }
+}
+
+fn monitor_for_output(
+    output: &limina_proto::OutputAnnounce,
+    monitors: &[MonitorRect],
+) -> Option<MonitorRect> {
+    let x = f64::from(output.x);
+    let y = f64::from(output.y);
+    let width = f64::from(output.width.max(1));
+    let height = f64::from(output.height.max(1));
+    monitors.iter().copied().find(|monitor| {
+        (monitor.logical_x - x).abs() < 1.0
+            && (monitor.logical_y - y).abs() < 1.0
+            && (monitor.logical_width - width).abs() < 1.0
+            && (monitor.logical_height - height).abs() < 1.0
+    })
+}
+
 /// One transparent fullscreen calibration window for one physical output.
 /// Windows and X11 position these independently; Wayland keeps the
 /// single-window fallback in `AgentApp` instead and never creates these.
@@ -143,25 +189,42 @@ struct OverlayWindow {
 }
 
 impl OverlayWindow {
-    fn update_spec(&mut self, spec: &CalibrationOutputOverlay) {
+    fn update_spec(&mut self, spec: &CalibrationOutputOverlay, monitors: &[MonitorRect]) {
         if self.spec.output != spec.output {
-            let scale = self.window.scale_factor() as f32;
-            self.window
-                .set_outer_position(winit::dpi::LogicalPosition::new(
-                    f64::from(spec.output.x),
-                    f64::from(spec.output.y),
-                ));
-            let size = self
-                .window
-                .inner_size()
-                .to_logical::<f32>(f64::from(scale.max(0.01)));
-            let width = f32::from(spec.output.width).max(1.0);
-            let height = f32::from(spec.output.height).max(1.0);
-            if (size.width - width).abs() > 0.5 || (size.height - height).abs() > 0.5 {
-                let _ = self.window.request_inner_size(winit::dpi::LogicalSize::new(
-                    f64::from(width),
-                    f64::from(height),
-                ));
+            if let Some(monitor) = monitor_for_output(&spec.output, monitors) {
+                self.window
+                    .set_outer_position(winit::dpi::PhysicalPosition::new(
+                        monitor.physical_x,
+                        monitor.physical_y,
+                    ));
+                let size = self.window.inner_size();
+                if size.width != monitor.physical_width || size.height != monitor.physical_height {
+                    let _ = self
+                        .window
+                        .request_inner_size(winit::dpi::PhysicalSize::new(
+                            monitor.physical_width,
+                            monitor.physical_height,
+                        ));
+                }
+            } else {
+                self.window
+                    .set_outer_position(winit::dpi::LogicalPosition::new(
+                        f64::from(spec.output.x),
+                        f64::from(spec.output.y),
+                    ));
+                let scale = self.window.scale_factor() as f32;
+                let size = self
+                    .window
+                    .inner_size()
+                    .to_logical::<f32>(f64::from(scale.max(0.01)));
+                let width = f32::from(spec.output.width).max(1.0);
+                let height = f32::from(spec.output.height).max(1.0);
+                if (size.width - width).abs() > 0.5 || (size.height - height).abs() > 0.5 {
+                    let _ = self.window.request_inner_size(winit::dpi::LogicalSize::new(
+                        f64::from(width),
+                        f64::from(height),
+                    ));
+                }
             }
         }
         self.spec = spec.clone();
@@ -575,15 +638,19 @@ impl WinitApp {
                 }
             }
         }
+        let monitors: Vec<MonitorRect> = event_loop
+            .available_monitors()
+            .map(|monitor| MonitorRect::from_monitor(&monitor))
+            .collect();
         for spec in specs {
             if let Some(overlay) = self
                 .overlays
                 .iter_mut()
                 .find(|overlay| overlay.output_id == spec.output.id)
             {
-                overlay.update_spec(spec);
+                overlay.update_spec(spec, &monitors);
             } else {
-                match self.create_overlay(event_loop, spec) {
+                match self.create_overlay(event_loop, spec, &monitors) {
                     Ok(overlay) => self.overlays.push(overlay),
                     Err(err) => {
                         tracing::warn!(%err, "could not create calibration overlay window");
@@ -598,6 +665,7 @@ impl WinitApp {
         &self,
         event_loop: &ActiveEventLoop,
         spec: &CalibrationOutputOverlay,
+        monitors: &[MonitorRect],
     ) -> Result<OverlayWindow, String> {
         let gl = self.gl.as_ref().ok_or("OpenGL state is not initialized")?;
         let builder = egui::ViewportBuilder::default()
@@ -622,6 +690,16 @@ impl WinitApp {
             .map_err(|err| format!("calibration overlay window: {err}"))?;
         let window = Arc::new(window);
         egui_winit::apply_viewport_builder_to_window(&self.egui_ctx, &window, &builder);
+        if let Some(monitor) = monitor_for_output(&spec.output, monitors) {
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(
+                monitor.physical_x,
+                monitor.physical_y,
+            ));
+            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(
+                monitor.physical_width,
+                monitor.physical_height,
+            ));
+        }
         #[cfg(windows)]
         platform::set_dwm_transparent(&window, true);
         let raw_window_handle = window
@@ -1704,10 +1782,10 @@ fn enable_per_monitor_v2() {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, BackendSelection, LINE_SCROLL_SPEED, MouseScrollDelta, PhysicalPosition,
+        Args, BackendSelection, LINE_SCROLL_SPEED, MonitorRect, MouseScrollDelta, PhysicalPosition,
         ScrollNormalizer, ScrollPlatform, TouchPhase, WINDOWS_DEFAULT_WHEEL_LINES,
-        effective_wheel_lines, hidden_window_should_show, scroll_delta_logical_points,
-        select_backend,
+        effective_wheel_lines, hidden_window_should_show, monitor_for_output,
+        scroll_delta_logical_points, select_backend,
     };
     use clap::Parser;
     use std::time::{Duration, Instant};
@@ -1885,5 +1963,42 @@ mod tests {
             Args::try_parse_from(["limina-agent", "--wayland"]).is_err(),
             "the removed --wayland flag must not parse"
         );
+    }
+    #[test]
+    fn mixed_dpi_monitor_matching_uses_logical_geometry() {
+        let output = limina_proto::OutputAnnounce {
+            id: 0,
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        };
+        let monitors = [
+            MonitorRect {
+                logical_x: 0.0,
+                logical_y: 0.0,
+                logical_width: 2560.0,
+                logical_height: 1440.0,
+                physical_x: 0,
+                physical_y: 0,
+                physical_width: 5120,
+                physical_height: 2880,
+            },
+            MonitorRect {
+                logical_x: -1920.0,
+                logical_y: 0.0,
+                logical_width: 1920.0,
+                logical_height: 1080.0,
+                physical_x: -1920,
+                physical_y: 0,
+                physical_width: 1920,
+                physical_height: 1080,
+            },
+        ];
+        let matched = monitor_for_output(&output, &monitors).expect("left monitor");
+        assert_eq!(matched.physical_x, -1920);
+        assert_eq!(matched.physical_width, 1920);
     }
 }

@@ -213,6 +213,7 @@ pub(super) async fn run_inner(
         enabled: false,
         calibration_request: None,
         calibration_pointer: None,
+        calibration_error: None,
         clipboard_enabled: args.clipboard,
         visual_cues: settings.visual_cues,
         connected: false,

@@ -188,7 +188,6 @@ pub(crate) struct OverlayRestore {
 pub(crate) struct CalibrationSeamDraft {
     pub(crate) values: [f32; 4],
     pub(crate) initialized_key: Option<limina_proto::GeometryFingerprint>,
-    pub(crate) seq: u64,
     pub(crate) drag: Option<CalibrationDrag>,
     pub(crate) drag_last: Option<f32>,
     pub(crate) grabbed: Option<CalibrationDrag>,
@@ -208,7 +207,6 @@ impl Default for CalibrationSeamDraft {
         Self {
             values: [0.0; 4],
             initialized_key: None,
-            seq: 0,
             drag: None,
             drag_last: None,
             grabbed: None,
@@ -1319,7 +1317,6 @@ pub enum Action {
     },
     CalibrationPreview {
         session: u64,
-        seq: u64,
         seam: limina_layout::SeamKey,
         u0: u16,
         u1: u16,

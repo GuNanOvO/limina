@@ -269,6 +269,9 @@ impl Runtime {
             return;
         }
         let network = active_network(self);
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.calibration_error = None;
+        }
         let opened = self.calibration.global.session().is_none();
         let Some(wire) = self.wire_session(session) else {
             return;
@@ -990,7 +993,18 @@ impl Runtime {
                 }
                 self.shared_status.mark_dirty();
             }
-            CalibrationClosePhase::Failed => {}
+            CalibrationClosePhase::Failed => {
+                if let Ok(mut status) = self.shared_status.lock() {
+                    status.calibration_error = Some(
+                        error
+                            .as_ref()
+                            .map(|err| format!("{err:?}"))
+                            .unwrap_or_else(|| "calibration save failed".to_owned()),
+                    );
+                    status.calibration_pointer = None;
+                }
+                self.shared_status.mark_dirty();
+            }
         }
     }
 }

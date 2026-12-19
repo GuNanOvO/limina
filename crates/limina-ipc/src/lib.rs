@@ -287,7 +287,6 @@ pub enum Command {
     /// draft over the encrypted mesh; it never persists these values.
     CalibrationPreview {
         session: u64,
-        seq: u64,
         seam: SeamKey,
         u0: u16,
         u1: u16,
@@ -685,6 +684,9 @@ pub struct Status {
     pub calibration_request: Option<CalibrationRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration_pointer: Option<CalibrationPointerView>,
+    /// Last failed calibration save/commit, shown by the editor overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_error: Option<String>,
     /// Latest helper-process descriptors/handles sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_metrics: Option<HelperMetrics>,
@@ -1058,6 +1060,7 @@ mod tests {
                 clipboard_enabled: false,
                 calibration_request: None,
                 calibration_pointer: None,
+                calibration_error: None,
                 layout_revision: Some(3),
                 remote_unlock: true,
                 allow_admin_windows: true,

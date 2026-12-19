@@ -2080,11 +2080,9 @@ fn send_source_preview(
         return false;
     }
     draft.pending_preview = false;
-    draft.seq = draft.seq.saturating_add(1);
     let (x_norm, y_norm) = pointer.unzip();
     let _ = actions.send(Action::CalibrationPreview {
         session,
-        seq: draft.seq,
         seam: seam.key.clone(),
         u0: ranges[0],
         u1: ranges[1],
@@ -2747,7 +2745,6 @@ fn remote_overlay_interactions(
     let (x_norm, y_norm) = pointer_norm.unzip();
     let _ = actions.send(Action::CalibrationPreview {
         session: remote.session,
-        seq: remote.sequence.saturating_add(1),
         seam: remote.key.clone(),
         u0,
         u1,
@@ -2785,11 +2782,9 @@ fn flush_preview_frame(model: &mut Model, actions: &UnboundedSender<Action>) {
                         continue;
                     }
                     let [u0, u1, v0, v1] = draft_ranges(draft, seam);
-                    draft.seq = draft.seq.saturating_add(1);
                     draft.last_ranges = Some([u0, u1, v0, v1]);
                     let _ = actions.send(Action::CalibrationPreview {
                         session,
-                        seq: draft.seq,
                         seam: seam.key.clone(),
                         u0,
                         u1,
@@ -2814,7 +2809,6 @@ fn flush_preview_frame(model: &mut Model, actions: &UnboundedSender<Action>) {
                         };
                     let _ = actions.send(Action::CalibrationPreview {
                         session: remote.session,
-                        seq: remote.sequence.saturating_add(1),
                         seam: remote.key.clone(),
                         u0,
                         u1,
@@ -2896,6 +2890,13 @@ fn calibration_bar(
                         if let Some(notice) = model.notice.as_deref() {
                             ui.label(
                                 egui::RichText::new(notice)
+                                    .size(SECONDARY_SIZE)
+                                    .color(error_tone()),
+                            );
+                        } else if let Some(error) = model.server.status.calibration_error.as_deref()
+                        {
+                            ui.label(
+                                egui::RichText::new(error)
                                     .size(SECONDARY_SIZE)
                                     .color(error_tone()),
                             );

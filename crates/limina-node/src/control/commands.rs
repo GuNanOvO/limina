@@ -208,7 +208,6 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
         command @ Command::Edge { .. } => edge(command, context).await,
         Command::CalibrationPreview {
             session,
-            seq: _,
             seam,
             u0,
             u1,
