@@ -9,6 +9,9 @@ use super::*;
 
 use limina_ipc::{VisualCalibration, VisualCue};
 use limina_layout::{SeamEnd, SeamKey};
+use limina_mesh::{CalibrationCloseAction, CalibrationClosePhase, CalibrationSessionId};
+
+use super::calibration_state::{CalibrationState, DraftFrame, DraftRange};
 
 #[derive(Debug, Default)]
 pub(super) struct CalibrationCoordinator {
@@ -16,6 +19,10 @@ pub(super) struct CalibrationCoordinator {
     peers: HashMap<PeerId, (u64, u64)>,
     next_seq: u64,
     dragging: Option<u64>,
+    global: CalibrationState,
+    wire_session: Option<CalibrationSessionId>,
+    boot: u64,
+    last_pointer: HashMap<PeerId, Instant>,
 }
 
 pub(super) struct PreviewDraft {
@@ -268,6 +275,56 @@ impl Runtime {
         if session == 0 || !valid_range(u0, u1, v0, v1) || !seam_exists(self, &seam) {
             return;
         }
+        let network = active_network(self);
+        let opened = self.calibration.global.session().is_none();
+        let Some(wire) = self.wire_session(session) else {
+            return;
+        };
+        if opened {
+            self.mesh
+                .broadcast(MeshMessage::CalibrationOpen {
+                    network: network.clone(),
+                    session: wire,
+                })
+                .await;
+        }
+        let edges = self.topology_edges();
+        let Ok(global_seq) = self.calibration.global.next_sequence() else {
+            return;
+        };
+        if self
+            .calibration
+            .global
+            .apply_draft(
+                DraftFrame {
+                    network: &network,
+                    id: wire,
+                    seq: global_seq,
+                    owner: self.local,
+                    seam: &seam,
+                    range: DraftRange { u0, u1, v0, v1 },
+                    active: true,
+                },
+                &edges,
+            )
+            .is_err()
+        {
+            return;
+        }
+        self.mesh
+            .broadcast(MeshMessage::CalibrationDraft {
+                network,
+                session: wire,
+                seq: global_seq,
+                owner: self.local,
+                seam: seam.clone(),
+                u0,
+                u1,
+                v0,
+                v1,
+                active: true,
+            })
+            .await;
         let wire_cursor = cursor.map(|cursor| cursor.min(1000));
         let Some(other) = peer_end(self, &seam) else {
             return;
@@ -587,6 +644,217 @@ impl Runtime {
                     },
                 )
                 .await;
+        }
+    }
+}
+
+impl Runtime {
+    fn topology_edges(&self) -> Vec<limina_proto::TopologyEdge> {
+        self.network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .map(|topology| topology.edges().to_vec())
+            .unwrap_or_default()
+    }
+
+    fn wire_session(&mut self, session: u64) -> Option<CalibrationSessionId> {
+        if let Some(id) = self.calibration.wire_session
+            && id.counter == session
+        {
+            return Some(id);
+        }
+        if self.calibration.global.session().is_some() {
+            return None;
+        }
+        if self.calibration.boot == 0 {
+            self.calibration.boot = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos() as u64)
+                .unwrap_or(1);
+        }
+        let id = CalibrationSessionId {
+            opened_by: self.local,
+            boot: self.calibration.boot,
+            counter: session,
+        };
+        self.calibration
+            .global
+            .open(active_network(self), id, self.local)
+            .ok()?;
+        self.calibration.wire_session = Some(id);
+        Some(id)
+    }
+
+    pub(super) async fn on_global_open(
+        &mut self,
+        peer: PeerId,
+        network: String,
+        session: CalibrationSessionId,
+    ) {
+        if session.opened_by != peer {
+            return;
+        }
+        if active_network(self) != network {
+            return;
+        }
+        if self.calibration.global.session().is_some() {
+            return;
+        }
+        if self.calibration.global.open(network, session, peer).is_ok() {
+            self.calibration.wire_session = Some(session);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn on_global_draft(
+        &mut self,
+        peer: PeerId,
+        network: String,
+        session: CalibrationSessionId,
+        seq: u64,
+        owner: PeerId,
+        seam: SeamKey,
+        u0: u16,
+        u1: u16,
+        v0: u16,
+        v1: u16,
+        active: bool,
+    ) {
+        let opener = self
+            .calibration
+            .global
+            .session()
+            .map(|known| known.id.opened_by);
+        if opener != Some(peer)
+            || self.calibration.global.validate_source(peer, peer).is_err()
+            || owner != peer
+        {
+            return;
+        }
+        let edges = self.topology_edges();
+        if self
+            .calibration
+            .global
+            .apply_draft(
+                DraftFrame {
+                    network: &network,
+                    id: session,
+                    seq,
+                    owner,
+                    seam: &seam,
+                    range: DraftRange { u0, u1, v0, v1 },
+                    active,
+                },
+                &edges,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let Some(local) = local_end(self, &seam) else {
+            return;
+        };
+        if !active {
+            visual::clear_calibration(self);
+            return;
+        }
+        let (start, end, peer_start, peer_end) = if local.peer == seam.first.peer {
+            (u0, u1, v0, v1)
+        } else {
+            (v0, v1, u0, u1)
+        };
+        let cue = VisualCue::calibration(
+            0,
+            local.output,
+            local.side,
+            VisualCalibration {
+                session: session.counter,
+                start,
+                end,
+                cursor: None,
+                peer_start: Some(peer_start),
+                peer_end: Some(peer_end),
+            },
+        );
+        visual::publish_calibration(self, cue);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn on_global_pointer(
+        &mut self,
+        peer: PeerId,
+        network: String,
+        session: CalibrationSessionId,
+        owner: PeerId,
+        seq: u64,
+        output: u16,
+        x_norm: u16,
+        y_norm: u16,
+        active: bool,
+    ) {
+        if owner != peer || x_norm > 1000 || y_norm > 1000 {
+            return;
+        }
+        let Some(current) = self.calibration.global.session() else {
+            return;
+        };
+        if current.id != session || current.network != network {
+            return;
+        }
+        let outputs_known = self
+            .network
+            .peer_outputs
+            .get(&peer)
+            .is_some_and(|(_, outputs)| outputs.iter().any(|candidate| candidate.id == output));
+        if !outputs_known {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.calibration.last_pointer.get(&peer)
+            && now.duration_since(*last) < Duration::from_millis(33)
+        {
+            return;
+        }
+        self.calibration.last_pointer.insert(peer, now);
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.calibration_pointer = active.then_some(limina_ipc::CalibrationPointerView {
+                peer: hex(&peer.0),
+                output,
+                x_norm,
+                y_norm,
+                seq,
+            });
+        }
+        self.shared_status.mark_dirty();
+    }
+
+    pub(super) async fn on_global_close(
+        &mut self,
+        peer: PeerId,
+        session: CalibrationSessionId,
+        action: CalibrationCloseAction,
+        phase: CalibrationClosePhase,
+    ) {
+        let Some(current) = self.calibration.global.session() else {
+            return;
+        };
+        if current.id != session || peer != session.opened_by {
+            return;
+        }
+        match phase {
+            CalibrationClosePhase::Committed
+            | CalibrationClosePhase::Reset
+            | CalibrationClosePhase::Cancelled => {
+                self.calibration.global.close();
+                self.calibration.wire_session = None;
+                self.calibration.local = None;
+                self.calibration.dragging = None;
+                visual::clear_calibration(self);
+                let _ = action;
+            }
+            CalibrationClosePhase::Request | CalibrationClosePhase::Failed => {}
         }
     }
 }

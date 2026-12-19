@@ -58,6 +58,7 @@ pub(super) enum CalibrationStateError {
     NetworkMismatch,
     SessionClosed,
     SequenceOverflow,
+    #[allow(dead_code)]
     NotSessionOwner,
     UnknownSeam,
     NotSeamEndpoint,
@@ -80,10 +81,12 @@ impl CalibrationState {
         self.session.as_ref()
     }
 
+    #[allow(dead_code)]
     pub(super) fn drafts(&self) -> &HashMap<SeamKey, Draft> {
         &self.drafts
     }
 
+    #[allow(dead_code)]
     pub(super) fn touched(&self) -> &HashSet<SeamKey> {
         &self.touched
     }
@@ -125,12 +128,14 @@ impl CalibrationState {
         Some(session)
     }
 
+    #[allow(dead_code)]
     pub(super) fn is_closed(&self, id: SessionId) -> bool {
         self.closed.contains(&id)
     }
 
     /// End the session when its opener is no longer online. The caller
     /// supplies the verified member view.
+    #[allow(dead_code)]
     pub(super) fn reconcile_membership(&mut self, online: &[PeerId]) -> bool {
         let Some(session) = self.session.as_ref() else {
             return false;
@@ -218,6 +223,7 @@ impl CalibrationState {
         Ok(Some(draft))
     }
 
+    #[allow(dead_code)]
     pub(super) fn validate_source(
         &self,
         sender: PeerId,

@@ -52,7 +52,6 @@ use limina_node::watchdog::FocusWatchdog;
 
 mod bootstrap;
 mod calibration;
-#[allow(dead_code)] // wired into the global session in the next slice
 mod calibration_state;
 mod clipboard;
 mod dispatch;

@@ -2968,15 +2968,53 @@ impl Runtime {
                     );
                 }
             }
-            MeshMessage::CalibrationOpen { .. }
-            | MeshMessage::CalibrationDraft { .. }
-            | MeshMessage::CalibrationPointer { .. }
-            | MeshMessage::CalibrationClose { .. } => {
-                tracing::debug!(
-                    target: "limina_node::runtime",
-                    peer = %hex(&peer.0),
-                    "global calibration message received before the coordinator is wired"
-                );
+            MeshMessage::CalibrationOpen { network, session } => {
+                self.on_global_open(peer, network, session).await
+            }
+            MeshMessage::CalibrationDraft {
+                network,
+                session,
+                seq,
+                owner,
+                seam,
+                u0,
+                u1,
+                v0,
+                v1,
+                active,
+            } => {
+                self.on_global_draft(
+                    peer, network, session, seq, owner, seam, u0, u1, v0, v1, active,
+                )
+                .await
+            }
+            MeshMessage::CalibrationPointer {
+                network,
+                session,
+                owner,
+                seq,
+                output,
+                x_norm,
+                y_norm,
+                active,
+            } => {
+                self.on_global_pointer(
+                    peer, network, session, owner, seq, output, x_norm, y_norm, active,
+                )
+                .await
+            }
+            MeshMessage::CalibrationClose {
+                network: _,
+                session,
+                by,
+                action,
+                phase,
+                revision: _,
+                error: _,
+            } => {
+                if peer == by {
+                    self.on_global_close(peer, session, action, phase).await
+                }
             }
             MeshMessage::Ping | MeshMessage::Hello { .. } | MeshMessage::Reject { .. } => {}
         }
