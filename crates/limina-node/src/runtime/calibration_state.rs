@@ -7,19 +7,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use limina_mesh::CalibrationSessionId as SessionId;
 use limina_proto::{PeerId, SeamKey, TopologyEdge};
 
 /// Hard ceiling for the live table. The per-topology ceiling is derived from
 /// the current edge count and is usually much smaller.
 pub(super) const MAX_DRAFT_ENTRIES: usize = 4096;
 const MAX_CLOSED_SESSIONS: usize = 256;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct SessionId {
-    pub opened_by: PeerId,
-    pub boot: u128,
-    pub counter: u64,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Session {
