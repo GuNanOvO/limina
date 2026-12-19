@@ -152,6 +152,7 @@ impl Topology {
         local: PeerId,
         calibration: SeamCalibration,
     ) -> Result<TopologyAnnounce, LayoutError> {
+        self.ensure_revision_room()?;
         if !self.seam_exists(&calibration.key) {
             return Err(LayoutError::InvalidCalibration);
         }
@@ -194,6 +195,7 @@ impl Topology {
         local: PeerId,
         calibrations: Vec<SeamCalibration>,
     ) -> Result<TopologyAnnounce, LayoutError> {
+        self.ensure_revision_room()?;
         if calibrations.is_empty() {
             return Ok(self.announcement());
         }
@@ -248,6 +250,7 @@ impl Topology {
         local: PeerId,
         key: &SeamKey,
     ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.ensure_revision_room()?;
         let before = self.announce.alignments.len();
         let previous = self.announce.clone();
         self.announce
@@ -322,6 +325,7 @@ impl Topology {
         peer: PeerId,
         name: impl Into<String>,
     ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.ensure_revision_room()?;
         let name = sanitize_name(name.into());
         if let Some(node) = self
             .announce
@@ -364,6 +368,7 @@ impl Topology {
         local: PeerId,
         sizes: &[(PeerId, i32, i32)],
     ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.ensure_revision_room()?;
         if self
             .announce
             .edges
@@ -476,6 +481,7 @@ impl Topology {
         local: PeerId,
         outputs: &[(PeerId, Vec<OutputAnnounce>)],
     ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.ensure_revision_room()?;
         use std::collections::HashMap;
         let mut geometry: HashMap<PeerId, Vec<OutputAnnounce>> = HashMap::new();
         for node in &self.announce.nodes {
@@ -579,6 +585,7 @@ impl Topology {
         local: PeerId,
         aligned: bool,
     ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.ensure_revision_room()?;
         if self.announce.aligned == aligned {
             return Ok(None);
         }
@@ -597,6 +604,7 @@ impl Topology {
         x: i32,
         y: i32,
     ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.ensure_revision_room()?;
         let Some(node) = self
             .announce
             .nodes
@@ -621,6 +629,7 @@ impl Topology {
     /// survivors become neighbours. Diagonal or unknown geometry leaves a
     /// hole instead of inventing a detour.
     pub fn remove_node(&mut self, peer: PeerId) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.ensure_revision_room()?;
         if !self.contains(peer) {
             return Ok(None);
         }
@@ -732,7 +741,7 @@ impl Topology {
             .edges
             .sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
         self.bump()?;
-        if let Err(err) = validate_topology(&self.announce) {
+        if validate_topology(&self.announce).is_err() {
             // A bridge can be rejected by a concurrent/shape invariant. The
             // member still left: fall back to removing the node and its edges
             // without stitching rather than resurrecting the departed node.
@@ -741,10 +750,10 @@ impl Topology {
             fallback
                 .edges
                 .retain(|edge| edge.from != peer && edge.to != peer);
-            fallback.revision = fallback.revision.saturating_add(1);
-            if fallback.revision == u64::MAX {
-                return Err(err);
-            }
+            fallback.revision = fallback
+                .revision
+                .checked_add(1)
+                .ok_or(LayoutError::TopologyRevisionOverflow)?;
             validate_topology(&fallback)?;
             self.announce = fallback;
         }
@@ -811,6 +820,7 @@ impl Topology {
         peer: PeerId,
         presence: NodePresence,
     ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.ensure_revision_room()?;
         let Some(node) = self
             .announce
             .nodes
@@ -845,6 +855,7 @@ impl Topology {
         side: Side,
         to: PeerId,
     ) -> Result<TopologyAnnounce, LayoutError> {
+        self.ensure_revision_room()?;
         if from == to {
             return Err(LayoutError::SelfEdge(from));
         }
@@ -866,6 +877,7 @@ impl Topology {
         to: PeerId,
         to_output: u16,
     ) -> Result<TopologyAnnounce, LayoutError> {
+        self.ensure_revision_room()?;
         if from == to {
             return Err(LayoutError::SelfEdge(from));
         }
@@ -890,6 +902,7 @@ impl Topology {
         to: PeerId,
         to_output: u16,
     ) -> Result<TopologyAnnounce, LayoutError> {
+        self.ensure_revision_room()?;
         if from == to {
             return Err(LayoutError::SelfEdge(from));
         }
@@ -995,6 +1008,7 @@ impl Topology {
         from_output: u16,
         side: Side,
     ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.ensure_revision_room()?;
         let before = self.announce.edges.len();
         self.remove_slot(from, from_output, side);
         if self.announce.edges.len() == before {
@@ -1114,10 +1128,15 @@ impl Topology {
         }
     }
 
-    fn bump(&mut self) -> Result<(), LayoutError> {
+    fn ensure_revision_room(&self) -> Result<(), LayoutError> {
         if self.announce.revision >= u64::MAX - 1 {
             return Err(LayoutError::TopologyRevisionOverflow);
         }
+        Ok(())
+    }
+
+    fn bump(&mut self) -> Result<(), LayoutError> {
+        self.ensure_revision_room()?;
         self.announce.revision += 1;
         Ok(())
     }
@@ -1384,6 +1403,78 @@ mod tests {
             Err(LayoutError::TopologyRevisionOverflow)
         );
         assert_eq!(topology.announcement(), settled);
+    }
+
+    #[test]
+    fn every_mutation_rejects_the_last_legal_revision_without_changes() {
+        macro_rules! assert_overflow {
+            ($topology:ident, $call:expr) => {{
+                $topology.announce.revision = u64::MAX - 1;
+                let settled = $topology.announcement();
+                assert_eq!($call, Err(LayoutError::TopologyRevisionOverflow));
+                assert_eq!($topology.announcement(), settled);
+            }};
+        }
+
+        let a = PeerId([1; 16]);
+        let b = PeerId([2; 16]);
+        let c = PeerId([3; 16]);
+        let output = |x: i32| OutputAnnounce {
+            id: 0,
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        };
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.upsert_node(c, "c").expect("c");
+        topology.set_edge(a, a, Side::Right, b).expect("a-b");
+        topology.set_edge(a, b, Side::Right, c).expect("b-c");
+
+        assert_overflow!(topology, topology.upsert_node(b, "renamed").map(|_| ()));
+        assert_overflow!(
+            topology,
+            topology
+                .sync_edges_from_positions(a, &[(a, 1920, 1080), (b, 1920, 1080), (c, 1920, 1080)],)
+                .map(|_| ())
+        );
+        assert_overflow!(
+            topology,
+            topology
+                .sync_edges_from_outputs(
+                    a,
+                    &[
+                        (a, vec![output(0)]),
+                        (b, vec![output(1920)]),
+                        (c, vec![output(3840)]),
+                    ],
+                )
+                .map(|_| ())
+        );
+        assert_overflow!(topology, topology.set_aligned(a, true).map(|_| ()));
+        assert_overflow!(topology, topology.set_position(a, b, 10, 20).map(|_| ()));
+        assert_overflow!(topology, topology.remove_node(b).map(|_| ()));
+        assert_overflow!(
+            topology,
+            topology.set_presence(b, NodePresence::Away).map(|_| ())
+        );
+        assert_overflow!(
+            topology,
+            topology.clear_edge_output(b, b, 0, Side::Right).map(|_| ())
+        );
+        assert_overflow!(
+            topology,
+            topology.set_edge(a, a, Side::Right, c).map(|_| ())
+        );
+        assert_overflow!(
+            topology,
+            topology
+                .assign_edge_outputs(a, a, 0, Side::Right, c, 0)
+                .map(|_| ())
+        );
     }
 
     #[test]
