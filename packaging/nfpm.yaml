@@ -36,6 +36,7 @@ description: |
 depends:
   - systemd
   - sudo
+  - findutils
 
 recommends:
   - kdialog
@@ -78,6 +79,13 @@ contents:
     type: symlink
   - src: packaging/limina-askpass.sh
     dst: /usr/lib/limina/limina-askpass
+    file_info:
+      mode: 0755
+  # Remove-only helper: apt purge invokes the hook directly after package
+  # files disappear, while RPM/Arch/source uninstalls can call this helper
+  # before removal. It is the same script as the nfpm post-remove hook.
+  - src: packaging/nfpm/postremove.sh
+    dst: /usr/lib/limina/limina-purge
     file_info:
       mode: 0755
 
@@ -205,6 +213,8 @@ contents:
 scripts:
   postinstall: packaging/nfpm/postinstall.sh
   preremove: packaging/nfpm/preremove.sh
+  # Also invoked as `purge` on a Debian purge. RPM/Arch call it on uninstall;
+  # set LIMINA_PURGE=1 to erase state instead of preserving it.
   postremove: packaging/nfpm/postremove.sh
 
 overrides:
@@ -216,6 +226,7 @@ overrides:
       - udev
       - sudo
       - passwd
+      - findutils
     recommends:
       - pkexec | policykit-1
       - kdialog | zenity
@@ -228,6 +239,7 @@ overrides:
       - systemd
       - sudo
       - shadow-utils
+      - findutils
     recommends:
       - polkit
       - kdialog
@@ -241,6 +253,7 @@ overrides:
       - systemd
       - sudo
       - shadow
+      - findutils
     # nfpm v2.49+ emits Arch optdepends from recommends/suggests.
     recommends:
       - "polkit: privilege escalation"

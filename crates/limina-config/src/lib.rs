@@ -823,6 +823,7 @@ mod tests {
             edge_dwell_ms: 250,
             edge_push_px: 120,
             pointer_scale: 1.5,
+            peer_pointer_scales: std::collections::BTreeMap::from([("0a".repeat(16), 1500)]),
             edge_suppress_shortcut: "Ctrl+Alt+Shift+F11".to_owned(),
             device_name: Some("Desk".to_owned()),
             remote_unlock: true,
@@ -846,6 +847,14 @@ mod tests {
         settings.save(&path).expect("save settings");
         assert_eq!(LocalSettings::load(&path).expect("load settings"), settings);
 
+        let invalid = LocalSettings {
+            peer_pointer_scales: std::collections::BTreeMap::from([(
+                "not-a-peer".to_owned(),
+                1500,
+            )]),
+            ..LocalSettings::default()
+        };
+        assert!(invalid.validate().is_err());
         let invalid = LocalSettings {
             pointer_scale: 0.0,
             ..LocalSettings::default()

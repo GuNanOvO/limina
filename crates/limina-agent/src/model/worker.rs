@@ -544,6 +544,7 @@ pub async fn worker(
 ) {
     let mut pairing_token = 0u64;
     let mut discovery_token = 0u64;
+    let mut commute_token = 0u64;
     let mut update_check_token = 0u64;
     let mut local_log_generation = 0u64;
     let mut pairing_start_cancel: Option<tokio::sync::oneshot::Sender<()>> = None;
@@ -1269,6 +1270,13 @@ pub async fn worker(
                 spawn_discovery_round(&actions_tx, token, Duration::ZERO);
             }
             Action::DiscoveryPeer { token, peer } => {
+                if let Ok(mut model) = model.lock() {
+                    let id = peer_hex(peer.announcement.peer_id);
+                    model
+                        .commute_discovered
+                        .retain(|known| peer_hex(known.announcement.peer_id) != id);
+                    model.commute_discovered.push(*peer.clone());
+                }
                 if token == discovery_token
                     && let Ok(mut model) = model.lock()
                     && model.view == View::Pairing
@@ -1426,6 +1434,29 @@ pub async fn worker(
                 let retry_resume = apply_status_update(&model, status, backend);
                 if retry_resume {
                     enqueue_auto_resume(&control_tx, &model, &resume_generation, &auto_resume_busy);
+                }
+                let scan = model.lock().ok().is_some_and(|mut model| {
+                    let active = model.server.status.networks.iter().find(|network| {
+                        Some(network.id.as_str()) == model.server.status.active_network.as_deref()
+                    });
+                    let offline = active.is_some_and(|network| {
+                        !network.members.iter().any(|member| member.connected)
+                    });
+                    if offline
+                        && model
+                            .commute_scan_at
+                            .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+                    {
+                        model.commute_discovered.clear();
+                        model.commute_scan_at = Some(std::time::Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if scan {
+                    commute_token = commute_token.wrapping_add(1);
+                    spawn_discovery_round(&actions_tx, commute_token, Duration::ZERO);
                 }
             }
             Action::StatusSubscriptionError(err) => {

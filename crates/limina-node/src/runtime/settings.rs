@@ -49,6 +49,25 @@ pub(super) fn apply_settings_patch_for(
         }
         settings.pointer_scale = f64::from(milli) / 1000.0;
     }
+    settings.peer_pointer_scales = settings
+        .peer_pointer_scales
+        .iter()
+        .map(|(peer, milli)| (peer.to_ascii_lowercase(), *milli))
+        .collect();
+    if let Some(scales) = patch.peer_pointer_scales.clone() {
+        settings.peer_pointer_scales.clear();
+        for (peer, milli) in scales {
+            if peer.len() != 32 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("peer pointer scale keys must be peer ids".to_owned());
+            }
+            if !(200..=5000).contains(&milli) {
+                return Err("peer pointer scale must be between 0.2 and 5.0".to_owned());
+            }
+            settings
+                .peer_pointer_scales
+                .insert(peer.to_ascii_lowercase(), milli);
+        }
+    }
     if let Some(shortcut) = patch.edge_suppress_shortcut.as_ref() {
         settings.edge_suppress_shortcut = shortcut.trim().to_owned();
     }
@@ -223,6 +242,7 @@ impl Runtime {
             }
         };
         let mut next_scaler = self.pointer_scaler.clone();
+        self.peer_pointer_scalers.clear();
         if let Some(milli) = patch.pointer_scale_milli {
             if !next_scaler.set_scale(f64::from(milli) / 1000.0) {
                 let _ = reply.send(Reply::coded(
@@ -309,6 +329,7 @@ impl Runtime {
             status.edge_dwell_ms = settings.edge_dwell_ms;
             status.edge_push_px = settings.edge_push_px;
             status.pointer_scale_milli = (settings.pointer_scale * 1000.0).round() as u16;
+            status.peer_pointer_scales = settings.peer_pointer_scales.clone();
             status.edge_suppressed = self.edge_state.suppress.active();
             status.edge_suppress_shortcut = settings.effective_edge_suppress_shortcut();
             status.edge_suppress_notice = self.edge_state.suppress.notice(Instant::now());

@@ -43,6 +43,7 @@ jobs:
       - name: Installer checks
         run: |
           sh packaging/test-get-limina.sh
+          sh packaging/test-uninstall-retention.sh
           python3 tools/check_packaging_security.py
       - name: Test
         run: cargo test --workspace --all-targets

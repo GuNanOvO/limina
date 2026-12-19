@@ -723,6 +723,7 @@ struct Runtime {
     settings: LocalSettings,
     shortcut_filter: InboundShortcutFilter,
     pointer_scaler: PointerScaler,
+    peer_pointer_scalers: HashMap<PeerId, PointerScaler>,
     events_tx: mpsc::Sender<Event>,
     pending_lease: Option<PendingLease>,
     input_telemetry: InputTelemetry,
@@ -1545,6 +1546,7 @@ mod local_settings_tests {
             edge_dwell_ms: Some(250),
             edge_push_px: Some(120),
             pointer_scale_milli: Some(1500),
+            peer_pointer_scales: None,
             edge_suppress_shortcut: Some("Ctrl+Alt+Shift+Pause".to_owned()),
             remote_unlock: Some(true),
             allow_admin_windows: Some(true),
@@ -1884,6 +1886,7 @@ mod runtime_event_tests {
             settings,
             shortcut_filter: InboundShortcutFilter::new(Vec::new()),
             pointer_scaler: PointerScaler::default(),
+            peer_pointer_scalers: HashMap::new(),
             events_tx,
             pending_lease: None,
             input_telemetry: InputTelemetry::default(),
@@ -13949,5 +13952,30 @@ mod runtime_event_tests {
             Some(2),
             "a non-opener cannot spoof another owner"
         );
+    }
+    #[tokio::test]
+    async fn per_peer_pointer_scale_overrides_only_its_source() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let source = PeerId([0x77; 16]);
+        let other = PeerId([0x78; 16]);
+        runtime
+            .settings
+            .peer_pointer_scales
+            .insert(hex(&source.0), 2000);
+        let mut events = vec![InputEvent {
+            kind: 2,
+            code: 0,
+            value: 10,
+        }];
+        runtime.apply_peer_pointer_scale(source, &mut events);
+        assert_eq!(events[0].value, 20);
+        let mut untouched = vec![InputEvent {
+            kind: 2,
+            code: 0,
+            value: 10,
+        }];
+        runtime.apply_peer_pointer_scale(other, &mut untouched);
+        assert_eq!(untouched[0].value, 10);
     }
 }

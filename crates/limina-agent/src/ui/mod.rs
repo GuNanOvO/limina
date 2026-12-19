@@ -432,6 +432,11 @@ fn merge_receiver_changes(
         &after.pointer_scale_milli,
     );
     merge_changed(
+        &mut real.peer_pointer_scales,
+        &before.peer_pointer_scales,
+        &after.peer_pointer_scales,
+    );
+    merge_changed(
         &mut real.edge_suppress_shortcut,
         &before.edge_suppress_shortcut,
         &after.edge_suppress_shortcut,
@@ -491,6 +496,11 @@ pub(crate) fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) 
         &mut real.draft.receiver,
         &before.draft.receiver,
         &after.draft.receiver,
+    );
+    merge_changed(
+        &mut real.commute_hint_dismissed,
+        &before.commute_hint_dismissed,
+        &after.commute_hint_dismissed,
     );
     merge_changed(
         &mut real.draft.device_name_draft,
@@ -840,6 +850,33 @@ impl AgentApp {
                     Self::nav_bar(ui, &model, &self.actions);
                 });
             topbar_rect = nav.response.rect;
+        }
+        if let Some((network_id, network_name, signature)) = crate::model::commute_candidate(&model)
+            && model.commute_hint_dismissed.as_deref() != Some(signature.as_str())
+        {
+            egui::TopBottomPanel::top("limina-commute-hint")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::topbar())
+                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::i18n::format(
+                            Key::SettingsCommuteHint,
+                            &[("network", &network_name)],
+                        ));
+                        if ui.button(t(Key::SettingsCommuteSwitch)).clicked() {
+                            model.commute_hint_dismissed = Some(signature.clone());
+                            let _ = self
+                                .actions
+                                .send(Action::NetworkActivate(network_id.clone()));
+                        }
+                        if ui.button(t(Key::SettingsCommuteDismiss)).clicked() {
+                            model.commute_hint_dismissed = Some(signature.clone());
+                        }
+                    });
+                });
         }
         let mut scroll_offset = 0.0_f32;
         egui::CentralPanel::default()

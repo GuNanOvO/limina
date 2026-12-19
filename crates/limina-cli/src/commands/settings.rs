@@ -388,6 +388,7 @@ fn tuning_json(status: &limina_ipc::Status) -> serde_json::Value {
         "edge_dwell_ms": status.edge_dwell_ms,
         "edge_push_px": status.edge_push_px,
         "pointer_scale": f64::from(status.pointer_scale_milli) / 1000.0,
+        "peer_pointer_scales": status.peer_pointer_scales,
     })
 }
 
@@ -401,6 +402,14 @@ fn tuning_lines(status: &limina_ipc::Status) -> Vec<String> {
             f64::from(status.pointer_scale_milli) / 1000.0
         ),
     ]
+    .into_iter()
+    .chain(status.peer_pointer_scales.iter().map(|(peer, milli)| {
+        format!(
+            "peer_pointer_scale: {peer} {:.3}",
+            f64::from(*milli) / 1000.0
+        )
+    }))
+    .collect()
 }
 
 fn tuning_patch(
@@ -408,11 +417,13 @@ fn tuning_patch(
     edge_dwell_ms: Option<u64>,
     edge_push_px: Option<u16>,
     pointer_scale: Option<f64>,
+    peer_pointer_scale: Vec<String>,
 ) -> Result<SettingsPatch, String> {
     if corner_deadzone_px.is_none()
         && edge_dwell_ms.is_none()
         && edge_push_px.is_none()
         && pointer_scale.is_none()
+        && peer_pointer_scale.is_empty()
     {
         return Err(
             "tuning set requires --corner-deadzone-px, --edge-dwell-ms, --edge-push-px, or --pointer-scale"
@@ -437,11 +448,30 @@ fn tuning_patch(
         }
         None => None,
     };
+    let peer_pointer_scales = if peer_pointer_scale.is_empty() {
+        None
+    } else {
+        let mut scales = std::collections::BTreeMap::new();
+        for entry in peer_pointer_scale {
+            let (peer, milli) = entry
+                .rsplit_once('=')
+                .ok_or_else(|| "invalid peer pointer scale".to_owned())?;
+            let milli = milli
+                .parse::<u16>()
+                .map_err(|_| "invalid peer pointer scale".to_owned())?;
+            if !(200..=5000).contains(&milli) {
+                return Err("--peer-pointer-scale must be between 0.2 and 5.0".to_owned());
+            }
+            scales.insert(peer.to_owned(), milli);
+        }
+        Some(scales)
+    };
     Ok(SettingsPatch {
         corner_deadzone_px,
         edge_dwell_ms,
         edge_push_px,
         pointer_scale_milli,
+        peer_pointer_scales,
         ..SettingsPatch::default()
     })
 }
@@ -466,13 +496,23 @@ pub(crate) fn tuning_command(socket: &Path, action: TuningCommand) -> ExitCode {
             edge_dwell_ms,
             edge_push_px,
             pointer_scale,
+            peer_pointer_scale,
             json,
         } => {
+            let mut peer_pointer_scale = peer_pointer_scale;
+            if !peer_pointer_scale.is_empty()
+                && let Ok(status) = fetch_status_detailed(socket)
+            {
+                for (peer, milli) in status.peer_pointer_scales {
+                    peer_pointer_scale.push(format!("{peer}={}", f64::from(milli) / 1000.0));
+                }
+            }
             let patch = match tuning_patch(
                 corner_deadzone_px,
                 edge_dwell_ms,
                 edge_push_px,
                 pointer_scale,
+                peer_pointer_scale,
             ) {
                 Ok(patch) => patch,
                 Err(err) => return fail_for(json, err),
@@ -633,23 +673,25 @@ mod tests {
         assert!(lines.contains("edge_dwell_ms:     250"));
         assert!(lines.contains("pointer_scale:     1.250"));
 
-        let patch = tuning_patch(Some(0), Some(0), Some(0), Some(0.2)).expect("minimum tuning");
+        let patch =
+            tuning_patch(Some(0), Some(0), Some(0), Some(0.2), Vec::new()).expect("minimum tuning");
         assert_eq!(patch.corner_deadzone_px, Some(0));
         assert_eq!(patch.edge_dwell_ms, Some(0));
         assert_eq!(patch.pointer_scale_milli, Some(200));
-        let patch = tuning_patch(None, None, None, Some(5.0)).expect("maximum scale");
+        let patch = tuning_patch(None, None, None, Some(5.0), Vec::new()).expect("maximum scale");
         assert_eq!(patch.pointer_scale_milli, Some(5000));
-        let patch = tuning_patch(None, None, None, Some(1.25)).expect("fractional scale");
+        let patch =
+            tuning_patch(None, None, None, Some(1.25), Vec::new()).expect("fractional scale");
         assert_eq!(patch.pointer_scale_milli, Some(1250));
         assert_eq!(
-            tuning_patch(None, None, None, None).expect_err("no fields"),
+            tuning_patch(None, None, None, None, Vec::new()).expect_err("no fields"),
             "tuning set requires --corner-deadzone-px, --edge-dwell-ms, --edge-push-px, or --pointer-scale"
         );
-        assert!(tuning_patch(Some(129), None, None, None).is_err());
-        assert!(tuning_patch(None, Some(5001), None, None).is_err());
-        assert!(tuning_patch(None, None, Some(30), None).is_err());
-        assert!(tuning_patch(None, None, None, Some(0.19)).is_err());
-        assert!(tuning_patch(None, None, None, Some(f64::NAN)).is_err());
+        assert!(tuning_patch(Some(129), None, None, None, Vec::new()).is_err());
+        assert!(tuning_patch(None, Some(5001), None, None, Vec::new()).is_err());
+        assert!(tuning_patch(None, None, Some(30), None, Vec::new()).is_err());
+        assert!(tuning_patch(None, None, None, Some(0.19), Vec::new()).is_err());
+        assert!(tuning_patch(None, None, None, Some(f64::NAN), Vec::new()).is_err());
     }
 
     #[test]

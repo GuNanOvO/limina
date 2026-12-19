@@ -435,6 +435,11 @@ edge_push_medium = "Medium"
 edge_push_strong = "Strong"
 boundary_push_range = "Edge push strength is invalid"
 pointer_scale = "Mouse speed"
+peer_pointer_scale = "Per-device mouse speed"
+peer_pointer_override = "Custom"
+commute_hint = "This network is offline. Switch to {network}?"
+commute_switch = "Switch"
+commute_dismiss = "Not now"
 receiver_offline = "Connect to Limina to change settings on this device."
 
 [dialog]

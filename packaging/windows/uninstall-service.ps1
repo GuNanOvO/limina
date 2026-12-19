@@ -1,4 +1,8 @@
-param([string]$ServiceName = "LiminaNode")
+param(
+    [string]$ServiceName = "LiminaNode",
+    [switch]$PurgeData,
+    [string]$DataRoot = ""
+)
 
 $ErrorActionPreference = "Stop"
 
@@ -8,6 +12,22 @@ function Assert-Administrator {
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw "Run this script from an elevated PowerShell."
     }
+}
+
+function Invoke-PurgeData {
+    if ($DataRoot -eq "") {
+        $DataRoot = Join-Path $env:ProgramData "Limina"
+        $allowCustom = $false
+    } else {
+        $allowCustom = $true
+    }
+    $purge = Join-Path $PSScriptRoot "purge-data.ps1"
+    if (-not (Test-Path -LiteralPath $purge -PathType Leaf)) {
+        throw "purge helper not found: $purge"
+    }
+    $arguments = @{ DataRoot = $DataRoot; ConfirmPurge = $true }
+    if ($allowCustom) { $arguments.AllowCustomRoot = $true }
+    & $purge @arguments
 }
 
 function Wait-ServiceState([string]$Name, [string]$Desired, [int]$Seconds) {
@@ -30,6 +50,9 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
     if (-not (Wait-ServiceState $ServiceName "Stopped" 60)) {
         throw "service did not reach Stopped: $ServiceName"
     }
+    if ($PurgeData) {
+        Invoke-PurgeData
+    }
     # The SCM keeps the service key until every handle is released, so wait
     # for the delete to actually take effect before reporting success.
     & sc.exe delete $ServiceName | Out-Null
@@ -40,6 +63,9 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
     Write-Output "removed service $ServiceName"
 } else {
     Write-Output "service does not exist: $ServiceName"
+    if ($PurgeData) {
+        Invoke-PurgeData
+    }
 }
 
 try {
