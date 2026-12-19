@@ -12,6 +12,12 @@ pub const VISUAL_RING_MS: u32 = 300;
 pub const VISUAL_EDGE_THICKNESS: i32 = 6;
 pub const VISUAL_RING_RADIUS: i32 = 28;
 pub const VISUAL_RING_STROKE: i32 = 4;
+/// Cue colour shared by every renderer. The Wayland layer-shell and X11
+/// overlays premultiply these channels; Windows writes them into a layered
+/// BGRA surface. GNOME Shell keeps the matching `#ff5c9e` CSS value.
+pub const VISUAL_CUE_RED: u8 = 255;
+pub const VISUAL_CUE_GREEN: u8 = 92;
+pub const VISUAL_CUE_BLUE: u8 = 158;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,8 +162,11 @@ pub fn cue_alpha(elapsed_ms: u32, duration_ms: u32) -> f32 {
         return 0.0;
     }
     let t = elapsed_ms as f32 / duration_ms as f32;
-    let fade_in = (t / 0.12).min(1.0);
-    let fade_out = (1.0 - t).powf(1.6);
+    // Snap to full opacity quickly, hold it, then fade over the last 30% of
+    // the cue. The previous monotonic decay peaked well below 1.0, which made
+    // the six-pixel edge band hard to see against bright desktops.
+    let fade_in = (t / 0.08).min(1.0);
+    let fade_out = ((1.0 - t) / 0.30).min(1.0);
     (fade_in * fade_out).clamp(0.0, 1.0)
 }
 
@@ -227,7 +236,8 @@ mod tests {
     #[test]
     fn cue_motion_envelopes_are_bounded_and_end_clean() {
         assert_eq!(cue_alpha(0, 350), 0.0);
-        assert!(cue_alpha(40, 350) > 0.0);
+        assert_eq!(cue_alpha(40, 350), 1.0);
+        assert!(cue_alpha(300, 350) < 0.5);
         assert_eq!(cue_alpha(350, 350), 0.0);
         assert!(ring_radius(0.0) < ring_radius(1.0));
         assert_eq!(ring_radius(0.0), 15);

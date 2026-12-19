@@ -70,9 +70,9 @@ const VISUAL_NAMESPACE: &str = "limina-visual";
 /// Keep a single passive overlay buffer bounded so a malformed or huge output
 /// cannot force an unbounded shared-memory allocation.
 const VISUAL_MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
-const VISUAL_PINK_RED: u32 = 255;
-const VISUAL_PINK_GREEN: u32 = 120;
-const VISUAL_PINK_BLUE: u32 = 180;
+const VISUAL_PINK_RED: u32 = limina_ipc::VISUAL_CUE_RED as u32;
+const VISUAL_PINK_GREEN: u32 = limina_ipc::VISUAL_CUE_GREEN as u32;
+const VISUAL_PINK_BLUE: u32 = limina_ipc::VISUAL_CUE_BLUE as u32;
 const VISUAL_SIDES: [CueSide; 4] = [CueSide::Left, CueSide::Right, CueSide::Top, CueSide::Bottom];
 
 /// Edges may be reported one logical pixel off due to fractional scaling.

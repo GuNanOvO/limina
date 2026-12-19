@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use limina_ipc::{
-    VISUAL_EDGE_THICKNESS, VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect, cue_alpha,
-    edge_flash_rect, ring_radius,
+    VISUAL_CUE_BLUE, VISUAL_CUE_GREEN, VISUAL_CUE_RED, VISUAL_EDGE_THICKNESS, VISUAL_RING_STROKE,
+    VisualCue, VisualCueKind, VisualRect, cue_alpha, edge_flash_rect, ring_radius,
 };
 use limina_proto::Side;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
@@ -36,9 +36,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-const PINK: [u8; 3] = [255, 105, 180];
-const EDGE_MAX_OPACITY: f32 = 0.55;
-const RING_MAX_OPACITY: f32 = 0.80;
+const PINK: [u8; 3] = [VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE];
+const EDGE_MAX_OPACITY: f32 = 0.95;
+const RING_MAX_OPACITY: f32 = 0.95;
 const MAX_CUE_DURATION_MS: u32 = 1000;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_SURFACE_DIMENSION: i32 = 16_384;

@@ -58,9 +58,9 @@ pub use transport::{
 #[cfg(windows)]
 pub use transport::{connect_privileged, connect_user, verify_authenticode};
 pub use visual::{
-    VISUAL_EDGE_FLASH_MS, VISUAL_EDGE_THICKNESS, VISUAL_RING_MS, VISUAL_RING_RADIUS,
-    VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect, cue_alpha, edge_flash_rect,
-    edge_point, ring_radius,
+    VISUAL_CUE_BLUE, VISUAL_CUE_GREEN, VISUAL_CUE_RED, VISUAL_EDGE_FLASH_MS, VISUAL_EDGE_THICKNESS,
+    VISUAL_RING_MS, VISUAL_RING_RADIUS, VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect,
+    cue_alpha, edge_flash_rect, edge_point, ring_radius,
 };
 
 /// Resolve the daemon control endpoint. `LIMINA_CONTROL_SOCKET` overrides

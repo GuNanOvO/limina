@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use limina_ipc::{
-    VISUAL_EDGE_THICKNESS, VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect, cue_alpha,
-    edge_flash_rect, ring_radius,
+    VISUAL_CUE_BLUE, VISUAL_CUE_GREEN, VISUAL_CUE_RED, VISUAL_EDGE_THICKNESS, VISUAL_RING_STROKE,
+    VisualCue, VisualCueKind, VisualRect, cue_alpha, edge_flash_rect, ring_radius,
 };
 use limina_proto::Side;
 use serde_json::{Value, json};
@@ -32,9 +32,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const SCREEN_POLL: Duration = Duration::from_millis(250);
 const STATUS_POLL: Duration = Duration::from_millis(50);
 const REPORT_RETRY: Duration = Duration::from_millis(1000);
-/// Soft pink used by the passive visual-cue overlay.
-const VISUAL_CUE_RGB: (u8, u8, u8) = (255, 143, 184);
-const VISUAL_CUE_MAX_ALPHA: u8 = 220;
+/// Opaque pink used by the passive visual-cue overlay.
+const VISUAL_CUE_RGB: (u8, u8, u8) = (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE);
+const VISUAL_CUE_MAX_ALPHA: u8 = 255;
 const RING_SEGMENTS: usize = 48;
 /// XFixes 2.0 introduced `SetWindowShapeRegion` with `ShapeInput`.
 const XFIXES_SHAPE_MAJOR: u32 = 2;
@@ -1513,7 +1513,7 @@ mod tests {
             edge_flash_rect(rect, Side::Right, VISUAL_EDGE_THICKNESS).unwrap()
         );
         assert_eq!(frame.bands[0].width, VISUAL_EDGE_THICKNESS);
-        assert!(frame.alpha > 0 && frame.alpha <= VISUAL_CUE_MAX_ALPHA);
+        assert_eq!(frame.alpha, VISUAL_CUE_MAX_ALPHA);
         assert!(frame.ring.is_none());
 
         let identify = VisualCue::identify_screen(2, 0);
@@ -1569,8 +1569,8 @@ mod tests {
             blue_mask: 0x0000_00ff,
         };
         assert_eq!(argb_pixel(visual, 0), 0x0000_0000);
-        assert_eq!(argb_pixel(visual, 0x80), 0x8080_485c);
-        assert_eq!(argb_pixel(visual, 0xff), 0xffff_8fb8);
+        assert_eq!(argb_pixel(visual, 0x80), 0x8080_2e4f);
+        assert_eq!(argb_pixel(visual, 0xff), 0xffff_5c9e);
 
         assert!(rgb_masks_supported(0x00ff_0000, 0x0000_ff00, 0x0000_00ff));
         assert!(!rgb_masks_supported(0x3ff0_0000, 0x000f_fc00, 0x0000_03ff));

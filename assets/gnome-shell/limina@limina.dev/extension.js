@@ -26,7 +26,7 @@ const LATCH_TIMEOUT_MS = 1500;
 const VISUAL_EDGE_THICKNESS = 6;
 const VISUAL_RING_RADIUS = 28;
 const VISUAL_RING_STROKE = 4;
-const VISUAL_CUE_COLOR = '#ff8fb8';
+const VISUAL_CUE_COLOR = '#ff5c9e';
 const VISUAL_TICK_MS = 16;
 const VISUAL_SIDES = ['left', 'right', 'top', 'bottom'];
 
