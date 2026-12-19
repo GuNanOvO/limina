@@ -26,8 +26,7 @@ use std::time::{Duration, Instant};
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, EXPLICIT_ACCESS_W, GetSecurityInfo,
@@ -94,8 +93,8 @@ const CLIENT_OPEN_FLAGS: u32 =
 // specific rights instead of GENERIC_WRITE.
 const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | (FILE_GENERIC_WRITE & !FILE_APPEND_DATA);
 // The daemon creates every instance, which requires FILE_CREATE_PIPE_INSTANCE
-// (included in GENERIC_WRITE).
-const SERVER_ACCESS: u32 = GENERIC_READ | GENERIC_WRITE;
+// (included in the specific FILE_GENERIC_WRITE mask).
+const SERVER_ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
 const SECURITY_DESCRIPTOR_REVISION_1: u32 = 1;
 /// Owner LocalSystem; only LocalSystem may connect or create pipe instances.
 const PRIVILEGED_HELPER_SDDL: &str = "O:SYD:(A;;GA;;;SY)";
