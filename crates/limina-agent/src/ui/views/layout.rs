@@ -4,8 +4,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
 use crate::model::{
-    Action, CalibrationDrag, CalibrationUi, ConfirmKind, DeviceDirectory, Model, OverlayRestore,
-    RemoteCalibration, SavedCalibrationAnchors, action_enabled, editable_network_name,
+    Action, CalibrationDrag, CalibrationSeamDraft, CalibrationUi, ConfirmKind, DeviceDirectory,
+    Model, OverlayRestore, RemoteCalibration, action_enabled, editable_network_name,
     local_input_missing, normalized_network_name, topology_edit_action,
 };
 
@@ -627,16 +627,12 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             ui,
             &topology,
             local,
-            &names,
             CalibrationContext {
-                network_id: &network.id,
                 peer_outputs: &model.server.status.peer_outputs,
                 peers: &model.server.status.peers,
                 local_layout: model.server.status.layout.as_ref(),
-                error: &mut model.error,
             },
             &mut model.calibration,
-            actions,
         );
         ui.add_space(10.0);
         for node in &nodes {
@@ -858,16 +854,10 @@ fn side_extent(output: &limina_proto::OutputAnnounce, side: limina_proto::Side) 
     }
 }
 
-fn default_calibration_values(local_extent: f32, remote_extent: f32) -> [f32; 4] {
-    [0.0, local_extent.max(1.0), 0.0, remote_extent.max(1.0)]
-}
-
 struct CalibrationContext<'a> {
-    network_id: &'a str,
     peer_outputs: &'a [limina_ipc::PeerOutputs],
     peers: &'a [limina_ipc::PeerView],
     local_layout: Option<&'a limina_proto::LayoutAnnounce>,
-    error: &'a mut Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1025,19 +1015,18 @@ fn calibratable_seams(
     edges
 }
 
+/// Start the shared calibration session from the Layout view. The session
+/// itself is edited on the per-output overlays, never inline here.
 fn calibration_panel(
     ui: &mut egui::Ui,
     topology: &limina_layout::Topology,
     local: Option<limina_proto::PeerId>,
-    names: &DeviceDirectory,
     context: CalibrationContext<'_>,
     calibration: &mut CalibrationUi,
-    actions: &UnboundedSender<Action>,
 ) {
     let Some(local) = local else {
         return;
     };
-    let state = calibration;
     let edges = calibratable_seams(
         topology,
         local,
@@ -1045,323 +1034,42 @@ fn calibration_panel(
         context.peer_outputs,
         context.peers,
     );
-    if !state.open {
-        if AgentApp::secondary_button_enabled(ui, t(Key::LayoutCalibrate), 170.0, !edges.is_empty())
+    if !calibration.open
+        && AgentApp::secondary_button_enabled(ui, t(Key::LayoutCalibrate), 170.0, !edges.is_empty())
             .clicked()
-        {
-            state.begin();
-        }
-        return;
+    {
+        calibration.begin();
     }
-    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-        state.finish(actions);
-        return;
-    }
-    if state.last.elapsed() >= Duration::from_secs(600) {
-        state.finish(actions);
-        return;
-    }
-    if ui.input(|input| input.pointer.any_down()) {
-        state.last = Instant::now();
-    }
-    if edges.is_empty() {
-        state.finish(actions);
-        ui.label(body(t(Key::LayoutCalibrationNoSeam)));
-        return;
-    }
-    if state.seam >= edges.len() {
-        state.seam = 0;
-    }
-    let edge = edges[state.seam];
-    let local_output = context.local_layout.and_then(|layout| {
-        layout
-            .outputs
-            .iter()
-            .find(|output| output.id == edge.from_output)
-            .cloned()
-    });
-    let remote_output = context
-        .peer_outputs
-        .iter()
-        .find(|report| report.peer_id == peer_hex(edge.to))
-        .and_then(|report| {
-            report
-                .outputs
-                .iter()
-                .find(|output| output.id == edge.to_output)
-                .cloned()
-        });
-    let local_end = limina_layout::SeamEnd {
-        peer: local,
-        output: edge.from_output,
-        side: edge.side,
-    };
-    let remote_end = limina_layout::SeamEnd {
-        peer: edge.to,
-        output: edge.to_output,
-        side: edge.side.opposite(),
-    };
-    let key = limina_layout::SeamKey::new(local_end, remote_end);
-    let local_extent = local_output
-        .as_ref()
-        .map(|output| side_extent(output, edge.side))
-        .unwrap_or(1080.0);
-    let remote_extent = remote_output
-        .as_ref()
-        .map(|output| side_extent(output, edge.side.opposite()))
-        .unwrap_or(1080.0);
-    if state.initialized != Some(state.seam) {
-        let current_geometry = local_output
-            .as_ref()
-            .zip(remote_output.as_ref())
-            .map(|(lo, ro)| geometry_for_key(context.network_id, &key, local, lo, ro));
-        if let Some(calibration) = topology.calibration(&key).filter(|cal| {
-            current_geometry
-                .as_ref()
-                .is_none_or(|geometry| !cal.is_stale(geometry))
-        }) {
-            let (u0, u1) = calibration.range(key.first());
-            let (v0, v1) = calibration.range(key.second());
-            let local_first = key.first().peer == local;
-            state.values = if local_first {
-                [u0 as f32, u1 as f32, v0 as f32, v1 as f32]
-            } else {
-                [v0 as f32, v1 as f32, u0 as f32, u1 as f32]
-            };
-        } else {
-            // An uncalibrated or stale seam resets to the whole physical edge.
-            state.values = default_calibration_values(local_extent, remote_extent);
-        }
-        state.initialized = Some(state.seam);
-    }
-    card_frame()
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(semibold(t(Key::LayoutCalibrationTitle), BODY_SIZE));
-            ui.add_space(6.0);
-            let local_name = names.label(&peer_hex(local));
-            let peer_name = names.label(&peer_hex(edge.to));
-            let local_label = format!(
-                "{} · {} · {} {}({})",
-                t(Key::LayoutCalibrationLocalGroup),
-                local_name,
-                t(Key::LayoutCalibrationScreen),
-                edge.from_output + 1,
-                t(side_display(edge.side))
-            );
-            let peer_label = format!(
-                "{} · {} · {} {}({})",
-                t(Key::LayoutCalibrationPeerGroup),
-                peer_name,
-                t(Key::LayoutCalibrationScreen),
-                edge.to_output + 1,
-                t(side_display(edge.side.opposite()))
-            );
-            egui::ComboBox::from_id_salt("limina-calibration-seam")
-                .selected_text(format!("{local_label} ↔ {peer_label}"))
-                .show_ui(ui, |ui| {
-                    for (index, candidate) in edges.iter().enumerate() {
-                        let candidate_local = format!(
-                            "{} · {} · {} {}({})",
-                            t(Key::LayoutCalibrationLocalGroup),
-                            local_name,
-                            t(Key::LayoutCalibrationScreen),
-                            candidate.from_output + 1,
-                            t(side_display(candidate.side))
-                        );
-                        let candidate_peer = format!(
-                            "{} · {} · {} {}({})",
-                            t(Key::LayoutCalibrationPeerGroup),
-                            names.label(&peer_hex(candidate.to)),
-                            t(Key::LayoutCalibrationScreen),
-                            candidate.to_output + 1,
-                            t(side_display(candidate.side.opposite()))
-                        );
-                        if ui
-                            .selectable_label(
-                                index == state.seam,
-                                format!("{candidate_local} ↔ {candidate_peer}"),
-                            )
-                            .clicked()
-                        {
-                            state.seam = index;
-                            state.initialized = None;
-                            state.previewed = None;
-                            state.last_preview = Instant::now() - Duration::from_secs(1);
-                        }
-                    }
-                });
-            ui.add_space(8.0);
-            ui.label(semibold(local_label.clone(), BODY_SIZE));
-            for (index, value) in state.values[..2].iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(label(t(if index == 0 {
-                        Key::LayoutCalibrationStart
-                    } else {
-                        Key::LayoutCalibrationEnd
-                    })));
-                    ui.add(egui::Slider::new(value, 0.0..=local_extent.max(1.0)).show_value(true));
-                });
-            }
-            ui.add_space(6.0);
-            ui.label(semibold(peer_label.clone(), BODY_SIZE));
-            for (offset, value) in state.values[2..].iter_mut().enumerate() {
-                let index = offset + 2;
-                ui.horizontal(|ui| {
-                    ui.label(label(t(if index == 2 {
-                        Key::LayoutCalibrationStart
-                    } else {
-                        Key::LayoutCalibrationEnd
-                    })));
-                    ui.add(egui::Slider::new(value, 0.0..=remote_extent.max(1.0)).show_value(true));
-                });
-            }
-            let normalize = |value: f32, extent: f32| {
-                ((value.max(0.0) / extent.max(1.0)) * 1000.0)
-                    .round()
-                    .clamp(0.0, 1000.0) as u16
-            };
-            let (u0, u1, v0, v1) = if key.first().peer == local {
-                (
-                    normalize(state.values[0], local_extent),
-                    normalize(state.values[1], local_extent),
-                    normalize(state.values[2], remote_extent),
-                    normalize(state.values[3], remote_extent),
-                )
-            } else {
-                (
-                    normalize(state.values[2], remote_extent),
-                    normalize(state.values[3], remote_extent),
-                    normalize(state.values[0], local_extent),
-                    normalize(state.values[1], local_extent),
-                )
-            };
-            let ranges = [u0, u1, v0, v1];
-            let elapsed = state.last_preview.elapsed();
-            if state.session != 0
-                && state.initialized == Some(state.seam)
-                && ((state.previewed != Some(ranges) && elapsed >= Duration::from_millis(33))
-                    || elapsed >= Duration::from_millis(300))
-            {
-                state.seq = state.seq.saturating_add(1);
-                let _ = actions.send(Action::CalibrationPreview {
-                    session: state.session,
-                    seq: state.seq,
-                    seam: key.clone(),
-                    u0,
-                    u1,
-                    v0,
-                    v1,
-                    cursor: None,
-                    x_norm: None,
-                    y_norm: None,
-                });
-                state.previewed = Some(ranges);
-                state.last_preview = Instant::now();
-            }
-            ui.ctx().request_repaint_after(Duration::from_millis(300));
-            let min_span = |extent: f32| (extent * 0.1).max(80.0).min(extent.max(1.0));
-            let valid = state.values[0] >= 0.0
-                && state.values[1] <= local_extent.max(1.0)
-                && state.values[2] >= 0.0
-                && state.values[3] <= remote_extent.max(1.0)
-                && state.values[1] - state.values[0] >= min_span(local_extent)
-                && state.values[3] - state.values[2] >= min_span(remote_extent);
-            if !valid {
-                ui.label(egui::RichText::new(t(Key::LayoutCalibrationInvalid)).color(error_tone()));
-            }
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if AgentApp::primary_button_enabled(ui, t(Key::LayoutCalibrationSave), 110.0, valid)
-                    .clicked()
-                    && let (Some(local_output), Some(remote_output)) =
-                        (local_output.as_ref(), remote_output.as_ref())
-                {
-                    let geometry = if key.first().peer == local {
-                        limina_layout::GeometryFingerprint::new(
-                            context.network_id,
-                            local_output,
-                            remote_output,
-                        )
-                    } else {
-                        limina_layout::GeometryFingerprint::new(
-                            context.network_id,
-                            remote_output,
-                            local_output,
-                        )
-                    };
-                    let (u0, u1, v0, v1) = if key.first().peer == local {
-                        (
-                            f64::from(state.values[0]),
-                            f64::from(state.values[1]),
-                            f64::from(state.values[2]),
-                            f64::from(state.values[3]),
-                        )
-                    } else {
-                        (
-                            f64::from(state.values[2]),
-                            f64::from(state.values[3]),
-                            f64::from(state.values[0]),
-                            f64::from(state.values[1]),
-                        )
-                    };
-                    match limina_layout::SeamCalibration::new(key.clone(), geometry, u0, u1, v0, v1)
-                    {
-                        Ok(calibration) => {
-                            let mut edited = topology.clone();
-                            if let Ok(announce) = edited.set_calibration(local, calibration) {
-                                let _ = actions.send(topology_edit_action(
-                                    announce,
-                                    context.network_id,
-                                    topology.revision(),
-                                ));
-                                state.finish(actions);
-                            } else {
-                                *context.error = Some(t(Key::LayoutCalibrationInvalid).to_owned());
-                            }
-                        }
-                        Err(_) => {
-                            *context.error = Some(t(Key::LayoutCalibrationInvalid).to_owned());
-                        }
-                    }
-                }
-                if AgentApp::secondary_button(ui, t(Key::LayoutCalibrationReset), 140.0).clicked() {
-                    let mut edited = topology.clone();
-                    if let Ok(Some(announce)) = edited.clear_calibration(local, &key) {
-                        let _ = actions.send(topology_edit_action(
-                            announce,
-                            context.network_id,
-                            topology.revision(),
-                        ));
-                    }
-                    state.finish(actions);
-                }
-                if AgentApp::secondary_button(ui, t(Key::LayoutCalibrationCancel), 110.0).clicked()
-                {
-                    state.finish(actions);
-                }
-            });
-        });
 }
 
-pub(crate) fn restore_calibration_overlay(ctx: &egui::Context, model: &mut Model) {
-    overlay_restore(ctx, &mut model.calibration);
+pub(crate) fn restore_fallback_overlay(ctx: &egui::Context, model: &mut Model) {
+    fallback_restore(ctx, &mut model.calibration);
 }
 
-fn clear_remote_calibration(
+fn clear_remote_calibrations(
     model: &mut Model,
     actions: &UnboundedSender<Action>,
     notify_source: bool,
 ) {
-    if let Some(remote) = model.calibration.remote.take() {
+    if model.calibration.remotes.is_empty() {
+        return;
+    }
+    let remotes: Vec<RemoteCalibration> = model
+        .calibration
+        .remotes
+        .drain()
+        .map(|(_, remote)| remote)
+        .collect();
+    let mut ended = std::collections::HashSet::new();
+    let mut cancelled = std::collections::HashSet::new();
+    for remote in remotes {
         if remote.gesture_sent {
             let _ = actions.send(Action::CalibrationGesture {
                 session: remote.session,
                 dragging: false,
             });
         }
-        if notify_source {
+        if notify_source && cancelled.insert(remote.session) {
             // The target side cannot end the source's local draft through its
             // own node. Ask the source editor to cancel before clearing our
             // own daemon state so the relay still resolves the peer.
@@ -1369,14 +1077,49 @@ fn clear_remote_calibration(
                 session: remote.session,
                 action: "cancel".to_owned(),
             });
-            model.calibration.remote_ignore_until = Some(Instant::now() + Duration::from_secs(2));
         }
-        let _ = actions.send(Action::CalibrationEnd {
-            session: remote.session,
-        });
+        if ended.insert(remote.session) {
+            let _ = actions.send(Action::CalibrationEnd {
+                session: remote.session,
+            });
+        }
+    }
+    if notify_source {
+        model.calibration.remote_ignore_until = Some(Instant::now() + Duration::from_secs(2));
     }
 }
 
+fn finish_source_session(model: &mut Model, actions: &UnboundedSender<Action>) {
+    if model.calibration.session != 0 {
+        let _ = actions.send(Action::RelayCalibration {
+            session: model.calibration.session,
+            action: "cancel".to_owned(),
+        });
+    }
+    model.calibration.finish(actions);
+}
+
+/// Cancel whichever side of the shared session this agent owns. Used when an
+/// overlay window closes or the shell loses its overlay surfaces.
+pub(crate) fn cancel_calibration(model: &mut Model, actions: &UnboundedSender<Action>) {
+    if model.calibration.open {
+        finish_source_session(model, actions);
+    } else {
+        clear_remote_calibrations(model, actions, true);
+    }
+}
+
+fn prune_remote_calibrations(state: &mut CalibrationUi, now: Instant) {
+    state.remotes.retain(|_, remote| {
+        remote.drag.is_some()
+            || remote.grabbed.is_some()
+            || now.duration_since(remote.last_seen) < Duration::from_secs(3)
+    });
+}
+
+/// A session can carry several seams. The daemon publishes a cue for whichever
+/// seam refreshes last, so the target accumulates one passive draft per seam
+/// and keeps it while its cue keeps arriving.
 pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSender<Action>) {
     if model.calibration.open
         || model
@@ -1384,15 +1127,7 @@ pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSend
             .remote_ignore_until
             .is_some_and(|until| Instant::now() < until)
     {
-        clear_remote_calibration(model, actions, false);
-        return;
-    }
-    if model
-        .calibration
-        .remote
-        .as_ref()
-        .is_some_and(|remote| remote.drag.is_some() || remote.grabbed.is_some())
-    {
+        clear_remote_calibrations(model, actions, false);
         return;
     }
     let Some(cue) = model
@@ -1401,24 +1136,25 @@ pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSend
         .visual_cue
         .as_ref()
         .filter(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration)
+        .cloned()
     else {
-        clear_remote_calibration(model, actions, false);
+        clear_remote_calibrations(model, actions, false);
         return;
     };
-    let (Some(calibration), Some(side)) = (cue.calibration, cue.side) else {
-        model.calibration.remote = None;
-        return;
-    };
-    if model
-        .calibration
-        .remote
-        .as_ref()
-        .is_some_and(|remote| remote.sequence == cue.sequence)
+    let now = Instant::now();
+    prune_remote_calibrations(&mut model.calibration, now);
+    if cue.sequence != 0
+        && cue.sequence == model.calibration.last_cue_sequence
+        && model.calibration.remotes_active()
     {
         return;
     }
+    model.calibration.last_cue_sequence = cue.sequence;
+    let (Some(calibration), Some(side)) = (cue.calibration, cue.side) else {
+        return;
+    };
     let Some(local) = parse_peer_id(&model.server.status.local_peer_id) else {
-        model.calibration.remote = None;
+        clear_remote_calibrations(model, actions, false);
         return;
     };
     let Some(topology) = model
@@ -1428,7 +1164,6 @@ pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSend
         .clone()
         .and_then(|announce| limina_layout::Topology::from_announcement(announce).ok())
     else {
-        model.calibration.remote = None;
         return;
     };
     let Some(edge) = topology
@@ -1437,7 +1172,6 @@ pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSend
         .find(|edge| edge.from == local && edge.from_output == cue.output && edge.side == side)
         .copied()
     else {
-        model.calibration.remote = None;
         return;
     };
     let Some(local_output) = model.server.status.layout.as_ref().and_then(|layout| {
@@ -1446,21 +1180,8 @@ pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSend
             .iter()
             .find(|output| output.id == edge.from_output)
     }) else {
-        model.calibration.remote = None;
         return;
     };
-    let remote_output = model
-        .server
-        .status
-        .peer_outputs
-        .iter()
-        .find(|report| report.peer_id == peer_hex(edge.to))
-        .and_then(|report| {
-            report
-                .outputs
-                .iter()
-                .find(|output| output.id == edge.to_output)
-        });
     let key = limina_layout::SeamKey::new(
         limina_layout::SeamEnd {
             peer: local,
@@ -1473,19 +1194,33 @@ pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSend
             side: edge.side.opposite(),
         },
     );
-    let peer_start = calibration.peer_start.unwrap_or(calibration.start);
-    let peer_end = calibration.peer_end.unwrap_or(calibration.end);
-    let remote_output = remote_output
-        .cloned()
-        .unwrap_or_else(|| limina_proto::OutputAnnounce {
-            id: edge.to_output,
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            scale_milli: 1000,
-            seat: "seat0".to_owned(),
-        });
+    let session = if calibration.session != 0 {
+        calibration.session
+    } else {
+        cue.sequence.max(1)
+    };
+    if model
+        .calibration
+        .remotes
+        .get(&key)
+        .is_some_and(|remote| remote.sequence == cue.sequence && remote.session == session)
+    {
+        return;
+    }
+    let remote_output = model
+        .server
+        .status
+        .peer_outputs
+        .iter()
+        .find(|report| report.peer_id == peer_hex(edge.to))
+        .and_then(|report| {
+            report
+                .outputs
+                .iter()
+                .find(|output| output.id == edge.to_output)
+                .cloned()
+        })
+        .unwrap_or_else(|| fixed_output(edge.to_output));
     let network_id = model
         .server
         .status
@@ -1493,42 +1228,11 @@ pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSend
         .clone()
         .unwrap_or_default();
     let geometry = geometry_for_key(&network_id, &key, local, local_output, &remote_output);
-    let same_seam = model
-        .calibration
-        .remote
-        .as_ref()
-        .is_some_and(|remote| remote.key == key);
-    let prev_local_cursor = same_seam
-        .then(|| {
-            model
-                .calibration
-                .remote
-                .as_ref()
-                .and_then(|remote| remote.local_cursor)
-        })
-        .flatten();
-    let prev_owns = same_seam
-        && model
-            .calibration
-            .remote
-            .as_ref()
-            .is_some_and(|remote| remote.local_owns_cursor);
-    let prev_sent_cursor = same_seam
-        .then(|| {
-            model
-                .calibration
-                .remote
-                .as_ref()
-                .and_then(|remote| remote.last_sent_cursor)
-        })
-        .flatten();
+    let peer_start = calibration.peer_start.unwrap_or(calibration.start);
+    let peer_end = calibration.peer_end.unwrap_or(calibration.end);
     let incoming_cursor = calibration.cursor;
-    let local_owns_cursor = if calibration.cursor.is_some() {
-        false
-    } else {
-        prev_owns
-    };
-    model.calibration.remote = Some(RemoteCalibration {
+    let previous = model.calibration.remotes.get(&key).cloned();
+    let mut remote = RemoteCalibration {
         output: cue.output,
         side,
         start: calibration.start,
@@ -1537,13 +1241,9 @@ pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSend
         peer_end,
         cursor: incoming_cursor,
         sequence: cue.sequence,
-        key,
+        key: key.clone(),
         geometry,
-        session: if calibration.session != 0 {
-            calibration.session
-        } else {
-            cue.sequence.max(1)
-        },
+        session,
         local,
         local_extent: side_extent(local_output, side),
         remote_extent: side_extent(&remote_output, side.opposite()),
@@ -1553,21 +1253,51 @@ pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSend
         grab_origin: None,
         gesture_sent: false,
         last_send: Instant::now() - Duration::from_secs(1),
-        local_cursor: prev_local_cursor,
-        local_owns_cursor,
-        last_sent_cursor: prev_sent_cursor,
-    });
+        local_cursor: None,
+        local_owns_cursor: incoming_cursor.is_none(),
+        last_sent_cursor: None,
+        pending_preview: false,
+        last_seen: now,
+    };
+    if let Some(previous) = previous {
+        if previous.drag.is_some() || previous.grabbed.is_some() {
+            // A cue cannot move the handle the user is holding. Keep local
+            // values and interaction state, but record the cue sequence.
+            remote.start = previous.start;
+            remote.end = previous.end;
+            remote.drag = previous.drag;
+            remote.drag_last = previous.drag_last;
+            remote.grabbed = previous.grabbed;
+            remote.grab_origin = previous.grab_origin;
+            remote.gesture_sent = previous.gesture_sent;
+            remote.local_cursor = previous.local_cursor;
+            remote.local_owns_cursor = previous.local_owns_cursor;
+            remote.last_sent_cursor = previous.last_sent_cursor;
+            remote.last_send = previous.last_send;
+            remote.pending_preview = previous.pending_preview;
+        } else {
+            remote.local_cursor = previous.local_cursor;
+            remote.local_owns_cursor = incoming_cursor.is_none() && previous.local_owns_cursor;
+            remote.last_sent_cursor = previous.last_sent_cursor;
+            remote.last_send = previous.last_send;
+            remote.gesture_sent = previous.gesture_sent;
+            remote.pending_preview = previous.pending_preview;
+        }
+    }
+    model.calibration.remotes.insert(key, remote);
 }
 
-fn overlay_restore(ctx: &egui::Context, state: &mut CalibrationUi) {
-    if !state.overlay_applied {
+/// Undo the Wayland single-window fallback. Multi-output platforms never
+/// enter this path because each output has its own native window.
+fn fallback_restore(ctx: &egui::Context, state: &mut CalibrationUi) {
+    if !state.fallback_applied {
         return;
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
         egui::WindowLevel::Normal,
     ));
-    if let Some(restore) = state.restore.as_ref() {
+    if let Some(restore) = state.fallback_restore.as_ref() {
         if let Some([width, height]) = restore.size {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
         }
@@ -1578,48 +1308,33 @@ fn overlay_restore(ctx: &egui::Context, state: &mut CalibrationUi) {
     // winit may apply the fullscreen/decorations transition after the size
     // command in the same frame. Keep the overlay marked applied for a few
     // frames so the normal window size is resent after that transition.
-    state.restore_attempts = state.restore_attempts.saturating_add(1);
-    if state.restore_attempts < 3 {
+    state.fallback_restore_attempts = state.fallback_restore_attempts.saturating_add(1);
+    if state.fallback_restore_attempts < 3 {
         ctx.request_repaint_after(Duration::from_millis(16));
         return;
     }
-    state.overlay_applied = false;
-    state.overlay_target = None;
-    state.restore = None;
-    state.restore_attempts = 0;
+    state.fallback_applied = false;
+    state.fallback_target = None;
+    state.fallback_restore = None;
+    state.fallback_restore_attempts = 0;
 }
 
-fn apply_overlay_viewport(
+/// Wayland does not let a toplevel choose its output or exact geometry, so the
+/// existing single-window overlay is retained: one fullscreen surface on
+/// whichever output the compositor assigns. This is deliberately not reported
+/// as multi-output support.
+fn apply_fallback_viewport(
     ctx: &egui::Context,
     state: &mut CalibrationUi,
     output: &limina_proto::OutputAnnounce,
-    native_wayland: bool,
     window_size: [f32; 2],
 ) {
     let target = (output.id, output.x, output.y, output.width, output.height);
-    if state.overlay_applied {
-        if state.overlay_target == Some(target) {
-            return;
-        }
-        if native_wayland {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-        } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                output.x as f32,
-                output.y as f32,
-            )));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                f32::from(output.width),
-                f32::from(output.height),
-            )));
-        }
-        state.overlay_target = Some(target);
+    if state.fallback_applied {
+        state.fallback_target = Some(target);
         return;
     }
     let viewport = ctx.input(|input| input.viewport().clone());
-    // X11 does not always expose `inner_rect` before the first resize. Fall
-    // back to egui's screen rect so leaving the overlay can never strand the
-    // normal window at the calibration viewport size.
     let fallback = ctx.screen_rect();
     let size = viewport
         .inner_rect
@@ -1629,7 +1344,7 @@ fn apply_overlay_viewport(
         .outer_rect
         .map(|rect| [rect.min.x, rect.min.y])
         .or(Some([fallback.min.x, fallback.min.y]));
-    state.restore = Some(OverlayRestore {
+    state.fallback_restore = Some(OverlayRestore {
         size: Some(size),
         position,
     });
@@ -1637,33 +1352,35 @@ fn apply_overlay_viewport(
     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
         egui::WindowLevel::AlwaysOnTop,
     ));
-    if native_wayland {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-    } else {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-            output.x as f32,
-            output.y as f32,
-        )));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-            f32::from(output.width),
-            f32::from(output.height),
-        )));
-    }
-    state.overlay_applied = true;
-    state.overlay_target = Some(target);
+    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+    state.fallback_applied = true;
+    state.fallback_target = Some(target);
 }
 
-struct SourceOverlay {
-    topology: limina_layout::Topology,
-    key: limina_layout::SeamKey,
-    network_id: String,
-    local: limina_proto::PeerId,
-    output: limina_proto::OutputAnnounce,
-    remote_output: limina_proto::OutputAnnounce,
-    side: limina_proto::Side,
-    local_extent: f32,
-    remote_extent: f32,
+/// One physical output that owns a calibration overlay window.
+#[derive(Debug, Clone)]
+pub(crate) struct CalibrationOutputOverlay {
+    pub(crate) output: limina_proto::OutputAnnounce,
+    pub(crate) role: CalibrationOverlayRole,
+    /// Only the seams adjacent to this output. A seam appears on exactly one
+    /// source output; the peer side never duplicates it onto other outputs.
+    pub(crate) seams: Vec<CalibrationSeamOverlay>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalibrationOverlayRole {
+    Source,
+    Target,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CalibrationSeamOverlay {
+    pub(crate) key: limina_layout::SeamKey,
+    pub(crate) side: limina_proto::Side,
+    pub(crate) local_extent: f32,
+    pub(crate) remote_extent: f32,
+    pub(crate) local_first: bool,
+    pub(crate) geometry: limina_proto::GeometryFingerprint,
 }
 
 fn geometry_for_key(
@@ -1680,86 +1397,191 @@ fn geometry_for_key(
     }
 }
 
-fn source_overlay(model: &Model) -> Option<SourceOverlay> {
-    let local = parse_peer_id(&model.server.status.local_peer_id)?;
-    let announce = model.server.status.topology.clone()?;
-    let topology = limina_layout::Topology::from_announcement(announce).ok()?;
-    let edges = calibratable_seams(
-        &topology,
-        local,
-        model.server.status.layout.as_ref(),
-        &model.server.status.peer_outputs,
-        &model.server.status.peers,
-    );
-    if edges.is_empty() {
-        return None;
+fn fixed_output(id: u16) -> limina_proto::OutputAnnounce {
+    limina_proto::OutputAnnounce {
+        id,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale_milli: 1000,
+        seat: "seat0".to_owned(),
     }
-    let state = &model.calibration;
-    let edge = edges[state.seam.min(edges.len() - 1)];
-    let output = model
-        .server
-        .status
-        .layout
-        .as_ref()?
-        .outputs
-        .iter()
-        .find(|output| output.id == edge.from_output)?
-        .clone();
-    let remote_output = model
+}
+
+fn remote_output_announce(
+    model: &Model,
+    peer: limina_proto::PeerId,
+    output: u16,
+) -> Option<limina_proto::OutputAnnounce> {
+    model
         .server
         .status
         .peer_outputs
         .iter()
-        .find(|report| report.peer_id == peer_hex(edge.to))
+        .find(|report| report.peer_id == peer_hex(peer))
         .and_then(|report| {
             report
                 .outputs
                 .iter()
-                .find(|output| output.id == edge.to_output)
-        });
-    let local_extent = side_extent(&output, edge.side);
-    let remote_extent = remote_output
-        .map(|output| side_extent(output, edge.side.opposite()))
-        .unwrap_or(1080.0);
-    let remote_output = remote_output
-        .cloned()
-        .unwrap_or_else(|| limina_proto::OutputAnnounce {
-            id: edge.to_output,
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            scale_milli: 1000,
-            seat: "seat0".to_owned(),
-        });
-    let key = limina_layout::SeamKey::new(
-        limina_layout::SeamEnd {
-            peer: local,
-            output: edge.from_output,
-            side: edge.side,
-        },
-        limina_layout::SeamEnd {
-            peer: edge.to,
-            output: edge.to_output,
-            side: edge.side.opposite(),
-        },
-    );
-    Some(SourceOverlay {
-        topology,
-        key,
-        network_id: model
-            .server
-            .status
-            .active_network
-            .clone()
-            .unwrap_or_default(),
+                .find(|candidate| candidate.id == output)
+                .cloned()
+        })
+}
+
+/// Every local physical output in the active session, each with exactly the
+/// seams that touch it. Empty means no overlay window may exist.
+pub(crate) fn calibration_outputs(model: &Model) -> Vec<CalibrationOutputOverlay> {
+    let Some(local) = parse_peer_id(&model.server.status.local_peer_id) else {
+        return Vec::new();
+    };
+    if model.calibration.open {
+        source_calibration_outputs(model, local)
+    } else if model.calibration.remotes_active() {
+        target_calibration_outputs(model, local)
+    } else {
+        Vec::new()
+    }
+}
+
+fn source_calibration_outputs(
+    model: &Model,
+    local: limina_proto::PeerId,
+) -> Vec<CalibrationOutputOverlay> {
+    let Some(layout) = model.server.status.layout.as_ref() else {
+        return Vec::new();
+    };
+    let Some(topology) = model
+        .server
+        .status
+        .topology
+        .clone()
+        .and_then(|announce| limina_layout::Topology::from_announcement(announce).ok())
+    else {
+        return Vec::new();
+    };
+    let edges = calibratable_seams(
+        &topology,
         local,
-        output,
-        remote_output,
-        side: edge.side,
-        local_extent,
-        remote_extent,
-    })
+        Some(layout),
+        &model.server.status.peer_outputs,
+        &model.server.status.peers,
+    );
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    let network_id = model
+        .server
+        .status
+        .active_network
+        .clone()
+        .unwrap_or_default();
+    let mut grouped: std::collections::BTreeMap<u16, Vec<CalibrationSeamOverlay>> =
+        std::collections::BTreeMap::new();
+    for edge in edges {
+        let Some(local_output) = layout
+            .outputs
+            .iter()
+            .find(|candidate| candidate.id == edge.from_output)
+        else {
+            // An edge for an output the compositor has not announced cannot
+            // be positioned honestly, so it gets no overlay.
+            continue;
+        };
+        let remote_output = remote_output_announce(model, edge.to, edge.to_output)
+            .unwrap_or_else(|| fixed_output(edge.to_output));
+        let key = limina_layout::SeamKey::new(
+            limina_layout::SeamEnd {
+                peer: local,
+                output: edge.from_output,
+                side: edge.side,
+            },
+            limina_layout::SeamEnd {
+                peer: edge.to,
+                output: edge.to_output,
+                side: edge.side.opposite(),
+            },
+        );
+        let geometry = geometry_for_key(&network_id, &key, local, local_output, &remote_output);
+        let local_first = key.first.peer == local;
+        grouped
+            .entry(edge.from_output)
+            .or_default()
+            .push(CalibrationSeamOverlay {
+                key,
+                side: edge.side,
+                local_extent: side_extent(local_output, edge.side),
+                remote_extent: side_extent(&remote_output, edge.side.opposite()),
+                local_first,
+                geometry,
+            });
+    }
+    grouped
+        .into_iter()
+        .filter_map(|(id, mut seams)| {
+            let output = layout
+                .outputs
+                .iter()
+                .find(|candidate| candidate.id == id)?
+                .clone();
+            seams.sort_by_key(|seam| seam.side as u8);
+            Some(CalibrationOutputOverlay {
+                output,
+                role: CalibrationOverlayRole::Source,
+                seams,
+            })
+        })
+        .collect()
+}
+
+fn target_calibration_outputs(
+    model: &Model,
+    local: limina_proto::PeerId,
+) -> Vec<CalibrationOutputOverlay> {
+    let Some(layout) = model.server.status.layout.as_ref() else {
+        return Vec::new();
+    };
+    let mut grouped: std::collections::BTreeMap<u16, Vec<CalibrationSeamOverlay>> =
+        std::collections::BTreeMap::new();
+    for remote in model.calibration.remotes.values() {
+        if !layout
+            .outputs
+            .iter()
+            .any(|candidate| candidate.id == remote.output)
+        {
+            // Without the OutputAnnounce rectangle the window cannot be
+            // positioned honestly.
+            continue;
+        }
+        grouped
+            .entry(remote.output)
+            .or_default()
+            .push(CalibrationSeamOverlay {
+                key: remote.key.clone(),
+                side: remote.side,
+                local_extent: remote.local_extent.max(1.0),
+                remote_extent: remote.remote_extent.max(1.0),
+                local_first: remote.key.first.peer == local,
+                geometry: remote.geometry.clone(),
+            });
+    }
+    grouped
+        .into_iter()
+        .filter_map(|(id, mut seams)| {
+            let output = layout
+                .outputs
+                .iter()
+                .find(|candidate| candidate.id == id)?
+                .clone();
+            seams.sort_by_key(|seam| seam.side as u8);
+            seams.dedup_by(|left, right| left.key == right.key);
+            Some(CalibrationOutputOverlay {
+                output,
+                role: CalibrationOverlayRole::Target,
+                seams,
+            })
+        })
+        .collect()
 }
 
 const OVERLAY_ANCHOR_START: f32 = 0.25;
@@ -1767,6 +1589,7 @@ const OVERLAY_ANCHOR_END: f32 = 0.75;
 const OVERLAY_LINE_INSET: f32 = 12.0;
 const OVERLAY_LINE_HIT_THICKNESS: f32 = 32.0;
 const OVERLAY_LASER_CLEARANCE: f32 = 8.0;
+const OVERLAY_DEAD_ZONE_GAP: f32 = 14.0;
 
 fn default_overlay_anchors(local_extent: f32, remote_extent: f32) -> [f32; 4] {
     let local = local_extent.max(1.0);
@@ -1790,6 +1613,7 @@ fn anchors_from_saved_span(u0: f64, u1: f64, v0: f64, v1: f64) -> [f32; 4] {
     ]
 }
 
+#[cfg(test)]
 fn extrapolate_crossable_span(
     a0: f64,
     a1: f64,
@@ -1823,54 +1647,56 @@ fn extrapolate_normalized_span(a0: f32, a1: f32, b0: f32, b1: f32) -> (f32, f32)
     (u0.min(u1), u0.max(u1))
 }
 
-fn initialize_overlay_values(state: &mut CalibrationUi, source: &SourceOverlay) {
-    let current_geometry = geometry_for_key(
-        &source.network_id,
-        &source.key,
-        source.local,
-        &source.output,
-        &source.remote_output,
-    );
-    let init_key = (source.key.clone(), current_geometry.clone());
-    if state.initialized == Some(state.seam) && state.initialized_key.as_ref() == Some(&init_key) {
-        return;
-    }
-    if let Some(calibration) = source
+/// Load each seam's anchors once per geometry, preferring the saved
+/// calibration and falling back to the whole physical edge.
+fn initialize_source_output(model: &mut Model, output: &CalibrationOutputOverlay) {
+    let Some(topology) = model
+        .server
+        .status
         .topology
-        .calibration(&source.key)
-        .filter(|cal| !cal.is_stale(&current_geometry))
-    {
-        let (u0, u1) = calibration.range(source.key.first());
-        let (v0, v1) = calibration.range(source.key.second());
-        let span = [u0, u1, v0, v1];
-        if let Some(saved) = state.saved_anchors.get(&source.key)
-            && saved
-                .span
-                .iter()
-                .zip(span.iter())
-                .all(|(left, right)| (left - right).abs() <= 1e-3)
-        {
-            state.values = saved.anchors;
-        } else {
-            let local_first = source.key.first().peer == source.local;
-            state.values = if local_first {
+        .clone()
+        .and_then(|announce| limina_layout::Topology::from_announcement(announce).ok())
+    else {
+        return;
+    };
+    for seam in &output.seams {
+        let already_initialized = model
+            .calibration
+            .draft(&seam.key)
+            .and_then(|draft| draft.initialized_key.as_ref())
+            == Some(&seam.geometry);
+        if already_initialized {
+            continue;
+        }
+        let saved = model.calibration.saved_anchors.get(&seam.key).copied();
+        let calibration = topology
+            .calibration(&seam.key)
+            .filter(|calibration| !calibration.is_stale(&seam.geometry));
+        let values = if let Some(calibration) = calibration {
+            let (u0, u1) = calibration.range(seam.key.first());
+            let (v0, v1) = calibration.range(seam.key.second());
+            let span = [u0, u1, v0, v1];
+            if let Some(saved) = saved
+                && saved
+                    .span
+                    .iter()
+                    .zip(span.iter())
+                    .all(|(left, right)| (left - right).abs() <= 1e-3)
+            {
+                saved.anchors
+            } else if seam.local_first {
                 anchors_from_saved_span(u0, u1, v0, v1)
             } else {
                 anchors_from_saved_span(v0, v1, u0, u1)
-            };
-        }
-    } else {
-        state.values = default_overlay_anchors(source.local_extent, source.remote_extent);
+            }
+        } else {
+            default_overlay_anchors(seam.local_extent, seam.remote_extent)
+        };
+        let draft = model.calibration.draft_mut(&seam.key);
+        draft.values = values;
+        draft.initialized_key = Some(seam.geometry.clone());
+        draft.reset_interaction();
     }
-    state.initialized = Some(state.seam);
-    state.initialized_key = Some(init_key);
-    state.dirty = false;
-    state.drag = None;
-    state.drag_last = None;
-    state.grabbed = None;
-    state.grab_origin = None;
-    state.last_ranges = None;
-    state.previewed = None;
 }
 
 fn seek_value(rect: egui::Rect, side: limina_proto::Side, pos: egui::Pos2) -> f32 {
@@ -2007,6 +1833,7 @@ struct OverlayDraw {
     cursor: Option<f32>,
     active: Option<CalibrationDrag>,
     hovered: Option<CalibrationDrag>,
+    labels: [&'static str; 2],
 }
 
 struct AnchorLineStyle<'a> {
@@ -2015,6 +1842,11 @@ struct AnchorLineStyle<'a> {
     color: egui::Color32,
     active: bool,
     hovered: bool,
+}
+
+fn draw_overlay_background(ui: &egui::Ui, rect: egui::Rect) {
+    ui.painter()
+        .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(40));
 }
 
 fn draw_anchor_line(
@@ -2030,6 +1862,45 @@ fn draw_anchor_line(
         2.0_f32
     };
     painter.line_segment([a, b], egui::Stroke::new(width, style.color));
+
+    let value = style.value.clamp(0.0, 1.0);
+    let grip_len = if style.active || style.hovered {
+        84.0
+    } else {
+        64.0
+    };
+    let half = grip_len * 0.5;
+    let depth = 8.0;
+    let (grip_a, grip_b) = match side {
+        limina_proto::Side::Left | limina_proto::Side::Right => {
+            let y = rect.top() + rect.height() * value;
+            let x = if side == limina_proto::Side::Left {
+                rect.left() + depth
+            } else {
+                rect.right() - depth
+            };
+            (
+                egui::pos2(x, (y - half).max(rect.top())),
+                egui::pos2(x, (y + half).min(rect.bottom())),
+            )
+        }
+        limina_proto::Side::Top | limina_proto::Side::Bottom => {
+            let x = rect.left() + rect.width() * value;
+            let y = if side == limina_proto::Side::Top {
+                rect.top() + depth
+            } else {
+                rect.bottom() - depth
+            };
+            (
+                egui::pos2((x - half).max(rect.left()), y),
+                egui::pos2((x + half).min(rect.right()), y),
+            )
+        }
+    };
+    painter.line_segment(
+        [grip_a, grip_b],
+        egui::Stroke::new(width + 4.0, style.color),
+    );
 
     let center = anchor_badge_center(rect, side, style.value);
     let pill = egui::Rect::from_center_size(center, egui::vec2(26.0, 22.0));
@@ -2061,7 +1932,6 @@ fn draw_anchor_line(
 
 fn draw_overlay(ui: &mut egui::Ui, rect: egui::Rect, side: limina_proto::Side, draw: OverlayDraw) {
     let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(40));
 
     let cross_start = draw.cross_start.clamp(0.0, 1.0);
     let cross_end = draw.cross_end.clamp(cross_start, 1.0);
@@ -2123,7 +1993,7 @@ fn draw_overlay(ui: &mut egui::Ui, rect: egui::Rect, side: limina_proto::Side, d
         side,
         AnchorLineStyle {
             value: draw.anchor_start,
-            label: "1",
+            label: draw.labels[0],
             color: start_color,
             active: start_active,
             hovered: start_hovered,
@@ -2150,7 +2020,7 @@ fn draw_overlay(ui: &mut egui::Ui, rect: egui::Rect, side: limina_proto::Side, d
         side,
         AnchorLineStyle {
             value: draw.anchor_end,
-            label: "2",
+            label: draw.labels[1],
             color: end_color,
             active: end_active,
             hovered: end_hovered,
@@ -2158,255 +2028,93 @@ fn draw_overlay(ui: &mut egui::Ui, rect: egui::Rect, side: limina_proto::Side, d
     );
 }
 
-fn overlay_ranges(state: &CalibrationUi, source: &SourceOverlay) -> [u16; 4] {
-    let normalize = |value: f32, extent: f32| {
-        ((value.max(0.0) / extent.max(1.0)) * 1000.0)
-            .round()
-            .clamp(0.0, 1000.0) as u16
-    };
-    let u0 = normalize(state.values[0], source.local_extent);
-    let u1 = normalize(state.values[1], source.local_extent);
-    let v0 = normalize(state.values[2], source.remote_extent);
-    let v1 = normalize(state.values[3], source.remote_extent);
-    if source.key.first().peer == source.local {
+fn normalize_value(value: f32, extent: f32) -> u16 {
+    ((value.max(0.0) / extent.max(1.0)) * 1000.0)
+        .round()
+        .clamp(0.0, 1000.0) as u16
+}
+
+fn draft_ranges(draft: &CalibrationSeamDraft, seam: &CalibrationSeamOverlay) -> [u16; 4] {
+    let u0 = normalize_value(draft.values[0], seam.local_extent);
+    let u1 = normalize_value(draft.values[1], seam.local_extent);
+    let v0 = normalize_value(draft.values[2], seam.remote_extent);
+    let v1 = normalize_value(draft.values[3], seam.remote_extent);
+    if seam.local_first {
         [u0, u1, v0, v1]
     } else {
         [v0, v1, u0, u1]
     }
 }
 
-fn send_overlay_preview(
-    state: &mut CalibrationUi,
-    source: &SourceOverlay,
+/// 30 Hz per-seam coalescing. A throttled change leaves `pending_preview`
+/// set and the caller schedules one more frame, so the last drag/click frame
+/// is never dropped.
+fn send_source_preview(
+    draft: &mut CalibrationSeamDraft,
+    seam: &CalibrationSeamOverlay,
+    session: u64,
     actions: &UnboundedSender<Action>,
     cursor: Option<u16>,
+    pointer: Option<(u16, u16)>,
     force: bool,
-) {
-    let ranges = overlay_ranges(state, source);
-    let changed = state.last_ranges != Some(ranges);
-    let cursor_changed = cursor.is_some() && state.last_cursor != cursor;
-    let heartbeat_due = state.last_send.elapsed() >= Duration::from_millis(300);
-    if !force && !heartbeat_due && state.last_send.elapsed() < Duration::from_millis(33) {
-        return;
+) -> bool {
+    let ranges = draft_ranges(draft, seam);
+    let changed = draft.last_ranges != Some(ranges);
+    let cursor_changed = cursor.is_some() && draft.last_cursor != cursor;
+    let heartbeat_due = draft.last_send.elapsed() >= Duration::from_millis(300);
+    let due = force || draft.last_send.elapsed() >= Duration::from_millis(33);
+    if !due {
+        if changed || cursor_changed || heartbeat_due {
+            draft.pending_preview = true;
+        }
+        return false;
     }
-    if !force && !changed && !cursor_changed && !heartbeat_due {
-        return;
+    if !force && !changed && !cursor_changed && !heartbeat_due && !draft.pending_preview {
+        return false;
     }
-    state.seq = state.seq.saturating_add(1);
+    draft.pending_preview = false;
+    draft.seq = draft.seq.saturating_add(1);
+    let (x_norm, y_norm) = pointer.unzip();
     let _ = actions.send(Action::CalibrationPreview {
-        session: state.session,
-        seq: state.seq,
-        seam: source.key.clone(),
+        session,
+        seq: draft.seq,
+        seam: seam.key.clone(),
         u0: ranges[0],
         u1: ranges[1],
         v0: ranges[2],
         v1: ranges[3],
         cursor,
-        x_norm: None,
-        y_norm: None,
+        x_norm,
+        y_norm,
     });
-    state.last_ranges = Some(ranges);
+    draft.last_ranges = Some(ranges);
     if cursor.is_some() {
-        state.last_cursor = cursor;
+        draft.last_cursor = cursor;
     }
-    state.last_send = Instant::now();
-}
-
-fn save_overlay_calibration(
-    model: &mut Model,
-    source: &SourceOverlay,
-    actions: &UnboundedSender<Action>,
-) -> bool {
-    let geometry = if source.key.first().peer == source.local {
-        limina_layout::GeometryFingerprint::new(
-            &source.network_id,
-            &source.output,
-            &source.remote_output,
-        )
-    } else {
-        limina_layout::GeometryFingerprint::new(
-            &source.network_id,
-            &source.remote_output,
-            &source.output,
-        )
-    };
-    let Some((local_u0, local_u1, peer_v0, peer_v1)) = extrapolate_crossable_span(
-        f64::from(model.calibration.values[0]),
-        f64::from(model.calibration.values[1]),
-        f64::from(model.calibration.values[2]),
-        f64::from(model.calibration.values[3]),
-        f64::from(source.local_extent),
-        f64::from(source.remote_extent),
-    ) else {
-        model.notice = Some(t(Key::LayoutCalibrationInvalid).to_owned());
-        return false;
-    };
-    let (first_max, second_max) = (
-        geometry.first.along_extent(source.key.first.side),
-        geometry.second.along_extent(source.key.second.side),
-    );
-    let (u0, u1, v0, v1) = if source.key.first().peer == source.local {
-        (
-            local_u0.clamp(0.0, first_max),
-            local_u1.clamp(0.0, first_max),
-            peer_v0.clamp(0.0, second_max),
-            peer_v1.clamp(0.0, second_max),
-        )
-    } else {
-        (
-            peer_v0.clamp(0.0, first_max),
-            peer_v1.clamp(0.0, first_max),
-            local_u0.clamp(0.0, second_max),
-            local_u1.clamp(0.0, second_max),
-        )
-    };
-    let Ok(calibration) =
-        limina_layout::SeamCalibration::new(source.key.clone(), geometry, u0, u1, v0, v1)
-    else {
-        model.notice = Some(t(Key::LayoutCalibrationInvalid).to_owned());
-        return false;
-    };
-    let mut edited = source.topology.clone();
-    let Ok(announce) = edited.set_calibration(source.local, calibration) else {
-        model.notice = Some(t(Key::LayoutCalibrationInvalid).to_owned());
-        return false;
-    };
-    let _ = actions.send(topology_edit_action(
-        announce,
-        &source.network_id,
-        source.topology.revision(),
-    ));
-    model.calibration.saved_anchors.insert(
-        source.key.clone(),
-        SavedCalibrationAnchors {
-            span: [u0, u1, v0, v1],
-            anchors: model.calibration.values,
-        },
-    );
-    model.calibration.finish(actions);
+    draft.last_send = Instant::now();
     true
 }
 
-fn reset_overlay_calibration(
-    model: &mut Model,
-    source: &SourceOverlay,
-    actions: &UnboundedSender<Action>,
-) {
-    let mut edited = source.topology.clone();
-    if let Ok(Some(announce)) = edited.clear_calibration(source.local, &source.key) {
-        let _ = actions.send(topology_edit_action(
-            announce,
-            &source.network_id,
-            source.topology.revision(),
-        ));
-    }
-    model.calibration.saved_anchors.remove(&source.key);
-    model.calibration.finish(actions);
-}
-
-fn commit_remote_calibration(
-    model: &mut Model,
-    action: &str,
-    actions: &UnboundedSender<Action>,
-) -> bool {
-    let Some(remote) = model.calibration.remote.clone() else {
-        return false;
-    };
-    let Some(announce) = model.server.status.topology.clone() else {
-        return false;
-    };
-    let Some(network_id) = model.server.status.active_network.clone() else {
-        return false;
-    };
-    let base_revision = announce.revision;
-    let Ok(mut topology) = limina_layout::Topology::from_announcement(announce) else {
-        return false;
-    };
-    let edited = match action {
-        "save" => {
-            let local =
-                |value: u16| f64::from(value) / 1000.0 * f64::from(remote.local_extent.max(1.0));
-            let peer =
-                |value: u16| f64::from(value) / 1000.0 * f64::from(remote.remote_extent.max(1.0));
-            let Some((local_u0, local_u1, peer_v0, peer_v1)) = extrapolate_crossable_span(
-                local(remote.start),
-                local(remote.end),
-                peer(remote.peer_start),
-                peer(remote.peer_end),
-                f64::from(remote.local_extent.max(1.0)),
-                f64::from(remote.remote_extent.max(1.0)),
-            ) else {
-                model.notice = Some(t(Key::LayoutCalibrationInvalid).to_owned());
-                return false;
-            };
-            let (first_max, second_max) = (
-                remote.geometry.first.along_extent(remote.key.first.side),
-                remote.geometry.second.along_extent(remote.key.second.side),
-            );
-            let (u0, u1, v0, v1) = if remote.key.first().peer == remote.local {
-                (
-                    local_u0.clamp(0.0, first_max),
-                    local_u1.clamp(0.0, first_max),
-                    peer_v0.clamp(0.0, second_max),
-                    peer_v1.clamp(0.0, second_max),
-                )
-            } else {
-                (
-                    peer_v0.clamp(0.0, first_max),
-                    peer_v1.clamp(0.0, first_max),
-                    local_u0.clamp(0.0, second_max),
-                    local_u1.clamp(0.0, second_max),
-                )
-            };
-            let Ok(calibration) = limina_layout::SeamCalibration::new(
-                remote.key.clone(),
-                remote.geometry.clone(),
-                u0,
-                u1,
-                v0,
-                v1,
-            ) else {
-                model.notice = Some(t(Key::LayoutCalibrationInvalid).to_owned());
-                return false;
-            };
-            let saved = topology.set_calibration(remote.local, calibration).ok();
-            if saved.is_some() {
-                model.calibration.saved_anchors.insert(
-                    remote.key.clone(),
-                    SavedCalibrationAnchors {
-                        span: [u0, u1, v0, v1],
-                        anchors: [
-                            local(remote.start) as f32,
-                            local(remote.end) as f32,
-                            peer(remote.peer_start) as f32,
-                            peer(remote.peer_end) as f32,
-                        ],
-                    },
-                );
-            }
-            saved
-        }
-        "reset" => {
-            model.calibration.saved_anchors.remove(&remote.key);
-            topology
-                .clear_calibration(remote.local, &remote.key)
-                .ok()
-                .flatten()
-        }
-        _ => return false,
-    };
-    if let Some(announcement) = edited {
-        let _ = actions.send(topology_edit_action(
-            announcement,
-            &network_id,
-            base_revision,
-        ));
-    } else if action == "save" {
-        model.notice = Some(t(Key::LayoutCalibrationInvalid).to_owned());
-        return false;
-    }
-    clear_remote_calibration(model, actions, true);
-    true
+fn companion_cursor(
+    model: &Model,
+    output: u16,
+    seam: &CalibrationSeamOverlay,
+    session: u64,
+) -> Option<f32> {
+    model
+        .server
+        .status
+        .visual_cue
+        .as_ref()
+        .filter(|cue| {
+            cue.kind == limina_ipc::VisualCueKind::Calibration
+                && cue.output == output
+                && cue.side == Some(seam.side)
+        })
+        .and_then(|cue| cue.calibration)
+        .filter(|calibration| calibration.session == session || calibration.session == 0)
+        .and_then(|calibration| calibration.cursor)
+        .map(|cursor| f32::from(cursor) / 1000.0)
 }
 
 fn calibration_cursor_icon(side: limina_proto::Side) -> egui::CursorIcon {
@@ -2416,16 +2124,365 @@ fn calibration_cursor_icon(side: limina_proto::Side) -> egui::CursorIcon {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn source_seam_ui(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    output: &CalibrationOutputOverlay,
+    seam: &CalibrationSeamOverlay,
+    draft: &mut CalibrationSeamDraft,
+    actions: &UnboundedSender<Action>,
+    bar_rect: Option<egui::Rect>,
+    session: u64,
+    companion_cursor: Option<f32>,
+) -> (bool, bool) {
+    let local_extent = seam.local_extent.max(1.0);
+    let remote_extent = seam.remote_extent.max(1.0);
+    let side = seam.side;
+    let start_norm = draft.values[0] / local_extent;
+    let end_norm = draft.values[1] / local_extent;
+    let peer_start_norm = draft.values[2] / remote_extent;
+    let peer_end_norm = draft.values[3] / remote_extent;
+    let (cross_start, cross_end) =
+        extrapolate_normalized_span(start_norm, end_norm, peer_start_norm, peer_end_norm);
+    let id = |kind: &'static str| {
+        egui::Id::new((
+            "limina-calibration",
+            output.output.id,
+            kind,
+            seam.side as u8,
+            seam.key.clone(),
+        ))
+    };
+    let band_resp = ui.interact(
+        side_range_rect(rect, side, cross_start, cross_end, 16.0),
+        id("band"),
+        egui::Sense::drag(),
+    );
+    let start_resp = ui.interact(
+        line_hit_rect(rect, side, start_norm, OVERLAY_LINE_HIT_THICKNESS),
+        id("start"),
+        egui::Sense::click_and_drag(),
+    );
+    let end_resp = ui.interact(
+        line_hit_rect(rect, side, end_norm, OVERLAY_LINE_HIT_THICKNESS),
+        id("end"),
+        egui::Sense::click_and_drag(),
+    );
+    let hovered = if start_resp.hovered() {
+        Some(CalibrationDrag::Start)
+    } else if end_resp.hovered() {
+        Some(CalibrationDrag::End)
+    } else if band_resp.hovered() {
+        Some(CalibrationDrag::Band)
+    } else {
+        None
+    };
+    let pointer_pos = ui.input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()));
+    let over_bar = bar_rect
+        .zip(pointer_pos)
+        .is_some_and(|(bar, pos)| bar.contains(pos));
+    let min_span = ((local_extent * 0.1).max(80.0)).min(local_extent);
+    let mut escape_consumed = false;
+    let mut force_preview = false;
+
+    if let Some(grabbed) = draft.grabbed {
+        if ui.input(|input| {
+            input.key_pressed(egui::Key::Escape) || input.pointer.secondary_clicked()
+        }) {
+            if let Some([orig_start, orig_end]) = draft.grab_origin.take() {
+                draft.values[0] = orig_start;
+                draft.values[1] = orig_end;
+            }
+            draft.grabbed = None;
+            escape_consumed = true;
+            force_preview = true;
+        } else {
+            if !over_bar && let Some(pos) = pointer_pos {
+                let along = seek_value(rect, side, pos);
+                let prev = (draft.values[0], draft.values[1]);
+                match grabbed {
+                    CalibrationDrag::Start => {
+                        draft.values[0] = (along * local_extent)
+                            .clamp(0.0, (draft.values[1] - min_span).max(0.0));
+                    }
+                    CalibrationDrag::End => {
+                        draft.values[1] =
+                            (along * local_extent).clamp(draft.values[0] + min_span, local_extent);
+                    }
+                    CalibrationDrag::Band => {}
+                }
+                if (draft.values[0], draft.values[1]) != prev {
+                    force_preview = false;
+                }
+            }
+            let pin_requested = (!over_bar && ui.input(|input| input.pointer.primary_clicked()))
+                || ui.input(|input| {
+                    input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+                });
+            if pin_requested {
+                draft.grabbed = None;
+                draft.grab_origin = None;
+                force_preview = true;
+            }
+        }
+    } else if draft.drag.is_none() && !over_bar {
+        let moved_past_click = ui.input(|input| {
+            input
+                .pointer
+                .press_origin()
+                .zip(input.pointer.interact_pos())
+                .is_some_and(|(origin, current)| origin.distance(current) >= 4.0)
+        });
+        if start_resp.clicked() {
+            draft.grabbed = Some(CalibrationDrag::Start);
+            draft.grab_origin = Some([draft.values[0], draft.values[1]]);
+        } else if end_resp.clicked() {
+            draft.grabbed = Some(CalibrationDrag::End);
+            draft.grab_origin = Some([draft.values[0], draft.values[1]]);
+        } else if start_resp.dragged() && moved_past_click {
+            draft.drag = Some(CalibrationDrag::Start);
+            draft.drag_last = None;
+        } else if end_resp.dragged() && moved_past_click {
+            draft.drag = Some(CalibrationDrag::End);
+            draft.drag_last = None;
+        } else if band_resp.drag_started() {
+            draft.drag = Some(CalibrationDrag::Band);
+            draft.drag_last = None;
+        }
+        if draft.drag.is_some() && draft.grab_origin.is_none() {
+            draft.grab_origin = Some([draft.values[0], draft.values[1]]);
+        }
+    }
+
+    if draft.drag.is_some()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Escape) || input.pointer.secondary_clicked()
+        })
+    {
+        if let Some([orig_start, orig_end]) = draft.grab_origin.take() {
+            draft.values[0] = orig_start;
+            draft.values[1] = orig_end;
+        }
+        draft.drag = None;
+        draft.drag_last = None;
+        escape_consumed = true;
+        force_preview = true;
+    } else if let Some(drag) = draft.drag {
+        if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
+            let along = seek_value(rect, side, pointer);
+            match drag {
+                CalibrationDrag::Start => {
+                    draft.values[0] =
+                        (along * local_extent).clamp(0.0, (draft.values[1] - min_span).max(0.0));
+                }
+                CalibrationDrag::End => {
+                    draft.values[1] =
+                        (along * local_extent).clamp(draft.values[0] + min_span, local_extent);
+                }
+                CalibrationDrag::Band => {
+                    if let Some(last) = draft.drag_last {
+                        let delta = (along - last) * local_extent;
+                        let span = draft.values[1] - draft.values[0];
+                        let next_start = (draft.values[0] + delta).clamp(0.0, local_extent - span);
+                        draft.values[0] = next_start;
+                        draft.values[1] = next_start + span;
+                    }
+                }
+            }
+            draft.drag_last = Some(along);
+        }
+        if ui.input(|input| input.pointer.any_released() || !input.pointer.any_down()) {
+            draft.drag = None;
+            draft.drag_last = None;
+            draft.grab_origin = None;
+            force_preview = true;
+        }
+    }
+
+    let active = draft.drag.or(draft.grabbed);
+    if active.is_some() || hovered.is_some() {
+        ui.ctx().set_cursor_icon(calibration_cursor_icon(side));
+    }
+
+    let pointer_moved = ui.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
+    if pointer_moved || active.is_some() {
+        if let Some(pos) =
+            ui.input(|input| input.pointer.hover_pos().or(input.pointer.interact_pos()))
+        {
+            draft.local_cursor = Some(seek_value(rect, side, pos));
+            draft.local_owns_cursor = true;
+        }
+    }
+    let local_cursor = if draft.local_owns_cursor {
+        draft
+            .local_cursor
+            .map(|value| (value * 1000.0).round() as u16)
+    } else {
+        None
+    };
+    let pointer_norm = pointer_pos.map(|pos| {
+        (
+            normalize_value(pos.x - rect.min.x, rect.width()),
+            normalize_value(pos.y - rect.min.y, rect.height()),
+        )
+    });
+    let sent = send_source_preview(
+        draft,
+        seam,
+        session,
+        actions,
+        local_cursor,
+        pointer_norm,
+        force_preview,
+    );
+    if draft.pending_preview {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+
+    let display_cursor = if draft.local_owns_cursor || active.is_some() {
+        draft.local_cursor
+    } else {
+        companion_cursor.or(draft.local_cursor)
+    };
+    let anchor_start = draft.values[0] / local_extent;
+    let anchor_end = draft.values[1] / local_extent;
+    let (cross_start, cross_end) = extrapolate_normalized_span(
+        anchor_start,
+        anchor_end,
+        draft.values[2] / remote_extent,
+        draft.values[3] / remote_extent,
+    );
+    draw_overlay(
+        ui,
+        rect,
+        side,
+        OverlayDraw {
+            anchor_start,
+            anchor_end,
+            cross_start,
+            cross_end,
+            cursor: display_cursor,
+            active,
+            hovered,
+            labels: if seam.local_first {
+                ["u0", "u1"]
+            } else {
+                ["v0", "v1"]
+            },
+        },
+    );
+    (escape_consumed, sent)
+}
+
+fn draw_remote_overlay(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    remote: &RemoteCalibration,
+    hovered: Option<CalibrationDrag>,
+) {
+    let anchor_start = f32::from(remote.start) / 1000.0;
+    let anchor_end = f32::from(remote.end) / 1000.0;
+    let (cross_start, cross_end) = extrapolate_normalized_span(
+        anchor_start,
+        anchor_end,
+        f32::from(remote.peer_start) / 1000.0,
+        f32::from(remote.peer_end) / 1000.0,
+    );
+    let active = remote.drag.or(remote.grabbed);
+    let cursor = if remote.local_owns_cursor || active.is_some() {
+        remote.local_cursor
+    } else {
+        remote
+            .cursor
+            .map(|cursor| f32::from(cursor) / 1000.0)
+            .or(remote.local_cursor)
+    };
+    let local_first = remote.key.first.peer == remote.local;
+    draw_overlay(
+        ui,
+        rect,
+        remote.side,
+        OverlayDraw {
+            anchor_start,
+            anchor_end,
+            cross_start,
+            cross_end,
+            cursor,
+            active,
+            hovered,
+            labels: if local_first {
+                ["u0", "u1"]
+            } else {
+                ["v0", "v1"]
+            },
+        },
+    );
+}
+
+/// Normalized remote pointer position, but only for the output that owns it.
+/// Every other overlay returns `None`, so a pointer never leaks across
+/// physical outputs.
+fn remote_pointer_position(model: &Model, output: u16) -> Option<(u16, u16)> {
+    let pointer = model.server.status.calibration_pointer.as_ref()?;
+    if pointer.output != output
+        || pointer
+            .peer
+            .eq_ignore_ascii_case(model.server.status.local_peer_id.trim())
+    {
+        return None;
+    }
+    Some((pointer.x_norm, pointer.y_norm))
+}
+
+fn draw_remote_pointer(ui: &egui::Ui, rect: egui::Rect, model: &Model, output: u16) {
+    let Some((x_norm, y_norm)) = remote_pointer_position(model, output) else {
+        return;
+    };
+    let x = rect.min.x + f32::from(x_norm) / 1000.0 * rect.width();
+    let y = rect.min.y + f32::from(y_norm) / 1000.0 * rect.height();
+    if !rect.contains(egui::pos2(x, y)) {
+        return;
+    }
+    let stroke = egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(238, 158, 66));
+    let painter = ui.painter();
+    for [from, to] in crosshair_segments(rect, egui::pos2(x, y), OVERLAY_DEAD_ZONE_GAP) {
+        painter.line_segment([from, to], stroke);
+    }
+    painter.circle_stroke(egui::pos2(x, y), 4.0, stroke);
+}
+
+fn crosshair_segments(rect: egui::Rect, center: egui::Pos2, gap: f32) -> [[egui::Pos2; 2]; 4] {
+    let x = center.x.clamp(rect.left(), rect.right());
+    let y = center.y.clamp(rect.top(), rect.bottom());
+    let gap = gap.max(0.0);
+    [
+        [
+            egui::pos2(rect.left(), y),
+            egui::pos2((x - gap).max(rect.left()), y),
+        ],
+        [
+            egui::pos2((x + gap).min(rect.right()), y),
+            egui::pos2(rect.right(), y),
+        ],
+        [
+            egui::pos2(x, rect.top()),
+            egui::pos2(x, (y - gap).max(rect.top())),
+        ],
+        [
+            egui::pos2(x, (y + gap).min(rect.bottom())),
+            egui::pos2(x, rect.bottom()),
+        ],
+    ]
+}
+
 fn remote_overlay_interactions(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     bar_rect: Option<egui::Rect>,
-    state: &mut CalibrationUi,
+    remote: &mut RemoteCalibration,
     actions: &UnboundedSender<Action>,
 ) -> (Option<CalibrationDrag>, bool) {
-    let Some(remote) = state.remote.as_mut() else {
-        return (None, false);
-    };
     let start = f32::from(remote.start) / 1000.0;
     let end = f32::from(remote.end) / 1000.0;
     let (cross_start, cross_end) = extrapolate_normalized_span(
@@ -2436,17 +2493,17 @@ fn remote_overlay_interactions(
     );
     let band_resp = ui.interact(
         side_range_rect(rect, remote.side, cross_start, cross_end, 16.0),
-        egui::Id::new("limina-calibration-remote-band"),
+        egui::Id::new(("limina-calibration-remote-band", remote.output)),
         egui::Sense::drag(),
     );
     let start_resp = ui.interact(
         line_hit_rect(rect, remote.side, start, OVERLAY_LINE_HIT_THICKNESS),
-        egui::Id::new("limina-calibration-remote-start"),
+        egui::Id::new(("limina-calibration-remote-start", remote.output)),
         egui::Sense::click_and_drag(),
     );
     let end_resp = ui.interact(
         line_hit_rect(rect, remote.side, end, OVERLAY_LINE_HIT_THICKNESS),
-        egui::Id::new("limina-calibration-remote-end"),
+        egui::Id::new(("limina-calibration-remote-end", remote.output)),
         egui::Sense::click_and_drag(),
     );
     let hovered = if start_resp.hovered() {
@@ -2536,10 +2593,26 @@ fn remote_overlay_interactions(
             remote.drag = Some(CalibrationDrag::Band);
             remote.drag_last = None;
         }
+        if remote.drag.is_some() && remote.grab_origin.is_none() {
+            remote.grab_origin = Some([remote.start, remote.end]);
+        }
     }
 
     let mut released = false;
-    if let Some(drag) = remote.drag {
+    if remote.drag.is_some()
+        && ui.input(|input| {
+            input.key_pressed(egui::Key::Escape) || input.pointer.secondary_clicked()
+        })
+    {
+        if let Some([orig_start, orig_end]) = remote.grab_origin.take() {
+            remote.start = orig_start;
+            remote.end = orig_end;
+            changed = true;
+        }
+        remote.drag = None;
+        remote.drag_last = None;
+        escape_consumed = true;
+    } else if let Some(drag) = remote.drag {
         if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
             let along = seek_value(rect, remote.side, pointer);
             match drag {
@@ -2577,6 +2650,7 @@ fn remote_overlay_interactions(
     if released {
         remote.drag = None;
         remote.drag_last = None;
+        remote.grab_origin = None;
     }
 
     let active_gesture = remote.drag.is_some() || remote.grabbed.is_some();
@@ -2613,9 +2687,17 @@ fn remote_overlay_interactions(
         && remote.last_send.elapsed() >= Duration::from_millis(33);
 
     let throttled = remote.last_send.elapsed() < Duration::from_millis(33);
-    if (!changed || throttled) && !released && !cursor_due {
+    if throttled && !released {
+        if changed || cursor_due {
+            remote.pending_preview = true;
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
         return (hovered, escape_consumed);
     }
+    if !remote.pending_preview && !changed && !released && !cursor_due {
+        return (hovered, escape_consumed);
+    }
+    remote.pending_preview = false;
     let (u0, u1, v0, v1) = if remote.key.first().peer == remote.local {
         (remote.start, remote.end, remote.peer_start, remote.peer_end)
     } else {
@@ -2652,580 +2734,341 @@ fn remote_overlay_interactions(
     if local_cursor.is_some() {
         remote.last_sent_cursor = local_cursor;
     }
-    if changed || released {
-        state.dirty = true;
-    }
     (hovered, escape_consumed)
 }
 
-pub(crate) fn calibration_overlay(
+/// Push the latest held values to the coordinator before a close request, so
+/// Save never commits a frame older than the one on screen.
+fn flush_preview_frame(model: &mut Model, actions: &UnboundedSender<Action>) {
+    let local = parse_peer_id(&model.server.status.local_peer_id);
+    let specs = calibration_outputs(model);
+    for output in specs {
+        match output.role {
+            CalibrationOverlayRole::Source => {
+                let session = model.calibration.session;
+                for seam in &output.seams {
+                    let Some(draft) = model.calibration.drafts.get_mut(&seam.key) else {
+                        continue;
+                    };
+                    if draft.initialized_key.as_ref() != Some(&seam.geometry) {
+                        continue;
+                    }
+                    let [u0, u1, v0, v1] = draft_ranges(draft, seam);
+                    draft.seq = draft.seq.saturating_add(1);
+                    draft.last_ranges = Some([u0, u1, v0, v1]);
+                    let _ = actions.send(Action::CalibrationPreview {
+                        session,
+                        seq: draft.seq,
+                        seam: seam.key.clone(),
+                        u0,
+                        u1,
+                        v0,
+                        v1,
+                        cursor: draft.last_cursor,
+                        x_norm: None,
+                        y_norm: None,
+                    });
+                }
+            }
+            CalibrationOverlayRole::Target => {
+                for seam in &output.seams {
+                    let Some(remote) = model.calibration.remotes.get_mut(&seam.key) else {
+                        continue;
+                    };
+                    let (u0, u1, v0, v1) =
+                        if remote.key.first().peer == local.unwrap_or(remote.local) {
+                            (remote.start, remote.end, remote.peer_start, remote.peer_end)
+                        } else {
+                            (remote.peer_start, remote.peer_end, remote.start, remote.end)
+                        };
+                    let _ = actions.send(Action::CalibrationPreview {
+                        session: remote.session,
+                        seq: remote.sequence.saturating_add(1),
+                        seam: remote.key.clone(),
+                        u0,
+                        u1,
+                        v0,
+                        v1,
+                        cursor: None,
+                        x_norm: None,
+                        y_norm: None,
+                    });
+                    remote.sequence = remote.sequence.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+fn calibration_bar(
     ctx: &egui::Context,
     model: &mut Model,
     actions: &UnboundedSender<Action>,
-    native_wayland: bool,
-) {
-    let source = source_overlay(model);
-    let mut remote = model.calibration.remote.clone();
-    let cue_active = model
-        .server
-        .status
-        .visual_cue
-        .as_ref()
-        .is_some_and(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration);
-    if model.calibration.open
-        && model.calibration.last_ranges.is_some()
-        && !cue_active
-        && model.calibration.last_send.elapsed() > Duration::from_millis(2500)
-    {
-        model.calibration.finish(actions);
-        overlay_restore(ctx, &mut model.calibration);
-        return;
-    }
-    if !model.calibration.open && remote.is_none() {
-        overlay_restore(ctx, &mut model.calibration);
-        return;
-    }
-    let target_output = if model.calibration.open {
-        source.as_ref().map(|source| source.output.clone())
-    } else {
-        remote.as_ref().and_then(|remote| {
-            model
+    output: &CalibrationOutputOverlay,
+) -> Option<egui::Rect> {
+    let screen = format!(
+        "{} {}",
+        t(Key::LayoutCalibrationScreen),
+        output.output.id + 1
+    );
+    let role = output.role;
+    let area = egui::Area::new(egui::Id::new(("limina-calibration-bar", output.output.id)))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 12.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(card_bg())
+                .stroke(egui::Stroke::new(1.0_f32, divider()))
+                .corner_radius(2.0)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(secondary(screen));
+                        let session = match role {
+                            CalibrationOverlayRole::Source => Some(model.calibration.session),
+                            CalibrationOverlayRole::Target => model
+                                .calibration
+                                .remotes
+                                .values()
+                                .next()
+                                .map(|remote| remote.session),
+                        };
+                        if AgentApp::primary_button(ui, t(Key::LayoutCalibrationSave), 76.0)
+                            .clicked()
+                            && let Some(session) = session
+                        {
+                            flush_preview_frame(model, actions);
+                            let _ = actions.send(Action::RelayCalibration {
+                                session,
+                                action: "save".to_owned(),
+                            });
+                        }
+                        if AgentApp::secondary_button(ui, t(Key::LayoutCalibrationReset), 86.0)
+                            .clicked()
+                            && let Some(session) = session
+                        {
+                            let _ = actions.send(Action::RelayCalibration {
+                                session,
+                                action: "reset".to_owned(),
+                            });
+                        }
+                        if AgentApp::ghost_button(ui, t(Key::LayoutCalibrationCancel)).clicked() {
+                            match role {
+                                CalibrationOverlayRole::Source => model.calibration.finish(actions),
+                                CalibrationOverlayRole::Target => {
+                                    clear_remote_calibrations(model, actions, true);
+                                }
+                            }
+                        }
+                        if let Some(notice) = model.notice.as_deref() {
+                            ui.label(
+                                egui::RichText::new(notice)
+                                    .size(SECONDARY_SIZE)
+                                    .color(error_tone()),
+                            );
+                        }
+                    });
+                });
+        });
+    Some(area.response.rect)
+}
+
+/// Handle session timeouts, peer close requests, and the shared drag gesture.
+/// Called once per frame after the output overlays have run.
+pub(crate) fn calibration_overlay_tick(model: &mut Model, actions: &UnboundedSender<Action>) {
+    if model.calibration.open {
+        if model.calibration.last.elapsed() >= Duration::from_secs(600) {
+            finish_source_session(model, actions);
+        } else {
+            let cue_active = model
                 .server
                 .status
-                .layout
-                .as_ref()?
-                .outputs
-                .iter()
-                .find(|output| output.id == remote.output)
-                .cloned()
-        })
-    };
-    if model.calibration.open
-        && let Some(request) = model.server.status.calibration_request.clone()
-        && request.session == model.calibration.session
-        && let Some(source) = source.as_ref()
-    {
-        match request.action.as_str() {
-            "save" => {
-                save_overlay_calibration(model, source, actions);
+                .visual_cue
+                .as_ref()
+                .is_some_and(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration);
+            if model.calibration.any_previewed()
+                && !cue_active
+                && model.calibration.last_send.elapsed() > Duration::from_millis(2500)
+            {
+                finish_source_session(model, actions);
             }
-            "reset" => reset_overlay_calibration(model, source, actions),
-            "cancel" => model.calibration.finish(actions),
-            _ => {}
         }
-        if !model.calibration.open {
-            overlay_restore(ctx, &mut model.calibration);
-            return;
-        }
-    }
-    let Some(target_output) = target_output else {
         if model.calibration.open {
-            model.calibration.finish(actions);
-        }
-        overlay_restore(ctx, &mut model.calibration);
-        return;
-    };
-    apply_overlay_viewport(
-        ctx,
-        &mut model.calibration,
-        &target_output,
-        native_wayland,
-        model.normal_window_size,
-    );
-    if let Some(source) = source.as_ref() {
-        initialize_overlay_values(&mut model.calibration, source);
-        if model.calibration.drag.is_none()
-            && model.calibration.grabbed.is_none()
-            && let Some(cue) = model.server.status.visual_cue.as_ref().filter(|cue| {
-                cue.kind == limina_ipc::VisualCueKind::Calibration
-                    && cue.output == source.output.id
-                    && cue.side == Some(source.side)
-            })
-            && cue.sequence != model.calibration.last_cue_sequence
-            && let Some(calibration) = cue.calibration
-            && calibration.session == model.calibration.session
-            && let (Some(peer_start), Some(peer_end)) =
-                (calibration.peer_start, calibration.peer_end)
-        {
-            let current = overlay_ranges(&model.calibration, source);
-            let (cur_peer_start, cur_peer_end) = if source.key.first().peer == source.local {
-                (current[2], current[3])
-            } else {
-                (current[0], current[1])
-            };
-            if peer_start != cur_peer_start || peer_end != cur_peer_end {
-                model.calibration.values[2] = f32::from(peer_start) / 1000.0 * source.remote_extent;
-                model.calibration.values[3] = f32::from(peer_end) / 1000.0 * source.remote_extent;
+            let request = model
+                .server
+                .status
+                .calibration_request
+                .clone()
+                .filter(|request| request.session == model.calibration.session);
+            if let Some(request) = request {
+                match request.action.as_str() {
+                    "save" | "reset" => {
+                        let _ = actions.send(Action::RelayCalibration {
+                            session: request.session,
+                            action: request.action.clone(),
+                        });
+                    }
+                    "cancel" => model.calibration.finish(actions),
+                    _ => {}
+                }
             }
-            if calibration.cursor.is_some() && calibration.cursor != model.calibration.last_cursor {
-                model.calibration.local_owns_cursor = false;
-            }
-            model.calibration.last_cue_sequence = cue.sequence;
         }
     }
-
-    let mut seam_switched = false;
-    let bar_rect = if remote.is_some() {
-        let mut rect = None;
-        if model.calibration.remote.is_some() {
-            let area = egui::Area::new(egui::Id::new("limina-calibration-remote-bar"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 12.0))
-                .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(card_bg())
-                        .stroke(egui::Stroke::new(1.0_f32, divider()))
-                        .corner_radius(2.0)
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if AgentApp::primary_button(ui, t(Key::LayoutCalibrationSave), 76.0)
-                                    .clicked()
-                                {
-                                    let _ = commit_remote_calibration(model, "save", actions);
-                                }
-                                if AgentApp::secondary_button(
-                                    ui,
-                                    t(Key::LayoutCalibrationReset),
-                                    86.0,
-                                )
-                                .clicked()
-                                {
-                                    let _ = commit_remote_calibration(model, "reset", actions);
-                                }
-                                if AgentApp::ghost_button(ui, t(Key::LayoutCalibrationCancel))
-                                    .clicked()
-                                {
-                                    clear_remote_calibration(model, actions, true);
-                                }
-                                if let Some(notice) = model.notice.as_deref() {
-                                    ui.label(
-                                        egui::RichText::new(notice)
-                                            .size(SECONDARY_SIZE)
-                                            .color(error_tone()),
-                                    );
-                                }
-                            });
-                        });
-                });
-            rect = Some(area.response.rect);
-        }
-        remote = model.calibration.remote.clone();
-        rect
-    } else if let Some(source) = source.as_ref() {
-        let area = egui::Area::new(egui::Id::new("limina-calibration-bar"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 12.0))
-            .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(card_bg())
-                    .stroke(egui::Stroke::new(1.0_f32, divider()))
-                    .corner_radius(2.0)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let seams = calibratable_seams(
-                                &source.topology,
-                                source.local,
-                                model.server.status.layout.as_ref(),
-                                &model.server.status.peer_outputs,
-                                &model.server.status.peers,
-                            );
-                            if seams.len() > 1 {
-                                let names = DeviceDirectory::from_topology(&source.topology);
-                                let seam_label = |edge: &limina_proto::TopologyEdge| {
-                                    format!(
-                                        "{} {} ({}) ↔ {} · {} {}",
-                                        t(Key::LayoutCalibrationScreen),
-                                        edge.from_output + 1,
-                                        t(side_display(edge.side)),
-                                        names.label(&peer_hex(edge.to)),
-                                        t(Key::LayoutCalibrationScreen),
-                                        edge.to_output + 1,
-                                    )
-                                };
-                                let selected = seams
-                                    .get(model.calibration.seam.min(seams.len() - 1))
-                                    .map(seam_label)
-                                    .unwrap_or_default();
-                                egui::ComboBox::from_id_salt("limina-calibration-overlay-seam")
-                                    .selected_text(selected)
-                                    .show_ui(ui, |ui| {
-                                        for (index, edge) in seams.iter().enumerate() {
-                                            if ui
-                                                .selectable_label(
-                                                    index == model.calibration.seam,
-                                                    seam_label(edge),
-                                                )
-                                                .clicked()
-                                                && index != model.calibration.seam
-                                            {
-                                                model.calibration.seam = index;
-                                                model.calibration.initialized = None;
-                                                model.calibration.initialized_key = None;
-                                                model.calibration.grabbed = None;
-                                                model.calibration.grab_origin = None;
-                                                model.calibration.drag = None;
-                                                model.calibration.last_ranges = None;
-                                                model.calibration.last_cursor = None;
-                                                model.calibration.local_cursor = None;
-                                                model.calibration.local_owns_cursor = false;
-                                                model.calibration.dirty = true;
-                                                seam_switched = true;
-                                            }
-                                        }
-                                    });
-                            }
-                            if AgentApp::primary_button(ui, t(Key::LayoutCalibrationSave), 76.0)
-                                .clicked()
-                            {
-                                save_overlay_calibration(model, source, actions);
-                            }
-                            if AgentApp::secondary_button(ui, t(Key::LayoutCalibrationReset), 86.0)
-                                .clicked()
-                            {
-                                reset_overlay_calibration(model, source, actions);
-                            }
-                            if AgentApp::ghost_button(ui, t(Key::LayoutCalibrationCancel)).clicked()
-                            {
-                                model.calibration.finish(actions);
-                            }
-                            if let Some(notice) = model.notice.as_deref() {
-                                ui.label(
-                                    egui::RichText::new(notice)
-                                        .size(SECONDARY_SIZE)
-                                        .color(error_tone()),
-                                );
-                            }
-                        });
-                    });
+    let active = model.calibration.any_gesture();
+    if active != model.calibration.gesture_sent {
+        let session = model.calibration.session;
+        if session != 0 {
+            let _ = actions.send(Action::CalibrationGesture {
+                session,
+                dragging: active,
             });
-        Some(area.response.rect)
-    } else {
-        None
+        }
+        model.calibration.gesture_sent = active;
+    }
+}
+
+/// Render one output's overlay in its own native window (or in the Wayland
+/// fallback main window). Returns true when the shared session is terminal
+/// and every overlay must disappear.
+pub(crate) fn calibration_output_ui(
+    ctx: &egui::Context,
+    model: &mut Model,
+    actions: &UnboundedSender<Action>,
+    output: &CalibrationOutputOverlay,
+    close_requested: bool,
+) -> bool {
+    if close_requested {
+        match output.role {
+            CalibrationOverlayRole::Source => finish_source_session(model, actions),
+            CalibrationOverlayRole::Target => clear_remote_calibrations(model, actions, true),
+        }
+        return true;
+    }
+    let active = match output.role {
+        CalibrationOverlayRole::Source => model.calibration.open && !output.seams.is_empty(),
+        CalibrationOverlayRole::Target => model.calibration.remotes_active(),
     };
-
-    if !model.calibration.open && remote.is_none() {
-        overlay_restore(ctx, &mut model.calibration);
-        return;
+    if !active {
+        return true;
     }
-    if seam_switched {
-        ctx.request_repaint();
-        return;
+    if output.role == CalibrationOverlayRole::Source {
+        initialize_source_output(model, output);
     }
-
+    let bar_rect = calibration_bar(ctx, model, actions, output);
+    let still_active = match output.role {
+        CalibrationOverlayRole::Source => model.calibration.open,
+        CalibrationOverlayRole::Target => model.calibration.remotes_active(),
+    };
+    if !still_active {
+        return true;
+    }
+    let session = model.calibration.session;
     let mut finished = false;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
         .show(ctx, |ui| {
             let rect = ui.max_rect();
-            if remote.is_some() {
-                let (hovered, escape_consumed) = remote_overlay_interactions(
-                    ui,
-                    rect,
-                    bar_rect,
-                    &mut model.calibration,
-                    actions,
-                );
-                remote = model.calibration.remote.clone();
-                if !escape_consumed && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                    clear_remote_calibration(model, actions, true);
-                    remote = None;
-                    finished = true;
-                    return;
-                }
-                if let Some(remote_view) = remote.as_ref() {
-                    let anchor_start = f32::from(remote_view.start) / 1000.0;
-                    let anchor_end = f32::from(remote_view.end) / 1000.0;
-                    let (cross_start, cross_end) = extrapolate_normalized_span(
-                        anchor_start,
-                        anchor_end,
-                        f32::from(remote_view.peer_start) / 1000.0,
-                        f32::from(remote_view.peer_end) / 1000.0,
-                    );
-                    let active = remote_view.drag.or(remote_view.grabbed);
-                    let cursor = if remote_view.local_owns_cursor || active.is_some() {
-                        remote_view.local_cursor
-                    } else {
-                        remote_view
-                            .cursor
-                            .map(|cursor| f32::from(cursor) / 1000.0)
-                            .or(remote_view.local_cursor)
-                    };
-                    draw_overlay(
-                        ui,
-                        rect,
-                        remote_view.side,
-                        OverlayDraw {
-                            anchor_start,
-                            anchor_end,
-                            cross_start,
-                            cross_end,
-                            cursor,
-                            active,
-                            hovered,
-                        },
-                    );
-                }
-                return;
-            }
-
-            let Some(source) = source.as_ref() else {
-                return;
-            };
-            let local_extent = source.local_extent.max(1.0);
-            let remote_extent = source.remote_extent.max(1.0);
-            let side = source.side;
-            let start_norm = model.calibration.values[0] / local_extent;
-            let end_norm = model.calibration.values[1] / local_extent;
-            let peer_start_norm = model.calibration.values[2] / remote_extent;
-            let peer_end_norm = model.calibration.values[3] / remote_extent;
-            let (cross_start, cross_end) =
-                extrapolate_normalized_span(start_norm, end_norm, peer_start_norm, peer_end_norm);
-
-            let band_resp = ui.interact(
-                side_range_rect(rect, side, cross_start, cross_end, 16.0),
-                egui::Id::new("limina-calibration-band"),
-                egui::Sense::drag(),
-            );
-            let start_resp = ui.interact(
-                line_hit_rect(rect, side, start_norm, OVERLAY_LINE_HIT_THICKNESS),
-                egui::Id::new("limina-calibration-start"),
-                egui::Sense::click_and_drag(),
-            );
-            let end_resp = ui.interact(
-                line_hit_rect(rect, side, end_norm, OVERLAY_LINE_HIT_THICKNESS),
-                egui::Id::new("limina-calibration-end"),
-                egui::Sense::click_and_drag(),
-            );
-            let hovered = if start_resp.hovered() {
-                Some(CalibrationDrag::Start)
-            } else if end_resp.hovered() {
-                Some(CalibrationDrag::End)
-            } else if band_resp.hovered() {
-                Some(CalibrationDrag::Band)
-            } else {
-                None
-            };
-            let pointer_pos =
-                ui.input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()));
-            let over_bar = bar_rect
-                .zip(pointer_pos)
-                .is_some_and(|(bar, pos)| bar.contains(pos));
-            let min_span = ((local_extent * 0.1).max(80.0)).min(local_extent);
-            let mut escape_consumed = false;
-            let mut force_preview = false;
-
-            if let Some(grabbed) = model.calibration.grabbed {
-                if ui.input(|input| {
-                    input.key_pressed(egui::Key::Escape) || input.pointer.secondary_clicked()
-                }) {
-                    if let Some([orig_start, orig_end]) = model.calibration.grab_origin.take() {
-                        model.calibration.values[0] = orig_start;
-                        model.calibration.values[1] = orig_end;
-                    }
-                    model.calibration.grabbed = None;
-                    escape_consumed = true;
-                    force_preview = true;
-                } else {
-                    if !over_bar && let Some(pos) = pointer_pos {
-                        let along = seek_value(rect, side, pos);
-                        let prev = (model.calibration.values[0], model.calibration.values[1]);
-                        match grabbed {
-                            CalibrationDrag::Start => {
-                                model.calibration.values[0] = (along * local_extent)
-                                    .clamp(0.0, (model.calibration.values[1] - min_span).max(0.0));
-                            }
-                            CalibrationDrag::End => {
-                                model.calibration.values[1] = (along * local_extent)
-                                    .clamp(model.calibration.values[0] + min_span, local_extent);
-                            }
-                            CalibrationDrag::Band => {}
-                        }
-                        if (model.calibration.values[0], model.calibration.values[1]) != prev {
-                            model.calibration.dirty = true;
+            draw_overlay_background(ui, rect);
+            match output.role {
+                CalibrationOverlayRole::Source => {
+                    let escape_pressed = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    let mut escape_consumed = false;
+                    for seam in &output.seams {
+                        let companion = companion_cursor(model, output.output.id, seam, session);
+                        let draft = model.calibration.draft_mut(&seam.key);
+                        let (consumed, sent) = source_seam_ui(
+                            ui, rect, output, seam, draft, actions, bar_rect, session, companion,
+                        );
+                        escape_consumed |= consumed;
+                        if sent {
+                            model.calibration.last_send = Instant::now();
                         }
                     }
-                    let pin_requested = (!over_bar
-                        && ui.input(|input| input.pointer.primary_clicked()))
-                        || ui.input(|input| {
-                            input.key_pressed(egui::Key::Enter)
-                                || input.key_pressed(egui::Key::Space)
-                        });
-                    if pin_requested {
-                        model.calibration.grabbed = None;
-                        model.calibration.grab_origin = None;
-                        force_preview = true;
+                    if escape_pressed && !escape_consumed {
+                        finish_source_session(model, actions);
+                        finished = true;
                     }
                 }
-            } else if model.calibration.drag.is_none() && !over_bar {
-                let moved_past_click = ui.input(|input| {
-                    input
-                        .pointer
-                        .press_origin()
-                        .zip(input.pointer.interact_pos())
-                        .is_some_and(|(origin, current)| origin.distance(current) >= 4.0)
-                });
-                if start_resp.clicked() {
-                    model.calibration.grabbed = Some(CalibrationDrag::Start);
-                    model.calibration.grab_origin =
-                        Some([model.calibration.values[0], model.calibration.values[1]]);
-                } else if end_resp.clicked() {
-                    model.calibration.grabbed = Some(CalibrationDrag::End);
-                    model.calibration.grab_origin =
-                        Some([model.calibration.values[0], model.calibration.values[1]]);
-                } else if start_resp.dragged() && moved_past_click {
-                    model.calibration.drag = Some(CalibrationDrag::Start);
-                    model.calibration.drag_last = None;
-                } else if end_resp.dragged() && moved_past_click {
-                    model.calibration.drag = Some(CalibrationDrag::End);
-                    model.calibration.drag_last = None;
-                } else if band_resp.drag_started() {
-                    model.calibration.drag = Some(CalibrationDrag::Band);
-                    model.calibration.drag_last = None;
-                }
-            }
-
-            if let Some(drag) = model.calibration.drag {
-                if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
-                    let along = seek_value(rect, side, pointer);
-                    match drag {
-                        CalibrationDrag::Start => {
-                            model.calibration.values[0] = (along * local_extent)
-                                .clamp(0.0, (model.calibration.values[1] - min_span).max(0.0));
-                        }
-                        CalibrationDrag::End => {
-                            model.calibration.values[1] = (along * local_extent)
-                                .clamp(model.calibration.values[0] + min_span, local_extent);
-                        }
-                        CalibrationDrag::Band => {
-                            if let Some(last) = model.calibration.drag_last {
-                                let delta = (along - last) * local_extent;
-                                let span =
-                                    model.calibration.values[1] - model.calibration.values[0];
-                                let next_start = (model.calibration.values[0] + delta)
-                                    .clamp(0.0, local_extent - span);
-                                model.calibration.values[0] = next_start;
-                                model.calibration.values[1] = next_start + span;
-                            }
-                        }
+                CalibrationOverlayRole::Target => {
+                    if !model.calibration.remotes_active() {
+                        finished = true;
+                        return;
                     }
-                    model.calibration.drag_last = Some(along);
-                    model.calibration.dirty = true;
-                }
-                if ui.input(|input| input.pointer.any_released() || !input.pointer.any_down()) {
-                    model.calibration.drag = None;
-                    model.calibration.drag_last = None;
-                    force_preview = true;
-                }
-            }
-
-            let active = model.calibration.drag.or(model.calibration.grabbed);
-            let dragging = active.is_some();
-            if dragging != model.calibration.gesture_sent {
-                let _ = actions.send(Action::CalibrationGesture {
-                    session: model.calibration.session,
-                    dragging,
-                });
-                model.calibration.gesture_sent = dragging;
-            }
-            if dragging || hovered.is_some() {
-                ui.ctx().set_cursor_icon(calibration_cursor_icon(side));
-            }
-
-            let pointer_moved = ui.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
-            if pointer_moved || dragging {
-                if let Some(pos) =
-                    ui.input(|input| input.pointer.hover_pos().or(input.pointer.interact_pos()))
-                {
-                    model.calibration.local_cursor = Some(seek_value(rect, side, pos));
-                    model.calibration.local_owns_cursor = true;
+                    let escape_pressed = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    let mut escape_consumed = false;
+                    for seam in &output.seams {
+                        let Some(remote) = model.calibration.remotes.get_mut(&seam.key) else {
+                            continue;
+                        };
+                        let (hovered, consumed) =
+                            remote_overlay_interactions(ui, rect, bar_rect, remote, actions);
+                        escape_consumed |= consumed;
+                        draw_remote_overlay(ui, rect, remote, hovered);
+                    }
+                    if escape_pressed && !escape_consumed {
+                        clear_remote_calibrations(model, actions, true);
+                        finished = true;
+                    }
                 }
             }
-            let peer_projected_cursor = model
-                .server
-                .status
-                .visual_cue
-                .as_ref()
-                .filter(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration)
-                .and_then(|cue| cue.calibration)
-                .and_then(|cal| cal.cursor)
-                .map(|cursor| f32::from(cursor) / 1000.0);
-            let display_cursor = if model.calibration.local_owns_cursor || dragging {
-                model.calibration.local_cursor
-            } else {
-                peer_projected_cursor.or(model.calibration.local_cursor)
-            };
-            let send_cursor = if model.calibration.local_owns_cursor || dragging {
-                model
-                    .calibration
-                    .local_cursor
-                    .map(|cursor| (cursor * 1000.0).round() as u16)
-            } else {
-                None
-            };
-            send_overlay_preview(
-                &mut model.calibration,
-                source,
-                actions,
-                send_cursor,
-                force_preview,
-            );
-
-            let anchor_start = model.calibration.values[0] / local_extent;
-            let anchor_end = model.calibration.values[1] / local_extent;
-            let (cross_start, cross_end) = extrapolate_normalized_span(
-                anchor_start,
-                anchor_end,
-                model.calibration.values[2] / remote_extent,
-                model.calibration.values[3] / remote_extent,
-            );
-            draw_overlay(
-                ui,
-                rect,
-                side,
-                OverlayDraw {
-                    anchor_start,
-                    anchor_end,
-                    cross_start,
-                    cross_end,
-                    cursor: display_cursor,
-                    active,
-                    hovered,
-                },
-            );
-
-            if !escape_consumed && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                model.calibration.finish(actions);
-                finished = true;
-            }
-            if model.calibration.last.elapsed() >= Duration::from_secs(600) {
-                model.calibration.finish(actions);
-                finished = true;
-            }
-            if ui.input(|input| {
-                input.pointer.any_down()
-                    || input.pointer.delta() != egui::Vec2::ZERO
-                    || input.key_pressed(egui::Key::Escape)
-            }) {
-                model.calibration.last = Instant::now();
+            if !finished {
+                draw_remote_pointer(ui, rect, model, output.output.id);
             }
         });
-    if finished || (!model.calibration.open && remote.is_none()) {
-        overlay_restore(ctx, &mut model.calibration);
-        return;
+    if ctx.input(|input| {
+        input.pointer.any_down()
+            || input.pointer.delta() != egui::Vec2::ZERO
+            || input.key_pressed(egui::Key::Escape)
+    }) {
+        model.calibration.last = Instant::now();
     }
-    if model.calibration.open {
+    if finished {
+        return true;
+    }
+    match output.role {
+        CalibrationOverlayRole::Source => !model.calibration.open,
+        CalibrationOverlayRole::Target => !model.calibration.remotes_active(),
+    }
+}
+
+/// Wayland fallback: one fullscreen main-window overlay for the first
+/// participating output. Windows/X11 never call this; their shell creates one
+/// native window per output instead.
+pub(crate) fn fallback_calibration_overlay(
+    ctx: &egui::Context,
+    model: &mut Model,
+    actions: &UnboundedSender<Action>,
+) {
+    let outputs = calibration_outputs(model);
+    let Some(output) = outputs.first() else {
+        if model.calibration.open {
+            finish_source_session(model, actions);
+        }
+        if model.calibration.remotes_active() {
+            clear_remote_calibrations(model, actions, false);
+        }
+        return;
+    };
+    apply_fallback_viewport(
+        ctx,
+        &mut model.calibration,
+        &output.output,
+        model.normal_window_size,
+    );
+    calibration_output_ui(ctx, model, actions, output, false);
+    calibration_overlay_tick(model, actions);
+    if model.calibration.open || model.calibration.remotes_active() {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::ServerState;
 
     #[test]
-    fn calibration_overlay_renders_and_sends_an_initial_preview() {
+    fn calibration_overlay_renders_one_output_and_sends_an_initial_preview() {
         let mut model = multi_device_model();
         let remote = limina_proto::PeerId([2; 16]);
         let local_output = limina_proto::OutputAnnounce {
@@ -3256,31 +3099,33 @@ mod tests {
             }],
         }];
         model.calibration.begin();
-        assert!(source_overlay(&model).is_some(), "missing overlay source");
+        let output = calibration_outputs(&model)
+            .into_iter()
+            .next()
+            .expect("missing overlay source");
+        assert_eq!(output.output.id, 0);
+        assert_eq!(output.role, CalibrationOverlayRole::Source);
+        assert_eq!(output.seams.len(), 1);
         let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let output = ctx.run(
+        let full_output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ctx| calibration_overlay(ctx, &mut model, &actions, false),
-        );
-        assert!(model.calibration.overlay_applied);
-        assert_eq!(
-            model
-                .calibration
-                .restore
-                .as_ref()
-                .and_then(|restore| restore.size),
-            Some([620.0, 760.0]),
-            "overlay must remember a restorable window size"
+            |ctx| {
+                calibration_output_ui(ctx, &mut model, &actions, &output, false);
+            },
         );
         assert!(
-            !output.shapes.is_empty(),
+            !full_output.shapes.is_empty(),
             "calibration overlay drew no shapes"
+        );
+        assert!(
+            !model.calibration.fallback_applied,
+            "multi-output rendering must not touch the Wayland viewport fallback"
         );
         let mut preview = false;
         while let Ok(action) = received.try_recv() {
@@ -3312,56 +3157,71 @@ mod tests {
             edges: Vec::new(),
         });
         let test_output = model.server.status.layout.as_ref().expect("layout").outputs[0].clone();
-        model.calibration.remote = Some(RemoteCalibration {
-            output: 0,
-            side: limina_proto::Side::Right,
-            start: 200,
-            end: 800,
-            cursor: Some(500),
-            sequence: 7,
-            peer_start: 0,
-            peer_end: 1000,
-            key: limina_layout::SeamKey::new(
-                limina_layout::SeamEnd {
-                    peer: limina_proto::PeerId([2; 16]),
-                    output: 0,
-                    side: limina_proto::Side::Left,
-                },
-                limina_layout::SeamEnd {
-                    peer: limina_proto::PeerId([1; 16]),
-                    output: 0,
-                    side: limina_proto::Side::Right,
-                },
-            ),
-            geometry: limina_proto::GeometryFingerprint::new("test", &test_output, &test_output),
-            session: 7,
-            local: limina_proto::PeerId([1; 16]),
-            local_extent: 600.0,
-            remote_extent: 1080.0,
-            drag: None,
-            drag_last: None,
-            grabbed: None,
-            grab_origin: None,
-            gesture_sent: false,
-            last_send: std::time::Instant::now(),
-            local_cursor: None,
-            local_owns_cursor: false,
-            last_sent_cursor: None,
-        });
+        insert_remote(
+            &mut model,
+            RemoteCalibration {
+                output: 0,
+                side: limina_proto::Side::Right,
+                start: 200,
+                end: 800,
+                cursor: Some(500),
+                sequence: 7,
+                peer_start: 0,
+                peer_end: 1000,
+                key: limina_layout::SeamKey::new(
+                    limina_layout::SeamEnd {
+                        peer: limina_proto::PeerId([2; 16]),
+                        output: 0,
+                        side: limina_proto::Side::Left,
+                    },
+                    limina_layout::SeamEnd {
+                        peer: limina_proto::PeerId([1; 16]),
+                        output: 0,
+                        side: limina_proto::Side::Right,
+                    },
+                ),
+                geometry: limina_proto::GeometryFingerprint::new(
+                    "test",
+                    &test_output,
+                    &test_output,
+                ),
+                session: 7,
+                local: limina_proto::PeerId([1; 16]),
+                local_extent: 600.0,
+                remote_extent: 1080.0,
+                drag: None,
+                drag_last: None,
+                grabbed: None,
+                grab_origin: None,
+                gesture_sent: false,
+                last_send: std::time::Instant::now(),
+                local_cursor: None,
+                local_owns_cursor: false,
+                last_sent_cursor: None,
+                pending_preview: false,
+                last_seen: std::time::Instant::now(),
+            },
+        );
+        let output = calibration_outputs(&model)
+            .into_iter()
+            .next()
+            .expect("missing target overlay");
+        assert_eq!(output.role, CalibrationOverlayRole::Target);
         let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let output = ctx.run(
+        let full_output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ctx| calibration_overlay(ctx, &mut model, &actions, false),
+            |ctx| {
+                calibration_output_ui(ctx, &mut model, &actions, &output, false);
+            },
         );
-        assert!(model.calibration.overlay_applied);
-        assert!(!output.shapes.is_empty());
-        assert!(model.calibration.remote.is_some());
+        assert!(!full_output.shapes.is_empty());
+        assert!(model.calibration.remotes_active());
         let mut echoed = false;
         while let Ok(action) = received.try_recv() {
             if matches!(action, Action::CalibrationPreview { .. }) {
@@ -3383,45 +3243,50 @@ mod tests {
             scale_milli: 1000,
             seat: "seat0".to_owned(),
         };
-        model.calibration.remote = Some(RemoteCalibration {
-            output: 0,
-            side: limina_proto::Side::Right,
-            start: 200,
-            end: 800,
-            peer_start: 0,
-            peer_end: 1000,
-            cursor: Some(500),
-            sequence: 7,
-            key: limina_layout::SeamKey::new(
-                limina_layout::SeamEnd {
-                    peer: limina_proto::PeerId([2; 16]),
-                    output: 0,
-                    side: limina_proto::Side::Left,
-                },
-                limina_layout::SeamEnd {
-                    peer: limina_proto::PeerId([1; 16]),
-                    output: 0,
-                    side: limina_proto::Side::Right,
-                },
-            ),
-            geometry: limina_proto::GeometryFingerprint::new("test", &output, &output),
-            session: 41,
-            local: limina_proto::PeerId([1; 16]),
-            local_extent: 600.0,
-            remote_extent: 1080.0,
-            drag: None,
-            drag_last: None,
-            grabbed: None,
-            grab_origin: None,
-            gesture_sent: true,
-            last_send: std::time::Instant::now(),
-            local_cursor: None,
-            local_owns_cursor: false,
-            last_sent_cursor: None,
-        });
+        insert_remote(
+            &mut model,
+            RemoteCalibration {
+                output: 0,
+                side: limina_proto::Side::Right,
+                start: 200,
+                end: 800,
+                peer_start: 0,
+                peer_end: 1000,
+                cursor: Some(500),
+                sequence: 7,
+                key: limina_layout::SeamKey::new(
+                    limina_layout::SeamEnd {
+                        peer: limina_proto::PeerId([2; 16]),
+                        output: 0,
+                        side: limina_proto::Side::Left,
+                    },
+                    limina_layout::SeamEnd {
+                        peer: limina_proto::PeerId([1; 16]),
+                        output: 0,
+                        side: limina_proto::Side::Right,
+                    },
+                ),
+                geometry: limina_proto::GeometryFingerprint::new("test", &output, &output),
+                session: 41,
+                local: limina_proto::PeerId([1; 16]),
+                local_extent: 600.0,
+                remote_extent: 1080.0,
+                drag: None,
+                drag_last: None,
+                grabbed: None,
+                grab_origin: None,
+                gesture_sent: true,
+                last_send: std::time::Instant::now(),
+                local_cursor: None,
+                local_owns_cursor: false,
+                last_sent_cursor: None,
+                pending_preview: false,
+                last_seen: std::time::Instant::now(),
+            },
+        );
         let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
-        clear_remote_calibration(&mut model, &actions, true);
-        assert!(model.calibration.remote.is_none());
+        clear_remote_calibrations(&mut model, &actions, true);
+        assert!(model.calibration.remotes.is_empty());
         let mut gesture = false;
         let mut cancel = false;
         while let Ok(action) = received.try_recv() {
@@ -3481,111 +3346,115 @@ mod tests {
         ));
         let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
         sync_remote_calibration(&mut model, &actions);
-        let remote = model.calibration.remote.as_ref().expect("remote preview");
+        let remote = model
+            .calibration
+            .remotes
+            .values()
+            .next()
+            .expect("remote preview");
         assert_eq!(remote.session, 42);
         assert_eq!(remote.start, 100);
         assert_eq!(remote.peer_start, 150);
     }
 
     #[test]
-    fn remote_save_commits_a_valid_seam_calibration() {
+    fn remote_cues_accumulate_one_passive_overlay_per_output() {
+        let local = limina_proto::PeerId([1; 16]);
+        let peer = limina_proto::PeerId([2; 16]);
+        let output = |id, x, y, width, height| limina_proto::OutputAnnounce {
+            id,
+            x,
+            y,
+            width,
+            height,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        };
+        let edge = |from, from_output, side, to, to_output| limina_proto::TopologyEdge {
+            from,
+            from_output,
+            side,
+            to,
+            to_output,
+        };
+        let announce = limina_proto::TopologyAnnounce {
+            revision: 1,
+            author: local,
+            nodes: vec![
+                limina_proto::TopologyNode {
+                    peer: local,
+                    name: "local".to_owned(),
+                    x: 0,
+                    y: 0,
+                    presence: limina_proto::NodePresence::Active,
+                },
+                limina_proto::TopologyNode {
+                    peer,
+                    name: "peer".to_owned(),
+                    x: 1920,
+                    y: 0,
+                    presence: limina_proto::NodePresence::Active,
+                },
+            ],
+            edges: vec![
+                edge(local, 0, limina_proto::Side::Right, peer, 0),
+                edge(peer, 0, limina_proto::Side::Left, local, 0),
+                edge(local, 1, limina_proto::Side::Right, peer, 1),
+                edge(peer, 1, limina_proto::Side::Left, local, 1),
+            ],
+            aligned: false,
+            alignments: Vec::new(),
+        };
         let mut model = multi_device_model();
-        let local_output = limina_proto::OutputAnnounce {
-            id: 0,
-            x: 0,
-            y: 0,
-            width: 800,
-            height: 600,
-            scale_milli: 1000,
-            seat: "seat0".to_owned(),
-        };
-        let remote_output = limina_proto::OutputAnnounce {
-            id: 0,
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            scale_milli: 1000,
-            seat: "seat0".to_owned(),
-        };
+        model.server.status.topology = Some(announce);
         model.server.status.layout = Some(limina_proto::LayoutAnnounce {
             revision: 1,
-            outputs: vec![local_output.clone()],
+            outputs: vec![output(0, 0, 0, 1920, 1080), output(1, 0, 1080, 1920, 1080)],
             edges: Vec::new(),
         });
         model.server.status.peer_outputs = vec![limina_ipc::PeerOutputs {
-            peer_id: peer_hex(limina_proto::PeerId([2; 16])),
+            peer_id: peer_hex(peer),
             revision: 1,
-            outputs: vec![remote_output.clone()],
+            outputs: vec![output(0, 0, 0, 1920, 1080), output(1, 0, 0, 1920, 1080)],
         }];
-        model.calibration.remote = Some(RemoteCalibration {
-            output: 0,
-            side: limina_proto::Side::Right,
-            start: 200,
-            end: 800,
-            peer_start: 100,
-            peer_end: 900,
+        let calibration = |session| limina_ipc::VisualCalibration {
+            session,
+            start: 100,
+            end: 900,
             cursor: None,
-            sequence: 7,
-            key: limina_layout::SeamKey::new(
-                limina_layout::SeamEnd {
-                    peer: limina_proto::PeerId([1; 16]),
-                    output: 0,
-                    side: limina_proto::Side::Right,
-                },
-                limina_layout::SeamEnd {
-                    peer: limina_proto::PeerId([2; 16]),
-                    output: 0,
-                    side: limina_proto::Side::Left,
-                },
-            ),
-            geometry: limina_proto::GeometryFingerprint::new(
-                "Studio",
-                &local_output,
-                &remote_output,
-            ),
-            session: 41,
-            local: limina_proto::PeerId([1; 16]),
-            local_extent: 600.0,
-            remote_extent: 1080.0,
-            drag: None,
-            drag_last: None,
-            grabbed: None,
-            grab_origin: None,
-            gesture_sent: false,
-            last_send: std::time::Instant::now(),
-            local_cursor: None,
-            local_owns_cursor: false,
-            last_sent_cursor: None,
-        });
-        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
-        assert!(commit_remote_calibration(&mut model, "save", &actions));
-        assert!(model.calibration.remote.is_none());
-        let mut topology = None;
-        let mut cancelled = false;
-        while let Ok(action) = received.try_recv() {
-            match action {
-                Action::SetTopology {
-                    topology: announce,
-                    expected_revision,
-                    ..
-                } => {
-                    assert_eq!(expected_revision, 2);
-                    topology = Some(announce);
-                }
-                Action::RelayCalibration { session, action } => {
-                    cancelled = session == 41 && action == "cancel";
-                }
-                _ => {}
-            }
-        }
-        let topology = topology.expect("save must submit a topology edit");
-        let calibration = topology.alignments.first().expect("saved calibration");
-        assert!((calibration.u0 - 75.0).abs() < 1e-6);
-        assert!((calibration.u1 - 525.0).abs() < 1e-6);
-        assert!((calibration.v0 - 0.0).abs() < 1e-6);
-        assert!((calibration.v1 - 1080.0).abs() < 1e-6);
-        assert!(cancelled, "target save must ask the source editor to close");
+            peer_start: Some(150),
+            peer_end: Some(850),
+        };
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        model.server.status.visual_cue = Some(limina_ipc::VisualCue::calibration(
+            9,
+            0,
+            limina_proto::Side::Right,
+            calibration(42),
+        ));
+        sync_remote_calibration(&mut model, &actions);
+        assert_eq!(model.calibration.remotes.len(), 1);
+        model.server.status.visual_cue = Some(limina_ipc::VisualCue::calibration(
+            10,
+            1,
+            limina_proto::Side::Right,
+            calibration(42),
+        ));
+        sync_remote_calibration(&mut model, &actions);
+        assert_eq!(model.calibration.remotes.len(), 2);
+
+        let outputs = calibration_outputs(&model);
+        assert_eq!(outputs.len(), 2);
+        assert!(
+            outputs
+                .iter()
+                .all(|candidate| candidate.role == CalibrationOverlayRole::Target)
+        );
+        assert_eq!(outputs[0].output.id, 0);
+        assert_eq!(outputs[1].output.id, 1);
+        assert_eq!(outputs[0].seams.len(), 1);
+        assert_eq!(outputs[1].seams.len(), 1);
+        assert_ne!(outputs[0].seams[0].key, outputs[1].seams[0].key);
     }
 
     #[test]
@@ -3652,6 +3521,11 @@ mod tests {
             }],
         }];
         model.calibration.begin();
+        let output = calibration_outputs(&model)
+            .into_iter()
+            .next()
+            .expect("missing overlay output");
+        let key = output.seams[0].key.clone();
         let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
@@ -3664,13 +3538,18 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| calibration_overlay(ctx, model, &actions, false),
+                |ctx| {
+                    calibration_output_ui(ctx, model, &actions, &output, false);
+                },
             );
         };
 
         run_frame(&mut model, 0.0, Vec::new());
-        assert_eq!(model.calibration.values[0], 150.0);
-        assert_eq!(model.calibration.values[1], 450.0);
+        {
+            let draft = model.calibration.draft(&key).expect("seam draft");
+            assert_eq!(draft.values[0], 150.0);
+            assert_eq!(draft.values[1], 450.0);
+        }
 
         let line1_pos = egui::pos2(400.0, 150.0);
         run_frame(&mut model, 0.02, vec![egui::Event::PointerMoved(line1_pos)]);
@@ -3694,11 +3573,17 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        assert_eq!(model.calibration.grabbed, Some(CalibrationDrag::Start));
+        assert_eq!(
+            model
+                .calibration
+                .draft(&key)
+                .and_then(|draft| draft.grabbed),
+            Some(CalibrationDrag::Start)
+        );
 
         let moved_pos = egui::pos2(400.0, 210.0);
         run_frame(&mut model, 0.15, vec![egui::Event::PointerMoved(moved_pos)]);
-        assert!((model.calibration.values[0] - 210.0).abs() < 1.0);
+        assert!((model.calibration.draft(&key).expect("draft").values[0] - 210.0).abs() < 1.0);
 
         run_frame(
             &mut model,
@@ -3715,8 +3600,11 @@ mod tests {
             model.calibration.open,
             "Escape while grabbed must not close overlay"
         );
-        assert_eq!(model.calibration.grabbed, None);
-        assert_eq!(model.calibration.values[0], 150.0);
+        {
+            let draft = model.calibration.draft(&key).expect("seam draft");
+            assert_eq!(draft.grabbed, None);
+            assert_eq!(draft.values[0], 150.0);
+        }
 
         run_frame(&mut model, 0.22, vec![egui::Event::PointerMoved(line1_pos)]);
         run_frame(
@@ -3739,7 +3627,13 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        assert_eq!(model.calibration.grabbed, Some(CalibrationDrag::Start));
+        assert_eq!(
+            model
+                .calibration
+                .draft(&key)
+                .and_then(|draft| draft.grabbed),
+            Some(CalibrationDrag::Start)
+        );
 
         run_frame(&mut model, 0.33, vec![egui::Event::PointerMoved(moved_pos)]);
         run_frame(
@@ -3762,12 +3656,13 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        assert_eq!(model.calibration.grabbed, None);
-        assert!((model.calibration.values[0] - 210.0).abs() < 1.0);
+        let draft = model.calibration.draft(&key).expect("seam draft");
+        assert_eq!(draft.grabbed, None);
+        assert!((draft.values[0] - 210.0).abs() < 1.0);
     }
 
     #[test]
-    fn overlay_preview_sends_keepalive_heartbeat_when_pointer_is_idle() {
+    fn dragging_escape_restores_the_pre_drag_values() {
         let mut model = multi_device_model();
         model.server.status.layout = Some(limina_proto::LayoutAnnounce {
             revision: 1,
@@ -3796,20 +3691,149 @@ mod tests {
             }],
         }];
         model.calibration.begin();
-        let source = source_overlay(&model).expect("source overlay");
-        initialize_overlay_values(&mut model.calibration, &source);
+        let output = calibration_outputs(&model)
+            .into_iter()
+            .next()
+            .expect("missing overlay output");
+        let key = output.seams[0].key.clone();
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let run_frame = |model: &mut Model, time: f64, events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    calibration_output_ui(ctx, model, &actions, &output, false);
+                },
+            );
+        };
+        run_frame(&mut model, 0.0, Vec::new());
+        let origin = egui::pos2(400.0, 150.0);
+        run_frame(&mut model, 0.02, vec![egui::Event::PointerMoved(origin)]);
+        run_frame(
+            &mut model,
+            0.05,
+            vec![egui::Event::PointerButton {
+                pos: origin,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_frame(
+            &mut model,
+            0.10,
+            vec![egui::Event::PointerMoved(egui::pos2(400.0, 250.0))],
+        );
+        {
+            let draft = model.calibration.draft(&key).expect("seam draft");
+            assert_eq!(draft.drag, Some(CalibrationDrag::Start));
+            assert!((draft.values[0] - 250.0).abs() < 1.0);
+        }
+        run_frame(
+            &mut model,
+            0.15,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let draft = model.calibration.draft(&key).expect("seam draft");
+        assert!(
+            model.calibration.open,
+            "cancelling a drag must not end the session"
+        );
+        assert_eq!(draft.drag, None);
+        assert_eq!(draft.values[0], 150.0);
+    }
+
+    #[test]
+    fn per_seam_preview_keeps_heartbeat_and_the_last_coalesced_frame() {
+        let mut model = multi_device_model();
+        model.server.status.layout = Some(limina_proto::LayoutAnnounce {
+            revision: 1,
+            outputs: vec![limina_proto::OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            }],
+            edges: Vec::new(),
+        });
+        model.server.status.peer_outputs = vec![limina_ipc::PeerOutputs {
+            peer_id: peer_hex(limina_proto::PeerId([2; 16])),
+            revision: 1,
+            outputs: vec![limina_proto::OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            }],
+        }];
+        model.calibration.begin();
+        let output = calibration_outputs(&model)
+            .into_iter()
+            .next()
+            .expect("missing overlay output");
+        initialize_source_output(&mut model, &output);
+        let seam = output.seams[0].clone();
+        let session = model.calibration.session;
         let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
-        send_overlay_preview(&mut model.calibration, &source, &actions, None, false);
+        {
+            let draft = model.calibration.draft_mut(&seam.key);
+            assert!(send_source_preview(
+                draft, &seam, session, &actions, None, None, false
+            ));
+        }
         assert!(matches!(
             received.try_recv(),
             Ok(Action::CalibrationPreview { .. })
         ));
-        model.calibration.last_send = Instant::now() - Duration::from_millis(350);
-        send_overlay_preview(&mut model.calibration, &source, &actions, None, false);
+        {
+            let draft = model.calibration.draft_mut(&seam.key);
+            draft.last_send = Instant::now() - Duration::from_millis(350);
+            assert!(send_source_preview(
+                draft, &seam, session, &actions, None, None, false
+            ));
+        }
         assert!(
             matches!(received.try_recv(), Ok(Action::CalibrationPreview { .. })),
             "idle overlay must still emit keepalive heartbeats so the daemon cue does not expire"
         );
+        {
+            let draft = model.calibration.draft_mut(&seam.key);
+            draft.values[0] = 200.0;
+            assert!(
+                !send_source_preview(draft, &seam, session, &actions, None, None, false),
+                "a frame inside the 30 Hz window must be coalesced"
+            );
+            assert!(draft.pending_preview);
+            draft.last_send = Instant::now() - Duration::from_millis(40);
+            assert!(
+                send_source_preview(draft, &seam, session, &actions, None, None, false),
+                "the final coalesced frame must not be dropped"
+            );
+            assert!(!draft.pending_preview);
+        }
+        match received.try_recv() {
+            Ok(Action::CalibrationPreview { u0, .. }) => assert_eq!(u0, 333),
+            other => panic!("missing final preview, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3830,12 +3854,16 @@ mod tests {
     }
 
     #[test]
-    fn uncalibrated_seam_defaults_to_the_full_edge() {
+    fn uncalibrated_seam_defaults_to_the_centered_half_edge() {
         assert_eq!(
-            default_calibration_values(1920.0, 1080.0),
-            [0.0, 1920.0, 0.0, 1080.0]
+            default_overlay_anchors(1920.0, 1080.0),
+            [480.0, 1440.0, 270.0, 810.0]
         );
-        assert_eq!(default_calibration_values(0.0, 0.0), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(default_overlay_anchors(0.0, 0.0), [0.25, 0.75, 0.25, 0.75]);
+    }
+
+    fn insert_remote(model: &mut Model, remote: RemoteCalibration) {
+        model.calibration.remotes.insert(remote.key.clone(), remote);
     }
 
     fn collect_shape_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
@@ -4937,6 +4965,277 @@ mod tests {
     }
 
     #[test]
+    fn calibration_outputs_split_adjacent_seams_by_output() {
+        let local = limina_proto::PeerId([1; 16]);
+        let peer_b = limina_proto::PeerId([2; 16]);
+        let peer_c = limina_proto::PeerId([3; 16]);
+        let output = |id, x, y, width, height| limina_proto::OutputAnnounce {
+            id,
+            x,
+            y,
+            width,
+            height,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        };
+        let node = |peer, name: &str, x, y| limina_proto::TopologyNode {
+            peer,
+            name: name.to_owned(),
+            x,
+            y,
+            presence: limina_proto::NodePresence::Active,
+        };
+        let edge = |from, from_output, side, to, to_output| limina_proto::TopologyEdge {
+            from,
+            from_output,
+            side,
+            to,
+            to_output,
+        };
+        let announce = limina_proto::TopologyAnnounce {
+            revision: 1,
+            author: local,
+            nodes: vec![
+                node(local, "local", 0, 0),
+                node(peer_b, "b", 1920, 0),
+                node(peer_c, "c", 1920, 1080),
+            ],
+            edges: vec![
+                edge(local, 0, limina_proto::Side::Right, peer_b, 0),
+                edge(peer_b, 0, limina_proto::Side::Left, local, 0),
+                edge(local, 1, limina_proto::Side::Right, peer_c, 0),
+                edge(peer_c, 0, limina_proto::Side::Left, local, 1),
+            ],
+            aligned: false,
+            alignments: Vec::new(),
+        };
+        let peer_view = |peer| limina_ipc::PeerView {
+            peer_id: peer_hex(peer),
+            name: String::new(),
+            address: None,
+            connected: true,
+        };
+        let mut model = multi_device_model();
+        model.server.status.topology = Some(announce);
+        model.server.status.layout = Some(limina_proto::LayoutAnnounce {
+            revision: 1,
+            outputs: vec![output(0, 0, 0, 1920, 1080), output(1, 0, 1080, 1920, 1080)],
+            edges: Vec::new(),
+        });
+        model.server.status.peer_outputs = vec![
+            limina_ipc::PeerOutputs {
+                peer_id: peer_hex(peer_b),
+                revision: 1,
+                outputs: vec![output(0, 0, 0, 1920, 1080)],
+            },
+            limina_ipc::PeerOutputs {
+                peer_id: peer_hex(peer_c),
+                revision: 1,
+                outputs: vec![output(0, 0, 0, 1920, 1080)],
+            },
+        ];
+        model.server.status.peers = vec![peer_view(peer_b), peer_view(peer_c)];
+        model.calibration.begin();
+        let outputs = calibration_outputs(&model);
+        assert_eq!(
+            outputs.len(),
+            2,
+            "each participating output gets one window"
+        );
+        assert_eq!(outputs[0].output.id, 0);
+        assert_eq!(outputs[1].output.id, 1);
+        assert_eq!(outputs[0].seams.len(), 1);
+        assert_eq!(outputs[1].seams.len(), 1);
+        assert_eq!(outputs[0].seams[0].key.second.peer, peer_b);
+        assert_eq!(outputs[1].seams[0].key.second.peer, peer_c);
+        assert_eq!(outputs[0].seams[0].side, limina_proto::Side::Right);
+        assert_eq!(outputs[1].seams[0].side, limina_proto::Side::Right);
+        assert_ne!(outputs[0].seams[0].key, outputs[1].seams[0].key);
+        assert!(
+            outputs
+                .iter()
+                .all(|candidate| candidate.role == CalibrationOverlayRole::Source)
+        );
+    }
+
+    #[test]
+    fn one_output_overlay_owns_every_adjacent_seam() {
+        let local = limina_proto::PeerId([1; 16]);
+        let peer_b = limina_proto::PeerId([2; 16]);
+        let peer_c = limina_proto::PeerId([3; 16]);
+        let output = |id, x, y, width, height| limina_proto::OutputAnnounce {
+            id,
+            x,
+            y,
+            width,
+            height,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        };
+        let node = |peer, name: &str, x, y| limina_proto::TopologyNode {
+            peer,
+            name: name.to_owned(),
+            x,
+            y,
+            presence: limina_proto::NodePresence::Active,
+        };
+        let edge = |from, from_output, side, to, to_output| limina_proto::TopologyEdge {
+            from,
+            from_output,
+            side,
+            to,
+            to_output,
+        };
+        let announce = limina_proto::TopologyAnnounce {
+            revision: 1,
+            author: local,
+            nodes: vec![
+                node(local, "local", 0, 0),
+                node(peer_b, "b", 1920, 0),
+                node(peer_c, "c", 0, 1080),
+            ],
+            edges: vec![
+                edge(local, 0, limina_proto::Side::Right, peer_b, 0),
+                edge(peer_b, 0, limina_proto::Side::Left, local, 0),
+                edge(local, 0, limina_proto::Side::Bottom, peer_c, 0),
+                edge(peer_c, 0, limina_proto::Side::Top, local, 0),
+            ],
+            aligned: false,
+            alignments: Vec::new(),
+        };
+        let peer_view = |peer| limina_ipc::PeerView {
+            peer_id: peer_hex(peer),
+            name: String::new(),
+            address: None,
+            connected: true,
+        };
+        let mut model = multi_device_model();
+        model.server.status.topology = Some(announce);
+        model.server.status.layout = Some(limina_proto::LayoutAnnounce {
+            revision: 1,
+            outputs: vec![output(0, 0, 0, 1920, 1080)],
+            edges: Vec::new(),
+        });
+        model.server.status.peer_outputs = vec![
+            limina_ipc::PeerOutputs {
+                peer_id: peer_hex(peer_b),
+                revision: 1,
+                outputs: vec![output(0, 0, 0, 1920, 1080)],
+            },
+            limina_ipc::PeerOutputs {
+                peer_id: peer_hex(peer_c),
+                revision: 1,
+                outputs: vec![output(0, 0, 0, 1920, 1080)],
+            },
+        ];
+        model.server.status.peers = vec![peer_view(peer_b), peer_view(peer_c)];
+        model.calibration.begin();
+        let outputs = calibration_outputs(&model);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].output.id, 0);
+        assert_eq!(outputs[0].seams.len(), 2);
+        let sides: Vec<_> = outputs[0].seams.iter().map(|seam| seam.side).collect();
+        assert!(sides.contains(&limina_proto::Side::Right));
+        assert!(sides.contains(&limina_proto::Side::Bottom));
+        assert!(
+            outputs[0]
+                .seams
+                .iter()
+                .all(|seam| seam.key.first.output == 0 || seam.key.second.output == 0)
+        );
+    }
+
+    #[test]
+    fn remote_pointer_targets_only_its_own_output() {
+        let local = limina_proto::PeerId([1; 16]);
+        let remote = limina_proto::PeerId([2; 16]);
+        let mut model = multi_device_model();
+        model.server.status.local_peer_id = peer_hex(local);
+        model.server.status.calibration_pointer = Some(limina_ipc::CalibrationPointerView {
+            peer: peer_hex(remote),
+            output: 1,
+            x_norm: 250,
+            y_norm: 750,
+            seq: 3,
+        });
+        assert_eq!(remote_pointer_position(&model, 1), Some((250, 750)));
+        assert_eq!(
+            remote_pointer_position(&model, 0),
+            None,
+            "the crosshair must not leak onto another physical output"
+        );
+        model
+            .server
+            .status
+            .calibration_pointer
+            .as_mut()
+            .expect("pointer")
+            .peer = peer_hex(local);
+        assert_eq!(
+            remote_pointer_position(&model, 1),
+            None,
+            "a local pointer is not a remote crosshair"
+        );
+    }
+
+    #[test]
+    fn closing_any_overlay_cancels_the_shared_session() {
+        let mut model = multi_device_model();
+        model.server.status.layout = Some(limina_proto::LayoutAnnounce {
+            revision: 1,
+            outputs: vec![limina_proto::OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            }],
+            edges: Vec::new(),
+        });
+        model.server.status.peer_outputs = vec![limina_ipc::PeerOutputs {
+            peer_id: peer_hex(limina_proto::PeerId([2; 16])),
+            revision: 1,
+            outputs: vec![limina_proto::OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            }],
+        }];
+        model.calibration.begin();
+        let output = calibration_outputs(&model)
+            .into_iter()
+            .next()
+            .expect("source overlay");
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        assert!(calibration_output_ui(
+            &ctx, &mut model, &actions, &output, true
+        ));
+        assert!(!model.calibration.open);
+        assert!(calibration_outputs(&model).is_empty());
+        let mut cancel = false;
+        let mut ended = false;
+        while let Ok(action) = received.try_recv() {
+            match action {
+                Action::RelayCalibration { session, action } => {
+                    cancel = session == model.calibration.session.max(1) && action == "cancel"
+                        || action == "cancel";
+                }
+                Action::CalibrationEnd { .. } => ended = true,
+                _ => {}
+            }
+        }
+        assert!(cancel, "closing an overlay must cancel the shared session");
+        assert!(ended);
+    }
+
+    #[test]
     fn calibratable_seams_filters_offline_and_occluded_outputs() {
         let local = limina_proto::PeerId([1; 16]);
         let peer_b = limina_proto::PeerId([2; 16]);
@@ -5155,9 +5454,19 @@ mod tests {
             edges: Vec::new(),
         });
         model.calibration.begin();
-        let source_portrait = source_overlay(&model).expect("portrait source");
-        initialize_overlay_values(&mut model.calibration, &source_portrait);
-        assert!(model.calibration.values[1] > 1100.0);
+        let source_portrait = calibration_outputs(&model)
+            .into_iter()
+            .next()
+            .expect("portrait source");
+        initialize_source_output(&mut model, &source_portrait);
+        assert!(
+            model
+                .calibration
+                .draft(&key)
+                .expect("portrait draft")
+                .values[1]
+                > 1100.0
+        );
 
         // Rotate local monitor to landscape while overlay is open -> old calibration is
         // stale, so overlay re-initializes cleanly inside the new 1067px height.
@@ -5166,12 +5475,59 @@ mod tests {
             outputs: vec![landscape],
             edges: Vec::new(),
         });
-        let source_landscape = source_overlay(&model).expect("landscape source");
-        initialize_overlay_values(&mut model.calibration, &source_landscape);
+        let source_landscape = calibration_outputs(&model)
+            .into_iter()
+            .next()
+            .expect("landscape source");
+        initialize_source_output(&mut model, &source_landscape);
+        let values = model
+            .calibration
+            .draft(&key)
+            .expect("landscape draft")
+            .values;
         assert!(
-            model.calibration.values[0] >= 0.0 && model.calibration.values[1] <= 1067.0,
-            "rotated monitor must re-initialize anchors within new extent, got {:?}",
-            model.calibration.values
+            values[0] >= 0.0 && values[1] <= 1067.0,
+            "rotated monitor must re-initialize anchors within new extent, got {values:?}"
         );
+    }
+    #[test]
+    fn crosshair_segments_keep_a_dead_zone_at_the_edges() {
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 50.0));
+        for center in [
+            egui::pos2(50.0, 25.0),
+            egui::pos2(2.0, 1.0),
+            egui::pos2(99.0, 49.0),
+        ] {
+            for [from, to] in crosshair_segments(rect, center, 14.0) {
+                assert!(from.x <= to.x, "horizontal segment must not invert");
+                assert!(from.y <= to.y, "vertical segment must not invert");
+                assert!(rect.contains(from) && rect.contains(to));
+            }
+        }
+        let middle = crosshair_segments(rect, egui::pos2(50.0, 25.0), 14.0);
+        assert_eq!(middle[0][1].x, 36.0);
+        assert_eq!(middle[1][0].x, 64.0);
+        assert_eq!(middle[2][1].y, 11.0);
+        assert_eq!(middle[3][0].y, 39.0);
+    }
+    #[test]
+    fn source_finish_requests_a_shared_cancel_before_local_end() {
+        let mut model = Model::default();
+        model.calibration.open = true;
+        model.calibration.session = 41;
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        finish_source_session(&mut model, &actions);
+        let mut relay = None;
+        let mut end = None;
+        while let Ok(action) = received.try_recv() {
+            match action {
+                Action::RelayCalibration { session, action } => relay = Some((session, action)),
+                Action::CalibrationEnd { session } => end = Some(session),
+                _ => {}
+            }
+        }
+        assert_eq!(relay, Some((41, "cancel".to_owned())));
+        assert_eq!(end, Some(41));
+        assert!(!model.calibration.open);
     }
 }

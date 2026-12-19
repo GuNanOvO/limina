@@ -34,6 +34,7 @@ use tokio::sync::mpsc;
 use crate::model::{Action, Model, View};
 use crate::settings::Settings;
 use crate::ui::AgentApp;
+use crate::ui::views::layout::{self, CalibrationOutputOverlay};
 
 #[derive(Debug, Parser)]
 #[command(name = "limina-agent", version = env!("LIMINA_VERSION_DISPLAY"), about = "Limina tray and pairing UI")]
@@ -119,10 +120,106 @@ impl From<egui_winit::accesskit_winit::Event> for ShellEvent {
 }
 
 struct GlState {
-    _config: glutin::config::Config,
+    config: glutin::config::Config,
     context: glutin::context::PossiblyCurrentContext,
     surface: glutin::surface::Surface<WindowSurface>,
     painter: egui_glow::Painter,
+}
+
+/// One transparent fullscreen calibration window for one physical output.
+/// Windows and X11 position these independently; Wayland keeps the
+/// single-window fallback in `AgentApp` instead and never creates these.
+struct OverlayWindow {
+    output_id: u16,
+    spec: CalibrationOutputOverlay,
+    window: Arc<Window>,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    surface: glutin::surface::Surface<WindowSurface>,
+    painter: egui_glow::Painter,
+    shown: bool,
+    focus_on_show: bool,
+    close_requested: bool,
+}
+
+impl OverlayWindow {
+    fn update_spec(&mut self, spec: &CalibrationOutputOverlay) {
+        if self.spec.output != spec.output {
+            let scale = self.window.scale_factor() as f32;
+            self.window
+                .set_outer_position(winit::dpi::LogicalPosition::new(
+                    f64::from(spec.output.x),
+                    f64::from(spec.output.y),
+                ));
+            let size = self
+                .window
+                .inner_size()
+                .to_logical::<f32>(f64::from(scale.max(0.01)));
+            let width = f32::from(spec.output.width).max(1.0);
+            let height = f32::from(spec.output.height).max(1.0);
+            if (size.width - width).abs() > 0.5 || (size.height - height).abs() > 0.5 {
+                let _ = self.window.request_inner_size(winit::dpi::LogicalSize::new(
+                    f64::from(width),
+                    f64::from(height),
+                ));
+            }
+        }
+        self.spec = spec.clone();
+    }
+
+    /// Draw one frame. Returns true when the shared session ended and every
+    /// overlay must be removed.
+    fn render(
+        &mut self,
+        gl: &GlState,
+        model: &mut Model,
+        actions: &mpsc::UnboundedSender<Action>,
+    ) -> Result<bool, String> {
+        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let close_requested = self.close_requested;
+        let spec = self.spec.clone();
+        let terminal = std::cell::Cell::new(false);
+        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            terminal.set(layout::calibration_output_ui(
+                ctx,
+                model,
+                actions,
+                &spec,
+                close_requested,
+            ));
+        });
+        self.close_requested = false;
+        self.egui_state
+            .handle_platform_output(&self.window, full_output.platform_output);
+        let primitives = self
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        let size: [u32; 2] = self.window.inner_size().into();
+        if size[0] == 0 || size[1] == 0 {
+            return Ok(terminal.get());
+        }
+        gl.context
+            .make_current(&self.surface)
+            .map_err(|err| format!("calibration overlay context: {err}"))?;
+        self.painter.clear(size, [0.0, 0.0, 0.0, 0.0]);
+        self.painter.paint_and_update_textures(
+            size,
+            full_output.pixels_per_point,
+            &primitives,
+            &full_output.textures_delta,
+        );
+        self.surface
+            .swap_buffers(&gl.context)
+            .map_err(|err| format!("calibration overlay swap: {err}"))?;
+        if !self.shown {
+            self.shown = true;
+            self.window.set_visible(true);
+            if self.focus_on_show {
+                self.window.focus_window();
+            }
+        }
+        Ok(terminal.get())
+    }
 }
 
 struct WinitApp {
@@ -130,10 +227,13 @@ struct WinitApp {
     egui_state: Option<egui_winit::State>,
     app: AgentApp,
     model: Arc<Mutex<Model>>,
+    actions: mpsc::UnboundedSender<Action>,
     settings: Settings,
     initially_visible: bool,
+    native_wayland: bool,
     window: Option<Arc<Window>>,
     gl: Option<GlState>,
+    overlays: Vec<OverlayWindow>,
     viewport_info: egui::ViewportInfo,
     proxy: EventLoopProxy<ShellEvent>,
     modifiers: u8,
@@ -349,7 +449,7 @@ impl WinitApp {
     ) -> Self {
         let app = AgentApp::new(
             model.clone(),
-            actions,
+            actions.clone(),
             log_path,
             initially_visible,
             native_wayland,
@@ -359,10 +459,13 @@ impl WinitApp {
             egui_state: None,
             app,
             model,
+            actions,
             settings,
             initially_visible,
+            native_wayland,
             window: None,
             gl: None,
+            overlays: Vec::new(),
             viewport_info: egui::ViewportInfo::default(),
             proxy,
             modifiers: 0,
@@ -391,6 +494,320 @@ impl WinitApp {
 
     fn request_repaint(&mut self) {
         self.schedule_repaint(Instant::now());
+    }
+
+    fn calibration_active(&self) -> bool {
+        self.model
+            .lock()
+            .map(|model| model.calibration.open || model.calibration.remotes_active())
+            .unwrap_or(false)
+    }
+
+    fn hide_main_window(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        if window.is_visible() == Some(true) {
+            window.set_visible(false);
+            self.capture_active = false;
+            self.shortcuts.release();
+        }
+    }
+
+    fn reveal_main_window(&mut self) {
+        let visible = self
+            .model
+            .lock()
+            .map(|model| model.visible)
+            .unwrap_or(false);
+        if let Some(window) = self.window.as_ref() {
+            if visible && window.is_visible() == Some(false) {
+                window.set_visible(true);
+                window.set_minimized(false);
+            }
+            window.request_redraw();
+        }
+        self.request_repaint();
+    }
+
+    fn teardown_overlays(&mut self) {
+        if self.overlays.is_empty() {
+            return;
+        }
+        // The shared GL context may currently be bound to an overlay surface.
+        if let Some(gl) = self.gl.as_ref() {
+            let _ = gl.context.make_current(&gl.surface);
+        }
+        for mut overlay in self.overlays.drain(..) {
+            overlay.painter.destroy();
+            overlay.window.set_visible(false);
+        }
+    }
+
+    fn commit_overlay_model(&self, before: &Model, after: &Model) {
+        if let Ok(mut real) = self.model.lock() {
+            crate::ui::merge_ui_changes(&mut real, before, after);
+        }
+    }
+
+    fn sync_overlay_windows(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        specs: &[CalibrationOutputOverlay],
+    ) {
+        let ids: std::collections::HashSet<u16> = specs.iter().map(|spec| spec.output.id).collect();
+        if self
+            .overlays
+            .iter()
+            .any(|overlay| !ids.contains(&overlay.output_id))
+        {
+            if let Some(gl) = self.gl.as_ref() {
+                let _ = gl.context.make_current(&gl.surface);
+            }
+            let mut index = 0;
+            while index < self.overlays.len() {
+                if ids.contains(&self.overlays[index].output_id) {
+                    index += 1;
+                } else {
+                    let mut overlay = self.overlays.remove(index);
+                    overlay.painter.destroy();
+                    overlay.window.set_visible(false);
+                }
+            }
+        }
+        for spec in specs {
+            if let Some(overlay) = self
+                .overlays
+                .iter_mut()
+                .find(|overlay| overlay.output_id == spec.output.id)
+            {
+                overlay.update_spec(spec);
+            } else {
+                match self.create_overlay(event_loop, spec) {
+                    Ok(overlay) => self.overlays.push(overlay),
+                    Err(err) => {
+                        tracing::warn!(%err, "could not create calibration overlay window");
+                    }
+                }
+            }
+        }
+        self.overlays.sort_by_key(|overlay| overlay.output_id);
+    }
+
+    fn create_overlay(
+        &self,
+        event_loop: &ActiveEventLoop,
+        spec: &CalibrationOutputOverlay,
+    ) -> Result<OverlayWindow, String> {
+        let gl = self.gl.as_ref().ok_or("OpenGL state is not initialized")?;
+        let builder = egui::ViewportBuilder::default()
+            .with_title(format!("Limina · Screen {}", spec.output.id + 1))
+            .with_inner_size([
+                f32::from(spec.output.width.max(1)),
+                f32::from(spec.output.height.max(1)),
+            ])
+            .with_position([spec.output.x as f32, spec.output.y as f32])
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_active(false)
+            .with_clamp_size_to_monitor_size(false)
+            .with_taskbar(false)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop);
+        let attributes =
+            egui_winit::create_winit_window_attributes(&self.egui_ctx, builder.clone());
+        let window = event_loop
+            .create_window(attributes)
+            .map_err(|err| format!("calibration overlay window: {err}"))?;
+        let window = Arc::new(window);
+        egui_winit::apply_viewport_builder_to_window(&self.egui_ctx, &window, &builder);
+        #[cfg(windows)]
+        platform::set_dwm_transparent(&window, true);
+        let raw_window_handle = window
+            .window_handle()
+            .map_err(|err| format!("calibration overlay raw handle: {err}"))?
+            .as_raw();
+        let size = window.inner_size();
+        let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
+        let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
+        let surface_attributes = SurfaceAttributesBuilder::<WindowSurface>::new().build(
+            raw_window_handle,
+            width,
+            height,
+        );
+        // SAFETY: raw_window_handle belongs to the live overlay window and the
+        // surface is created on the same GUI thread as that window.
+        let surface = unsafe {
+            gl.config
+                .display()
+                .create_window_surface(&gl.config, &surface_attributes)
+        }
+        .map_err(|err| format!("calibration overlay surface: {err}"))?;
+        if let Err(err) = surface.set_swap_interval(&gl.context, SwapInterval::DontWait) {
+            tracing::debug!(%err, "could not set calibration overlay swap interval");
+        }
+        // The shared display and context keep the same OpenGL configuration
+        // (including the alpha channel); binding the context to this surface
+        // lets the overlay paint independently of the other windows.
+        gl.context
+            .make_current(&surface)
+            .map_err(|err| format!("calibration overlay make-current: {err}"))?;
+        let display = gl.config.display();
+        // SAFETY: the surface's context is current on this thread and the
+        // loader queries the live GL display that created it.
+        let glow_context = Arc::new(unsafe {
+            glow::Context::from_loader_function_cstr(move |symbol| {
+                display.get_proc_address(symbol) as *const _
+            })
+        });
+        let painter = match egui_glow::Painter::new(glow_context, "", None, true) {
+            Ok(painter) => painter,
+            Err(err) => {
+                let _ = gl.context.make_current(&gl.surface);
+                return Err(format!("calibration overlay painter: {err}"));
+            }
+        };
+        let egui_ctx = egui::Context::default();
+        AgentApp::install_style(&egui_ctx);
+        AgentApp::apply_theme(&egui_ctx, self.settings.theme, self.system_dark);
+        let proxy = self.proxy.clone();
+        egui_ctx.set_request_repaint_callback(move |info| {
+            let _ = proxy.send_event(ShellEvent::Repaint(Instant::now() + info.delay));
+        });
+        let max_texture_side = painter.max_texture_side();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            event_loop,
+            Some(window.scale_factor() as f32),
+            event_loop.system_theme(),
+            Some(max_texture_side),
+        );
+        Ok(OverlayWindow {
+            output_id: spec.output.id,
+            spec: spec.clone(),
+            window,
+            egui_ctx,
+            egui_state,
+            surface,
+            painter,
+            shown: false,
+            focus_on_show: self.overlays.is_empty(),
+            close_requested: false,
+        })
+    }
+
+    /// Render one frame for every active output overlay. The shared model is
+    /// cloned for the frame and merged back so worker status updates are never
+    /// held behind overlay painting.
+    fn draw_calibration_overlays(&mut self, event_loop: &ActiveEventLoop) {
+        let before = match self.model.lock() {
+            Ok(model) => model.clone(),
+            Err(_) => return,
+        };
+        let mut model = before.clone();
+        layout::sync_remote_calibration(&mut model, &self.actions);
+        layout::calibration_overlay_tick(&mut model, &self.actions);
+        let specs = layout::calibration_outputs(&model);
+        if specs.is_empty() {
+            layout::cancel_calibration(&mut model, &self.actions);
+            self.commit_overlay_model(&before, &model);
+            self.teardown_overlays();
+            self.reveal_main_window();
+            return;
+        }
+        self.sync_overlay_windows(event_loop, &specs);
+        if self.overlays.is_empty() {
+            tracing::error!("no calibration overlay window could be created");
+            layout::cancel_calibration(&mut model, &self.actions);
+            self.commit_overlay_model(&before, &model);
+            self.reveal_main_window();
+            return;
+        }
+        self.hide_main_window();
+        let Some(gl) = self.gl.as_ref() else {
+            layout::cancel_calibration(&mut model, &self.actions);
+            self.commit_overlay_model(&before, &model);
+            self.teardown_overlays();
+            self.reveal_main_window();
+            return;
+        };
+        let actions = self.actions.clone();
+        let mut terminal = false;
+        for overlay in &mut self.overlays {
+            AgentApp::apply_theme(&overlay.egui_ctx, self.settings.theme, self.system_dark);
+            match overlay.render(gl, &mut model, &actions) {
+                Ok(finished) => terminal |= finished,
+                Err(err) => {
+                    tracing::warn!(%err, "calibration overlay frame failed");
+                    terminal = true;
+                }
+            }
+            if terminal {
+                break;
+            }
+        }
+        if terminal {
+            layout::cancel_calibration(&mut model, &actions);
+        }
+        let active = model.calibration.open || model.calibration.remotes_active();
+        self.commit_overlay_model(&before, &model);
+        if terminal || !active {
+            self.teardown_overlays();
+            self.reveal_main_window();
+        } else {
+            // Keep the daemon cue alive while handles are idle; active seams
+            // schedule their own 33 ms pending-preview frames.
+            self.schedule_repaint(Instant::now() + Duration::from_millis(250));
+        }
+    }
+
+    fn overlay_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        index: usize,
+        event: WindowEvent,
+    ) {
+        if index >= self.overlays.len() {
+            return;
+        }
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.draw_calibration_overlays(event_loop);
+            return;
+        }
+        match &event {
+            WindowEvent::CloseRequested => {
+                self.overlays[index].close_requested = true;
+                self.request_repaint();
+            }
+            WindowEvent::Resized(size) => {
+                if size.width > 0
+                    && size.height > 0
+                    && let Some(gl) = self.gl.as_ref()
+                {
+                    let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
+                    let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
+                    let _ = gl.context.make_current(&self.overlays[index].surface);
+                    self.overlays[index]
+                        .surface
+                        .resize(&gl.context, width, height);
+                }
+                self.request_repaint();
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                self.system_dark = matches!(theme, winit::window::Theme::Dark);
+                self.request_repaint();
+            }
+            _ => {}
+        }
+        let window = self.overlays[index].window.clone();
+        let response = self.overlays[index]
+            .egui_state
+            .on_window_event(&window, &event);
+        if response.repaint {
+            self.request_repaint();
+        }
     }
 
     /// Win32 does not deliver `WM_PAINT` to a hidden HWND. A tray Show only
@@ -532,7 +949,7 @@ impl WinitApp {
         self.window = Some(Arc::new(window));
         self.egui_state = Some(egui_state);
         self.gl = Some(GlState {
-            _config: gl_config,
+            config: gl_config,
             context,
             surface,
             painter,
@@ -541,7 +958,11 @@ impl WinitApp {
         Ok(())
     }
 
-    fn draw(&mut self) {
+    fn draw(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.native_wayland && (self.calibration_active() || !self.overlays.is_empty()) {
+            self.draw_calibration_overlays(event_loop);
+            return;
+        }
         let Some(window) = self.window.as_ref().cloned() else {
             return;
         };
@@ -607,11 +1028,15 @@ impl WinitApp {
         let clipped_primitives = self.egui_ctx.tessellate(shapes, pixels_per_point);
         let screen_size: [u32; 2] = window.inner_size().into();
         if let Some(gl) = self.gl.as_mut() {
-            let overlay_active = self
-                .model
-                .lock()
-                .map(|model| model.calibration.open || model.calibration.remote.is_some())
-                .unwrap_or(false);
+            if let Err(err) = gl.context.make_current(&gl.surface) {
+                tracing::warn!(%err, "could not make the main OpenGL surface current");
+            }
+            let overlay_active = self.native_wayland
+                && self
+                    .model
+                    .lock()
+                    .map(|model| model.calibration.open || model.calibration.remotes_active())
+                    .unwrap_or(false);
             #[cfg(windows)]
             if overlay_active != self.overlay_transparent {
                 platform::set_dwm_transparent(&window, overlay_active);
@@ -687,7 +1112,7 @@ impl WinitApp {
         let overlay_active = self
             .model
             .lock()
-            .map(|model| model.calibration.open || model.calibration.remote.is_some())
+            .map(|model| model.calibration.open || model.calibration.remotes_active())
             .unwrap_or(false);
         let edge = if overlay_active || window.is_maximized() || window.fullscreen().is_some() {
             None
@@ -723,7 +1148,7 @@ impl WinitApp {
         let overlay_active = self
             .model
             .lock()
-            .map(|model| model.calibration.open || model.calibration.remote.is_some())
+            .map(|model| model.calibration.open || model.calibration.remotes_active())
             .unwrap_or(false);
         let Some(edge) = self.resize_edge else {
             return false;
@@ -841,10 +1266,18 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
 
     fn window_event(
         &mut self,
-        _event_loop: &ActiveEventLoop,
+        event_loop: &ActiveEventLoop,
         window_id: WindowId,
         mut event: WindowEvent,
     ) {
+        if let Some(index) = self
+            .overlays
+            .iter()
+            .position(|overlay| overlay.window.id() == window_id)
+        {
+            self.overlay_window_event(event_loop, index, event);
+            return;
+        }
         let Some(window) = self.window.as_ref().cloned() else {
             return;
         };
@@ -898,7 +1331,7 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
         }
         match &event {
             WindowEvent::RedrawRequested => {
-                self.draw();
+                self.draw(event_loop);
                 return;
             }
             WindowEvent::CloseRequested => {
@@ -966,13 +1399,21 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(windows)]
-        self.sync_window_visibility();
+        if self.overlays.is_empty() {
+            self.sync_window_visibility();
+        }
         let now = Instant::now();
         let mut control_flow = ControlFlow::Wait;
         if let Some(when) = self.pending_repaint {
             if when <= now {
-                if let Some(window) = self.window.as_ref() {
-                    window.request_redraw();
+                if self.overlays.is_empty() {
+                    if let Some(window) = self.window.as_ref() {
+                        window.request_redraw();
+                    }
+                } else if let Some(overlay) = self.overlays.first() {
+                    // Painting one window renders every overlay surface, so a
+                    // single redraw request is enough for the whole frame.
+                    overlay.window.request_redraw();
                 }
                 self.pending_repaint = None;
                 control_flow = ControlFlow::Poll;
@@ -1017,6 +1458,7 @@ impl Drop for WinitApp {
     fn drop(&mut self) {
         self.shortcuts.release();
         self.flush_pending_size_save();
+        self.teardown_overlays();
         if let Some(gl) = self.gl.as_mut() {
             gl.painter.destroy();
         }

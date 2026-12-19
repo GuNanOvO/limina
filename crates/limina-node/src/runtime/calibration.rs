@@ -8,8 +8,10 @@
 use super::*;
 
 use limina_ipc::{VisualCalibration, VisualCue};
-use limina_layout::{SeamEnd, SeamKey};
-use limina_mesh::{CalibrationCloseAction, CalibrationClosePhase, CalibrationSessionId};
+use limina_layout::{GeometryFingerprint, SeamCalibration, SeamEnd, SeamKey, Topology};
+use limina_mesh::{
+    CalibrationCloseAction, CalibrationCloseError, CalibrationClosePhase, CalibrationSessionId,
+};
 
 use super::calibration_state::{CalibrationState, DraftFrame, DraftRange};
 
@@ -17,7 +19,6 @@ use super::calibration_state::{CalibrationState, DraftFrame, DraftRange};
 pub(super) struct CalibrationCoordinator {
     local: Option<LocalPreview>,
     peers: HashMap<PeerId, (u64, u64)>,
-    next_seq: u64,
     dragging: Option<u64>,
     global: CalibrationState,
     wire_session: Option<CalibrationSessionId>,
@@ -37,24 +38,9 @@ pub(super) struct PreviewDraft {
     pub y_norm: Option<u16>,
 }
 
-pub(super) struct RemotePreview {
-    pub network: String,
-    pub session: u64,
-    pub seq: u64,
-    pub owner: String,
-    pub seam: SeamKey,
-    pub u0: u16,
-    pub u1: u16,
-    pub v0: u16,
-    pub v1: u16,
-    pub cursor: Option<u16>,
-    pub active: bool,
-}
-
 #[derive(Debug, Clone)]
 struct LocalPreview {
     session: u64,
-    seq: u64,
     seam: SeamKey,
     u0: u16,
     u1: u16,
@@ -130,6 +116,30 @@ fn output_extent(runtime: &Runtime, end: SeamEnd) -> Option<u16> {
     })
 }
 
+fn output_announce(runtime: &Runtime, end: SeamEnd) -> Option<limina_proto::OutputAnnounce> {
+    if end.peer == runtime.local {
+        return runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .outputs()
+            .iter()
+            .find(|output| output.id == end.output)
+            .cloned();
+    }
+    runtime
+        .network
+        .peer_outputs
+        .get(&end.peer)
+        .and_then(|(_, outputs)| {
+            outputs
+                .iter()
+                .find(|output| output.id == end.output)
+                .cloned()
+        })
+}
+
 fn local_end(runtime: &Runtime, seam: &SeamKey) -> Option<SeamEnd> {
     if seam.first.peer == runtime.local {
         Some(seam.first)
@@ -161,53 +171,28 @@ fn active_network(runtime: &Runtime) -> String {
         .to_owned()
 }
 
-fn mapped_cursor(
-    seam: &SeamKey,
-    owner: PeerId,
-    u0: u16,
-    u1: u16,
-    v0: u16,
-    v1: u16,
-    cursor: u16,
-) -> Option<u16> {
-    let (source_start, source_end, target_start, target_end) = if owner == seam.first.peer {
-        (f64::from(u0), f64::from(u1), f64::from(v0), f64::from(v1))
-    } else if owner == seam.second.peer {
-        (f64::from(v0), f64::from(v1), f64::from(u0), f64::from(u1))
-    } else {
-        return None;
-    };
-    if source_end <= source_start || cursor > 1000 {
-        return None;
-    }
-    let t = (f64::from(cursor) - source_start) / (source_end - source_start);
-    let mapped = target_start + t * (target_end - target_start);
-    if !(-0.5..=1000.5).contains(&mapped) {
-        return None;
-    }
-    Some(mapped.round().clamp(0.0, 1000.0) as u16)
-}
-
-#[cfg(test)]
-fn preview_cursor(
-    current: Option<&LocalPreview>,
-    session: u64,
-    seam: &SeamKey,
-    cursor: Option<u16>,
-) -> Option<u16> {
-    if let Some(cursor) = cursor {
-        return Some(cursor.min(1000));
-    }
-    current
-        .filter(|preview| preview.session == session && &preview.seam == seam)
-        .and_then(|preview| preview.cursor)
-}
-
 pub(super) fn gesture(runtime: &mut Runtime, session: u64, dragging: bool) {
     runtime.calibration.dragging = dragging.then_some(session);
 }
 
 pub(super) async fn action(runtime: &mut Runtime, session: u64, action: String) {
+    if let Some(wire) = runtime.calibration.wire_session
+        && wire.counter == session
+    {
+        let close = match action.as_str() {
+            "save" => Some(CalibrationCloseAction::Save),
+            "reset" => Some(CalibrationCloseAction::Reset),
+            "cancel" => Some(CalibrationCloseAction::Cancel),
+            _ => None,
+        };
+        if let Some(close) = close {
+            let local = runtime.local;
+            runtime
+                .on_global_close(local, wire, close, CalibrationClosePhase::Request)
+                .await;
+        }
+        return;
+    }
     let peer = runtime
         .calibration
         .local
@@ -292,6 +277,43 @@ impl Runtime {
                 })
                 .await;
         }
+        let opener = self
+            .calibration
+            .global
+            .session()
+            .map(|known| known.id.opened_by);
+        if let Some(opener) = opener
+            && opener != self.local
+        {
+            self.mesh
+                .send(
+                    opener,
+                    MeshMessage::CalibrationDraft {
+                        network,
+                        session: wire,
+                        seq: 0,
+                        owner: self.local,
+                        seam: seam.clone(),
+                        u0,
+                        u1,
+                        v0,
+                        v1,
+                        active: true,
+                    },
+                )
+                .await;
+            self.calibration.local = Some(LocalPreview {
+                session,
+                seam: seam.clone(),
+                u0,
+                u1,
+                v0,
+                v1,
+                cursor: cursor.map(|cursor| cursor.min(1000)),
+            });
+            self.publish_calibration(&seam);
+            return;
+        }
         let edges = self.topology_edges();
         let Ok(global_seq) = self.calibration.global.next_sequence() else {
             return;
@@ -347,7 +369,7 @@ impl Runtime {
                 .await;
         }
         let wire_cursor = cursor.map(|cursor| cursor.min(1000));
-        let Some(other) = peer_end(self, &seam) else {
+        let Some(_other) = peer_end(self, &seam) else {
             return;
         };
         let previous = self.calibration.local.clone();
@@ -357,11 +379,8 @@ impl Runtime {
                 .filter(|prev| prev.session == session && prev.seam == seam)
                 .and_then(|prev| prev.cursor)
         });
-        self.calibration.next_seq = self.calibration.next_seq.saturating_add(1);
-        let seq = self.calibration.next_seq;
         self.calibration.local = Some(LocalPreview {
             session,
-            seq,
             seam: seam.clone(),
             u0,
             u1,
@@ -369,54 +388,92 @@ impl Runtime {
             v1,
             cursor: stored_cursor,
         });
-        let network = active_network(self);
-        if let Some(prev) = previous
-            && let Some(prev_other) = peer_end(self, &prev.seam)
-            && prev_other.peer != other.peer
-        {
-            self.mesh
-                .send(
-                    prev_other.peer,
-                    MeshMessage::CalibrationPreview {
-                        network: network.clone(),
-                        session: prev.session,
-                        seq: prev.seq.saturating_add(1),
-                        owner: hex(&self.local.0),
-                        seam: prev.seam,
-                        u0: prev.u0,
-                        u1: prev.u1,
-                        v0: prev.v0,
-                        v1: prev.v1,
-                        cursor: None,
-                        active: false,
-                    },
-                )
-                .await;
-        }
+        let _ = previous;
         self.publish_calibration(&seam);
+    }
+
+    async fn commit_global_drafts(
+        &mut self,
+        _session: &CalibrationSessionId,
+    ) -> Result<u64, CalibrationCloseError> {
+        let network = active_network(self);
+        let drafts: Vec<(SeamKey, DraftRange)> = {
+            let state = self.calibration.global.drafts();
+            state
+                .iter()
+                .map(|(seam, draft)| {
+                    (
+                        seam.clone(),
+                        DraftRange {
+                            u0: draft.u0,
+                            u1: draft.u1,
+                            v0: draft.v0,
+                            v1: draft.v1,
+                        },
+                    )
+                })
+                .collect()
+        };
+        let announce = {
+            let state = self
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            let Some(topology) = state.topology() else {
+                return Err(CalibrationCloseError::GeometryUnavailable);
+            };
+            topology.announcement()
+        };
+        let mut builder =
+            Topology::from_announcement(announce).map_err(|_| CalibrationCloseError::Conflict)?;
+        let mut calibrations = Vec::with_capacity(drafts.len());
+        for (seam, range) in drafts {
+            let (Some(first), Some(second)) = (
+                output_announce(self, seam.first),
+                output_announce(self, seam.second),
+            ) else {
+                return Err(CalibrationCloseError::GeometryUnavailable);
+            };
+            let geometry = GeometryFingerprint::new(network.clone(), &first, &second);
+            let u_extent = geometry.first.along_extent(seam.first.side);
+            let v_extent = geometry.second.along_extent(seam.second.side);
+            let scale = |value: u16, extent: f64| f64::from(value) / 1000.0 * extent;
+            calibrations.push(
+                SeamCalibration::new(
+                    seam.clone(),
+                    geometry,
+                    scale(range.u0, u_extent),
+                    scale(range.u1, u_extent),
+                    scale(range.v0, v_extent),
+                    scale(range.v1, v_extent),
+                )
+                .map_err(|_| CalibrationCloseError::InvalidRange)?,
+            );
+        }
+        let edited = builder
+            .set_calibrations(self.local, calibrations)
+            .map_err(|_| CalibrationCloseError::InvalidRange)?;
+        let revision = edited.revision;
+        self.network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .replace_topology(edited.clone())
+            .map_err(|_| CalibrationCloseError::Conflict)?;
+        self.persist_alignments(&network, &edited);
         self.mesh
-            .send(
-                other.peer,
-                MeshMessage::CalibrationPreview {
-                    network,
-                    session,
-                    seq,
-                    owner: hex(&self.local.0),
-                    seam,
-                    u0,
-                    u1,
-                    v0,
-                    v1,
-                    cursor: wire_cursor,
-                    active: true,
-                },
-            )
+            .broadcast(MeshMessage::Topology {
+                network,
+                topology: edited,
+            })
             .await;
+        Ok(revision)
     }
 
     pub(super) async fn clear_calibration_drafts(&mut self) {
         self.calibration.peers.clear();
-        let Some(preview) = self.calibration.local.take() else {
+        let Some(_preview) = self.calibration.local.take() else {
             self.calibration.dragging = None;
             visual::clear_calibration(self);
             return;
@@ -426,27 +483,6 @@ impl Runtime {
             status.calibration_request = None;
         }
         visual::clear_calibration(self);
-        if let Some(other) = peer_end(self, &preview.seam) {
-            let network = active_network(self);
-            self.mesh
-                .send(
-                    other.peer,
-                    MeshMessage::CalibrationPreview {
-                        network,
-                        session: preview.session,
-                        seq: preview.seq,
-                        owner: hex(&self.local.0),
-                        seam: preview.seam,
-                        u0: preview.u0,
-                        u1: preview.u1,
-                        v0: preview.v0,
-                        v1: preview.v1,
-                        cursor: None,
-                        active: false,
-                    },
-                )
-                .await;
-        }
     }
 
     pub(super) async fn on_calibration_end(&mut self, session: u64) {
@@ -482,130 +518,6 @@ impl Runtime {
         }
         self.calibration.dragging = None;
         visual::clear_calibration(self);
-        if let Some(other) = peer_end(self, &preview.seam) {
-            let network = active_network(self);
-            self.mesh
-                .send(
-                    other.peer,
-                    MeshMessage::CalibrationPreview {
-                        network,
-                        session,
-                        seq: preview.seq,
-                        owner: hex(&self.local.0),
-                        seam: preview.seam,
-                        u0: preview.u0,
-                        u1: preview.u1,
-                        v0: preview.v0,
-                        v1: preview.v1,
-                        cursor: None,
-                        active: false,
-                    },
-                )
-                .await;
-        }
-    }
-
-    pub(super) async fn on_remote_calibration(&mut self, peer: PeerId, preview: RemotePreview) {
-        let RemotePreview {
-            network,
-            session,
-            seq,
-            owner,
-            seam,
-            u0,
-            u1,
-            v0,
-            v1,
-            cursor,
-            active,
-        } = preview;
-        if owner != hex(&peer.0) || session == 0 {
-            return;
-        }
-        if !active {
-            if let Some((known_session, _)) = self.calibration.peers.get(&peer)
-                && *known_session == session
-            {
-                self.calibration.peers.remove(&peer);
-                visual::clear_calibration(self);
-            }
-            if self
-                .calibration
-                .local
-                .as_ref()
-                .is_some_and(|preview| preview.session == session)
-            {
-                self.calibration.local = None;
-                self.calibration.dragging = None;
-                if let Ok(mut status) = self.shared_status.lock()
-                    && status.calibration_request.is_none()
-                {
-                    status.calibration_request = Some(limina_ipc::CalibrationRequest {
-                        session,
-                        action: "cancel".to_owned(),
-                    });
-                }
-                visual::clear_calibration(self);
-                self.shared_status.mark_dirty();
-            }
-            return;
-        }
-        if !valid_range(u0, u1, v0, v1) || !seam_exists(self, &seam) {
-            return;
-        }
-        if self
-            .calibration
-            .peers
-            .get(&peer)
-            .is_some_and(|(known_session, known_seq)| {
-                *known_session == session && seq <= *known_seq
-            })
-        {
-            return;
-        }
-        let network_id = self
-            .network
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .active()
-            .unwrap_or_default()
-            .to_owned();
-        if network_id != network {
-            return;
-        }
-        let Some(local) = local_end(self, &seam) else {
-            return;
-        };
-        let local_cursor =
-            cursor.and_then(|cursor| mapped_cursor(&seam, peer, u0, u1, v0, v1, cursor));
-        if let Some(local_preview) = self.calibration.local.as_mut()
-            && local_preview.session == session
-            && local_preview.seam == seam
-            && cursor.is_some()
-        {
-            local_preview.cursor = local_cursor;
-        }
-        let (start, end, peer_start, peer_end) = if local.peer == seam.first.peer {
-            (u0, u1, v0, v1)
-        } else {
-            (v0, v1, u0, u1)
-        };
-        let cue = VisualCue::calibration(
-            0,
-            local.output,
-            local.side,
-            VisualCalibration {
-                session,
-                start,
-                end,
-                cursor: local_cursor,
-                peer_start: Some(peer_start),
-                peer_end: Some(peer_end),
-            },
-        );
-        visual::publish_calibration(self, cue);
-        self.calibration.peers.insert(peer, (session, seq));
     }
 
     pub(super) async fn on_calibration_cursor(
@@ -637,35 +549,11 @@ impl Runtime {
         if preview.cursor == Some(cursor) {
             return;
         }
-        self.calibration.next_seq = self.calibration.next_seq.saturating_add(1);
-        let seq = self.calibration.next_seq;
         self.calibration.local = Some(LocalPreview {
-            seq,
             cursor: Some(cursor),
             ..preview.clone()
         });
         self.publish_calibration(&preview.seam);
-        if let Some(other) = peer_end(self, &preview.seam) {
-            let network = active_network(self);
-            self.mesh
-                .send(
-                    other.peer,
-                    MeshMessage::CalibrationPreview {
-                        network,
-                        session: preview.session,
-                        seq,
-                        owner: hex(&self.local.0),
-                        seam: preview.seam,
-                        u0: preview.u0,
-                        u1: preview.u1,
-                        v0: preview.v0,
-                        v1: preview.v1,
-                        cursor: Some(cursor),
-                        active: true,
-                    },
-                )
-                .await;
-        }
     }
 }
 
@@ -748,12 +636,22 @@ impl Runtime {
             .global
             .session()
             .map(|known| known.id.opened_by);
-        if opener != Some(peer)
-            || self.calibration.global.validate_source(peer, peer).is_err()
+        let canonical = opener == Some(peer);
+        let reassign = opener == Some(self.local) && peer != self.local;
+        if (!canonical && !reassign)
             || owner != peer
+            || (canonical && self.calibration.global.validate_source(peer, peer).is_err())
         {
             return;
         }
+        let seq = if reassign {
+            match self.calibration.global.next_sequence() {
+                Ok(seq) => seq,
+                Err(_) => return,
+            }
+        } else {
+            seq
+        };
         let edges = self.topology_edges();
         if self
             .calibration
@@ -773,6 +671,22 @@ impl Runtime {
             .is_err()
         {
             return;
+        }
+        if reassign {
+            self.mesh
+                .broadcast(MeshMessage::CalibrationDraft {
+                    network: network.clone(),
+                    session,
+                    seq,
+                    owner,
+                    seam: seam.clone(),
+                    u0,
+                    u1,
+                    v0,
+                    v1,
+                    active,
+                })
+                .await;
         }
         let Some(local) = local_end(self, &seam) else {
             return;
@@ -815,7 +729,7 @@ impl Runtime {
         y_norm: u16,
         active: bool,
     ) {
-        if owner != peer || x_norm > 1000 || y_norm > 1000 {
+        if x_norm > 1000 || y_norm > 1000 {
             return;
         }
         let Some(current) = self.calibration.global.session() else {
@@ -824,24 +738,42 @@ impl Runtime {
         if current.id != session || current.network != network {
             return;
         }
+        let relayed = owner != peer;
+        if relayed && peer != current.id.opened_by {
+            return;
+        }
         let outputs_known = self
             .network
             .peer_outputs
-            .get(&peer)
+            .get(&owner)
             .is_some_and(|(_, outputs)| outputs.iter().any(|candidate| candidate.id == output));
         if !outputs_known {
             return;
         }
+        if self.local == current.id.opened_by && peer != self.local {
+            self.mesh
+                .broadcast(MeshMessage::CalibrationPointer {
+                    network: network.clone(),
+                    session,
+                    owner,
+                    seq,
+                    output,
+                    x_norm,
+                    y_norm,
+                    active,
+                })
+                .await;
+        }
         let now = Instant::now();
-        if let Some(last) = self.calibration.last_pointer.get(&peer)
+        if let Some(last) = self.calibration.last_pointer.get(&owner)
             && now.duration_since(*last) < Duration::from_millis(33)
         {
             return;
         }
-        self.calibration.last_pointer.insert(peer, now);
+        self.calibration.last_pointer.insert(owner, now);
         if let Ok(mut status) = self.shared_status.lock() {
             status.calibration_pointer = active.then_some(limina_ipc::CalibrationPointerView {
-                peer: hex(&peer.0),
+                peer: hex(&owner.0),
                 output,
                 x_norm,
                 y_norm,
@@ -861,7 +793,10 @@ impl Runtime {
         let Some(current) = self.calibration.global.session() else {
             return;
         };
-        if current.id != session || peer != session.opened_by {
+        if current.id != session {
+            return;
+        }
+        if peer != session.opened_by && phase != CalibrationClosePhase::Request {
             return;
         }
         match phase {
@@ -876,7 +811,7 @@ impl Runtime {
                 let _ = action;
             }
             CalibrationClosePhase::Request => {
-                if peer != session.opened_by {
+                if peer != session.opened_by && self.local != session.opened_by {
                     self.mesh
                         .send(
                             session.opened_by,
@@ -893,33 +828,38 @@ impl Runtime {
                         .await;
                     return;
                 }
-                if action == CalibrationCloseAction::Cancel {
-                    self.mesh
-                        .broadcast(MeshMessage::CalibrationClose {
-                            network: active_network(self),
-                            session,
-                            by: self.local,
-                            action,
-                            phase: CalibrationClosePhase::Cancelled,
-                            revision: None,
-                            error: None,
-                        })
-                        .await;
+                let (phase, revision, error) = match action {
+                    CalibrationCloseAction::Cancel => {
+                        (CalibrationClosePhase::Cancelled, None, None)
+                    }
+                    CalibrationCloseAction::Reset => (CalibrationClosePhase::Reset, None, None),
+                    CalibrationCloseAction::Save => match self.commit_global_drafts(&session).await
+                    {
+                        Ok(revision) => (CalibrationClosePhase::Committed, Some(revision), None),
+                        Err(err) => (CalibrationClosePhase::Failed, None, Some(err)),
+                    },
+                };
+                self.mesh
+                    .broadcast(MeshMessage::CalibrationClose {
+                        network: active_network(self),
+                        session,
+                        by: self.local,
+                        action,
+                        phase,
+                        revision,
+                        error,
+                    })
+                    .await;
+                if phase != CalibrationClosePhase::Failed {
                     self.calibration.global.close();
                     self.calibration.wire_session = None;
                     self.calibration.local = None;
                     self.calibration.dragging = None;
+                    self.calibration.last_pointer.clear();
+                    if let Ok(mut status) = self.shared_status.lock() {
+                        status.calibration_pointer = None;
+                    }
                     visual::clear_calibration(self);
-                } else if let Ok(mut status) = self.shared_status.lock() {
-                    status.calibration_request = Some(limina_ipc::CalibrationRequest {
-                        session: session.counter,
-                        action: match action {
-                            CalibrationCloseAction::Save => "save",
-                            CalibrationCloseAction::Reset => "reset",
-                            CalibrationCloseAction::Cancel => "cancel",
-                        }
-                        .to_owned(),
-                    });
                 }
                 self.shared_status.mark_dirty();
             }
@@ -932,72 +872,11 @@ impl Runtime {
 mod tests {
     use super::*;
 
-    fn seam() -> SeamKey {
-        SeamKey::new(
-            SeamEnd {
-                peer: PeerId([1; 16]),
-                output: 0,
-                side: Side::Right,
-            },
-            SeamEnd {
-                peer: PeerId([2; 16]),
-                output: 1,
-                side: Side::Left,
-            },
-        )
-    }
-
     #[test]
     fn normalized_ranges_are_monotonic_and_bounded() {
         assert!(valid_range(0, 1000, 100, 900));
         assert!(!valid_range(5, 5, 0, 1000));
         assert!(!valid_range(0, 1001, 0, 1000));
         assert!(!valid_range(0, 1000, 900, 100));
-    }
-
-    #[test]
-    fn heartbeat_keeps_the_last_cursor_until_the_seam_or_session_changes() {
-        let seam = seam();
-        let current = LocalPreview {
-            session: 7,
-            seq: 3,
-            seam: seam.clone(),
-            u0: 0,
-            u1: 1000,
-            v0: 0,
-            v1: 1000,
-            cursor: Some(420),
-        };
-        assert_eq!(preview_cursor(Some(&current), 7, &seam, None), Some(420));
-        assert_eq!(preview_cursor(Some(&current), 8, &seam, None), None);
-        assert_eq!(
-            preview_cursor(Some(&current), 7, &seam, Some(1200)),
-            Some(1000)
-        );
-    }
-
-    #[test]
-    fn cursor_maps_across_both_seam_directions() {
-        let seam = seam();
-        assert_eq!(
-            mapped_cursor(&seam, seam.first.peer, 200, 800, 0, 1000, 500),
-            Some(500)
-        );
-        assert_eq!(
-            mapped_cursor(&seam, seam.second.peer, 200, 800, 0, 1000, 500),
-            Some(500)
-        );
-        assert_eq!(
-            mapped_cursor(&seam, seam.first.peer, 0, 1000, 200, 800, 0),
-            Some(200)
-        );
-        assert_eq!(
-            mapped_cursor(&seam, seam.first.peer, 0, 1000, 200, 800, 1000),
-            Some(800)
-        );
-        assert_eq!(
-            mapped_cursor(&seam, PeerId([3; 16]), 0, 1000, 0, 1000, 500),
-            None
-        );
     }
 }

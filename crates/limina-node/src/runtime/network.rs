@@ -1600,7 +1600,7 @@ impl Runtime {
         let _ = reply.send(Reply::ok(format!("network {network} closed"), None));
     }
 
-    fn persist_alignments(&self, network: &str, topology: &TopologyAnnounce) {
+    pub(super) fn persist_alignments(&self, network: &str, topology: &TopologyAnnounce) {
         let path = self
             .network
             .peer_store
@@ -2892,37 +2892,6 @@ impl Runtime {
             MeshMessage::NetworkClosed { network, epoch, by } => {
                 self.on_remote_network_closed(peer, network, epoch, by)
                     .await
-            }
-            MeshMessage::CalibrationPreview {
-                network: _network,
-                session,
-                seq,
-                owner,
-                seam,
-                u0,
-                u1,
-                v0,
-                v1,
-                cursor,
-                active,
-            } => {
-                self.on_remote_calibration(
-                    peer,
-                    calibration::RemotePreview {
-                        network: _network,
-                        session,
-                        seq,
-                        owner,
-                        seam,
-                        u0,
-                        u1,
-                        v0,
-                        v1,
-                        cursor,
-                        active,
-                    },
-                )
-                .await
             }
             MeshMessage::CalibrationAction {
                 network: _network,
