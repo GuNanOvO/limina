@@ -249,6 +249,7 @@ pub(super) async fn run_inner(
         edge_dwell_ms: settings.edge_dwell_ms,
         edge_push_px: settings.edge_push_px,
         pointer_scale_milli: (settings.pointer_scale * 1000.0).round() as u16,
+        peer_pointer_scales: settings.peer_pointer_scales.clone(),
         edge_suppressed: false,
         edge_suppress_shortcut: settings.effective_edge_suppress_shortcut(),
         edge_suppress_notice: None,
@@ -605,6 +606,7 @@ pub(super) async fn run_inner(
         settings,
         shortcut_filter: InboundShortcutFilter::new(shortcut_rules),
         pointer_scaler,
+        peer_pointer_scalers: HashMap::new(),
         events_tx: events_tx.clone(),
         pending_lease: None,
         input_telemetry: InputTelemetry {

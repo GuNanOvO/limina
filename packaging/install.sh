@@ -65,6 +65,7 @@ sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
 sudo install -Dm644 packaging/desktop/limina-agent.desktop /usr/share/applications/limina-agent.desktop
 sudo install -Dm644 assets/branding/limina-logo.svg /usr/share/icons/hicolor/scalable/apps/limina.svg
 sudo install -Dm755 packaging/limina-askpass.sh /usr/lib/limina/limina-askpass
+sudo install -Dm755 packaging/nfpm/postremove.sh /usr/lib/limina/limina-purge
 sudo install -Dm644 README.md /usr/local/share/doc/limina/README.md
 sudo install -Dm644 README.zh-CN.md /usr/local/share/doc/limina/README.zh-CN.md
 sudo install -Dm644 LICENSE-MIT /usr/local/share/doc/limina/LICENSE-MIT

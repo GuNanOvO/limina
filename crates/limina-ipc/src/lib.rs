@@ -345,6 +345,9 @@ pub struct SettingsPatch {
     /// Pointer sensitivity in thousandths (1000 = 1.0x).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer_scale_milli: Option<u16>,
+    /// Per-source pointer speed overrides keyed by source peer hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_pointer_scales: Option<std::collections::BTreeMap<String, u16>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_suppress_shortcut: Option<String>,
     /// Allow the current focus owner to inject input into this target user's
@@ -735,6 +738,9 @@ pub struct Status {
     pub edge_push_px: u16,
     /// Pointer sensitivity in thousandths (1000 = 1.0x).
     pub pointer_scale_milli: u16,
+    /// Per-source pointer speed overrides keyed by source peer hex.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub peer_pointer_scales: std::collections::BTreeMap<String, u16>,
     /// Whether edge-triggered switching is temporarily paused on this node.
     /// Pure memory state; never persisted and cleared on recovery/reconnect.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1058,6 +1064,7 @@ mod tests {
         let reply = Reply::ok(
             "running",
             Some(Status {
+                peer_pointer_scales: std::collections::BTreeMap::new(),
                 local_peer_id: "01010101010101010101010101010101".to_owned(),
                 mode: "Focus: self".to_owned(),
                 lock: "Unlocked".to_owned(),
@@ -1277,6 +1284,7 @@ mod tests {
             enabled: true,
             connected: true,
             pointer_scale_milli: 1000,
+            peer_pointer_scales: std::collections::BTreeMap::new(),
             ..Status::default()
         };
         round_trip_json(
@@ -1304,6 +1312,7 @@ mod tests {
     fn settings_update_round_trips_with_partial_fields() {
         let command = Command::UpdateSettings {
             patch: SettingsPatch {
+                peer_pointer_scales: None,
                 blocked_shortcuts: Some(vec!["Super+L".to_owned()]),
                 corner_deadzone_px: Some(24),
                 edge_dwell_ms: Some(250),

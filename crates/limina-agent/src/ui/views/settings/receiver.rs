@@ -451,6 +451,90 @@ pub(super) fn advanced_boundary_section(
                         }));
                     }
                 });
+                let peers = model.server.status.peers.clone();
+                if !peers.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(muted(t(Key::SettingsPeerPointerScale), SECONDARY_SIZE));
+                    for peer in peers {
+                        ui.horizontal(|ui| {
+                            ui.label(peer.name);
+                            let mut enabled = model
+                                .draft
+                                .receiver
+                                .peer_pointer_scales
+                                .contains_key(&peer.peer_id);
+                            if ui
+                                .checkbox(&mut enabled, t(Key::SettingsPeerPointerOverride))
+                                .changed()
+                            {
+                                if enabled {
+                                    model.draft.receiver.peer_pointer_scales.insert(
+                                        peer.peer_id.clone(),
+                                        model.draft.receiver.pointer_scale_milli,
+                                    );
+                                } else {
+                                    model
+                                        .draft
+                                        .receiver
+                                        .peer_pointer_scales
+                                        .remove(&peer.peer_id);
+                                }
+                                let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                                    peer_pointer_scales: Some(
+                                        model.draft.receiver.peer_pointer_scales.clone(),
+                                    ),
+                                    ..Default::default()
+                                }));
+                            }
+                            if enabled {
+                                let mut milli = model
+                                    .draft
+                                    .receiver
+                                    .peer_pointer_scales
+                                    .get(&peer.peer_id)
+                                    .copied()
+                                    .unwrap_or(model.draft.receiver.pointer_scale_milli);
+                                let response = ui.add(
+                                    egui::DragValue::new(&mut milli)
+                                        .range(200..=5000)
+                                        .speed(10.0)
+                                        .custom_formatter(|value, _| {
+                                            format!("{:.2}×", value / 1000.0)
+                                        })
+                                        .custom_parser(|text| {
+                                            text.trim_end_matches('×')
+                                                .trim()
+                                                .parse::<f64>()
+                                                .ok()
+                                                .map(|value| value * 1000.0)
+                                        }),
+                                );
+                                if response.changed() {
+                                    model
+                                        .draft
+                                        .receiver
+                                        .peer_pointer_scales
+                                        .insert(peer.peer_id.clone(), milli);
+                                }
+                                if let Some(committed) =
+                                    drag_value_commit(ui, &response, u64::from(milli))
+                                {
+                                    model
+                                        .draft
+                                        .receiver
+                                        .peer_pointer_scales
+                                        .insert(peer.peer_id.clone(), committed as u16);
+                                    let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                                        peer_pointer_scales: Some(
+                                            model.draft.receiver.peer_pointer_scales.clone(),
+                                        ),
+                                        ..Default::default()
+                                    }));
+                                }
+                            }
+                        });
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsPointerScale), SECONDARY_SIZE));
                     let mut milli = model.draft.receiver.pointer_scale_milli;
@@ -499,11 +583,13 @@ pub(super) fn advanced_boundary_section(
                     model.draft.receiver.edge_dwell_ms = defaults.edge_dwell_ms;
                     model.draft.receiver.edge_push_px = defaults.edge_push_px;
                     model.draft.receiver.pointer_scale_milli = defaults.pointer_scale_milli;
+                    model.draft.receiver.peer_pointer_scales = defaults.peer_pointer_scales.clone();
                     let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                         corner_deadzone_px: Some(defaults.corner_deadzone_px),
                         edge_dwell_ms: Some(defaults.edge_dwell_ms),
                         edge_push_px: Some(defaults.edge_push_px),
                         pointer_scale_milli: Some(defaults.pointer_scale_milli),
+                        peer_pointer_scales: Some(defaults.peer_pointer_scales.clone()),
                         ..Default::default()
                     }));
                 }

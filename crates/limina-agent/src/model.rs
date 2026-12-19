@@ -393,6 +393,11 @@ pub struct Model {
     pub update_check: crate::update::UpdateCheckState,
     pub auto_resume_pending: bool,
     pub pairing_return: View,
+    /// Dismissed commute suggestion signature (active network -> candidate).
+    pub commute_hint_dismissed: Option<String>,
+    /// Discovery announcements from the latest commute scan.
+    pub commute_discovered: Vec<limina_discovery::Discovered>,
+    pub commute_scan_at: Option<std::time::Instant>,
     pub diagnostics_open: bool,
     pub node_log_tail: Option<String>,
     pub node_log_loading: bool,
@@ -631,6 +636,7 @@ pub struct ReceiverSettings {
     pub edge_dwell_ms: u64,
     pub edge_push_px: u16,
     pub pointer_scale_milli: u16,
+    pub peer_pointer_scales: std::collections::BTreeMap<String, u16>,
     pub allow_admin_windows: bool,
     pub visual_cues: bool,
     pub remote_unlock: bool,
@@ -732,6 +738,7 @@ impl Default for ReceiverSettings {
             edge_dwell_ms: 0,
             edge_push_px: limina_config::DEFAULT_EDGE_PUSH_PX,
             pointer_scale_milli: 1000,
+            peer_pointer_scales: std::collections::BTreeMap::new(),
             allow_admin_windows: false,
             visual_cues: false,
             remote_unlock: false,
@@ -769,6 +776,7 @@ impl ReceiverSettings {
             edge_dwell_ms: status.edge_dwell_ms,
             edge_push_px: status.edge_push_px,
             pointer_scale_milli: status.pointer_scale_milli,
+            peer_pointer_scales: status.peer_pointer_scales.clone(),
             allow_admin_windows: status.allow_admin_windows,
             visual_cues: status.visual_cues,
             remote_unlock: status.remote_unlock,
@@ -893,6 +901,13 @@ impl ReceiverSettings {
             return Some(t(Key::SettingsBoundaryDeadzoneRange).to_owned());
         }
         if !(200..=5000).contains(&self.pointer_scale_milli) {
+            return Some(t(Key::SettingsBoundaryPointerRange).to_owned());
+        }
+        if self.peer_pointer_scales.iter().any(|(peer, milli)| {
+            peer.len() != 32
+                || !peer.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || !(200..=5000).contains(milli)
+        }) {
             return Some(t(Key::SettingsBoundaryPointerRange).to_owned());
         }
         if self.edge_dwell_ms > 5000 {
@@ -1126,6 +1141,7 @@ impl ReceiverSettings {
         sync!(edge_dwell_ms);
         sync!(edge_push_px);
         sync!(pointer_scale_milli);
+        sync!(peer_pointer_scales);
         sync!(allow_admin_windows);
         sync!(visual_cues);
         sync!(remote_unlock);
@@ -1272,6 +1288,9 @@ impl Default for Model {
             update_check: crate::update::UpdateCheckState::Idle,
             auto_resume_pending: false,
             pairing_return: View::Layout,
+            commute_hint_dismissed: None,
+            commute_discovered: Vec::new(),
+            commute_scan_at: None,
             diagnostics_open: false,
             node_log_tail: None,
             node_log_loading: false,
@@ -1974,6 +1993,43 @@ pub fn tray_icon_state(model: &Model) -> TrayIconState {
 pub struct TrayNetwork {
     pub id: String,
     pub name: String,
+}
+
+/// Suggest switching when the active network has no connected members while
+/// a discovered member of another joined network is online.
+pub fn commute_candidate(model: &Model) -> Option<(String, String, String)> {
+    let status = &model.server.status;
+    let active = status
+        .networks
+        .iter()
+        .find(|network| network.id == status.active_network.as_deref().unwrap_or_default())?;
+    if active.members.iter().any(|member| member.connected) {
+        return None;
+    }
+    let mut candidates: Vec<&limina_ipc::NetworkView> = status
+        .networks
+        .iter()
+        .filter(|network| {
+            if network.closed || network.id == active.id {
+                return false;
+            }
+            model.commute_discovered.iter().any(|peer| {
+                peer.announcement.network_id.as_deref() == Some(network.id.as_str())
+                    && network.members.iter().any(|member| {
+                        member
+                            .peer_id
+                            .eq_ignore_ascii_case(&peer_hex(peer.announcement.peer_id))
+                    })
+            })
+        })
+        .collect();
+    candidates.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
+    let target = candidates.first()?;
+    Some((
+        target.id.clone(),
+        crate::i18n::display_network_name(&target.name).to_owned(),
+        format!("{}->{}", active.id, target.id),
+    ))
 }
 
 pub fn tray_inactive_networks(model: &Model) -> Vec<TrayNetwork> {
@@ -5139,5 +5195,47 @@ mod tests {
         assert!(model.server.status.outbound.is_none());
         assert!(model.server.status.inbounds.is_empty());
         assert!(model.server.status.local_peer_id.is_empty());
+    }
+    #[test]
+    fn commute_candidate_requires_an_offline_active_network_and_an_online_alternative() {
+        let peer = |id: &str, connected| limina_ipc::PeerView {
+            peer_id: id.repeat(32),
+            name: id.to_owned(),
+            address: None,
+            connected,
+        };
+        let network = |id: &str, active: bool, connected: bool| limina_ipc::NetworkView {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            active,
+            closed: false,
+            membership_epoch: 1,
+            members: vec![peer(id, connected)],
+            topology: None,
+        };
+        let status = limina_ipc::Status {
+            active_network: Some("home".to_owned()),
+            networks: vec![network("home", true, false), network("office", false, true)],
+            ..limina_ipc::Status::default()
+        };
+        let mut status = status;
+        status.networks[1].members[0].peer_id = "0a".repeat(16);
+        let mut model = Model::default();
+        model.server.status = status;
+        let mut announcement =
+            limina_discovery::Announcement::new(limina_proto::PeerId([0x0a; 16]), "office", 7381);
+        announcement.network_id = Some("office".to_owned());
+        model.commute_discovered.push(limina_discovery::Discovered {
+            announcement,
+            address: "192.0.2.10:7381".parse().expect("addr"),
+        });
+        let (id, name, signature) = commute_candidate(&model).expect("candidate");
+        assert_eq!(id, "office");
+        assert_eq!(name, "office");
+        assert!(signature.contains("home") && signature.contains("office"));
+        model.server.status.networks[0].members[0].connected = true;
+        assert!(commute_candidate(&model).is_none());
+        model.server.status.active_network = None;
+        assert!(commute_candidate(&model).is_none());
     }
 }

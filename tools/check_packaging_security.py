@@ -24,6 +24,13 @@ UNIX_PLATFORM = ROOT / "crates/limina-agent/src/platform/unix.rs"
 POLKIT_RULE = ROOT / "packaging/polkit/50-limina-helper.rules"
 NFPM = ROOT / "packaging/nfpm.yaml"
 SOURCE_INSTALL = ROOT / "packaging/install.sh"
+SOURCE_UNINSTALL = ROOT / "packaging/uninstall.sh"
+POSTREMOVE = ROOT / "packaging/nfpm/postremove.sh"
+PURGE_TEST = ROOT / "packaging/test-uninstall-retention.sh"
+WINDOWS_PURGE = ROOT / "packaging/windows/purge-data.ps1"
+WINDOWS_UNINSTALL = ROOT / "packaging/windows/uninstall-service.ps1"
+WINDOWS_BUILD_MSI = ROOT / "packaging/windows/build-msi.ps1"
+WINDOWS_BUILD = ROOT / "packaging/windows/build.ps1"
 CI = ROOT / ".github/workflows/ci.yml"
 EXPECTED_POLKIT_DST = "/usr/share/polkit-1/rules.d/50-limina-helper.rules"
 WIX_NS = "{http://wixtoolset.org/schemas/v4/wxs}"
@@ -147,6 +154,141 @@ def check_linux_polkit() -> None:
         fail("Linux CI must run tools/check_packaging_security.py")
 
 
+def check_uninstall_retention() -> None:
+    nfpm = read(NFPM)
+    for token in (
+        "postremove: packaging/nfpm/postremove.sh",
+        "dst: /usr/lib/limina/limina-purge",
+        "src: packaging/nfpm/postremove.sh",
+    ):
+        if token not in nfpm:
+            fail(f"nfpm.yaml is missing the purge contract: {token}")
+    hook = read(POSTREMOVE)
+    for token in (
+        'MODE="${1:-remove}"',
+        "purge | --purge",
+        "LIMINA_PURGE",
+        "upgrade | failed-upgrade | 1 | 2)",
+        "upgrade | failed-upgrade | 1 | 2 | abort-upgrade",
+        "LIMINA_PURGE_TEST_ROOT",
+        "has_symlink_component",
+        'find "$tree" -xdev -depth -mindepth 1 -delete',
+        "LIMINA_TARGET_UID",
+        "getent passwd",
+        "stat -c %u",
+        "refusing to remove desktop user configuration",
+        "autostart/limina.desktop",
+        "systemd/user/limina-agent.service",
+        "/etc/limina/limina.env",
+        "/var/lib/limina",
+    ):
+        if token not in hook:
+            fail(f"postremove purge contract is missing: {token}")
+    uninstall = read(SOURCE_UNINSTALL)
+    for token in (
+        "--purge",
+        "/usr/lib/limina/limina-purge --purge",
+        "/etc/limina/limina.env",
+        "/var/lib/limina",
+        "local configuration and pairing state were purged",
+    ):
+        if token not in uninstall:
+            fail(f"packaging/uninstall.sh is missing: {token}")
+    test_script = read(PURGE_TEST)
+    for token in (
+        "run_hook upgrade 1",
+        "run_hook remove",
+        "run_hook purge",
+        "assert_preserved",
+        "assert_purged",
+        "symlinked state directory",
+        "symlinked user config",
+        "autostart/limina.desktop",
+    ):
+        if token not in test_script:
+            fail(f"uninstall retention test is missing: {token}")
+    if "packaging/test-uninstall-retention.sh" not in read(CI):
+        fail("Linux CI must run packaging/test-uninstall-retention.sh")
+
+    try:
+        tree = ET.parse(WINDOWS_MSI)
+    except ET.ParseError as error:
+        fail(f"{WINDOWS_MSI} is not valid XML: {error}")
+    root = tree.getroot()
+    properties = [
+        element
+        for element in root.iter(f"{WIX_NS}Property")
+        if element.get("Id") == "LIMINA_PURGE_DATA"
+    ]
+    if len(properties) != 1:
+        fail("limina.wxs must define exactly one LIMINA_PURGE_DATA property")
+    if properties[0].get("Value") != "0" or properties[0].get("Secure") != "yes":
+        fail("LIMINA_PURGE_DATA must default to 0 and be secure")
+    actions = [
+        element
+        for element in root.iter(f"{WIX_NS}CustomAction")
+        if element.get("Id") == "PurgeLiminaData"
+    ]
+    if len(actions) != 1:
+        fail("limina.wxs must define exactly one PurgeLiminaData action")
+    action = actions[0]
+    if (
+        action.get("Execute") != "deferred"
+        or action.get("Impersonate") != "no"
+        or action.get("Return") != "check"
+    ):
+        fail("PurgeLiminaData must be a checked deferred no-impersonate action")
+    command = action.get("ExeCommand", "")
+    if "purge-data.ps1" not in command or "-ConfirmPurge" not in command:
+        fail("PurgeLiminaData must invoke purge-data.ps1 with -ConfirmPurge")
+    sequences = [
+        element
+        for element in root.iter(f"{WIX_NS}Custom")
+        if element.get("Action") == "PurgeLiminaData"
+    ]
+    if len(sequences) != 1:
+        fail("limina.wxs must sequence PurgeLiminaData exactly once")
+    sequence = sequences[0]
+    condition = sequence.get("Condition", "")
+    for token in ("REMOVE~=\"ALL\"", "NOT UPGRADINGPRODUCTCODE", 'LIMINA_PURGE_DATA="1"'):
+        if token not in condition:
+            fail(f"PurgeLiminaData condition is missing: {token}")
+    if sequence.get("After") != "StopServices":
+        fail("PurgeLiminaData must run after StopServices")
+    payload = [
+        element
+        for element in root.iter(f"{WIX_NS}File")
+        if "purge-data.ps1" in element.get("Source", "")
+    ]
+    if len(payload) != 1:
+        fail("limina.wxs must install purge-data.ps1 for the uninstall action")
+    if "RemoveFolderEx" in read(WINDOWS_MSI):
+        fail("MSI must not remove the data tree unconditionally on uninstall")
+    purge = read(WINDOWS_PURGE)
+    for token in (
+        "Assert-Administrator",
+        "ConfirmPurge",
+        "ReparsePoint",
+        "[System.IO.Directory]::Delete($Entry.FullName, $false)",
+        "takeown",
+        "S-1-5-32-544",
+        "AllowCustomRoot",
+        "ProgramData",
+    ):
+        if token not in purge:
+            fail(f"purge-data.ps1 is missing: {token}")
+    uninstaller = read(WINDOWS_UNINSTALL)
+    for token in ("PurgeData", "Invoke-PurgeData", "purge-data.ps1", "ConfirmPurge"):
+        if token not in uninstaller:
+            fail(f"uninstall-service.ps1 is missing: {token}")
+    msi_builder = read(WINDOWS_BUILD_MSI)
+    for token in ("purge-data.ps1", "SourceRoot=$root"):
+        if token not in msi_builder:
+            fail(f"build-msi.ps1 is missing: {token}")
+    if "purge-data.ps1" not in read(WINDOWS_BUILD):
+        fail("build.ps1 must ship purge-data.ps1 with the Windows scripts")
+
+
 def check_lifecycle() -> None:
     setup = read(SETUP_SCRIPT)
     for token in (
@@ -182,6 +324,7 @@ def main() -> int:
         check_windows_sddl(windows_sddl())
         check_linux_polkit()
         check_lifecycle()
+        check_uninstall_retention()
     except CheckError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

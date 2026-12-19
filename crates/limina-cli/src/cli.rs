@@ -604,6 +604,9 @@ pub(crate) enum TuningCommand {
         /// Pointer sensitivity multiplier (0.2–5.0).
         #[arg(long, value_parser = parse_pointer_scale)]
         pointer_scale: Option<f64>,
+        /// Per-device pointer speed as PEER=SCALE (repeatable).
+        #[arg(long = "peer-pointer-scale", value_parser = parse_peer_pointer_scale)]
+        peer_pointer_scale: Vec<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -618,6 +621,22 @@ fn parse_edge_push(value: &str) -> Result<u16, String> {
         return Err("edge push must be 0, 60, or 120".to_owned());
     }
     Ok(px)
+}
+
+fn parse_peer_pointer_scale(value: &str) -> Result<String, String> {
+    let (peer, scale) = value
+        .split_once('=')
+        .ok_or_else(|| "peer pointer scale must be PEER=SCALE".to_owned())?;
+    if peer.len() != 32 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("peer pointer scale peer must be a peer id".to_owned());
+    }
+    let scale: f64 = scale
+        .parse()
+        .map_err(|_| "peer pointer scale must be a number".to_owned())?;
+    if !scale.is_finite() || !(0.2..=5.0).contains(&scale) {
+        return Err("peer pointer scale must be between 0.2 and 5.0".to_owned());
+    }
+    Ok(format!("{peer}={}", (scale * 1000.0).round() as u16))
 }
 
 fn parse_pointer_scale(value: &str) -> Result<f64, String> {
@@ -1204,6 +1223,7 @@ mod tests {
                     edge_dwell_ms: Some(250),
                     edge_push_px: None,
                     pointer_scale: Some(scale),
+                    peer_pointer_scale: _,
                     json: true,
                 }
             } if (scale - 1.25).abs() < f64::EPSILON

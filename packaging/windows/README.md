@@ -94,7 +94,9 @@ supplied by the release pipeline.
   releases use the default signature check.
 - `uninstall-service.ps1` waits for `Stopped` before deleting the service,
   waits for the service to disappear, and removes all firewall rules in the
-  `Limina` group.
+  `Limina` group. It keeps `%ProgramData%\Limina` by default; pass
+  `-PurgeData` to remove the service configuration and pairing data while the
+  service is stopped and before the service key is deleted.
 - The tray autostart setting is the source of truth for login behavior. The
   service start type is kept in sync: automatic while enabled, manual while
   disabled. Portable mode has no service and only manages the per-user Run
@@ -103,6 +105,36 @@ supplied by the release pipeline.
   short connection to the control pipe, reports `limina-helper` processes
   with PID, session, start time, and path, shows the effective service SDDL,
   and shows whether the service command line has `--clipboard` enabled.
+
+## Uninstall and data retention
+
+A normal MSI uninstall and every MSI upgrade keep `%ProgramData%\Limina` so the
+identity, TLS key/certificate, peer pins, networks, settings, and alignment
+survive a reinstall. The MSI exposes a public, default-off
+`LIMINA_PURGE_DATA` property for the explicit removal path:
+
+```powershell
+# Uninstall the MSI and also remove local configuration/pairing data.
+msiexec /x .\limina.msi LIMINA_PURGE_DATA=1 /qn /norestart
+
+# An installed product has no original MSI path: use its ProductCode.
+msiexec /x "{ProductCode}" LIMINA_PURGE_DATA=1 /qn /norestart
+
+# Script/service install: stop the service, remove it, then purge data.
+.\uninstall-service.ps1 -PurgeData
+
+# Standalone elevated helper, also shipped in the ZIP scripts directory.
+.\purge-data.ps1 -DataRoot "$env:ProgramData\Limina" -ConfirmPurge
+```
+
+The property defaults to `0`, the action only runs for `REMOVE~="ALL"` and
+`NOT UPGRADINGPRODUCTCODE`, and the helper runs after `StopServices` while the
+installed payload still exists. `purge-data.ps1` requires elevation, refuses a
+custom data root unless `-AllowCustomRoot` is supplied for a disposable test
+tree, and refuses a reparse-point data root. Links inside the tree are deleted
+as links, never followed. The service key and firewall rules are removed by
+the normal MSI service/firewall components; `-PurgeData` removes the data root
+as well.
 
 ## Paths and private files
 

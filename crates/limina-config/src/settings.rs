@@ -1,5 +1,6 @@
 use super::*;
 use crate::identity::write_private;
+use std::collections::BTreeMap;
 
 /// Trigger mode for the local emergency-focus gesture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -73,6 +74,10 @@ pub struct LocalSettings {
     #[serde(default = "default_edge_push_px")]
     pub edge_push_px: u16,
     pub pointer_scale: f64,
+    /// Per-source pointer speed overrides in thousandths, keyed by the
+    /// remote peer's hex id. Empty entries inherit `pointer_scale`.
+    #[serde(default)]
+    pub peer_pointer_scales: BTreeMap<String, u16>,
     /// Transient edge-switching pause shortcut. The pause state itself is
     /// memory-only and is never persisted in this file.
     #[serde(default = "default_edge_suppress_shortcut")]
@@ -211,6 +216,7 @@ impl Default for LocalSettings {
             edge_dwell_ms: 0,
             edge_push_px: DEFAULT_EDGE_PUSH_PX,
             pointer_scale: default_pointer_scale(),
+            peer_pointer_scales: BTreeMap::new(),
             edge_suppress_shortcut: default_edge_suppress_shortcut(),
             device_name: None,
             remote_unlock: false,
@@ -286,6 +292,18 @@ impl LocalSettings {
             return Err(ConfigError::InvalidSettings(
                 "corner_deadzone_px must be <= 128".to_owned(),
             ));
+        }
+        for (peer, milli) in &self.peer_pointer_scales {
+            if peer.len() != 32 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(ConfigError::InvalidSettings(
+                    "peer_pointer_scales keys must be 32 hex characters".to_owned(),
+                ));
+            }
+            if !(200..=5000).contains(milli) {
+                return Err(ConfigError::InvalidSettings(
+                    "peer_pointer_scales values must be 200..=5000".to_owned(),
+                ));
+            }
         }
         if self.edge_dwell_ms > 5000 {
             return Err(ConfigError::InvalidSettings(

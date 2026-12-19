@@ -535,6 +535,20 @@ fn absolute_warp_for(
 }
 
 impl Runtime {
+    pub(super) fn apply_peer_pointer_scale(&mut self, source: PeerId, events: &mut [InputEvent]) {
+        let key = hex(&source.0);
+        let Some(milli) = self.settings.peer_pointer_scales.get(&key).copied() else {
+            self.pointer_scaler.apply(events);
+            return;
+        };
+        let scale = f64::from(milli) / 1000.0;
+        let scaler = self.peer_pointer_scalers.entry(source).or_default();
+        if (scaler.scale() - scale).abs() > f64::EPSILON {
+            scaler.set_scale(scale);
+        }
+        scaler.apply(events);
+    }
+
     pub(super) async fn on_edge_dwell(&mut self, token: u64) {
         let Some(pending) = self.edge_state.pending_edge.as_ref() else {
             return;
@@ -1308,7 +1322,7 @@ impl Runtime {
                 .await;
         }
         let mut events = self.shortcut_filter.filter(source, &events);
-        self.pointer_scaler.apply(&mut events);
+        self.apply_peer_pointer_scale(source, &mut events);
         if self.edge_state.warp_pending
             && events
                 .iter()
@@ -1741,7 +1755,7 @@ impl Runtime {
         self.last_remote_pointer_at = Some(Instant::now());
         self.edge_state.last_remote_pointer_source = Some(peer);
         let mut events = events;
-        self.pointer_scaler.apply(&mut events);
+        self.apply_peer_pointer_scale(peer, &mut events);
         self.observe_inbound_motion(peer, &events);
         self.leases
             .refresh_inbound(peer, lease.epoch, now, LEASE_TTL_MS);

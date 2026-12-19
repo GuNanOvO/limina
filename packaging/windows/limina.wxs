@@ -46,6 +46,10 @@
     <!-- Private property (mixed case, not command-line overridable) and both
          branches execute before InstallServices so the feature alone gates the flag. -->
     <Property Id="LiminaClipboardArgs" Value=" " />
+    <!-- Public, default-off uninstall switch. Set LIMINA_PURGE_DATA=1 on the
+         msiexec uninstall command line to remove %ProgramData%\Limina as well
+         as the service. A normal uninstall and every upgrade keep it. -->
+    <Property Id="LIMINA_PURGE_DATA" Value="0" Secure="yes" />
     <SetProperty Action="SetClipboardArgsEnabled"
                  Id="LiminaClipboardArgs"
                  Value="--clipboard"
@@ -139,8 +143,20 @@
                   ExeCommand="&quot;[WindowsFolder]explorer.exe&quot; &quot;[APPLICATIONFOLDER]limina-agent.exe&quot;"
                   Impersonate="yes"
                   Return="asyncNoWait" />
+    <!-- Runs elevated while the installed helper still exists and the service
+         is stopped, before RemoveFiles. The default property value is 0 and
+         the action is restricted to a full uninstall, so upgrades preserve
+         pairing data. -->
+    <CustomAction Id="PurgeLiminaData"
+                  Directory="APPLICATIONFOLDER"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[APPLICATIONFOLDER]purge-data.ps1&quot; -DataRoot &quot;[CommonAppDataFolder]Limina&quot; -ConfirmPurge"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
     <InstallExecuteSequence>
       <Custom Action="LiminaSetPerMachineFolder" Before="WixSetPerMachineFolder" />
+      <Custom Action="PurgeLiminaData" After="StopServices"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND LIMINA_PURGE_DATA=&quot;1&quot;" />
       <Custom Action="LaunchAgent" After="InstallFinalize"
               Condition="UILevel &gt;= 4 AND NOT REMOVE~=&quot;ALL&quot;" />
     </InstallExecuteSequence>
@@ -170,6 +186,13 @@
         <File Id="LicenseMit" Source="$(var.StageDir)\LICENSE-MIT" KeyPath="yes" />
         <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" />
         <File Id="LicenseInter" Source="$(var.StageDir)\crates\limina-agent\assets\LICENSE.txt" Name="LICENSE-INTER.txt" />
+      </Component>
+      <!-- Kept installed until RemoveFiles so the opt-in uninstall action can
+           run it elevated. It is removed with the rest of the package. -->
+      <Component Id="PurgeDataScript" Guid="1E0227C1-4EA8-4AD7-8D95-8244B0229EA6">
+        <File Id="PurgeDataScriptFile"
+              Source="$(var.SourceRoot)\packaging\windows\purge-data.ps1"
+              KeyPath="yes" />
       </Component>
     </ComponentGroup>
 

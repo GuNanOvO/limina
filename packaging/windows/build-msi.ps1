@@ -88,6 +88,10 @@ if (-not (Test-Path $IconPath -PathType Leaf)) {
 if (-not (Test-Path $ManifestPath -PathType Leaf)) {
     throw "application manifest not found: $ManifestPath"
 }
+$purgeScript = Join-Path $PSScriptRoot "purge-data.ps1"
+if (-not (Test-Path $purgeScript -PathType Leaf)) {
+    throw "uninstall purge helper not found: $purgeScript"
+}
 $manifest = Get-Content -Raw -Path $ManifestPath
 if ($manifest -notmatch 'PerMonitorV2') {
     throw "app.manifest does not declare PerMonitorV2 DPI awareness: $ManifestPath"
@@ -117,6 +121,7 @@ $wixArgs = @(
     "-d", "UpgradeCode=$UpgradeCode",
     "-d", "ServiceComponentGuid=$ServiceComponentGuid",
     "-d", "ServiceExtraArguments=$serviceExtraArguments",
+    "-d", "SourceRoot=$root",
     "-o", $msiPath,
     (Join-Path $PSScriptRoot "limina.wxs")
 )

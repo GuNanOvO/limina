@@ -193,6 +193,52 @@ cache occasionally survives even `unloadScript`; log out and back in once if
 the edge behavior does not change. The GNOME Shell extension files are
 replaced by the package and load at the next login.
 
+### Uninstall and data retention
+
+A normal uninstall and every upgrade always preserve local configuration and
+pairing state. Removing the package stops the services and removes the copied
+KWin script, but `/etc/limina/limina.env`, `/var/lib/limina` (identity,
+certificate, peer pins, networks, settings, alignment), and the desktop user's
+`~/.config/limina` stay in place so a reinstall is reversible:
+
+```bash
+sudo apt remove limina
+sudo dnf remove limina
+sudo pacman -R limina
+sudo ./packaging/uninstall.sh          # source/tarball install
+```
+
+The purge path is explicit and default-off. It requires root, refuses to
+follow symlinks, and only removes Limina-owned paths. It removes
+`/etc/limina/limina.env`, `/var/lib/limina`, and the configured target user's
+`~/.config/limina`. It keeps the `limina` system users, unrelated files in
+`/etc/limina`, and any symlink target; a root, empty, or unrelated home is
+refused with a warning instead of being deleted.
+
+```bash
+# Debian: postrm receives the standard purge token.
+sudo apt purge limina
+
+# RPM: export the explicit switch so the postun script performs a purge.
+sudo env LIMINA_PURGE=1 dnf remove limina
+sudo env LIMINA_PURGE=1 rpm -e limina   # direct rpm fallback
+
+# Arch: the same explicit switch is read by post_remove.
+sudo env LIMINA_PURGE=1 pacman -R limina
+
+# Source/tarball install: the uninstaller calls the installed purge helper.
+sudo ./packaging/uninstall.sh --purge
+
+# Manual helper, for a source tree or before removing package files.
+sudo /usr/lib/limina/limina-purge --purge
+```
+
+Package upgrades never purge even when `LIMINA_PURGE=1` is present. The
+post-remove hook exits early for the Debian/RPM upgrade tokens before looking
+at the purge switch. `packaging/test-uninstall-retention.sh` exercises upgrade,
+normal remove, Debian purge, RPM/Arch uninstall, symlink refusal, and the
+`/etc/limina` unrelated-file case in temporary trees.
+
 X11 sessions use the same bridge binary; it switches to root-pointer polling
 automatically when `XDG_SESSION_TYPE=x11`. KDE Plasma uses
 the KWin D-Bus script. Known layer-shell compositors (Hyprland, Sway, Wayfire,

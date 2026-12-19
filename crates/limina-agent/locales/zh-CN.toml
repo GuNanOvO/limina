@@ -435,6 +435,11 @@ edge_push_medium = "适中"
 edge_push_strong = "偏强"
 boundary_push_range = "边缘防误触强度无效"
 pointer_scale = "鼠标速度"
+peer_pointer_scale = "按设备鼠标速度"
+peer_pointer_override = "自定义"
+commute_hint = "当前网络全员离线，切换到 {network}？"
+commute_switch = "切换"
+commute_dismiss = "暂不"
 receiver_offline = "连接 Limina 后才能修改本机设置。"
 
 [dialog]
