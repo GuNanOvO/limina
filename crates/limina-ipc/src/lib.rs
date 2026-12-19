@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Version of the daemon/client control protocol. Clients send
 /// [`Command::Hello`] before any operational command on every new connection.
-pub const IPC_PROTOCOL_VERSION: u16 = 4;
+pub const IPC_PROTOCOL_VERSION: u16 = 5;
 
 /// Human-readable message returned when an upgraded or stale client speaks a
 /// different control protocol version.
@@ -287,7 +287,6 @@ pub enum Command {
     /// draft over the encrypted mesh; it never persists these values.
     CalibrationPreview {
         session: u64,
-        seq: u64,
         seam: SeamKey,
         u0: u16,
         u1: u16,
@@ -295,6 +294,10 @@ pub enum Command {
         v1: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x_norm: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y_norm: Option<u16>,
     },
     /// End a live calibration draft and clear its overlays.
     CalibrationEnd {
@@ -629,6 +632,16 @@ pub struct CalibrationRequest {
     pub action: String,
 }
 
+/// Network-wide active pointer position, normalized per output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationPointerView {
+    pub peer: String,
+    pub output: u16,
+    pub x_norm: u16,
+    pub y_norm: u16,
+    pub seq: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub local_peer_id: String,
@@ -669,6 +682,11 @@ pub struct Status {
     pub visual_cue: Option<VisualCue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration_request: Option<CalibrationRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_pointer: Option<CalibrationPointerView>,
+    /// Last failed calibration save/commit, shown by the editor overlay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_error: Option<String>,
     /// Latest helper-process descriptors/handles sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_metrics: Option<HelperMetrics>,
@@ -1041,6 +1059,8 @@ mod tests {
                 connected: true,
                 clipboard_enabled: false,
                 calibration_request: None,
+                calibration_pointer: None,
+                calibration_error: None,
                 layout_revision: Some(3),
                 remote_unlock: true,
                 allow_admin_windows: true,

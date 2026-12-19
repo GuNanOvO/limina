@@ -737,7 +737,7 @@ impl Runtime {
             applied
         };
         if applied {
-            self.persist_alignments(&network, &topology_for_store);
+            let _ = self.persist_alignments(&network, &topology_for_store);
             refresh_network_status(
                 &self.shared_status,
                 &self.network.network_state,
@@ -911,6 +911,11 @@ impl Runtime {
             .map(ToOwned::to_owned);
         if active.as_deref() != Some(network.as_str()) {
             return;
+        }
+        if self.calibration.session_opened_by() == Some(peer)
+            && self.calibration.session_network() == Some(network.as_str())
+        {
+            self.clear_calibration_drafts().await;
         }
         if self
             .pending_lease
@@ -1087,6 +1092,7 @@ impl Runtime {
         {
             return Ok(());
         }
+        self.clear_calibration_drafts().await;
         let previous = if already_active {
             // Pairing may have written the target network as active before
             // this runtime event. Still park the mesh network it replaced.
@@ -1600,7 +1606,11 @@ impl Runtime {
         let _ = reply.send(Reply::ok(format!("network {network} closed"), None));
     }
 
-    fn persist_alignments(&self, network: &str, topology: &TopologyAnnounce) {
+    pub(super) fn persist_alignments(
+        &self,
+        network: &str,
+        topology: &TopologyAnnounce,
+    ) -> Result<(), String> {
         let path = self
             .network
             .peer_store
@@ -1610,16 +1620,12 @@ impl Runtime {
             .parent()
             .map(|parent| parent.join(limina_config::ALIGNMENT_FILE));
         let Some(path) = path else {
-            return;
+            return Ok(());
         };
-        match limina_config::AlignmentStore::load(path) {
-            Ok(mut store) => {
-                let _ = store.replace(network, topology.alignments.clone());
-            }
-            Err(err) => {
-                tracing::warn!(%err, "could not load the alignment store");
-            }
-        }
+        let mut store = limina_config::AlignmentStore::load(path).map_err(|err| err.to_string())?;
+        store
+            .replace(network, topology.alignments.clone())
+            .map_err(|err| err.to_string())
     }
 
     pub(super) async fn on_set_topology(
@@ -1744,7 +1750,7 @@ impl Runtime {
         };
         match stored {
             Ok(()) => {
-                self.persist_alignments(&network, &topology);
+                let _ = self.persist_alignments(&network, &topology);
                 self.mesh
                     .broadcast(MeshMessage::Topology {
                         network: network.clone(),
@@ -2893,58 +2899,6 @@ impl Runtime {
                 self.on_remote_network_closed(peer, network, epoch, by)
                     .await
             }
-            MeshMessage::CalibrationPreview {
-                network: _network,
-                session,
-                seq,
-                owner,
-                seam,
-                u0,
-                u1,
-                v0,
-                v1,
-                cursor,
-                active,
-            } => {
-                self.on_remote_calibration(
-                    peer,
-                    calibration::RemotePreview {
-                        network: _network,
-                        session,
-                        seq,
-                        owner,
-                        seam,
-                        u0,
-                        u1,
-                        v0,
-                        v1,
-                        cursor,
-                        active,
-                    },
-                )
-                .await
-            }
-            MeshMessage::CalibrationAction {
-                network: _network,
-                session,
-                action,
-            } => {
-                if matches!(action.as_str(), "save" | "reset" | "cancel")
-                    && self.calibration.local_session() == Some(session)
-                {
-                    if let Ok(mut status) = self.shared_status.lock() {
-                        status.calibration_request = Some(limina_ipc::CalibrationRequest {
-                            session,
-                            action: action.clone(),
-                        });
-                    }
-                    if action == "cancel" {
-                        self.calibration.stop_local();
-                        visual::clear_calibration(self);
-                    }
-                    self.shared_status.mark_dirty();
-                }
-            }
             MeshMessage::Outputs {
                 peer: reported,
                 revision,
@@ -2966,6 +2920,55 @@ impl Runtime {
                         peer = %hex(&peer.0),
                         "discarding remote clipboard message while session or network is gated"
                     );
+                }
+            }
+            MeshMessage::CalibrationOpen { network, session } => {
+                self.on_global_open(peer, network, session).await
+            }
+            MeshMessage::CalibrationDraft {
+                network,
+                session,
+                seq,
+                owner,
+                seam,
+                u0,
+                u1,
+                v0,
+                v1,
+                active,
+            } => {
+                self.on_global_draft(
+                    peer, network, session, seq, owner, seam, u0, u1, v0, v1, active,
+                )
+                .await
+            }
+            MeshMessage::CalibrationPointer {
+                network,
+                session,
+                owner,
+                seq,
+                output,
+                x_norm,
+                y_norm,
+                active,
+            } => {
+                self.on_global_pointer(
+                    peer, network, session, owner, seq, output, x_norm, y_norm, active,
+                )
+                .await
+            }
+            MeshMessage::CalibrationClose {
+                network: _,
+                session,
+                by,
+                action,
+                phase,
+                revision,
+                error,
+            } => {
+                if peer == by {
+                    self.on_global_close(peer, session, action, phase, revision, error)
+                        .await
                 }
             }
             MeshMessage::Ping | MeshMessage::Hello { .. } | MeshMessage::Reject { .. } => {}
@@ -3269,6 +3272,9 @@ impl Runtime {
         };
         if left != peer {
             return;
+        }
+        if self.calibration.session_opened_by() == Some(left) {
+            self.clear_calibration_drafts().await;
         }
         let active = self
             .network

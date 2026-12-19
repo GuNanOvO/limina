@@ -30,13 +30,14 @@ enum ControlJob {
     },
     CalibrationPreview {
         session: u64,
-        seq: u64,
         seam: limina_layout::SeamKey,
         u0: u16,
         u1: u16,
         v0: u16,
         v1: u16,
         cursor: Option<u16>,
+        x_norm: Option<u16>,
+        y_norm: Option<u16>,
     },
     CalibrationEnd {
         session: u64,
@@ -438,25 +439,27 @@ async fn run_control_task(
             }
             ControlJob::CalibrationPreview {
                 session,
-                seq,
                 seam,
                 u0,
                 u1,
                 v0,
                 v1,
                 cursor,
+                x_norm,
+                y_norm,
             } => {
                 let _ = control(
                     &socket,
                     &Command::CalibrationPreview {
                         session,
-                        seq,
                         seam,
                         u0,
                         u1,
                         v0,
                         v1,
                         cursor,
+                        x_norm,
+                        y_norm,
                     },
                 )
                 .await;
@@ -1058,23 +1061,25 @@ pub async fn worker(
             }
             Action::CalibrationPreview {
                 session,
-                seq,
                 seam,
                 u0,
                 u1,
                 v0,
                 v1,
                 cursor,
+                x_norm,
+                y_norm,
             } => {
                 let _ = control_tx.send(ControlJob::CalibrationPreview {
                     session,
-                    seq,
                     seam,
                     u0,
                     u1,
                     v0,
                     v1,
                     cursor,
+                    x_norm,
+                    y_norm,
                 });
             }
             Action::CalibrationEnd { session } => {

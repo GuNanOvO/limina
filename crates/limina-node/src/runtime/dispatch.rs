@@ -252,6 +252,8 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             v0,
             v1,
             cursor,
+            x_norm,
+            y_norm,
         } => {
             runtime
                 .on_calibration_preview(calibration::PreviewDraft {
@@ -262,6 +264,8 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                     v0,
                     v1,
                     cursor,
+                    x_norm,
+                    y_norm,
                 })
                 .await;
         }

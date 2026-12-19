@@ -31,6 +31,43 @@ pub struct MemberInfo {
     pub session_port: u16,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct CalibrationSessionId {
+    pub opened_by: PeerId,
+    pub boot: u64,
+    pub counter: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationCloseAction {
+    Save,
+    Reset,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationClosePhase {
+    Request,
+    Committed,
+    Reset,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationCloseError {
+    Conflict,
+    InvalidRange,
+    StaleRevision,
+    TableFull,
+    GeometryUnavailable,
+    NotOwner,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum MeshMessage {
@@ -200,25 +237,47 @@ pub enum MeshMessage {
     },
     /// Live, non-persisted seam calibration draft. The owner is the member
     /// holding the pointer; ranges are normalized 0..=1000 along each edge.
-    CalibrationPreview {
+    /// Ask the calibration editor on the peer to save, reset, or cancel.
+    /// A network-wide calibration session opened by one online member.
+    CalibrationOpen {
         network: String,
-        session: u64,
+        session: CalibrationSessionId,
+    },
+    /// Canonical seam draft serialized by the session opener.
+    CalibrationDraft {
+        network: String,
+        session: CalibrationSessionId,
         seq: u64,
-        owner: String,
+        owner: PeerId,
         seam: SeamKey,
         u0: u16,
         u1: u16,
         v0: u16,
         v1: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cursor: Option<u16>,
         active: bool,
     },
-    /// Ask the calibration editor on the peer to save, reset, or cancel.
-    CalibrationAction {
+    /// Normalized active pointer position on one physical output.
+    CalibrationPointer {
         network: String,
-        session: u64,
-        action: String,
+        session: CalibrationSessionId,
+        owner: PeerId,
+        seq: u64,
+        output: u16,
+        x_norm: u16,
+        y_norm: u16,
+        active: bool,
+    },
+    /// Close request or final result for a network-wide calibration session.
+    CalibrationClose {
+        network: String,
+        session: CalibrationSessionId,
+        by: PeerId,
+        action: CalibrationCloseAction,
+        phase: CalibrationClosePhase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<CalibrationCloseError>,
     },
     /// One node's current monitor geometry. Advisory metadata, not topology.
     Outputs {
@@ -333,9 +392,13 @@ impl From<limina_config::ConfigError> for MeshError {
 
 #[cfg(test)]
 mod wire_golden_tests {
+    use super::{
+        CalibrationCloseAction, CalibrationCloseError, CalibrationClosePhase, CalibrationSessionId,
+    };
     use super::{MemberInfo, MeshMessage};
     use limina_proto::{
-        InputEvent, OutputAnnounce, PeerId, Side, TopologyAnnounce, TopologyEdge, TopologyNode,
+        InputEvent, OutputAnnounce, PeerId, SeamEnd, SeamKey, Side, TopologyAnnounce, TopologyEdge,
+        TopologyNode,
     };
 
     fn peer(byte: u8) -> String {
@@ -733,6 +796,69 @@ mod wire_golden_tests {
             }
         );
     }
+    #[test]
+    fn global_calibration_messages_round_trip() {
+        let session = CalibrationSessionId {
+            opened_by: PeerId([1; 16]),
+            boot: 9,
+            counter: 2,
+        };
+        let seam = SeamKey::new(
+            SeamEnd {
+                peer: PeerId([1; 16]),
+                output: 0,
+                side: Side::Right,
+            },
+            SeamEnd {
+                peer: PeerId([2; 16]),
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        let messages = [
+            MeshMessage::CalibrationOpen {
+                network: "home".to_owned(),
+                session,
+            },
+            MeshMessage::CalibrationDraft {
+                network: "home".to_owned(),
+                session,
+                seq: 3,
+                owner: PeerId([1; 16]),
+                seam,
+                u0: 10,
+                u1: 900,
+                v0: 20,
+                v1: 800,
+                active: true,
+            },
+            MeshMessage::CalibrationPointer {
+                network: "home".to_owned(),
+                session,
+                owner: PeerId([1; 16]),
+                seq: 4,
+                output: 0,
+                x_norm: 500,
+                y_norm: 700,
+                active: true,
+            },
+            MeshMessage::CalibrationClose {
+                network: "home".to_owned(),
+                session,
+                by: PeerId([1; 16]),
+                action: CalibrationCloseAction::Save,
+                phase: CalibrationClosePhase::Failed,
+                revision: None,
+                error: Some(CalibrationCloseError::Conflict),
+            },
+        ];
+        for message in messages {
+            let encoded = serde_json::to_string(&message).expect("encode");
+            let decoded: MeshMessage = serde_json::from_str(&encoded).expect("decode");
+            assert_eq!(decoded, message);
+        }
+    }
+
     #[test]
     fn topology_presence_and_outputs_round_trip() {
         let mut announce = topology();
