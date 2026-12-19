@@ -1194,25 +1194,114 @@ pub(crate) fn sync_remote_calibration(model: &mut Model) {
         model.calibration.remote = None;
         return;
     }
-    let cue = model
+    if model
+        .calibration
+        .remote
+        .as_ref()
+        .is_some_and(|remote| remote.drag.is_some())
+    {
+        return;
+    }
+    let Some(cue) = model
         .server
         .status
         .visual_cue
         .as_ref()
         .filter(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration)
-        .and_then(|cue| {
-            let calibration = cue.calibration?;
-            let side = cue.side?;
-            Some(RemoteCalibration {
-                output: cue.output,
-                side,
-                start: calibration.start,
-                end: calibration.end,
-                cursor: calibration.cursor,
-                sequence: cue.sequence,
-            })
+    else {
+        model.calibration.remote = None;
+        return;
+    };
+    let (Some(calibration), Some(side)) = (cue.calibration, cue.side) else {
+        model.calibration.remote = None;
+        return;
+    };
+    if model
+        .calibration
+        .remote
+        .as_ref()
+        .is_some_and(|remote| remote.sequence == cue.sequence)
+    {
+        return;
+    }
+    let Some(local) = parse_peer_id(&model.server.status.local_peer_id) else {
+        model.calibration.remote = None;
+        return;
+    };
+    let Some(topology) = model
+        .server
+        .status
+        .topology
+        .clone()
+        .and_then(|announce| limina_layout::Topology::from_announcement(announce).ok())
+    else {
+        model.calibration.remote = None;
+        return;
+    };
+    let Some(edge) = topology
+        .edges()
+        .iter()
+        .find(|edge| edge.from == local && edge.from_output == cue.output && edge.side == side)
+        .copied()
+    else {
+        model.calibration.remote = None;
+        return;
+    };
+    let Some(local_output) = model.server.status.layout.as_ref().and_then(|layout| {
+        layout
+            .outputs
+            .iter()
+            .find(|output| output.id == edge.from_output)
+    }) else {
+        model.calibration.remote = None;
+        return;
+    };
+    let remote_output = model
+        .server
+        .status
+        .peer_outputs
+        .iter()
+        .find(|report| report.peer_id == peer_hex(edge.to))
+        .and_then(|report| {
+            report
+                .outputs
+                .iter()
+                .find(|output| output.id == edge.to_output)
         });
-    model.calibration.remote = cue;
+    let key = limina_layout::SeamKey::new(
+        limina_layout::SeamEnd {
+            peer: local,
+            output: edge.from_output,
+            side: edge.side,
+        },
+        limina_layout::SeamEnd {
+            peer: edge.to,
+            output: edge.to_output,
+            side: edge.side.opposite(),
+        },
+    );
+    let peer_start = calibration.peer_start.unwrap_or(calibration.start);
+    let peer_end = calibration.peer_end.unwrap_or(calibration.end);
+    model.calibration.remote = Some(RemoteCalibration {
+        output: cue.output,
+        side,
+        start: calibration.start,
+        end: calibration.end,
+        peer_start,
+        peer_end,
+        cursor: calibration.cursor,
+        sequence: cue.sequence,
+        key,
+        session: cue.sequence.max(1),
+        local,
+        local_extent: side_extent(local_output, side),
+        remote_extent: remote_output
+            .map(|output| side_extent(output, side.opposite()))
+            .unwrap_or(1080.0),
+        drag: None,
+        drag_last: None,
+        last_send: Instant::now() - Duration::from_secs(1),
+    });
 }
 
 fn overlay_restore(ctx: &egui::Context, state: &mut CalibrationUi) {
@@ -1505,11 +1594,6 @@ fn send_overlay_preview(
     force: bool,
 ) {
     let ranges = overlay_ranges(state, source);
-    eprintln!(
-        "DEBUG preview ranges={ranges:?} cursor={cursor:?} last={:?} elapsed={:?}",
-        state.last_ranges,
-        state.last_send.elapsed()
-    );
     let changed = state.last_ranges != Some(ranges);
     let cursor_changed = state.last_cursor != cursor;
     if !force && state.last_send.elapsed() < Duration::from_millis(33) {
@@ -1540,6 +1624,104 @@ fn send_overlay_preview(
     }
 }
 
+fn remote_overlay_interactions(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    state: &mut CalibrationUi,
+    actions: &UnboundedSender<Action>,
+) {
+    let Some(remote) = state.remote.as_mut() else {
+        return;
+    };
+    let start = f32::from(remote.start) / 1000.0;
+    let end = f32::from(remote.end) / 1000.0;
+    let start_pos = handle_pos(rect, remote.side, start);
+    let end_pos = handle_pos(rect, remote.side, end);
+    let band_resp = ui.interact(
+        side_range_rect(rect, remote.side, start, end, 20.0),
+        egui::Id::new("limina-calibration-remote-band"),
+        egui::Sense::click_and_drag(),
+    );
+    let start_resp = ui.interact(
+        egui::Rect::from_center_size(start_pos, egui::vec2(48.0, 48.0)),
+        egui::Id::new("limina-calibration-remote-start"),
+        egui::Sense::click_and_drag(),
+    );
+    let end_resp = ui.interact(
+        egui::Rect::from_center_size(end_pos, egui::vec2(48.0, 48.0)),
+        egui::Id::new("limina-calibration-remote-end"),
+        egui::Sense::click_and_drag(),
+    );
+    if start_resp.drag_started() {
+        remote.drag = Some(CalibrationDrag::Start);
+        remote.drag_last = None;
+    } else if end_resp.drag_started() {
+        remote.drag = Some(CalibrationDrag::End);
+        remote.drag_last = None;
+    } else if band_resp.drag_started() {
+        remote.drag = Some(CalibrationDrag::Band);
+        remote.drag_last = None;
+    }
+    if let Some(drag) = remote.drag {
+        if let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
+            let along = seek_value(rect, remote.side, pointer);
+            match drag {
+                CalibrationDrag::Start => {
+                    remote.start = (along * 1000.0)
+                        .round()
+                        .clamp(0.0, f32::from(remote.end) - 1.0)
+                        as u16
+                }
+                CalibrationDrag::End => {
+                    remote.end = (along * 1000.0)
+                        .round()
+                        .clamp(f32::from(remote.start) + 1.0, 1000.0)
+                        as u16
+                }
+                CalibrationDrag::Band => {
+                    if let Some(last) = remote.drag_last {
+                        let delta = (along - last) * 1000.0;
+                        let span = f32::from(remote.end) - f32::from(remote.start);
+                        let start = (f32::from(remote.start) + delta).clamp(0.0, 1000.0 - span);
+                        remote.start = start.round() as u16;
+                        remote.end = (start + span).round() as u16;
+                    }
+                }
+            }
+            remote.drag_last = Some(along);
+        }
+        if ui.input(|input| input.pointer.any_released()) {
+            remote.drag = None;
+            remote.drag_last = None;
+        }
+    }
+    let needed = remote.drag.is_some() || remote.last_send.elapsed() >= Duration::from_millis(300);
+    if !needed {
+        return;
+    }
+    let cursor = ui
+        .input(|input| input.pointer.hover_pos())
+        .map(|pos| (seek_value(rect, remote.side, pos) * 1000.0).round() as u16);
+    let (u0, u1, v0, v1) = if remote.key.first().peer == remote.local {
+        (remote.start, remote.end, remote.peer_start, remote.peer_end)
+    } else {
+        (remote.peer_start, remote.peer_end, remote.start, remote.end)
+    };
+    let _ = actions.send(Action::CalibrationPreview {
+        session: remote.session,
+        seq: remote.sequence.saturating_add(1),
+        seam: remote.key.clone(),
+        u0,
+        u1,
+        v0,
+        v1,
+        cursor,
+    });
+    remote.sequence = remote.sequence.saturating_add(1);
+    remote.last_send = Instant::now();
+    state.dirty = true;
+}
+
 pub(crate) fn calibration_overlay(
     ctx: &egui::Context,
     model: &mut Model,
@@ -1547,7 +1729,7 @@ pub(crate) fn calibration_overlay(
     native_wayland: bool,
 ) {
     let source = source_overlay(model);
-    let remote = model.calibration.remote.clone();
+    let mut remote = model.calibration.remote.clone();
     let cue_active = model
         .server
         .status
@@ -1592,6 +1774,29 @@ pub(crate) fn calibration_overlay(
     apply_overlay_viewport(ctx, &mut model.calibration, &target_output, native_wayland);
     if let Some(source) = source.as_ref() {
         initialize_overlay_values(&mut model.calibration, source);
+        if model.calibration.drag.is_none()
+            && let Some(cue) = model
+                .server
+                .status
+                .visual_cue
+                .as_ref()
+                .filter(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration)
+            && cue.sequence != model.calibration.last_cue_sequence
+            && let Some(calibration) = cue.calibration
+            && calibration.peer_start.is_some()
+            && calibration.peer_end.is_some()
+        {
+            model.calibration.values[0] =
+                f32::from(calibration.start) / 1000.0 * source.local_extent;
+            model.calibration.values[1] = f32::from(calibration.end) / 1000.0 * source.local_extent;
+            if let (Some(peer_start), Some(peer_end)) =
+                (calibration.peer_start, calibration.peer_end)
+            {
+                model.calibration.values[2] = f32::from(peer_start) / 1000.0 * source.remote_extent;
+                model.calibration.values[3] = f32::from(peer_end) / 1000.0 * source.remote_extent;
+            }
+            model.calibration.last_cue_sequence = cue.sequence;
+        }
     }
     let mut finished = false;
     egui::CentralPanel::default()
@@ -1612,17 +1817,23 @@ pub(crate) fn calibration_overlay(
                     .map(|pos| seek_value(rect, source.side, pos));
                 (source.side, start, end, cursor)
             } else if let Some(remote) = remote.as_ref() {
+                let cursor = ui
+                    .input(|input| input.pointer.hover_pos())
+                    .map(|pos| seek_value(rect, remote.side, pos))
+                    .or_else(|| remote.cursor.map(|cursor| f32::from(cursor) / 1000.0));
                 (
                     remote.side,
                     f32::from(remote.start) / 1000.0,
                     f32::from(remote.end) / 1000.0,
-                    remote.cursor.map(|cursor| f32::from(cursor) / 1000.0),
+                    cursor,
                 )
             } else {
                 return;
             };
             draw_overlay(ui, rect, side, start, end, cursor);
             if remote.is_some() {
+                remote_overlay_interactions(ui, rect, &mut model.calibration, actions);
+                remote = model.calibration.remote.clone();
                 return;
             }
             let Some(source) = source.as_ref() else {
@@ -1954,6 +2165,27 @@ mod tests {
             end: 800,
             cursor: Some(500),
             sequence: 7,
+            peer_start: 0,
+            peer_end: 1000,
+            key: limina_layout::SeamKey::new(
+                limina_layout::SeamEnd {
+                    peer: limina_proto::PeerId([2; 16]),
+                    output: 0,
+                    side: limina_proto::Side::Left,
+                },
+                limina_layout::SeamEnd {
+                    peer: limina_proto::PeerId([1; 16]),
+                    output: 0,
+                    side: limina_proto::Side::Right,
+                },
+            ),
+            session: 7,
+            local: limina_proto::PeerId([1; 16]),
+            local_extent: 600.0,
+            remote_extent: 1080.0,
+            drag: None,
+            drag_last: None,
+            last_send: std::time::Instant::now(),
         });
         let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
         let ctx = egui::Context::default();

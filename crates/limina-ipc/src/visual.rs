@@ -38,11 +38,22 @@ pub struct VisualCalibration {
     pub end: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_start: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_end: Option<u16>,
 }
 
 impl VisualCalibration {
     pub fn valid(self) -> bool {
-        self.start < self.end && self.end <= 1000 && self.cursor.is_none_or(|cursor| cursor <= 1000)
+        self.start < self.end
+            && self.end <= 1000
+            && self.cursor.is_none_or(|cursor| cursor <= 1000)
+            && match (self.peer_start, self.peer_end) {
+                (Some(start), Some(end)) => start < end && end <= 1000,
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -291,6 +302,8 @@ mod tests {
                 start: 120,
                 end: 880,
                 cursor: Some(500),
+                peer_start: None,
+                peer_end: None,
             },
         );
         assert!(cue.valid());
@@ -301,12 +314,16 @@ mod tests {
             start: 900,
             end: 100,
             cursor: None,
+            peer_start: None,
+            peer_end: None,
         });
         assert!(!invalid.valid());
         invalid.calibration = Some(VisualCalibration {
             start: 100,
             end: 900,
             cursor: Some(1001),
+            peer_start: None,
+            peer_end: None,
         });
         assert!(!invalid.valid());
     }

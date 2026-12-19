@@ -2684,6 +2684,8 @@ mod tests {
                 start: 200,
                 end: 800,
                 cursor: Some(500),
+                peer_start: None,
+                peer_end: None,
             },
         );
         render_visual_cue(&mut pixels, width, height, &cue, 0);

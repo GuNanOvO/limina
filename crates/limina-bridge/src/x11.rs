@@ -1665,6 +1665,8 @@ mod tests {
                 start: 250,
                 end: 750,
                 cursor: Some(500),
+                peer_start: None,
+                peer_end: None,
             },
         );
         let frame = cue_frame(&cue, rect, 0).expect("calibration frame at start");

@@ -183,10 +183,10 @@ impl Runtime {
     fn publish_calibration(&mut self, seam: &SeamKey) -> Option<VisualCue> {
         let local = local_end(self, seam)?;
         let preview = self.calibration.local.as_ref()?;
-        let (start, end) = if local.peer == seam.first.peer {
-            (preview.u0, preview.u1)
+        let (start, end, peer_start, peer_end) = if local.peer == seam.first.peer {
+            (preview.u0, preview.u1, preview.v0, preview.v1)
         } else {
-            (preview.v0, preview.v1)
+            (preview.v0, preview.v1, preview.u0, preview.u1)
         };
         let cue = VisualCue::calibration(
             0,
@@ -196,6 +196,8 @@ impl Runtime {
                 start: start.min(1000),
                 end: end.min(1000),
                 cursor: preview.cursor,
+                peer_start: Some(peer_start),
+                peer_end: Some(peer_end),
             },
         );
         visual::publish_calibration(self, cue.clone());
@@ -371,10 +373,10 @@ impl Runtime {
         };
         let local_cursor =
             cursor.and_then(|cursor| mapped_cursor(&seam, peer, u0, u1, v0, v1, cursor));
-        let (start, end) = if local.peer == seam.first.peer {
-            (u0, u1)
+        let (start, end, peer_start, peer_end) = if local.peer == seam.first.peer {
+            (u0, u1, v0, v1)
         } else {
-            (v0, v1)
+            (v0, v1, u0, u1)
         };
         let cue = VisualCue::calibration(
             0,
@@ -384,6 +386,8 @@ impl Runtime {
                 start,
                 end,
                 cursor: local_cursor,
+                peer_start: Some(peer_start),
+                peer_end: Some(peer_end),
             },
         );
         visual::publish_calibration(self, cue);

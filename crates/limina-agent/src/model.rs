@@ -152,8 +152,18 @@ pub(crate) struct RemoteCalibration {
     pub(crate) side: limina_proto::Side,
     pub(crate) start: u16,
     pub(crate) end: u16,
+    pub(crate) peer_start: u16,
+    pub(crate) peer_end: u16,
     pub(crate) cursor: Option<u16>,
     pub(crate) sequence: u64,
+    pub(crate) key: limina_layout::SeamKey,
+    pub(crate) session: u64,
+    pub(crate) local: limina_proto::PeerId,
+    pub(crate) local_extent: f32,
+    pub(crate) remote_extent: f32,
+    pub(crate) drag: Option<CalibrationDrag>,
+    pub(crate) drag_last: Option<f32>,
+    pub(crate) last_send: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,6 +189,7 @@ pub(crate) struct CalibrationUi {
     pub(crate) last_send: Instant,
     pub(crate) last_ranges: Option<[u16; 4]>,
     pub(crate) last_cursor: Option<u16>,
+    pub(crate) last_cue_sequence: u64,
     pub(crate) overlay_applied: bool,
     pub(crate) restore: Option<OverlayRestore>,
     pub(crate) remote: Option<RemoteCalibration>,
@@ -204,6 +215,7 @@ impl Default for CalibrationUi {
             last_send: Instant::now(),
             last_ranges: None,
             last_cursor: None,
+            last_cue_sequence: 0,
             overlay_applied: false,
             restore: None,
             remote: None,
@@ -230,6 +242,7 @@ impl CalibrationUi {
         self.last_send = Instant::now() - Duration::from_secs(1);
         self.last_ranges = None;
         self.last_cursor = None;
+        self.last_cue_sequence = 0;
         self.overlay_applied = false;
         self.restore = None;
         self.remote = None;
