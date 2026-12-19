@@ -114,6 +114,8 @@ impl SequenceFilter {
 }
 
 fn worker(receiver: Receiver<OverlayCommand>) {
+    // SAFETY: this thread opts into per-monitor DPI awareness once before
+    // creating any windows.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let mut overlay = Overlay::default();
     let mut sequences = SequenceFilter::default();
@@ -194,6 +196,8 @@ impl Overlay {
         let Some(window) = self.window.as_ref() else {
             return false;
         };
+        // SAFETY: `window.hwnd` is a live top-level window and `rect` describes
+        // the target monitor in physical pixels.
         unsafe {
             SetWindowPos(
                 window.hwnd,
@@ -234,6 +238,8 @@ impl Overlay {
             return false;
         }
         {
+            // SAFETY: `Surface::new` allocated `byte_len` writable bytes for
+            // this bitmap and the surface is not aliased elsewhere.
             let data = unsafe {
                 std::slice::from_raw_parts_mut(active.surface.bits, active.surface.byte_len)
             };
@@ -250,6 +256,7 @@ impl Overlay {
             return false;
         }
         if !active.shown {
+            // SAFETY: `window.hwnd` is a live overlay window.
             unsafe {
                 ShowWindow(window.hwnd, SW_SHOWNOACTIVATE);
             }
@@ -262,6 +269,7 @@ impl Overlay {
     fn hide(&mut self) {
         self.active = None;
         if let Some(window) = self.window.as_ref() {
+            // SAFETY: `window.hwnd` is a live overlay window.
             unsafe {
                 ShowWindow(window.hwnd, SW_HIDE);
             }
@@ -291,6 +299,8 @@ struct OverlayWindow {
 
 impl OverlayWindow {
     fn create(rect: VisualRect) -> Option<Self> {
+        // SAFETY: the class is registered before the window is created and
+        // every pointer remains valid for the duration of each Win32 call.
         unsafe {
             let instance = GetModuleHandleW(null());
             if instance.is_null() {
@@ -336,6 +346,8 @@ impl OverlayWindow {
 
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
+        // SAFETY: this instance owns the window and class registration; both
+        // are destroyed exactly once here.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = DestroyWindow(self.hwnd);
@@ -354,12 +366,14 @@ unsafe extern "system" fn overlay_window_proc(
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
+        // SAFETY: default handling for messages this overlay does not own.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
 
 fn pump_messages() {
     let mut message = MSG::default();
+    // SAFETY: `message` is valid writable storage for this thread's queue.
     unsafe {
         while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
             let _ = TranslateMessage(&message);
@@ -386,6 +400,8 @@ impl Surface {
         if pixel_count > u32::MAX as usize {
             return None;
         }
+        // SAFETY: BITMAPINFO is a plain-old-data Win32 structure for which
+        // all-zero is a valid initial value.
         let mut bmi = unsafe { std::mem::zeroed::<BITMAPINFO>() };
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -400,6 +416,8 @@ impl Surface {
             biClrUsed: 0,
             biClrImportant: 0,
         };
+        // SAFETY: the DC, DIB section, and selected bitmap are created and
+        // released as a unit in this constructor and `Drop`.
         unsafe {
             let screen_dc = GetDC(null_mut());
             if screen_dc.is_null() {
@@ -452,6 +470,8 @@ impl Surface {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
+        // SAFETY: all handles and buffers belong to this surface and remain
+        // valid for the duration of the call.
         unsafe {
             UpdateLayeredWindow(
                 hwnd,
@@ -470,6 +490,8 @@ impl Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
+        // SAFETY: these handles were created by `Surface::new` and are released
+        // exactly once here.
         unsafe {
             SelectObject(self.mem_dc, self.old_bitmap);
             let _ = DeleteObject(self.bitmap);
@@ -651,7 +673,7 @@ fn draw_cue(
 ) {
     canvas.clear();
     let envelope = cue_alpha(elapsed_ms, duration_ms);
-    if !(envelope > 0.0) {
+    if envelope.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return;
     }
     let edge_alpha = scaled_alpha(envelope, EDGE_MAX_OPACITY);

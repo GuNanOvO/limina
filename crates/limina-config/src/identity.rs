@@ -178,16 +178,13 @@ pub fn secure_directory(path: &Path) -> Result<(), ConfigError> {
 
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), ConfigError> {
     #[cfg(windows)]
-    {
-        harden_windows_directory_once(path)?;
-        return Ok(());
-    }
+    harden_windows_directory_once(path)?;
     #[cfg(not(windows))]
     {
         fs::create_dir_all(path)?;
         set_private_mode(path, 0o700)?;
-        Ok(())
     }
+    Ok(())
 }
 
 pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {

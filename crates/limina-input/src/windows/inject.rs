@@ -42,6 +42,9 @@ impl Pending {
     }
 }
 
+#[cfg(test)]
+type SendHook = Box<dyn FnMut(&[INPUT]) -> io::Result<u32>>;
+
 /// Owns the `SendInput` path and the held-key state used for safe cleanup.
 pub struct Injector {
     held: HeldInput,
@@ -49,7 +52,7 @@ pub struct Injector {
     wheel_v_remainder: i32,
     wheel_h_remainder: i32,
     #[cfg(test)]
-    send_hook: Option<Box<dyn FnMut(&[INPUT]) -> io::Result<u32>>>,
+    send_hook: Option<SendHook>,
 }
 
 impl Injector {

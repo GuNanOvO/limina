@@ -1007,18 +1007,23 @@ mod windows_backend {
             })?;
         let mut guard = gate.lock().unwrap_or_else(|poison| poison.into_inner());
         retry_bounded(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || {
+            // SAFETY: GlobalAlloc returns a movable global block owned here.
             let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: the handle was just allocated as movable global memory.
             let pointer = unsafe { GlobalLock(handle) };
             if pointer.is_null() {
                 let error = io::Error::last_os_error();
+                // SAFETY: this handle was allocated above and never transferred.
                 unsafe {
                     let _ = GlobalFree(handle);
                 }
                 return Err(error);
             }
+            // SAFETY: GlobalLock returned `bytes` writable bytes for this
+            // allocation; the UTF-16 source and destination do not overlap.
             unsafe {
                 std::ptr::copy_nonoverlapping(units.as_ptr(), pointer.cast::<u16>(), units.len());
                 let _ = GlobalUnlock(handle);
@@ -1027,6 +1032,7 @@ mod windows_backend {
             // for the lifetime of the clipboard worker.
             if unsafe { OpenClipboard(hwnd) } == 0 {
                 let error = io::Error::last_os_error();
+                // SAFETY: the allocation was never handed to the clipboard.
                 unsafe {
                     let _ = GlobalFree(handle);
                 }
@@ -1034,15 +1040,19 @@ mod windows_backend {
             }
             let mut transferred = false;
             let result = (|| -> io::Result<()> {
+                // SAFETY: the clipboard is open on this thread.
                 if unsafe { EmptyClipboard() } == 0 {
                     return Err(io::Error::last_os_error());
                 }
+                // SAFETY: the format is registered in `ensure_formats`, the
+                // handle is movable global memory, and ownership transfers.
                 if unsafe { SetClipboardData(CF_UNICODETEXT_FORMAT, handle) }.is_null() {
                     return Err(io::Error::last_os_error());
                 }
                 transferred = true;
                 Ok(())
             })();
+            // SAFETY: paired with the successful OpenClipboard above.
             let close_ok = unsafe { CloseClipboard() } != 0;
             let close_error = if close_ok {
                 None
@@ -1050,18 +1060,21 @@ mod windows_backend {
                 Some(io::Error::last_os_error())
             };
             if !transferred {
+                // SAFETY: only an handle still owned by this function is freed.
                 unsafe {
                     let _ = GlobalFree(handle);
                 }
             }
             result?;
             if let Some(err) = close_error {
+                // SAFETY: querying the clipboard sequence number is read-only.
                 let sequence = unsafe { GetClipboardSequenceNumber() };
                 guard.suppress_next(sequence);
                 return Err(err);
             }
             Ok(())
         })?;
+        // SAFETY: querying the clipboard sequence number is read-only.
         let sequence = unsafe { GetClipboardSequenceNumber() };
         guard.suppress_next(sequence);
         Ok(())
@@ -1165,6 +1178,7 @@ mod windows_backend {
             }
             result?;
             if let Some(err) = close_error {
+                // SAFETY: querying the clipboard sequence number is read-only.
                 let sequence = unsafe { GetClipboardSequenceNumber() };
                 guard.suppress_next(sequence);
                 return Err(err);
@@ -1182,6 +1196,7 @@ mod windows_backend {
             .gate
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: querying the clipboard sequence number is read-only.
         let sequence = unsafe { GetClipboardSequenceNumber() };
         if !gate.should_emit(sequence) {
             return;
@@ -1221,8 +1236,11 @@ mod windows_backend {
         lparam: LPARAM,
     ) -> LRESULT {
         if message == WM_CLIPBOARDUPDATE || message == WM_APP_CLIPBOARD_WRITE {
+            // SAFETY: `hwnd` is the live clipboard window passed by Win32.
             let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WorkerState;
             if !state.is_null() {
+                // SAFETY: the pointer was installed by `run_worker` and lives
+                // until the window is destroyed below.
                 let state = unsafe { &mut *state };
                 if message == WM_CLIPBOARDUPDATE {
                     handle_clipboard_update(hwnd, state);
@@ -1233,11 +1251,13 @@ mod windows_backend {
             return 0;
         }
         if message == WM_CLOSE {
+            // SAFETY: the message loop runs on this window's thread.
             unsafe {
                 PostQuitMessage(0);
             }
             return 0;
         }
+        // SAFETY: default handling for messages this window does not own.
         unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
     }
 
@@ -1248,6 +1268,7 @@ mod windows_backend {
         writes: Arc<LatestSlot>,
         ready: std::sync::mpsc::SyncSender<io::Result<()>>,
     ) {
+        // SAFETY: null requests the module handle for this executable.
         let module = unsafe { GetModuleHandleW(null()) };
         if module.is_null() {
             let _ = ready.send(Err(io::Error::last_os_error()));
@@ -1261,11 +1282,14 @@ mod windows_backend {
             lpszClassName: class_name.as_ptr(),
             ..WNDCLASSW::default()
         };
+        // SAFETY: `class` points to a valid, NUL-terminated window class.
         let atom = unsafe { RegisterClassW(&class) };
         if atom == 0 {
             let _ = ready.send(Err(io::Error::last_os_error()));
             return;
         }
+        // SAFETY: the class is registered and all pointers are valid for the
+        // duration of the call.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -1284,6 +1308,7 @@ mod windows_backend {
         };
         if hwnd.is_null() {
             let error = io::Error::last_os_error();
+            // SAFETY: the class was registered above and no windows remain.
             unsafe {
                 let _ = UnregisterClassW(class_name.as_ptr(), module);
             }
@@ -1295,11 +1320,16 @@ mod windows_backend {
             events,
             writes,
         }));
+        // SAFETY: `hwnd` is a live window created above; `state` is leaked
+        // into it and reclaimed during window teardown.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
         }
+        // SAFETY: `hwnd` is a valid clipboard window created above.
         if unsafe { AddClipboardFormatListener(hwnd) } == 0 {
             let error = io::Error::last_os_error();
+            // SAFETY: this window owns `state`; teardown is paired with the
+            // registration and raw allocation above.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(state));
@@ -1315,15 +1345,19 @@ mod windows_backend {
 
         let mut message = MSG::default();
         loop {
+            // SAFETY: `message` is valid writable storage for this thread.
             let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
             if result <= 0 {
                 break;
             }
+            // SAFETY: the message came from this thread's queue and is valid.
             unsafe {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         }
+        // SAFETY: this thread owns the window and the raw `state` pointer;
+        // teardown releases both exactly once.
         unsafe {
             let _ = RemoveClipboardFormatListener(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1405,6 +1439,8 @@ mod windows_backend {
                 return Err(io::Error::other("clipboard listener unavailable"));
             }
             writes.replace(payload);
+            // SAFETY: `hwnd` was published by the worker thread and remains
+            // valid until `stop` joins it.
             if unsafe { PostMessageW(hwnd as HWND, WM_APP_CLIPBOARD_WRITE, 0, 0) } == 0 {
                 let _ = writes.take();
                 return Err(io::Error::last_os_error());
@@ -1417,6 +1453,8 @@ mod windows_backend {
             if let Some(thread) = self.thread.take() {
                 let hwnd = self.hwnd.load(Ordering::SeqCst);
                 if hwnd != 0 {
+                    // SAFETY: the worker thread still owns this live window
+                    // until it processes WM_CLOSE and joins.
                     unsafe {
                         let _ = PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
                     }
@@ -1572,7 +1610,7 @@ async fn send_local_messages_tracked(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn send_local_messages(
     socket: &Path,
     messages: &[ClipboardMessage],

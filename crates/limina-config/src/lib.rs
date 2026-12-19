@@ -31,7 +31,7 @@ pub enum ConfigError {
     Io(io::Error),
     TomlDe {
         path: PathBuf,
-        err: toml::de::Error,
+        err: Box<toml::de::Error>,
     },
     TomlSer {
         path: PathBuf,
@@ -119,7 +119,7 @@ impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::TomlDe { err, .. } => Some(err),
+            Self::TomlDe { err, .. } => Some(err.as_ref()),
             Self::TomlSer { err, .. } => Some(err),
             Self::Tls(err) => Some(err),
             _ => None,
@@ -170,7 +170,7 @@ pub(crate) fn parse_config_toml<T: serde::de::DeserializeOwned>(
     }
     let probe: SchemaProbe = toml::from_str(text).map_err(|err| ConfigError::TomlDe {
         path: path.to_path_buf(),
-        err,
+        err: Box::new(err),
     })?;
     let current = probe
         .schema_version
@@ -186,7 +186,7 @@ pub(crate) fn parse_config_toml<T: serde::de::DeserializeOwned>(
     }
     toml::from_str(text).map_err(|err| ConfigError::TomlDe {
         path: path.to_path_buf(),
-        err,
+        err: Box::new(err),
     })
 }
 

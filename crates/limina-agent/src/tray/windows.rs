@@ -434,14 +434,16 @@ fn load_fallback_tray_icon(module: windows_sys::Win32::Foundation::HMODULE) -> (
 
 fn create_state_icon(rgba: &[u8]) -> Result<HICON, std::io::Error> {
     const SIZE: i32 = icons::ICON_SIZE as i32;
-    let mut bitmap_info = BITMAPINFO::default();
-    bitmap_info.bmiHeader = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: SIZE,
-        biHeight: -SIZE,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB,
+    let bitmap_info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: SIZE,
+            biHeight: -SIZE,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut bits: *mut std::ffi::c_void = null_mut();
@@ -644,7 +646,7 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_COMMAND => {
-            dispatch_current_menu_id((wparam & 0xffff) as usize);
+            dispatch_current_menu_id(wparam & 0xffff);
             0
         }
         STOP_MESSAGE => {
