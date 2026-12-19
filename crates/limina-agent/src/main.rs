@@ -638,7 +638,10 @@ impl WinitApp {
     }
 
     fn remember_current_size(&mut self, window: &Window) {
-        if window.is_maximized() || window.fullscreen().is_some() {
+        if window.is_maximized()
+            || window.fullscreen().is_some()
+            || self.app.calibration_overlay_active()
+        {
             return;
         }
         let scale = window.scale_factor();
@@ -648,8 +651,9 @@ impl WinitApp {
         }
         let logical = size.to_logical::<f32>(scale);
         let previous = self.settings.window_size;
-        self.settings
-            .remember_window_size([logical.width, logical.height]);
+        let size = [logical.width, logical.height];
+        self.settings.remember_window_size(size);
+        self.app.note_normal_window_size(size);
         if self.settings.window_size != previous {
             self.pending_size_save = Some(Instant::now() + WINDOW_SIZE_SAVE_DELAY);
         }
@@ -1105,10 +1109,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             false
         }
     };
+    let normal_window_size = settings.window_size_points();
     let model = Arc::new(Mutex::new(Model {
         visible: wants_window,
         view: start_view,
         windows_service_installed,
+        normal_window_size,
         ..Model::default()
     }));
     let (actions, receiver) = mpsc::unbounded_channel::<Action>();

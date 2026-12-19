@@ -102,6 +102,23 @@ impl AgentApp {
         self.native_wayland
     }
 
+    pub(crate) fn calibration_overlay_active(&self) -> bool {
+        self.model
+            .lock()
+            .map(|model| {
+                model.calibration.open
+                    || model.calibration.remote.is_some()
+                    || model.calibration.overlay_applied
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn note_normal_window_size(&self, size: [f32; 2]) {
+        if let Ok(mut model) = self.model.lock() {
+            model.normal_window_size = size;
+        }
+    }
+
     fn sync_toasts(&mut self, ctx: &egui::Context, model: &mut Model) {
         let now = ctx.input(|input| input.time);
         if let Some(notice) = model.server.status.edge_suppress_notice.clone() {
@@ -640,6 +657,15 @@ fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) {
         &before.calibration,
         &after.calibration,
     );
+    // The overlay viewport state is process-local and must survive the
+    // background status merge even when another calibration field changed.
+    if real.calibration.overlay_applied != after.calibration.overlay_applied {
+        real.calibration.overlay_applied = after.calibration.overlay_applied;
+    }
+    if real.calibration.restore != after.calibration.restore {
+        real.calibration.restore = after.calibration.restore.clone();
+    }
+    real.calibration.restore_attempts = after.calibration.restore_attempts;
 }
 
 impl AgentApp {
@@ -963,6 +989,30 @@ pub(crate) fn assert_text_fits_horizontally(output: &egui::FullOutput, context: 
 mod tests {
     use super::*;
     use limina_ipc::LeaseView;
+
+    #[test]
+    fn merge_preserves_overlay_viewport_state() {
+        let before = Model::default();
+        let mut after = before.clone();
+        after.calibration.overlay_applied = true;
+        after.calibration.restore = Some(crate::model::OverlayRestore {
+            size: Some([620.0, 760.0]),
+            position: Some([0.0, 0.0]),
+        });
+        let mut real = before.clone();
+        // A concurrent calibration field differs from the snapshot, which
+        // used to make the generic calibration merge skip the viewport fields.
+        real.calibration.seam = 1;
+        merge_ui_changes(&mut real, &before, &after);
+        assert!(real.calibration.overlay_applied);
+        assert_eq!(
+            real.calibration
+                .restore
+                .as_ref()
+                .and_then(|value| value.size),
+            Some([620.0, 760.0])
+        );
+    }
 
     #[test]
     fn merge_does_not_restore_ui_busy_over_worker_completion() {

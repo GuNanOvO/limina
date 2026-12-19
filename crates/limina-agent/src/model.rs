@@ -195,6 +195,7 @@ pub(crate) struct CalibrationUi {
     pub(crate) last_cue_sequence: u64,
     pub(crate) overlay_applied: bool,
     pub(crate) restore: Option<OverlayRestore>,
+    pub(crate) restore_attempts: u8,
     pub(crate) remote: Option<RemoteCalibration>,
     pub(crate) remote_ignore_until: Option<Instant>,
     next_session: u64,
@@ -222,6 +223,7 @@ impl Default for CalibrationUi {
             last_cue_sequence: 0,
             overlay_applied: false,
             restore: None,
+            restore_attempts: 0,
             remote: None,
             remote_ignore_until: None,
             next_session: 1,
@@ -250,6 +252,7 @@ impl CalibrationUi {
         self.last_cue_sequence = 0;
         self.overlay_applied = false;
         self.restore = None;
+        self.restore_attempts = 0;
         self.remote = None;
     }
 
@@ -320,6 +323,9 @@ pub struct Model {
     pub topology_reset_generation: u64,
     pub topology_reset_network: Option<String>,
     pub topology_reset_revision: Option<u64>,
+    /// Last normal (non-overlay) window size in logical points. The
+    /// calibration overlay temporarily resizes the same native window.
+    pub normal_window_size: [f32; 2],
     pub(crate) calibration: CalibrationUi,
 }
 
@@ -1183,6 +1189,7 @@ impl Default for Model {
             topology_reset_generation: 0,
             topology_reset_network: None,
             topology_reset_revision: None,
+            normal_window_size: [620.0, 760.0],
             calibration: CalibrationUi::default(),
         }
     }

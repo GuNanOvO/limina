@@ -1360,7 +1360,7 @@ fn overlay_restore(ctx: &egui::Context, state: &mut CalibrationUi) {
     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
         egui::WindowLevel::Normal,
     ));
-    if let Some(restore) = state.restore.take() {
+    if let Some(restore) = state.restore.as_ref() {
         if let Some([width, height]) = restore.size {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
         }
@@ -1368,7 +1368,17 @@ fn overlay_restore(ctx: &egui::Context, state: &mut CalibrationUi) {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
         }
     }
+    // winit may apply the fullscreen/decorations transition after the size
+    // command in the same frame. Keep the overlay marked applied for a few
+    // frames so the normal window size is resent after that transition.
+    state.restore_attempts = state.restore_attempts.saturating_add(1);
+    if state.restore_attempts < 3 {
+        ctx.request_repaint_after(Duration::from_millis(16));
+        return;
+    }
     state.overlay_applied = false;
+    state.restore = None;
+    state.restore_attempts = 0;
 }
 
 fn apply_overlay_viewport(
@@ -1376,16 +1386,28 @@ fn apply_overlay_viewport(
     state: &mut CalibrationUi,
     output: &limina_proto::OutputAnnounce,
     native_wayland: bool,
+    window_size: [f32; 2],
 ) {
     if state.overlay_applied {
         return;
     }
     let viewport = ctx.input(|input| input.viewport().clone());
+    // X11 does not always expose `inner_rect` before the first resize. Fall
+    // back to egui's screen rect so leaving the overlay can never strand the
+    // normal window at the calibration viewport size.
+    let fallback = ctx.screen_rect();
     let size = viewport
         .inner_rect
-        .map(|rect| [rect.width(), rect.height()]);
-    let position = viewport.outer_rect.map(|rect| [rect.min.x, rect.min.y]);
-    state.restore = Some(OverlayRestore { size, position });
+        .map(|rect| [rect.width(), rect.height()])
+        .unwrap_or(window_size);
+    let position = viewport
+        .outer_rect
+        .map(|rect| [rect.min.x, rect.min.y])
+        .or(Some([fallback.min.x, fallback.min.y]));
+    state.restore = Some(OverlayRestore {
+        size: Some(size),
+        position,
+    });
     ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
         egui::WindowLevel::AlwaysOnTop,
@@ -2027,7 +2049,13 @@ pub(crate) fn calibration_overlay(
         overlay_restore(ctx, &mut model.calibration);
         return;
     };
-    apply_overlay_viewport(ctx, &mut model.calibration, &target_output, native_wayland);
+    apply_overlay_viewport(
+        ctx,
+        &mut model.calibration,
+        &target_output,
+        native_wayland,
+        model.normal_window_size,
+    );
     if let Some(source) = source.as_ref() {
         initialize_overlay_values(&mut model.calibration, source);
         if model.calibration.drag.is_none()
@@ -2341,6 +2369,15 @@ mod tests {
             |ctx| calibration_overlay(ctx, &mut model, &actions, false),
         );
         assert!(model.calibration.overlay_applied);
+        assert_eq!(
+            model
+                .calibration
+                .restore
+                .as_ref()
+                .and_then(|restore| restore.size),
+            Some([620.0, 760.0]),
+            "overlay must remember a restorable window size"
+        );
         assert!(
             !output.shapes.is_empty(),
             "calibration overlay drew no shapes"
