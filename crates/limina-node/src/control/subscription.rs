@@ -136,7 +136,7 @@ mod tests {
     #[tokio::test]
     async fn clipboard_subscription_purges_queued_complete_on_gate_close() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let socket = dir.path().join("control.sock");
+        let socket = crate::control::test_control_path(dir.path());
         let mut listener = limina_ipc::bind(&socket).await.expect("bind control");
         let client = limina_ipc::connect(&socket).await.expect("connect control");
         let connection = listener.accept().await.expect("accept control");

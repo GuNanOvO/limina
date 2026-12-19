@@ -22,6 +22,27 @@ mod auth;
 mod commands;
 mod subscription;
 
+/// A fresh control endpoint path for tests. Windows named pipes are global,
+/// not filesystem sockets, so tests must not build them from tempdir paths.
+#[cfg(test)]
+pub(crate) fn test_control_path(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let _ = dir;
+        PathBuf::from(format!(
+            r"\\.\pipe\limina-node-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        dir.join("control.sock")
+    }
+}
+
 pub(crate) use auth::*;
 use commands::{CommandContext, Outcome};
 use subscription::{clipboard_subscription, status_subscription};

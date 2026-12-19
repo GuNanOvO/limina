@@ -1513,7 +1513,7 @@ mod local_settings_tests {
             pointer_scale_milli: Some(1500),
             edge_suppress_shortcut: Some("Ctrl+Alt+Shift+Pause".to_owned()),
             remote_unlock: Some(true),
-            allow_admin_windows: None,
+            allow_admin_windows: Some(true),
             visual_cues: None,
             remote_sas: None,
             emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),

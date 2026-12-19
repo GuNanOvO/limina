@@ -480,7 +480,7 @@ mod tests {
     }
 
     async fn spawn_control_connection(test: TestControl) -> RunningControl {
-        let socket = test._dir.path().join("control.sock");
+        let socket = crate::control::test_control_path(test._dir.path());
         let mut listener = limina_ipc::bind(&socket).await.expect("bind test control");
         let client = limina_ipc::connect(&socket)
             .await
