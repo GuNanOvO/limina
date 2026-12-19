@@ -875,7 +875,55 @@ impl Runtime {
                 visual::clear_calibration(self);
                 let _ = action;
             }
-            CalibrationClosePhase::Request | CalibrationClosePhase::Failed => {}
+            CalibrationClosePhase::Request => {
+                if peer != session.opened_by {
+                    self.mesh
+                        .send(
+                            session.opened_by,
+                            MeshMessage::CalibrationClose {
+                                network: active_network(self),
+                                session,
+                                by: peer,
+                                action,
+                                phase: CalibrationClosePhase::Request,
+                                revision: None,
+                                error: None,
+                            },
+                        )
+                        .await;
+                    return;
+                }
+                if action == CalibrationCloseAction::Cancel {
+                    self.mesh
+                        .broadcast(MeshMessage::CalibrationClose {
+                            network: active_network(self),
+                            session,
+                            by: self.local,
+                            action,
+                            phase: CalibrationClosePhase::Cancelled,
+                            revision: None,
+                            error: None,
+                        })
+                        .await;
+                    self.calibration.global.close();
+                    self.calibration.wire_session = None;
+                    self.calibration.local = None;
+                    self.calibration.dragging = None;
+                    visual::clear_calibration(self);
+                } else if let Ok(mut status) = self.shared_status.lock() {
+                    status.calibration_request = Some(limina_ipc::CalibrationRequest {
+                        session: session.counter,
+                        action: match action {
+                            CalibrationCloseAction::Save => "save",
+                            CalibrationCloseAction::Reset => "reset",
+                            CalibrationCloseAction::Cancel => "cancel",
+                        }
+                        .to_owned(),
+                    });
+                }
+                self.shared_status.mark_dirty();
+            }
+            CalibrationClosePhase::Failed => {}
         }
     }
 }
