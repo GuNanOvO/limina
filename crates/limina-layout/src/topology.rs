@@ -183,6 +183,53 @@ impl Topology {
         Ok(self.announcement())
     }
 
+    /// Replace several seam calibrations atomically with one revision bump.
+    /// Callers that stage a whole multi-screen draft must not expose a
+    /// partially applied graph to peers or to the next edge crossing.
+    pub fn set_calibrations(
+        &mut self,
+        local: PeerId,
+        calibrations: Vec<SeamCalibration>,
+    ) -> Result<TopologyAnnounce, LayoutError> {
+        if calibrations.is_empty() {
+            return Ok(self.announcement());
+        }
+        if calibrations
+            .iter()
+            .any(|calibration| !self.seam_exists(&calibration.key))
+        {
+            return Err(LayoutError::InvalidCalibration);
+        }
+        let previous = self.announce.clone();
+        for calibration in calibrations {
+            self.announce
+                .alignments
+                .retain(|candidate| candidate.key != calibration.key);
+            self.announce.alignments.push(calibration);
+        }
+        self.announce.alignments.sort_by(|left, right| {
+            (
+                left.key.first.peer.0,
+                left.key.first.output,
+                left.key.second.peer.0,
+                left.key.second.output,
+            )
+                .cmp(&(
+                    right.key.first.peer.0,
+                    right.key.first.output,
+                    right.key.second.peer.0,
+                    right.key.second.output,
+                ))
+        });
+        self.announce.author = local;
+        self.bump();
+        if let Err(err) = validate_topology(&self.announce) {
+            self.announce = previous;
+            return Err(err);
+        }
+        Ok(self.announcement())
+    }
+
     pub fn clear_calibration(
         &mut self,
         local: PeerId,
@@ -1184,6 +1231,72 @@ fn validate_topology(announce: &TopologyAnnounce) -> Result<(), LayoutError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use limina_proto::{GeometryFingerprint, SeamEnd};
+
+    #[test]
+    fn multiple_calibrations_apply_in_one_revision() {
+        let a = PeerId([1; 16]);
+        let b = PeerId([2; 16]);
+        let c = PeerId([3; 16]);
+        let output = |x: i32| OutputAnnounce {
+            id: 0,
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        };
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.upsert_node(c, "c").expect("c");
+        topology.set_edge(a, a, Side::Right, b).expect("a-b");
+        topology.set_edge(a, b, Side::Right, c).expect("b-c");
+        let ab = SeamKey::new(
+            SeamEnd {
+                peer: a,
+                output: 0,
+                side: Side::Right,
+            },
+            SeamEnd {
+                peer: b,
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        let bc = SeamKey::new(
+            SeamEnd {
+                peer: b,
+                output: 0,
+                side: Side::Right,
+            },
+            SeamEnd {
+                peer: c,
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        let calibration = |key: SeamKey, left: i32, right: i32| {
+            SeamCalibration::new(
+                key,
+                GeometryFingerprint::new("net", &output(left), &output(right)),
+                100.0,
+                900.0,
+                200.0,
+                800.0,
+            )
+            .expect("calibration")
+        };
+        let before = topology.revision();
+        let announce = topology
+            .set_calibrations(
+                a,
+                vec![calibration(ab, 0, 1920), calibration(bc, 1920, 3840)],
+            )
+            .expect("atomic set");
+        assert_eq!(announce.revision, before + 1);
+        assert_eq!(topology.calibrations().len(), 2);
+    }
 
     #[test]
     fn edge_spec_peer_hex_rejects_multibyte_utf8_without_panicking() {
