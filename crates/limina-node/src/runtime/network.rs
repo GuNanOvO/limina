@@ -304,6 +304,10 @@ pub(super) async fn remove_member(
     ) {
         runtime.mesh.broadcast(snapshot).await;
     }
+    // The removed peer learns about its removal from that snapshot. Give its
+    // writer a brief opportunity to flush before the session is torn down;
+    // the mesh command lane has no per-message delivery acknowledgement.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     runtime.mesh.disconnect(target);
     refresh_network_status(
         &runtime.shared_status,

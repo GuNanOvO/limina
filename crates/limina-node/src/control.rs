@@ -25,6 +25,31 @@ mod subscription;
 /// A fresh control endpoint path for tests. Windows named pipes are global,
 /// not filesystem sockets, so tests must not build them from tempdir paths.
 #[cfg(test)]
+pub(crate) async fn bind_test_control(path: &Path) -> io::Result<limina_ipc::ControlListener> {
+    #[cfg(windows)]
+    {
+        limina_ipc::bind_current_user(path).await
+    }
+    #[cfg(not(windows))]
+    {
+        bind(path).await
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn connect_test_control(path: &Path) -> io::Result<limina_ipc::ControlClient> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe()?;
+        limina_ipc::connect_user(path, &exe, None).await
+    }
+    #[cfg(not(windows))]
+    {
+        limina_ipc::connect(path).await
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn test_control_path(dir: &Path) -> PathBuf {
     #[cfg(windows)]
     {
