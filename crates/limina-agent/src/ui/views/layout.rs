@@ -1548,6 +1548,21 @@ pub(crate) fn calibration_overlay(
 ) {
     let source = source_overlay(model);
     let remote = model.calibration.remote.clone();
+    let cue_active = model
+        .server
+        .status
+        .visual_cue
+        .as_ref()
+        .is_some_and(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration);
+    if model.calibration.open
+        && model.calibration.last_ranges.is_some()
+        && !cue_active
+        && model.calibration.last_send.elapsed() > Duration::from_millis(800)
+    {
+        model.calibration.finish(actions);
+        overlay_restore(ctx, &mut model.calibration);
+        return;
+    }
     if !model.calibration.open && remote.is_none() {
         overlay_restore(ctx, &mut model.calibration);
         return;
