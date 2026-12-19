@@ -421,6 +421,9 @@ mod tests {
         async fn monitor_stop(&mut self) -> limina_helper::dispatch::Reply {
             limina_helper::dispatch::Reply::ok("ok")
         }
+        async fn push_track(&mut self, _enabled: bool) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
         async fn apply(
             &mut self,
             _batch: &limina_proto::InputBatch,

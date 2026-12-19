@@ -35,6 +35,14 @@ pub(super) fn apply_settings_patch_for(
     if let Some(dwell) = patch.edge_dwell_ms {
         settings.edge_dwell_ms = dwell;
     }
+    if let Some(push) = patch.edge_push_px {
+        if !limina_config::EDGE_PUSH_LEVELS.contains(&push) {
+            return Err(
+                "edge push must be one of 0 (off), 60 (medium), or 120 (strong)".to_owned(),
+            );
+        }
+        settings.edge_push_px = push;
+    }
     if let Some(milli) = patch.pointer_scale_milli {
         if !(200..=5000).contains(&milli) {
             return Err("pointer scale must be between 0.2 and 5.0".to_owned());
@@ -241,8 +249,38 @@ impl Runtime {
             ));
             return;
         }
+        let previous_push_px = self.settings.edge_push_px;
         self.settings = settings.clone();
         self.pointer_scaler = next_scaler;
+        if settings.edge_push_px != previous_push_px {
+            if let Some(pending) = self.edge_state.pending_push.as_mut() {
+                pending.push.set_threshold(settings.edge_push_px);
+            }
+            let ready = self
+                .edge_state
+                .pending_push
+                .as_ref()
+                .is_some_and(|pending| pending.push.crossed());
+            if ready {
+                if let Some(pending) = self.edge_state.pending_push.take() {
+                    self.edge_state.push_tracking_armed = false;
+                    if let Some(helper) = self.helper.as_ref() {
+                        let _ = helper.critical.send(HelperCommand::PushTrack(false));
+                    }
+                    self.on_edge_command(
+                        pending.output,
+                        pending.side,
+                        pending.along,
+                        pending.position,
+                        pending.reply,
+                        true,
+                        true,
+                        pending.helper_edge,
+                    )
+                    .await;
+                }
+            }
+        }
         if !settings.remote_sas {
             self.input_telemetry.sas_armed.clear();
             self.input_telemetry.lock_armed.clear();
@@ -269,6 +307,7 @@ impl Runtime {
             status.blocked_shortcuts = settings.blocked_shortcuts.clone();
             status.corner_deadzone_px = settings.corner_deadzone_px;
             status.edge_dwell_ms = settings.edge_dwell_ms;
+            status.edge_push_px = settings.edge_push_px;
             status.pointer_scale_milli = (settings.pointer_scale * 1000.0).round() as u16;
             status.edge_suppressed = self.edge_state.suppress.active();
             status.edge_suppress_shortcut = settings.effective_edge_suppress_shortcut();

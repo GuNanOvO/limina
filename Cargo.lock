@@ -1876,6 +1876,7 @@ dependencies = [
  "glutin",
  "glutin-winit",
  "ksni",
+ "limina-config",
  "limina-discovery",
  "limina-input",
  "limina-ipc",

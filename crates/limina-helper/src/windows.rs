@@ -763,6 +763,12 @@ struct WindowsState {
 }
 
 impl WindowsState {
+    fn queue_local_button_state(&mut self) {
+        let buttons = self.capture.as_ref().map_or(0, Capture::buttons);
+        self.pending_frames
+            .push_back(WireMessage::PointerState { buttons });
+    }
+
     fn queue_outputs(&mut self) {
         self.pending_frames.push_back(WireMessage::Outputs {
             outputs: display::output_announces(&self.monitors),
@@ -1091,6 +1097,7 @@ impl HelperBackend for WindowsState {
             Some(capture) => capture.pause().await,
             None => Ok(()),
         };
+        self.queue_local_button_state();
         if cursor_managed
             && !self
                 .capture
@@ -1120,6 +1127,7 @@ impl HelperBackend for WindowsState {
             Some(capture) => capture.pause().await,
             None => Ok(()),
         };
+        self.queue_local_button_state();
         if cursor_managed
             && !self
                 .capture
@@ -1167,13 +1175,35 @@ impl HelperBackend for WindowsState {
                 Reply::ok("monitoring local input")
                     .with_follow_up(WireMessage::MonitorReady)
                     .with_follow_up(WireMessage::InputPresence { present })
+                    .with_follow_up(WireMessage::PointerCapability {
+                        available: self.capture.as_ref().is_some_and(Capture::push_available),
+                    })
+                    .with_follow_up(WireMessage::PointerState {
+                        buttons: self.capture.as_ref().map_or(0, Capture::buttons),
+                    })
             }
             Err(err) => Reply::error(format!("monitor failed: {err}")),
         }
     }
 
     async fn monitor_stop(&mut self) -> Reply {
+        if let Some(capture) = self.capture.as_ref() {
+            capture.set_push_tracking(false);
+        }
         Reply::ok("ok")
+    }
+
+    async fn push_track(&mut self, enabled: bool) -> Reply {
+        let buttons = match self.capture.as_ref() {
+            Some(capture) => capture.set_push_tracking(enabled),
+            None => 0,
+        };
+        Reply::ok(if enabled {
+            "push tracking armed"
+        } else {
+            "push tracking disarmed"
+        })
+        .with_follow_up(WireMessage::PointerState { buttons })
     }
 
     async fn apply(&mut self, batch: &InputBatch) -> Reply {
@@ -1424,6 +1454,18 @@ impl Session for WindowsState {
                         // Edge detection still runs on every physical sample so
                         // a handoff is never delayed by the activity throttle.
                         self.queue_cursor_edge();
+                    }
+                    Some(WindowsMonitorEvent::PointerDelta { dx, dy }) => {
+                        self.pending_frames
+                            .push_back(WireMessage::LocalPointerDelta { dx, dy });
+                    }
+                    Some(WindowsMonitorEvent::PointerButtons { buttons }) => {
+                        self.pending_frames
+                            .push_back(WireMessage::LocalPointerButtons { buttons });
+                    }
+                    Some(WindowsMonitorEvent::PointerCapability { available }) => {
+                        self.pending_frames
+                            .push_back(WireMessage::PointerCapability { available });
                     }
                     None => return Ok(Step::Stop),
                 }

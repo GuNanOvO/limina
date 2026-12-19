@@ -47,6 +47,7 @@ use crate::helper_bridge::{
 use crate::pairing::PairingService;
 use crate::platform::libc_getuid;
 use crate::status_view::{network_views, peer_views, publish_peer_outputs, refresh_network_status};
+use limina_node::edge_push::EdgePush;
 use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::watchdog::FocusWatchdog;
 
@@ -745,6 +746,22 @@ struct PendingEdge {
     along: u16,
     position: Option<i32>,
     reply: oneshot::Sender<Reply>,
+    helper_edge: bool,
+}
+
+/// One local edge attempt waiting for outward raw displacement. The bridge
+/// reply stays held until the barrier is satisfied, cancelled, or times out.
+struct PendingPush {
+    output: u16,
+    side: Side,
+    along: u16,
+    position: Option<i32>,
+    reply: oneshot::Sender<Reply>,
+    push: EdgePush,
+    /// True when no client waits on `reply` (the Windows helper edge report).
+    /// A cancelled attempt must reset its edge latch so pushing again can
+    /// re-report the same physical edge.
+    helper_edge: bool,
 }
 
 #[derive(Default)]
@@ -800,10 +817,20 @@ enum Wake {
     Watchdog,
     FocusTick,
     OutputsTick,
+    EdgePushTimeout,
     Control(Option<Event>),
     Mesh(Option<MeshEvent>),
     Input(Option<InputEvent>),
     HelperRestart(Option<()>),
+}
+
+/// Sleep until an optional barrier deadline. `None` parks forever so the
+/// select arm costs nothing when no push is pending.
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        None => std::future::pending().await,
+    }
 }
 
 impl Runtime {
@@ -872,10 +899,12 @@ impl Runtime {
                 }
                 return Ok(());
             }
+            let push_deadline = self.push_deadline();
             let wake = tokio::select! {
                 _ = self.watchdog.tick() => Wake::Watchdog,
                 _ = self.focus_announce.tick() => Wake::FocusTick,
                 _ = self.outputs_announce.tick() => Wake::OutputsTick,
+                _ = wait_until(push_deadline) => Wake::EdgePushTimeout,
                 event = self.events_rx.recv() => Wake::Control(event),
                 event = self.mesh_rx.recv() => Wake::Mesh(event),
                 event = self.input_rx.recv() => Wake::Input(event),
@@ -894,6 +923,7 @@ impl Runtime {
                 }
                 Wake::FocusTick => self.on_focus_tick().await,
                 Wake::OutputsTick => dispatch::on_outputs_tick(self).await,
+                Wake::EdgePushTimeout => self.on_edge_push_timeout(),
                 Wake::Control(None) | Wake::Mesh(None) => break,
                 Wake::Control(Some(event)) => {
                     dispatch::on_control_event(self, event).await;
@@ -1513,6 +1543,7 @@ mod local_settings_tests {
             blocked_shortcuts: Some(vec!["Ctrl+Alt+K".to_owned(), "a+b+c".to_owned()]),
             corner_deadzone_px: Some(24),
             edge_dwell_ms: Some(250),
+            edge_push_px: Some(120),
             pointer_scale_milli: Some(1500),
             edge_suppress_shortcut: Some("Ctrl+Alt+Shift+Pause".to_owned()),
             remote_unlock: Some(true),
@@ -2799,6 +2830,7 @@ mod runtime_event_tests {
             along: 500,
             position: None,
             reply: dwell_tx,
+            helper_edge: false,
         });
         let mut reply_rx = operate(runtime, target).await;
         let reply = reply_rx.try_recv().expect("pending edge dwell is rejected");
@@ -3619,6 +3651,7 @@ mod runtime_event_tests {
             along: 250,
             position: None,
             reply: dwell_tx,
+            helper_edge: false,
         });
         let reply = release_target(runtime).await;
         assert!(reply.ok);
@@ -8318,6 +8351,7 @@ mod runtime_event_tests {
             along: 500,
             position: None,
             reply: reply_tx,
+            helper_edge: false,
         });
         dispatch::on_control_event(
             runtime,
@@ -11956,6 +11990,7 @@ mod runtime_event_tests {
             along: 500,
             position: None,
             reply: dwell_reply_tx,
+            helper_edge: false,
         });
 
         dispatch::on_control_event(runtime, Event::HelperDisconnected).await;
@@ -13603,6 +13638,100 @@ mod runtime_event_tests {
         drop(remote_mesh);
         let _ = runtime;
     }
+    #[tokio::test]
+    async fn barrier_cancel_releases_reply_and_resets_helper_latch() {
+        let FakeHelper {
+            handle,
+            apply: _,
+            critical,
+            warp: _,
+        } = fake_helper();
+        let mut critical = critical;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        let (reply, reply_rx) = oneshot::channel();
+        runtime.edge_state.pending_push = Some(PendingPush {
+            output: 0,
+            side: Side::Right,
+            along: 500,
+            position: None,
+            reply,
+            push: EdgePush::begin(Side::Right, 60, 0, Instant::now()),
+            helper_edge: true,
+        });
+        runtime.edge_state.push_tracking_armed = true;
+        runtime.cancel_pending_push(Reply::coded(ReplyCode::EdgeDwellCancelled, "test cancel"));
+        let reply = reply_rx.await.expect("held reply");
+        assert_eq!(reply.code, Some(ReplyCode::EdgeDwellCancelled));
+        let mut disarmed = false;
+        let mut reset = false;
+        while let Ok(command) = critical.try_recv() {
+            match command {
+                HelperCommand::PushTrack(false) => disarmed = true,
+                HelperCommand::ApplyNow(batch) if batch.events.is_empty() => reset = true,
+                _ => {}
+            }
+        }
+        assert!(disarmed, "cancel must disarm raw tracking");
+        assert!(reset, "helper-origin cancel must reset the edge latch");
+        assert!(!runtime.edge_state.push_tracking_armed);
+    }
+
+    #[tokio::test]
+    async fn barrier_button_release_resets_a_held_helper_edge() {
+        let FakeHelper {
+            handle,
+            apply: _,
+            critical,
+            warp: _,
+        } = fake_helper();
+        let mut critical = critical;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime.edge_state.helper_edge_held = true;
+        runtime.on_local_pointer_buttons(0);
+        assert!(!runtime.edge_state.helper_edge_held);
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::ApplyNow(batch)) if batch.events.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn barrier_inward_delta_cancels_the_held_attempt() {
+        let FakeHelper {
+            handle,
+            apply: _,
+            critical,
+            warp: _,
+        } = fake_helper();
+        let mut critical = critical;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        let (reply, reply_rx) = oneshot::channel();
+        runtime.edge_state.pending_push = Some(PendingPush {
+            output: 0,
+            side: Side::Right,
+            along: 500,
+            position: None,
+            reply,
+            push: EdgePush::begin(Side::Right, 60, 0, Instant::now()),
+            helper_edge: true,
+        });
+        runtime.edge_state.push_tracking_armed = true;
+        runtime.on_local_pointer_delta(-4, 0).await;
+        let reply = reply_rx.await.expect("cancelled reply");
+        assert_eq!(reply.code, Some(ReplyCode::EdgeDwellCancelled));
+        assert!(runtime.edge_state.pending_push.is_none());
+        let mut reset = false;
+        while let Ok(command) = critical.try_recv() {
+            if matches!(command, HelperCommand::ApplyNow(batch) if batch.events.is_empty()) {
+                reset = true;
+            }
+        }
+        assert!(reset);
+    }
+
     #[tokio::test]
     async fn global_close_requires_the_opener_and_clears_a_cancel() {
         let mut node = test_node(None).await;

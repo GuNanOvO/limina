@@ -93,6 +93,8 @@ pub trait HelperBackend {
     }
     async fn monitor_local(&mut self) -> Reply;
     async fn monitor_stop(&mut self) -> Reply;
+    /// Arm or disarm post-edge relative displacement reporting.
+    async fn push_track(&mut self, enabled: bool) -> Reply;
     async fn apply(&mut self, batch: &InputBatch) -> Reply;
     async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply>;
 
@@ -125,6 +127,7 @@ pub async fn handle<B: HelperBackend>(request: Request, backend: &mut B) -> Opti
         )),
         Request::MonitorLocal => Some(backend.monitor_local().await),
         Request::MonitorStop => Some(backend.monitor_stop().await),
+        Request::PushTrack { enabled } => Some(backend.push_track(enabled).await),
         Request::Apply { batch } => Some(backend.apply(&batch).await),
         Request::ApplyFast { batch } => {
             drop(backend.apply_fast(&batch).await);
@@ -218,6 +221,11 @@ mod tests {
         async fn monitor_stop(&mut self) -> Reply {
             self.calls.push("monitor_stop");
             Reply::ok("monitor stopped")
+        }
+
+        async fn push_track(&mut self, _enabled: bool) -> Reply {
+            self.calls.push("push_track");
+            Reply::ok("push tracking")
         }
 
         async fn apply(&mut self, batch: &InputBatch) -> Reply {

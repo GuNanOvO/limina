@@ -69,6 +69,11 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         Event::EdgePrepare => runtime.on_edge_prepare().await,
         Event::LocalActivity { key } => runtime.on_local_activity(key).await,
         Event::LocalKey { event } => runtime.on_local_key(event).await,
+        Event::LocalPointerButtons { buttons } => runtime.on_local_pointer_buttons(buttons),
+        Event::LocalPointerDelta { dx, dy } => runtime.on_local_pointer_delta(dx, dy).await,
+        Event::LocalPointerCapability { available } => {
+            runtime.on_local_pointer_capability(available);
+        }
         Event::InputDevicesUnavailable => runtime.on_input_devices_unavailable(),
         Event::LogindState(state) => session::on_logind_state(runtime, state).await,
         Event::PrepareForSleep { sleeping, ack } => {
@@ -98,7 +103,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             reply,
         } => {
             runtime
-                .on_edge_command_inner(output, side, along, position, reply, true)
+                .on_edge_command_inner(output, side, along, position, reply, true, false)
                 .await
         }
         Event::HelperEdge { candidates } => {
@@ -112,6 +117,13 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             runtime.session_state.session.on_helper_connected();
             runtime.session_state.helper_release_grace = false;
             runtime.cancel_pending_edge();
+            runtime.edge_state.local_buttons = 0;
+            runtime.edge_state.local_push_available = false;
+            runtime.edge_state.push_tracking_armed = false;
+            runtime.cancel_pending_push(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "helper reconnected",
+            ));
             runtime.edge_state.clear_transient_input();
             runtime.edge_state.pending_handoff_source = None;
             runtime
@@ -142,6 +154,13 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             runtime.pending_input_ack = None;
             runtime.pending.clear();
             runtime.cancel_pending_edge();
+            runtime.edge_state.local_buttons = 0;
+            runtime.edge_state.local_push_available = false;
+            runtime.edge_state.push_tracking_armed = false;
+            runtime.cancel_pending_push(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "helper disconnected",
+            ));
             runtime.abort_handoff("helper disconnected", false).await;
             runtime.edge_state.clear_transient_input();
             runtime.edge_state.pending_handoff_source = None;
@@ -239,6 +258,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             runtime.session_state.local_monitor_available = available;
             if !available {
                 set_local_input_presence(runtime, None);
+                runtime.on_local_pointer_capability(false);
             }
             if changed {
                 tracing::info!(available, "local input monitor health changed");

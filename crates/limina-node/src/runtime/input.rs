@@ -545,13 +545,15 @@ impl Runtime {
         let Some(pending) = self.edge_state.pending_edge.take() else {
             return;
         };
-        self.on_edge_command_inner(
+        self.on_edge_command(
             pending.output,
             pending.side,
             pending.along,
             pending.position,
             pending.reply,
             false,
+            true,
+            pending.helper_edge,
         )
         .await;
     }
@@ -1126,16 +1128,29 @@ impl Runtime {
                 ReplyCode::EdgeDwellCancelled,
                 "edge dwell cancelled",
             ));
+            self.reset_helper_edge_latch(pending.helper_edge);
         }
+        self.cancel_pending_push(Reply::coded(
+            ReplyCode::EdgeDwellCancelled,
+            "edge dwell cancelled",
+        ));
     }
 
     /// A rebound cancel applies to an active dwell, or to a manual/nonzero-dwell
     /// pending lease. A zero-dwell edge claim is already in the network
     /// handshake and must not be torn down by the physical edge bounce.
     pub(super) async fn on_edge_cancel(&mut self) {
+        if self.edge_state.helper_edge_held {
+            self.edge_state.helper_edge_held = false;
+            self.reset_helper_edge_latch(true);
+        }
         if self.edge_state.pending_edge.is_some() {
             self.cancel_pending_edge();
         }
+        self.cancel_pending_push(Reply::coded(
+            ReplyCode::EdgeDwellCancelled,
+            "pointer left the edge",
+        ));
         if self
             .pending_lease
             .as_ref()

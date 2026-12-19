@@ -27,6 +27,15 @@ pub(super) struct EdgeCoordinator {
     pub(super) early_pointer: Vec<(u32, PeerId, Instant, Vec<InputEvent>)>,
     pub(super) emergency: Option<EmergencyRouter>,
     pub(super) pending_edge: Option<PendingEdge>,
+    pub(super) pending_push: Option<PendingPush>,
+    pub(super) helper_edge_held: bool,
+    /// Latest left/right/middle buttons held by a local pointer.
+    pub(super) local_buttons: u8,
+    /// Whether the helper monitor can report relative displacement.
+    pub(super) local_push_available: bool,
+    /// Whether the helper is currently streaming displacement for a pending
+    /// barrier.
+    pub(super) push_tracking_armed: bool,
     pub(super) edge_token: u64,
 }
 
@@ -53,6 +62,11 @@ impl EdgeCoordinator {
             early_pointer: Vec::new(),
             emergency,
             pending_edge: None,
+            pending_push: None,
+            helper_edge_held: false,
+            local_buttons: 0,
+            local_push_available: false,
+            push_tracking_armed: false,
             edge_token: 0,
         }
     }
@@ -353,6 +367,216 @@ impl Runtime {
         })
     }
 
+    /// Whether a local physical crossing must first satisfy the push barrier.
+    fn push_barrier_active(&self) -> bool {
+        self.settings.edge_push_px > 0
+            && self.edge_state.local_push_available
+            && self.session_state.local_monitor_available
+            && self.helper.is_some()
+    }
+
+    /// Arm the helper's unthrottled displacement stream. Failing to arm must
+    /// not trap the user at the edge, so the caller falls back to the
+    /// pre-barrier crossing path.
+    fn arm_push_tracking(&mut self) -> bool {
+        if self.edge_state.push_tracking_armed {
+            return true;
+        }
+        let Some(helper) = self.helper.as_ref() else {
+            return false;
+        };
+        if helper
+            .critical
+            .send(HelperCommand::PushTrack(true))
+            .is_err()
+        {
+            return false;
+        }
+        self.edge_state.push_tracking_armed = true;
+        true
+    }
+
+    fn disarm_push_tracking(&mut self) {
+        if !self.edge_state.push_tracking_armed {
+            return;
+        }
+        self.edge_state.push_tracking_armed = false;
+        if let Some(helper) = self.helper.as_ref() {
+            let _ = helper.critical.send(HelperCommand::PushTrack(false));
+        }
+    }
+
+    /// Answer a helper edge report's synthetic reset batch so the same
+    /// physical edge can report again after a cancelled push.
+    pub(super) fn reset_helper_edge_latch(&mut self, helper_edge: bool) {
+        if !helper_edge {
+            return;
+        }
+        if let Some(helper) = self.helper.as_ref() {
+            let _ = helper.critical.send(HelperCommand::ApplyNow(InputBatch {
+                epoch: 0,
+                seq: 0,
+                events: Vec::new(),
+            }));
+        }
+    }
+
+    pub(super) fn cancel_pending_push(&mut self, reply: Reply) {
+        let Some(pending) = self.edge_state.pending_push.take() else {
+            return;
+        };
+        let _ = pending.reply.send(reply);
+        self.disarm_push_tracking();
+        self.reset_helper_edge_latch(pending.helper_edge);
+    }
+
+    /// Hold a local edge for raw outward displacement. Returns the reply when
+    /// the barrier does not apply, so the caller continues normally.
+    fn hold_for_edge_push(
+        &mut self,
+        output: u16,
+        side: Side,
+        along: u16,
+        position: Option<i32>,
+        reply: oneshot::Sender<Reply>,
+        helper_edge: bool,
+    ) -> Option<oneshot::Sender<Reply>> {
+        if !self.push_barrier_active() {
+            return Some(reply);
+        }
+        if self.edge_state.pending_push.is_some() {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::EdgeSuppressed,
+                "an edge push barrier is already pending",
+            ));
+            return None;
+        }
+        if !self.arm_push_tracking() {
+            return Some(reply);
+        }
+        if self.edge_state.edge_token.checked_add(1).is_some() {
+            self.edge_state.edge_token = self.edge_state.edge_token.wrapping_add(1);
+        }
+        if let Some(pending) = self.edge_state.pending_edge.take() {
+            let _ = pending.reply.send(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "edge push barrier superseded the dwell",
+            ));
+        }
+        self.edge_state.pending_push = Some(PendingPush {
+            output,
+            side,
+            along,
+            position,
+            reply,
+            push: EdgePush::begin(
+                side,
+                self.settings.edge_push_px,
+                self.edge_state.local_buttons,
+                Instant::now(),
+            ),
+            helper_edge,
+        });
+        None
+    }
+
+    pub(super) fn push_deadline(&self) -> Option<Instant> {
+        self.edge_state
+            .pending_push
+            .as_ref()
+            .map(|pending| pending.push.deadline())
+    }
+
+    pub(super) fn on_local_pointer_capability(&mut self, available: bool) {
+        self.edge_state.local_push_available = available;
+        if !available {
+            self.cancel_pending_push(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "relative pointer displacement is unavailable",
+            ));
+        }
+    }
+
+    pub(super) fn on_local_pointer_buttons(&mut self, buttons: u8) {
+        self.edge_state.local_buttons = buttons;
+        if buttons == 0 {
+            if self.edge_state.helper_edge_held {
+                self.edge_state.helper_edge_held = false;
+                self.reset_helper_edge_latch(true);
+            }
+            return;
+        }
+        // A button pressed during a dwell or a push means the user is
+        // resizing, dragging, or selecting, not crossing.
+        if self.edge_state.pending_edge.is_some() {
+            self.cancel_pending_edge();
+        }
+        self.cancel_pending_push(Reply::coded(
+            ReplyCode::EdgeSuppressed,
+            "mouse button is down",
+        ));
+    }
+
+    pub(super) async fn on_local_pointer_delta(&mut self, dx: i32, dy: i32) {
+        if self.edge_state.local_buttons != 0
+            || self
+                .edge_state
+                .pending_push
+                .as_ref()
+                .is_some_and(|pending| pending.push.suppressed())
+        {
+            self.cancel_pending_push(Reply::coded(
+                ReplyCode::EdgeSuppressed,
+                "mouse button is down",
+            ));
+            return;
+        }
+        let Some(pending) = self.edge_state.pending_push.as_mut() else {
+            return;
+        };
+        let crossed = pending.push.motion(dx, dy, Instant::now());
+        if pending.push.withdrew() {
+            self.cancel_pending_push(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "pointer moved back from the edge",
+            ));
+            return;
+        }
+        if !crossed {
+            return;
+        }
+        let Some(pending) = self.edge_state.pending_push.take() else {
+            return;
+        };
+        self.disarm_push_tracking();
+        self.on_edge_command(
+            pending.output,
+            pending.side,
+            pending.along,
+            pending.position,
+            pending.reply,
+            true,
+            true,
+            pending.helper_edge,
+        )
+        .await;
+    }
+
+    pub(super) fn on_edge_push_timeout(&mut self) {
+        let now = Instant::now();
+        let expired = self
+            .edge_state
+            .pending_push
+            .as_ref()
+            .is_some_and(|pending| pending.push.idle_expired(now));
+        if expired {
+            self.cancel_pending_push(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "edge push timed out",
+            ));
+        }
+    }
+
     /// A Windows corner can report more than one outer edge at once. Choose
     /// the first candidate that is not in the corner deadzone and is eligible
     /// for the current entry-edge/session context; an unusable first candidate
@@ -403,6 +627,7 @@ impl Runtime {
                 Some(candidate.position),
                 reply,
                 true,
+                true,
             )
             .await;
             return;
@@ -422,7 +647,32 @@ impl Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn on_edge_command_inner(
+        &mut self,
+        output: u16,
+        side: Side,
+        along: u16,
+        position: Option<i32>,
+        reply: oneshot::Sender<Reply>,
+        allow_dwell: bool,
+        helper_edge: bool,
+    ) {
+        self.on_edge_command(
+            output,
+            side,
+            along,
+            position,
+            reply,
+            allow_dwell,
+            false,
+            helper_edge,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn on_edge_command(
         &mut self,
         output: u16,
         side: Side,
@@ -430,6 +680,8 @@ impl Runtime {
         position: Option<i32>,
         reply: oneshot::Sender<Reply>,
         allow_dwell: bool,
+        push_ready: bool,
+        helper_edge: bool,
     ) {
         if self.calibration.dragging() {
             let _ = reply.send(Reply::coded(ReplyCode::EdgeSuppressed, "calibration drag"));
@@ -643,6 +895,24 @@ impl Runtime {
             );
             return;
         }
+        if self.edge_state.local_buttons != 0 {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::EdgeSuppressed,
+                "mouse button is down",
+            ));
+            if helper_edge {
+                self.edge_state.helper_edge_held = true;
+            }
+            return;
+        }
+        let reply = if allow_dwell && !push_ready {
+            match self.hold_for_edge_push(output, side, along, position, reply, helper_edge) {
+                Some(reply) => reply,
+                None => return,
+            }
+        } else {
+            reply
+        };
         if allow_dwell && self.settings.edge_dwell_ms > 0 {
             self.edge_state.edge_token = self.edge_state.edge_token.wrapping_add(1);
             let token = self.edge_state.edge_token;
@@ -655,6 +925,7 @@ impl Runtime {
                 along,
                 position,
                 reply,
+                helper_edge,
             }) {
                 let _ = previous.reply.send(Reply::coded(
                     ReplyCode::EdgeDwellCancelled,

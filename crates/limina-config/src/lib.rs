@@ -709,6 +709,8 @@ mod tests {
         assert_eq!(defaults.conflict_cooldown_ms, 1500);
         assert!(!defaults.conflict_pointer_preempts);
         assert_eq!(defaults.conflict_mode, ConflictMode::LocalExclusive);
+        assert_eq!(defaults.corner_deadzone_px, 28);
+        assert_eq!(defaults.edge_push_px, 60);
     }
 
     #[test]
@@ -819,6 +821,7 @@ mod tests {
             blocked_shortcuts: vec!["Super+L".to_owned(), "Power".to_owned()],
             corner_deadzone_px: 32,
             edge_dwell_ms: 250,
+            edge_push_px: 120,
             pointer_scale: 1.5,
             edge_suppress_shortcut: "Ctrl+Alt+Shift+F11".to_owned(),
             device_name: Some("Desk".to_owned()),

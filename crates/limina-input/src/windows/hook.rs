@@ -12,7 +12,7 @@ use std::io;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering,
+    AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -51,9 +51,10 @@ use super::inject::Injector;
 
 use crate::windows_convert::{
     MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, NULL_HANDLE_SOURCE_BIT, RawAbsoluteTracker,
-    is_synthetic_modifier, key_event, mouse_button_event, wheel_events_accumulated,
+    is_synthetic_modifier, key_event, mouse_button_event, raw_relative_delta,
+    wheel_events_accumulated,
 };
-use crate::{DeviceClass, DeviceInfo, EV_REL, EV_SYN, InputBackend};
+use crate::{DeviceClass, DeviceInfo, EV_REL, EV_SYN, InputBackend, update_pointer_buttons};
 
 const EVENT_QUEUE_CAPACITY: usize = 4096;
 const REL_COALESCE_THRESHOLD: usize = EVENT_QUEUE_CAPACITY * 3 / 4;
@@ -182,6 +183,21 @@ static SHARED: AtomicPtr<Shared> = AtomicPtr::new(null_mut());
 pub enum WindowsMonitorEvent {
     Key(WireEvent),
     Pointer,
+    /// Unthrottled relative displacement sampled while the push barrier is
+    /// armed. Raw Input keeps reporting device motion after the cursor clamps
+    /// at a screen edge.
+    PointerDelta {
+        dx: i32,
+        dy: i32,
+    },
+    /// Left/right/middle button state changed on the local desktop.
+    PointerButtons {
+        buttons: u8,
+    },
+    /// A relative Raw Input report was observed, so push tracking is usable.
+    PointerCapability {
+        available: bool,
+    },
 }
 
 /// Covers every Linux `KEY_*` code used by the wire protocol.
@@ -206,6 +222,13 @@ pub(super) struct Shared {
     pub(super) wheel_v: AtomicI32,
     pub(super) wheel_h: AtomicI32,
     raw_absolute: Mutex<RawAbsoluteTracker>,
+    /// Left/right/middle buttons held by physical mouse events.
+    pub(super) buttons: AtomicU8,
+    /// Emit raw relative displacement to the local monitor. Armed by the
+    /// daemon only while an edge push barrier is pending.
+    pub(super) push_track: AtomicBool,
+    /// False until a non-absolute Raw Input report proves relative motion.
+    pub(super) raw_relative_seen: AtomicBool,
     /// Set while a `WM_APP_DRAIN` wakeup is in flight so a burst of hook
     /// records posts at most one message.
     wake_pending: AtomicBool,
@@ -257,6 +280,9 @@ impl Shared {
             wheel_v: AtomicI32::new(0),
             wheel_h: AtomicI32::new(0),
             raw_absolute: Mutex::new(RawAbsoluteTracker::new()),
+            buttons: AtomicU8::new(0),
+            push_track: AtomicBool::new(false),
+            raw_relative_seen: AtomicBool::new(false),
             wake_pending: AtomicBool::new(false),
             pressed: std::array::from_fn(|_| AtomicU64::new(0)),
             preheld: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -916,7 +942,20 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             if !paused && !limina_injected {
                 shared.mouse_hook_events.fetch_add(1, Ordering::Relaxed);
             }
-            if !observes_mouse_monitor(limina_injected, injected_flag, paused) {
+            let observes = observes_mouse_monitor(limina_injected, injected_flag, paused);
+            if observes
+                && !limina_injected
+                && let Some(event) = button_event
+            {
+                let previous = shared.buttons.load(Ordering::Acquire);
+                let next = update_pointer_buttons(previous, event.code, event.value != 0);
+                shared.buttons.store(next, Ordering::Release);
+                enqueue_local(
+                    shared,
+                    WindowsMonitorEvent::PointerButtons { buttons: next },
+                );
+            }
+            if !observes {
                 if limina_injected {
                     // Remote-held button releases stay ordinary injected passes.
                     // Clear a stale pre-held marker so later physical presses are
@@ -1113,6 +1152,28 @@ fn handle_raw_input(lparam: LPARAM) {
                 return;
             }
             if shared.paused.load(Ordering::Relaxed) {
+                let relative =
+                    raw_relative_delta(mouse.usFlags, mouse.lLastX, mouse.lLastY).is_some();
+                if relative && !shared.raw_relative_seen.swap(true, Ordering::AcqRel) {
+                    enqueue_local(
+                        shared,
+                        WindowsMonitorEvent::PointerCapability { available: true },
+                    );
+                } else if !relative && shared.raw_relative_seen.swap(false, Ordering::AcqRel) {
+                    enqueue_local(
+                        shared,
+                        WindowsMonitorEvent::PointerCapability { available: false },
+                    );
+                }
+                // While the local desktop owns the cursor, Raw Input still
+                // reports device displacement after the pointer clamps at an
+                // outer edge. Feed it to the push barrier only while armed.
+                if shared.push_track.load(Ordering::Relaxed)
+                    && let Some((dx, dy)) =
+                        raw_relative_delta(mouse.usFlags, mouse.lLastX, mouse.lLastY)
+                {
+                    enqueue_local(shared, WindowsMonitorEvent::PointerDelta { dx, dy });
+                }
                 return;
             }
             shared.raw_input_events.fetch_add(1, Ordering::Relaxed);

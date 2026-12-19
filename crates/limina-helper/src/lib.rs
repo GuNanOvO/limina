@@ -46,7 +46,7 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 /// widens `InputBatch.seq` to `u64`; version 11 added the remote
 /// `LockWorkstation` request; older builds fail exact version negotiation and
 /// must be upgraded with the daemon.
-pub const PROTOCOL_VERSION: &str = "12";
+pub const PROTOCOL_VERSION: &str = "13";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum JSON line accepted from either side of the helper protocol.
 pub const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
@@ -93,6 +93,11 @@ pub enum Request {
     Grab,
     MonitorLocal,
     MonitorStop,
+    /// Arm or disarm unthrottled relative pointer displacement reporting for
+    /// the post-edge push barrier.
+    PushTrack {
+        enabled: bool,
+    },
     Release,
     ReleaseKeepKeys,
     Apply {
@@ -159,6 +164,24 @@ pub enum WireMessage {
     Outputs {
         outputs: Vec<OutputAnnounce>,
     },
+    /// Left/right/middle buttons currently held by a local pointer.
+    LocalPointerButtons {
+        buttons: u8,
+    },
+    /// One unthrottled relative pointer displacement sample while push
+    /// tracking is armed.
+    LocalPointerDelta {
+        dx: i32,
+        dy: i32,
+    },
+    /// Whether a relative pointer device is available for push tracking.
+    PointerCapability {
+        available: bool,
+    },
+    /// Current left/right/middle button state without a displacement sample.
+    PointerState {
+        buttons: u8,
+    },
     /// A pointer reached a physical outer edge. Produced by the Windows edge
     /// detection.
     Edge {
@@ -210,6 +233,16 @@ pub enum HelperEvent {
     MonitorReady,
     InputPresence {
         present: bool,
+    },
+    PointerCapability {
+        available: bool,
+    },
+    PointerState {
+        buttons: u8,
+    },
+    PointerDelta {
+        dx: i32,
+        dy: i32,
     },
     Outputs(Vec<OutputAnnounce>),
     Edge {
@@ -634,6 +667,46 @@ impl HelperClient {
                             break;
                         }
                     }
+                    Ok(WireMessage::LocalPointerButtons { buttons }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::PointerState { buttons },
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::LocalPointerDelta { dx, dy }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::PointerDelta { dx, dy },
+                            true,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::PointerCapability { available }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::PointerCapability { available },
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::PointerState { buttons }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::PointerState { buttons },
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
                     Ok(WireMessage::Captured { ok, message }) => {
                         if !forward_ok(forward_control_event(
                             &control_tx,
@@ -753,6 +826,12 @@ impl HelperClient {
         self.request(Request::MonitorLocal).await.map(|_| ())
     }
 
+    pub async fn push_track(&mut self, enabled: bool) -> io::Result<()> {
+        self.request(Request::PushTrack { enabled })
+            .await
+            .map(|_| ())
+    }
+
     pub async fn stop_local_monitor(&mut self) -> io::Result<()> {
         self.request(Request::MonitorStop).await.map(|_| ())
     }
@@ -866,6 +945,10 @@ impl HelperClient {
                 | Ok(Some(WireMessage::MonitorLost))
                 | Ok(Some(WireMessage::MonitorReady))
                 | Ok(Some(WireMessage::InputPresence { .. }))
+                | Ok(Some(WireMessage::LocalPointerButtons { .. }))
+                | Ok(Some(WireMessage::LocalPointerDelta { .. }))
+                | Ok(Some(WireMessage::PointerCapability { .. }))
+                | Ok(Some(WireMessage::PointerState { .. }))
                 | Ok(Some(WireMessage::Captured { .. }))
                 | Ok(Some(WireMessage::Outputs { .. }))
                 | Ok(Some(WireMessage::Edge { .. }))
@@ -934,15 +1017,41 @@ mod protocol_version_tests {
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=12;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=13;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_is_rejected_by_exact_comparison() {
-        let old = format!("protocol=11;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "12");
+        let old = format!("protocol=12;package={PACKAGE_VERSION}");
+        assert_eq!(PROTOCOL_VERSION, "13");
         assert_ne!(wire_version(), old);
+    }
+
+    #[test]
+    fn push_track_request_and_samples_round_trip() {
+        let line = serde_json::to_string(&Request::PushTrack { enabled: true }).unwrap();
+        assert_eq!(line, r#"{"cmd":"push_track","enabled":true}"#);
+        assert!(matches!(
+            serde_json::from_str::<Request>(&line).unwrap(),
+            Request::PushTrack { enabled: true }
+        ));
+
+        let buttons = serde_json::to_string(&WireMessage::LocalPointerButtons { buttons: 5 })
+            .expect("encode buttons");
+        assert_eq!(buttons, r#"{"type":"local_pointer_buttons","buttons":5}"#);
+        let delta = serde_json::to_string(&WireMessage::LocalPointerDelta { dx: -3, dy: 9 })
+            .expect("encode delta");
+        assert_eq!(delta, r#"{"type":"local_pointer_delta","dx":-3,"dy":9}"#);
+        let capability = serde_json::to_string(&WireMessage::PointerCapability { available: true })
+            .expect("encode capability");
+        assert_eq!(
+            capability,
+            r#"{"type":"pointer_capability","available":true}"#
+        );
+        let state =
+            serde_json::to_string(&WireMessage::PointerState { buttons: 2 }).expect("encode state");
+        assert_eq!(state, r#"{"type":"pointer_state","buttons":2}"#);
     }
 
     #[test]

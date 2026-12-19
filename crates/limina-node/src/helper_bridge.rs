@@ -93,6 +93,8 @@ pub(crate) enum HelperCommand {
     ReleaseLocalKeepKeysAck(oneshot::Sender<bool>),
     PrepareLocal,
     GrabLocal,
+    /// Arm or disarm the helper's post-edge relative displacement stream.
+    PushTrack(bool),
     Shutdown,
     Warp {
         side: String,
@@ -1796,6 +1798,7 @@ mod helper_loop_ordering_tests {
                         Request::Apply { batch } => ("apply", Some(batch)),
                         Request::ApplyFast { batch } => ("apply_fast", Some(batch)),
                         Request::Metrics => ("metrics", None),
+                        Request::PushTrack { .. } => ("push_track", None),
                     };
                     let _ = observed.send(Observed {
                         kind,
