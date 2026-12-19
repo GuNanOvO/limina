@@ -92,6 +92,11 @@ pub(crate) enum Event {
     CalibrationEnd {
         session: u64,
     },
+    /// Transient drag state for a live calibration draft.
+    CalibrationGesture {
+        session: u64,
+        dragging: bool,
+    },
     /// Local request to flash one output's outer edges.
     IdentifyScreen {
         target: Option<String>,

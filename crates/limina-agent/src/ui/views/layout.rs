@@ -1184,22 +1184,28 @@ pub(crate) fn restore_calibration_overlay(ctx: &egui::Context, model: &mut Model
     overlay_restore(ctx, &mut model.calibration);
 }
 
-pub(crate) fn sync_remote_calibration(model: &mut Model) {
+fn clear_remote_calibration(model: &mut Model, actions: &UnboundedSender<Action>) {
+    if let Some(remote) = model.calibration.remote.take() {
+        if remote.gesture_sent {
+            let _ = actions.send(Action::CalibrationGesture {
+                session: remote.session,
+                dragging: false,
+            });
+        }
+        let _ = actions.send(Action::CalibrationEnd {
+            session: remote.session,
+        });
+    }
+}
+
+pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSender<Action>) {
     if model.calibration.open
         || model
             .calibration
             .remote_ignore_until
             .is_some_and(|until| Instant::now() < until)
     {
-        model.calibration.remote = None;
-        return;
-    }
-    if model
-        .calibration
-        .remote
-        .as_ref()
-        .is_some_and(|remote| remote.drag.is_some())
-    {
+        clear_remote_calibration(model, actions);
         return;
     }
     let Some(cue) = model
@@ -1209,9 +1215,17 @@ pub(crate) fn sync_remote_calibration(model: &mut Model) {
         .as_ref()
         .filter(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration)
     else {
-        model.calibration.remote = None;
+        clear_remote_calibration(model, actions);
         return;
     };
+    if model
+        .calibration
+        .remote
+        .as_ref()
+        .is_some_and(|remote| remote.drag.is_some())
+    {
+        return;
+    }
     let (Some(calibration), Some(side)) = (cue.calibration, cue.side) else {
         model.calibration.remote = None;
         return;
@@ -1300,6 +1314,7 @@ pub(crate) fn sync_remote_calibration(model: &mut Model) {
             .unwrap_or(1080.0),
         drag: None,
         drag_last: None,
+        gesture_sent: false,
         last_send: Instant::now() - Duration::from_secs(1),
     });
 }
@@ -1899,6 +1914,14 @@ pub(crate) fn calibration_overlay(
                     model.calibration.drag_last = None;
                 }
             }
+            let dragging = model.calibration.drag.is_some();
+            if dragging != model.calibration.gesture_sent {
+                let _ = actions.send(Action::CalibrationGesture {
+                    session: model.calibration.session,
+                    dragging,
+                });
+                model.calibration.gesture_sent = dragging;
+            }
             if model.calibration.drag.is_some() {
                 send_overlay_preview(
                     &mut model.calibration,
@@ -2185,6 +2208,7 @@ mod tests {
             remote_extent: 1080.0,
             drag: None,
             drag_last: None,
+            gesture_sent: false,
             last_send: std::time::Instant::now(),
         });
         let (actions, _received) = tokio::sync::mpsc::unbounded_channel();

@@ -431,6 +431,10 @@ impl Runtime {
         reply: oneshot::Sender<Reply>,
         allow_dwell: bool,
     ) {
+        if self.calibration.dragging() {
+            let _ = reply.send(Reply::coded(ReplyCode::EdgeSuppressed, "calibration drag"));
+            return;
+        }
         if self.network.network_presence != NetworkPresence::Active {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,

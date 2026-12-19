@@ -234,6 +234,13 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             let _ = context.events.send(Event::CalibrationEnd { session }).await;
             Outcome::Reply(Reply::ok("calibration preview ended", None))
         }
+        Command::CalibrationGesture { session, dragging } => {
+            let _ = context
+                .events
+                .send(Event::CalibrationGesture { session, dragging })
+                .await;
+            Outcome::Reply(Reply::ok("calibration gesture", None))
+        }
 
         // Clipboard.
         Command::ClipboardSubscribe => {

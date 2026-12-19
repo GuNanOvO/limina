@@ -15,6 +15,7 @@ pub(super) struct CalibrationCoordinator {
     local: Option<LocalPreview>,
     peers: HashMap<PeerId, (u64, u64)>,
     next_seq: u64,
+    dragging: Option<u64>,
 }
 
 pub(super) struct PreviewDraft {
@@ -56,6 +57,10 @@ struct LocalPreview {
 impl CalibrationCoordinator {
     pub(super) fn active(&self) -> bool {
         self.local.is_some()
+    }
+
+    pub(super) fn dragging(&self) -> bool {
+        self.dragging.is_some()
     }
 }
 
@@ -179,6 +184,10 @@ fn preview_cursor(
         .and_then(|preview| preview.cursor)
 }
 
+pub(super) fn gesture(runtime: &mut Runtime, session: u64, dragging: bool) {
+    runtime.calibration.dragging = dragging.then_some(session);
+}
+
 impl Runtime {
     fn publish_calibration(&mut self, seam: &SeamKey) -> Option<VisualCue> {
         let local = local_end(self, seam)?;
@@ -259,9 +268,11 @@ impl Runtime {
 
     pub(super) async fn clear_calibration_drafts(&mut self) {
         let Some(preview) = self.calibration.local.take() else {
+            self.calibration.dragging = None;
             visual::clear_calibration(self);
             return;
         };
+        self.calibration.dragging = None;
         visual::clear_calibration(self);
         if let Some(other) = peer_end(self, &preview.seam) {
             let network = active_network(self);
@@ -288,12 +299,14 @@ impl Runtime {
 
     pub(super) async fn on_calibration_end(&mut self, session: u64) {
         let Some(preview) = self.calibration.local.take() else {
+            self.calibration.dragging = None;
             return;
         };
         if preview.session != session {
             self.calibration.local = Some(preview);
             return;
         }
+        self.calibration.dragging = None;
         visual::clear_calibration(self);
         if let Some(other) = peer_end(self, &preview.seam) {
             let network = active_network(self);

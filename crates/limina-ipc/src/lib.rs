@@ -300,6 +300,12 @@ pub enum Command {
     CalibrationEnd {
         session: u64,
     },
+    /// Temporarily suppress edge switching while a calibration handle is
+    /// being dragged. This is transient and never persisted.
+    CalibrationGesture {
+        session: u64,
+        dragging: bool,
+    },
     /// Ask passive local overlays to identify one output screen.
     IdentifyScreen {
         #[serde(default, skip_serializing_if = "Option::is_none")]

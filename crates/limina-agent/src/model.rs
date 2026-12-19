@@ -163,6 +163,7 @@ pub(crate) struct RemoteCalibration {
     pub(crate) remote_extent: f32,
     pub(crate) drag: Option<CalibrationDrag>,
     pub(crate) drag_last: Option<f32>,
+    pub(crate) gesture_sent: bool,
     pub(crate) last_send: Instant,
 }
 
@@ -186,6 +187,7 @@ pub(crate) struct CalibrationUi {
     pub(crate) dirty: bool,
     pub(crate) drag: Option<CalibrationDrag>,
     pub(crate) drag_last: Option<f32>,
+    pub(crate) gesture_sent: bool,
     pub(crate) last_send: Instant,
     pub(crate) last_ranges: Option<[u16; 4]>,
     pub(crate) last_cursor: Option<u16>,
@@ -212,6 +214,7 @@ impl Default for CalibrationUi {
             dirty: false,
             drag: None,
             drag_last: None,
+            gesture_sent: false,
             last_send: Instant::now(),
             last_ranges: None,
             last_cursor: None,
@@ -239,6 +242,7 @@ impl CalibrationUi {
         self.dirty = false;
         self.drag = None;
         self.drag_last = None;
+        self.gesture_sent = false;
         self.last_send = Instant::now() - Duration::from_secs(1);
         self.last_ranges = None;
         self.last_cursor = None;
@@ -262,6 +266,7 @@ impl CalibrationUi {
         self.dirty = false;
         self.drag = None;
         self.drag_last = None;
+        self.gesture_sent = false;
         self.last_ranges = None;
         self.last_cursor = None;
         self.remote = None;
@@ -1231,6 +1236,10 @@ pub enum Action {
     },
     CalibrationEnd {
         session: u64,
+    },
+    CalibrationGesture {
+        session: u64,
+        dragging: bool,
     },
     SetEdgeSuppress(bool),
     SetTopology {

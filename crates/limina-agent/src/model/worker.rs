@@ -41,6 +41,10 @@ enum ControlJob {
     CalibrationEnd {
         session: u64,
     },
+    CalibrationGesture {
+        session: u64,
+        dragging: bool,
+    },
     SetEdgeSuppress(bool),
     Capture {
         enabled: bool,
@@ -441,6 +445,9 @@ async fn run_control_task(
             }
             ControlJob::CalibrationEnd { session } => {
                 let _ = control(&socket, &Command::CalibrationEnd { session }).await;
+            }
+            ControlJob::CalibrationGesture { session, dragging } => {
+                let _ = control(&socket, &Command::CalibrationGesture { session, dragging }).await;
             }
             ControlJob::SetEdgeSuppress(suppressed) => {
                 let result = control(&socket, &Command::SetEdgeSuppress { suppressed }).await;
@@ -1051,6 +1058,9 @@ pub async fn worker(
             }
             Action::CalibrationEnd { session } => {
                 let _ = control_tx.send(ControlJob::CalibrationEnd { session });
+            }
+            Action::CalibrationGesture { session, dragging } => {
+                let _ = control_tx.send(ControlJob::CalibrationGesture { session, dragging });
             }
             Action::SetEdgeSuppress(suppressed) => {
                 let _ = control_tx.send(ControlJob::SetEdgeSuppress(suppressed));

@@ -709,7 +709,7 @@ impl AgentApp {
             }
             guard.clone()
         };
-        views::layout::sync_remote_calibration(&mut model);
+        views::layout::sync_remote_calibration(&mut model, &self.actions);
         if model.calibration.remote.is_some() && !model.visible {
             model.visible = true;
             self.was_visible = true;
