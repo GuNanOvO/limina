@@ -238,11 +238,6 @@ pub enum MeshMessage {
     /// Live, non-persisted seam calibration draft. The owner is the member
     /// holding the pointer; ranges are normalized 0..=1000 along each edge.
     /// Ask the calibration editor on the peer to save, reset, or cancel.
-    CalibrationAction {
-        network: String,
-        session: u64,
-        action: String,
-    },
     /// A network-wide calibration session opened by one online member.
     CalibrationOpen {
         network: String,

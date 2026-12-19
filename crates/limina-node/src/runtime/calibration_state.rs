@@ -128,6 +128,10 @@ impl CalibrationState {
         Some(session)
     }
 
+    pub(super) fn counter_closed(&self, counter: u64) -> bool {
+        self.closed.iter().any(|id| id.counter == counter)
+    }
+
     #[allow(dead_code)]
     pub(super) fn is_closed(&self, id: SessionId) -> bool {
         self.closed.contains(&id)
@@ -530,5 +534,14 @@ mod tests {
             state.close().expect("close");
         }
         assert!(!state.is_closed(first));
+    }
+    #[test]
+    fn a_closed_counter_cannot_be_reused_by_another_peer() {
+        let mut state = active_state();
+        let first = id(1);
+        state.close().expect("close");
+        assert!(state.counter_closed(1));
+        assert!(!state.counter_closed(2));
+        let _ = first;
     }
 }

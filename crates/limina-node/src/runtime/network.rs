@@ -912,6 +912,11 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str()) {
             return;
         }
+        if self.calibration.session_opened_by() == Some(peer)
+            && self.calibration.session_network() == Some(network.as_str())
+        {
+            self.clear_calibration_drafts().await;
+        }
         if self
             .pending_lease
             .as_ref()
@@ -1087,6 +1092,7 @@ impl Runtime {
         {
             return Ok(());
         }
+        self.clear_calibration_drafts().await;
         let previous = if already_active {
             // Pairing may have written the target network as active before
             // this runtime event. Still park the mesh network it replaced.
@@ -2893,27 +2899,6 @@ impl Runtime {
                 self.on_remote_network_closed(peer, network, epoch, by)
                     .await
             }
-            MeshMessage::CalibrationAction {
-                network: _network,
-                session,
-                action,
-            } => {
-                if matches!(action.as_str(), "save" | "reset" | "cancel")
-                    && self.calibration.local_session() == Some(session)
-                {
-                    if let Ok(mut status) = self.shared_status.lock() {
-                        status.calibration_request = Some(limina_ipc::CalibrationRequest {
-                            session,
-                            action: action.clone(),
-                        });
-                    }
-                    if action == "cancel" {
-                        self.calibration.stop_local();
-                        visual::clear_calibration(self);
-                    }
-                    self.shared_status.mark_dirty();
-                }
-            }
             MeshMessage::Outputs {
                 peer: reported,
                 revision,
@@ -2978,11 +2963,12 @@ impl Runtime {
                 by,
                 action,
                 phase,
-                revision: _,
-                error: _,
+                revision,
+                error,
             } => {
                 if peer == by {
-                    self.on_global_close(peer, session, action, phase).await
+                    self.on_global_close(peer, session, action, phase, revision, error)
+                        .await
                 }
             }
             MeshMessage::Ping | MeshMessage::Hello { .. } | MeshMessage::Reject { .. } => {}
@@ -3286,6 +3272,9 @@ impl Runtime {
         };
         if left != peer {
             return;
+        }
+        if self.calibration.session_opened_by() == Some(left) {
+            self.clear_calibration_drafts().await;
         }
         let active = self
             .network

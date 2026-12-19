@@ -146,6 +146,9 @@ pub(super) async fn run_inner(
         {
             let mut changed = false;
             for calibration in alignment_store.seams() {
+                if topology.calibration(&calibration.key).is_some() {
+                    continue;
+                }
                 if topology.set_calibration(local, calibration.clone()).is_ok() {
                     changed = true;
                 }

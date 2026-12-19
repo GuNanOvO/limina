@@ -1121,6 +1121,15 @@ fn prune_remote_calibrations(state: &mut CalibrationUi, now: Instant) {
 /// seam refreshes last, so the target accumulates one passive draft per seam
 /// and keeps it while its cue keeps arriving.
 pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSender<Action>) {
+    if model
+        .server
+        .status
+        .visual_cue
+        .as_ref()
+        .is_some_and(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration)
+    {
+        model.calibration.last_cue_seen = Instant::now();
+    }
     if model.calibration.open
         || model
             .calibration
@@ -1257,6 +1266,7 @@ pub(crate) fn sync_remote_calibration(model: &mut Model, actions: &UnboundedSend
         local_owns_cursor: incoming_cursor.is_none(),
         last_sent_cursor: None,
         pending_preview: false,
+        last_pointer: None,
         last_seen: now,
     };
     if let Some(previous) = previous {
@@ -1668,23 +1678,13 @@ fn initialize_source_output(model: &mut Model, output: &CalibrationOutputOverlay
         if already_initialized {
             continue;
         }
-        let saved = model.calibration.saved_anchors.get(&seam.key).copied();
         let calibration = topology
             .calibration(&seam.key)
             .filter(|calibration| !calibration.is_stale(&seam.geometry));
         let values = if let Some(calibration) = calibration {
             let (u0, u1) = calibration.range(seam.key.first());
             let (v0, v1) = calibration.range(seam.key.second());
-            let span = [u0, u1, v0, v1];
-            if let Some(saved) = saved
-                && saved
-                    .span
-                    .iter()
-                    .zip(span.iter())
-                    .all(|(left, right)| (left - right).abs() <= 1e-3)
-            {
-                saved.anchors
-            } else if seam.local_first {
+            if seam.local_first {
                 anchors_from_saved_span(u0, u1, v0, v1)
             } else {
                 anchors_from_saved_span(v0, v1, u0, u1)
@@ -2061,15 +2061,22 @@ fn send_source_preview(
     let ranges = draft_ranges(draft, seam);
     let changed = draft.last_ranges != Some(ranges);
     let cursor_changed = cursor.is_some() && draft.last_cursor != cursor;
+    let pointer_changed = pointer.is_some() && draft.last_pointer != pointer;
     let heartbeat_due = draft.last_send.elapsed() >= Duration::from_millis(300);
     let due = force || draft.last_send.elapsed() >= Duration::from_millis(33);
     if !due {
-        if changed || cursor_changed || heartbeat_due {
+        if changed || cursor_changed || pointer_changed || heartbeat_due {
             draft.pending_preview = true;
         }
         return false;
     }
-    if !force && !changed && !cursor_changed && !heartbeat_due && !draft.pending_preview {
+    if !force
+        && !changed
+        && !cursor_changed
+        && !pointer_changed
+        && !heartbeat_due
+        && !draft.pending_preview
+    {
         return false;
     }
     draft.pending_preview = false;
@@ -2425,14 +2432,28 @@ fn draw_remote_overlay(
 /// physical outputs.
 fn remote_pointer_position(model: &Model, output: u16) -> Option<(u16, u16)> {
     let pointer = model.server.status.calibration_pointer.as_ref()?;
-    if pointer.output != output
-        || pointer
-            .peer
-            .eq_ignore_ascii_case(model.server.status.local_peer_id.trim())
-    {
+    let owner = parse_peer_id(&pointer.peer)?;
+    let local = parse_peer_id(&model.server.status.local_peer_id)?;
+    if owner == local {
         return None;
     }
-    Some((pointer.x_norm, pointer.y_norm))
+    let topology = model
+        .server
+        .status
+        .topology
+        .clone()
+        .and_then(|announce| limina_layout::Topology::from_announcement(announce).ok())?;
+    let mapped = topology.edges().iter().any(|edge| {
+        (edge.from == owner
+            && edge.from_output == pointer.output
+            && edge.to == local
+            && edge.to_output == output)
+            || (edge.from == local
+                && edge.from_output == output
+                && edge.to == owner
+                && edge.to_output == pointer.output)
+    });
+    mapped.then_some((pointer.x_norm, pointer.y_norm))
 }
 
 fn draw_remote_pointer(ui: &egui::Ui, rect: egui::Rect, model: &Model, output: u16) {
@@ -2493,17 +2514,29 @@ fn remote_overlay_interactions(
     );
     let band_resp = ui.interact(
         side_range_rect(rect, remote.side, cross_start, cross_end, 16.0),
-        egui::Id::new(("limina-calibration-remote-band", remote.output)),
+        egui::Id::new((
+            "limina-calibration-remote-band",
+            remote.output,
+            remote.key.clone(),
+        )),
         egui::Sense::drag(),
     );
     let start_resp = ui.interact(
         line_hit_rect(rect, remote.side, start, OVERLAY_LINE_HIT_THICKNESS),
-        egui::Id::new(("limina-calibration-remote-start", remote.output)),
+        egui::Id::new((
+            "limina-calibration-remote-start",
+            remote.output,
+            remote.key.clone(),
+        )),
         egui::Sense::click_and_drag(),
     );
     let end_resp = ui.interact(
         line_hit_rect(rect, remote.side, end, OVERLAY_LINE_HIT_THICKNESS),
-        egui::Id::new(("limina-calibration-remote-end", remote.output)),
+        egui::Id::new((
+            "limina-calibration-remote-end",
+            remote.output,
+            remote.key.clone(),
+        )),
         egui::Sense::click_and_drag(),
     );
     let hovered = if start_resp.hovered() {
@@ -2548,10 +2581,10 @@ fn remote_overlay_interactions(
                             as u16;
                     }
                     CalibrationDrag::End => {
-                        remote.end = (along * 1000.0)
-                            .round()
-                            .clamp(f32::from(remote.start.saturating_add(min_span)), 1000.0)
-                            as u16;
+                        remote.end = (along * 1000.0).round().clamp(
+                            f32::from(remote.start.saturating_add(min_span).min(1000)),
+                            1000.0,
+                        ) as u16;
                     }
                     CalibrationDrag::Band => {}
                 }
@@ -2623,10 +2656,10 @@ fn remote_overlay_interactions(
                         as u16;
                 }
                 CalibrationDrag::End => {
-                    remote.end = (along * 1000.0)
-                        .round()
-                        .clamp(f32::from(remote.start.saturating_add(min_span)), 1000.0)
-                        as u16;
+                    remote.end = (along * 1000.0).round().clamp(
+                        f32::from(remote.start.saturating_add(min_span).min(1000)),
+                        1000.0,
+                    ) as u16;
                 }
                 CalibrationDrag::Band => {
                     if let Some(last) = remote.drag_last {
@@ -2686,15 +2719,23 @@ fn remote_overlay_interactions(
         && local_cursor != remote.last_sent_cursor
         && remote.last_send.elapsed() >= Duration::from_millis(33);
 
+    let pointer = ui.input(|input| input.pointer.hover_pos().or(input.pointer.interact_pos()));
+    let pointer_norm = pointer.map(|pos| {
+        (
+            normalize_value(pos.x - rect.min.x, rect.width()),
+            normalize_value(pos.y - rect.min.y, rect.height()),
+        )
+    });
+    let pointer_changed = pointer_norm.is_some() && remote.last_pointer != pointer_norm;
     let throttled = remote.last_send.elapsed() < Duration::from_millis(33);
     if throttled && !released {
-        if changed || cursor_due {
+        if changed || cursor_due || pointer_changed {
             remote.pending_preview = true;
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
         return (hovered, escape_consumed);
     }
-    if !remote.pending_preview && !changed && !released && !cursor_due {
+    if !remote.pending_preview && !changed && !released && !cursor_due && !pointer_changed {
         return (hovered, escape_consumed);
     }
     remote.pending_preview = false;
@@ -2703,20 +2744,7 @@ fn remote_overlay_interactions(
     } else {
         (remote.peer_start, remote.peer_end, remote.start, remote.end)
     };
-    let pointer = ui.input(|input| input.pointer.hover_pos().or(input.pointer.interact_pos()));
-    let normalize = |value: f32, start: f32, extent: f32| {
-        (((value - start) / extent.max(1.0)) * 1000.0)
-            .round()
-            .clamp(0.0, 1000.0) as u16
-    };
-    let (x_norm, y_norm) = pointer
-        .map(|pos| {
-            (
-                normalize(pos.x, rect.min.x, rect.width()),
-                normalize(pos.y, rect.min.y, rect.height()),
-            )
-        })
-        .unzip();
+    let (x_norm, y_norm) = pointer_norm.unzip();
     let _ = actions.send(Action::CalibrationPreview {
         session: remote.session,
         seq: remote.sequence.saturating_add(1),
@@ -2733,6 +2761,9 @@ fn remote_overlay_interactions(
     remote.last_send = Instant::now();
     if local_cursor.is_some() {
         remote.last_sent_cursor = local_cursor;
+    }
+    if pointer_norm.is_some() {
+        remote.last_pointer = pointer_norm;
     }
     (hovered, escape_consumed)
 }
@@ -2854,7 +2885,9 @@ fn calibration_bar(
                         }
                         if AgentApp::ghost_button(ui, t(Key::LayoutCalibrationCancel)).clicked() {
                             match role {
-                                CalibrationOverlayRole::Source => model.calibration.finish(actions),
+                                CalibrationOverlayRole::Source => {
+                                    finish_source_session(model, actions);
+                                }
                                 CalibrationOverlayRole::Target => {
                                     clear_remote_calibrations(model, actions, true);
                                 }
@@ -2888,7 +2921,7 @@ pub(crate) fn calibration_overlay_tick(model: &mut Model, actions: &UnboundedSen
                 .is_some_and(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration);
             if model.calibration.any_previewed()
                 && !cue_active
-                && model.calibration.last_send.elapsed() > Duration::from_millis(2500)
+                && model.calibration.last_cue_seen.elapsed() > Duration::from_millis(750)
             {
                 finish_source_session(model, actions);
             }
@@ -2903,6 +2936,9 @@ pub(crate) fn calibration_overlay_tick(model: &mut Model, actions: &UnboundedSen
             if let Some(request) = request {
                 match request.action.as_str() {
                     "save" | "reset" => {
+                        if request.action == "save" {
+                            flush_preview_frame(model, actions);
+                        }
                         let _ = actions.send(Action::RelayCalibration {
                             session: request.session,
                             action: request.action.clone(),
@@ -3199,6 +3235,7 @@ mod tests {
                 local_owns_cursor: false,
                 last_sent_cursor: None,
                 pending_preview: false,
+                last_pointer: None,
                 last_seen: std::time::Instant::now(),
             },
         );
@@ -3281,6 +3318,7 @@ mod tests {
                 local_owns_cursor: false,
                 last_sent_cursor: None,
                 pending_preview: false,
+                last_pointer: None,
                 last_seen: std::time::Instant::now(),
             },
         );
@@ -5153,14 +5191,14 @@ mod tests {
         model.server.status.local_peer_id = peer_hex(local);
         model.server.status.calibration_pointer = Some(limina_ipc::CalibrationPointerView {
             peer: peer_hex(remote),
-            output: 1,
+            output: 0,
             x_norm: 250,
             y_norm: 750,
             seq: 3,
         });
-        assert_eq!(remote_pointer_position(&model, 1), Some((250, 750)));
+        assert_eq!(remote_pointer_position(&model, 0), Some((250, 750)));
         assert_eq!(
-            remote_pointer_position(&model, 0),
+            remote_pointer_position(&model, 1),
             None,
             "the crosshair must not leak onto another physical output"
         );
@@ -5172,7 +5210,7 @@ mod tests {
             .expect("pointer")
             .peer = peer_hex(local);
         assert_eq!(
-            remote_pointer_position(&model, 1),
+            remote_pointer_position(&model, 0),
             None,
             "a local pointer is not a remote crosshair"
         );
@@ -5208,6 +5246,7 @@ mod tests {
             }],
         }];
         model.calibration.begin();
+        let expected_session = model.calibration.session;
         let output = calibration_outputs(&model)
             .into_iter()
             .next()
@@ -5224,8 +5263,7 @@ mod tests {
         while let Ok(action) = received.try_recv() {
             match action {
                 Action::RelayCalibration { session, action } => {
-                    cancel = session == model.calibration.session.max(1) && action == "cancel"
-                        || action == "cancel";
+                    cancel = session == expected_session && action == "cancel";
                 }
                 Action::CalibrationEnd { .. } => ended = true,
                 _ => {}

@@ -718,8 +718,12 @@ impl WinitApp {
             return;
         }
         self.sync_overlay_windows(event_loop, &specs);
-        if self.overlays.is_empty() {
-            tracing::error!("no calibration overlay window could be created");
+        if self.overlays.len() != specs.len() {
+            tracing::error!(
+                created = self.overlays.len(),
+                expected = specs.len(),
+                "could not create every calibration overlay window"
+            );
             layout::cancel_calibration(&mut model, &self.actions);
             self.commit_overlay_model(&before, &model);
             self.reveal_main_window();

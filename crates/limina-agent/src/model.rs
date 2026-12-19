@@ -172,6 +172,7 @@ pub(crate) struct RemoteCalibration {
     pub(crate) local_owns_cursor: bool,
     pub(crate) last_sent_cursor: Option<u16>,
     pub(crate) pending_preview: bool,
+    pub(crate) last_pointer: Option<(u16, u16)>,
     /// Last status snapshot that carried this seam's cue. Passive overlays
     /// disappear if the source stops refreshing the seam.
     pub(crate) last_seen: Instant,
@@ -183,15 +184,6 @@ pub(crate) struct OverlayRestore {
     pub(crate) position: Option<[f32; 2]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct SavedCalibrationAnchors {
-    pub(crate) span: [f64; 4],
-    pub(crate) anchors: [f32; 4],
-}
-
-/// Live source draft for one seam. A global calibration session edits every
-/// seam adjacent to a local output at once, so preview coalescing and drag
-/// state belong to the seam rather than to the session.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CalibrationSeamDraft {
     pub(crate) values: [f32; 4],
@@ -208,6 +200,7 @@ pub(crate) struct CalibrationSeamDraft {
     pub(crate) local_cursor: Option<f32>,
     pub(crate) local_owns_cursor: bool,
     pub(crate) last_sent_cursor: Option<u16>,
+    pub(crate) last_pointer: Option<(u16, u16)>,
 }
 
 impl Default for CalibrationSeamDraft {
@@ -227,6 +220,7 @@ impl Default for CalibrationSeamDraft {
             local_cursor: None,
             local_owns_cursor: false,
             last_sent_cursor: None,
+            last_pointer: None,
         }
     }
 }
@@ -246,6 +240,7 @@ impl CalibrationSeamDraft {
         self.local_cursor = None;
         self.local_owns_cursor = false;
         self.last_sent_cursor = None;
+        self.last_pointer = None;
     }
 }
 
@@ -255,8 +250,6 @@ pub(crate) struct CalibrationUi {
     /// Source drafts keyed by seam. Every overlay output draws only the seams
     /// that touch it, and each seam keeps its own latest preview.
     pub(crate) drafts: std::collections::HashMap<limina_layout::SeamKey, CalibrationSeamDraft>,
-    pub(crate) saved_anchors:
-        std::collections::HashMap<limina_layout::SeamKey, SavedCalibrationAnchors>,
     pub(crate) session: u64,
     pub(crate) last: Instant,
     pub(crate) last_send: Instant,
@@ -275,6 +268,7 @@ pub(crate) struct CalibrationUi {
     pub(crate) remotes: std::collections::HashMap<limina_layout::SeamKey, RemoteCalibration>,
     /// Sequence of the status cue whose full seam snapshot was last applied.
     pub(crate) last_cue_sequence: u64,
+    pub(crate) last_cue_seen: Instant,
     pub(crate) remote_ignore_until: Option<Instant>,
     next_session: u64,
 }
@@ -284,7 +278,6 @@ impl Default for CalibrationUi {
         Self {
             open: false,
             drafts: std::collections::HashMap::new(),
-            saved_anchors: std::collections::HashMap::new(),
             session: 0,
             last: Instant::now(),
             last_send: Instant::now(),
@@ -295,17 +288,25 @@ impl Default for CalibrationUi {
             fallback_restore_attempts: 0,
             remotes: std::collections::HashMap::new(),
             last_cue_sequence: 0,
+            last_cue_seen: Instant::now(),
             remote_ignore_until: None,
-            next_session: 1,
+            next_session: session_nonce(),
         }
     }
 }
 
+fn session_nonce() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64 | 1)
+        .unwrap_or(1)
+}
+
 impl CalibrationUi {
     pub(crate) fn begin(&mut self) {
-        self.next_session = self.next_session.saturating_add(1);
-        self.open = true;
         self.session = self.next_session;
+        self.next_session = self.next_session.wrapping_add(1);
+        self.open = true;
         self.last = Instant::now();
         self.last_send = Instant::now() - Duration::from_secs(1);
         self.gesture_sent = false;
@@ -315,6 +316,7 @@ impl CalibrationUi {
         self.fallback_restore_attempts = 0;
         self.remotes.clear();
         self.last_cue_sequence = 0;
+        self.last_cue_seen = Instant::now();
         self.drafts.clear();
     }
 
