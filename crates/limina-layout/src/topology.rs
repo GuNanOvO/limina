@@ -175,7 +175,10 @@ impl Topology {
                 ))
         });
         self.announce.author = local;
-        self.bump();
+        if let Err(err) = self.bump() {
+            self.announce = previous;
+            return Err(err);
+        }
         if let Err(err) = validate_topology(&self.announce) {
             self.announce = previous;
             return Err(err);
@@ -229,7 +232,10 @@ impl Topology {
                 ))
         });
         self.announce.author = local;
-        self.bump();
+        if let Err(err) = self.bump() {
+            self.announce = previous;
+            return Err(err);
+        }
         if let Err(err) = validate_topology(&self.announce) {
             self.announce = previous;
             return Err(err);
@@ -243,6 +249,7 @@ impl Topology {
         key: &SeamKey,
     ) -> Result<Option<TopologyAnnounce>, LayoutError> {
         let before = self.announce.alignments.len();
+        let previous = self.announce.clone();
         self.announce
             .alignments
             .retain(|calibration| &calibration.key != key);
@@ -250,7 +257,10 @@ impl Topology {
             return Ok(None);
         }
         self.announce.author = local;
-        self.bump();
+        if let Err(err) = self.bump() {
+            self.announce = previous;
+            return Err(err);
+        }
         Ok(Some(self.announcement()))
     }
 
@@ -336,7 +346,7 @@ impl Topology {
             });
             self.announce.nodes.sort_by_key(|node| node.peer.0);
         }
-        self.bump();
+        self.bump()?;
         Ok(Some(self.announcement()))
     }
 
@@ -452,7 +462,7 @@ impl Topology {
         self.announce.edges = edges;
         self.prune_alignments();
         self.announce.author = local;
-        self.bump();
+        self.bump()?;
         Ok(Some(self.announcement()))
     }
 
@@ -541,7 +551,10 @@ impl Topology {
         self.announce.edges = seams;
         self.prune_alignments();
         self.announce.author = local;
-        self.bump();
+        if let Err(err) = self.bump() {
+            self.announce = previous;
+            return Err(err);
+        }
         if let Err(err) = validate_topology(&self.announce) {
             self.announce = previous;
             return Err(err);
@@ -571,7 +584,7 @@ impl Topology {
         }
         self.announce.aligned = aligned;
         self.announce.author = local;
-        self.bump();
+        self.bump()?;
         Ok(Some(self.announcement()))
     }
 
@@ -598,7 +611,7 @@ impl Topology {
         node.x = x;
         node.y = y;
         self.announce.author = local;
-        self.bump();
+        self.bump()?;
         Ok(Some(self.announcement()))
     }
 
@@ -718,7 +731,7 @@ impl Topology {
         self.announce
             .edges
             .sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
-        self.bump();
+        self.bump()?;
         if let Err(err) = validate_topology(&self.announce) {
             // A bridge can be rejected by a concurrent/shape invariant. The
             // member still left: fall back to removing the node and its edges
@@ -810,7 +823,7 @@ impl Topology {
             return Ok(None);
         }
         node.presence = presence;
-        self.bump();
+        self.bump()?;
         Ok(Some(self.announcement()))
     }
 
@@ -910,7 +923,10 @@ impl Topology {
             .sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
         self.prune_alignments();
         self.announce.author = local;
-        self.bump();
+        if let Err(err) = self.bump() {
+            self.announce = previous;
+            return Err(err);
+        }
         if let Err(err) = validate_topology(&self.announce) {
             self.announce = previous;
             return Err(err);
@@ -986,7 +1002,7 @@ impl Topology {
         }
         self.prune_alignments();
         self.announce.author = local;
-        self.bump();
+        self.bump()?;
         Ok(Some(self.announcement()))
     }
 
@@ -1098,11 +1114,12 @@ impl Topology {
         }
     }
 
-    fn bump(&mut self) {
-        self.announce.revision = self.announce.revision.saturating_add(1);
-        if self.announce.revision == u64::MAX {
-            self.announce.revision = u64::MAX - 1;
+    fn bump(&mut self) -> Result<(), LayoutError> {
+        if self.announce.revision >= u64::MAX - 1 {
+            return Err(LayoutError::TopologyRevisionOverflow);
         }
+        self.announce.revision += 1;
+        Ok(())
     }
 }
 
@@ -1355,11 +1372,18 @@ mod tests {
         );
         assert_eq!(topology.announcement(), settled);
 
-        topology.announce.revision = u64::MAX;
-        let saturated = topology
-            .set_calibrations(a, vec![ab_calibration])
-            .expect("saturated revision");
-        assert_eq!(saturated.revision, u64::MAX - 1);
+        topology.announce.revision = u64::MAX - 1;
+        let settled = topology.announcement();
+        assert_eq!(
+            topology.set_calibrations(a, vec![ab_calibration.clone()]),
+            Err(LayoutError::TopologyRevisionOverflow)
+        );
+        assert_eq!(topology.announcement(), settled);
+        assert_eq!(
+            topology.clear_calibration(a, &ab),
+            Err(LayoutError::TopologyRevisionOverflow)
+        );
+        assert_eq!(topology.announcement(), settled);
     }
 
     #[test]
