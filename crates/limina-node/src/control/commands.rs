@@ -215,6 +215,8 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             v0,
             v1,
             cursor,
+            x_norm,
+            y_norm,
         } => {
             let _ = context
                 .events
@@ -226,6 +228,8 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
                     v0,
                     v1,
                     cursor,
+                    x_norm,
+                    y_norm,
                 })
                 .await;
             Outcome::Reply(Reply::ok("calibration preview", None))

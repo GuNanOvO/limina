@@ -295,6 +295,10 @@ pub enum Command {
         v1: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x_norm: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y_norm: Option<u16>,
     },
     /// End a live calibration draft and clear its overlays.
     CalibrationEnd {

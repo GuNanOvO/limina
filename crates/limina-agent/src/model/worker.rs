@@ -37,6 +37,8 @@ enum ControlJob {
         v0: u16,
         v1: u16,
         cursor: Option<u16>,
+        x_norm: Option<u16>,
+        y_norm: Option<u16>,
     },
     CalibrationEnd {
         session: u64,
@@ -445,6 +447,8 @@ async fn run_control_task(
                 v0,
                 v1,
                 cursor,
+                x_norm,
+                y_norm,
             } => {
                 let _ = control(
                     &socket,
@@ -457,6 +461,8 @@ async fn run_control_task(
                         v0,
                         v1,
                         cursor,
+                        x_norm,
+                        y_norm,
                     },
                 )
                 .await;
@@ -1065,6 +1071,8 @@ pub async fn worker(
                 v0,
                 v1,
                 cursor,
+                x_norm,
+                y_norm,
             } => {
                 let _ = control_tx.send(ControlJob::CalibrationPreview {
                     session,
@@ -1075,6 +1083,8 @@ pub async fn worker(
                     v0,
                     v1,
                     cursor,
+                    x_norm,
+                    y_norm,
                 });
             }
             Action::CalibrationEnd { session } => {

@@ -33,6 +33,8 @@ pub(super) struct PreviewDraft {
     pub v0: u16,
     pub v1: u16,
     pub cursor: Option<u16>,
+    pub x_norm: Option<u16>,
+    pub y_norm: Option<u16>,
 }
 
 pub(super) struct RemotePreview {
@@ -271,6 +273,8 @@ impl Runtime {
             v0,
             v1,
             cursor,
+            x_norm,
+            y_norm,
         } = draft;
         if session == 0 || !valid_range(u0, u1, v0, v1) || !seam_exists(self, &seam) {
             return;
@@ -313,7 +317,7 @@ impl Runtime {
         }
         self.mesh
             .broadcast(MeshMessage::CalibrationDraft {
-                network,
+                network: network.clone(),
                 session: wire,
                 seq: global_seq,
                 owner: self.local,
@@ -325,6 +329,23 @@ impl Runtime {
                 active: true,
             })
             .await;
+        if let (Some(x_norm), Some(y_norm), Some(local)) = (x_norm, y_norm, local_end(self, &seam))
+            && x_norm <= 1000
+            && y_norm <= 1000
+        {
+            self.mesh
+                .broadcast(MeshMessage::CalibrationPointer {
+                    network,
+                    session: wire,
+                    owner: self.local,
+                    seq: global_seq,
+                    output: local.output,
+                    x_norm,
+                    y_norm,
+                    active: true,
+                })
+                .await;
+        }
         let wire_cursor = cursor.map(|cursor| cursor.min(1000));
         let Some(other) = peer_end(self, &seam) else {
             return;

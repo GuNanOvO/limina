@@ -1254,6 +1254,8 @@ fn calibration_panel(
                     v0,
                     v1,
                     cursor: None,
+                    x_norm: None,
+                    y_norm: None,
                 });
                 state.previewed = Some(ranges);
                 state.last_preview = Instant::now();
@@ -2200,6 +2202,8 @@ fn send_overlay_preview(
         v0: ranges[2],
         v1: ranges[3],
         cursor,
+        x_norm: None,
+        y_norm: None,
     });
     state.last_ranges = Some(ranges);
     if cursor.is_some() {
@@ -2617,6 +2621,20 @@ fn remote_overlay_interactions(
     } else {
         (remote.peer_start, remote.peer_end, remote.start, remote.end)
     };
+    let pointer = ui.input(|input| input.pointer.hover_pos().or(input.pointer.interact_pos()));
+    let normalize = |value: f32, start: f32, extent: f32| {
+        (((value - start) / extent.max(1.0)) * 1000.0)
+            .round()
+            .clamp(0.0, 1000.0) as u16
+    };
+    let (x_norm, y_norm) = pointer
+        .map(|pos| {
+            (
+                normalize(pos.x, rect.min.x, rect.width()),
+                normalize(pos.y, rect.min.y, rect.height()),
+            )
+        })
+        .unzip();
     let _ = actions.send(Action::CalibrationPreview {
         session: remote.session,
         seq: remote.sequence.saturating_add(1),
@@ -2626,6 +2644,8 @@ fn remote_overlay_interactions(
         v0,
         v1,
         cursor: local_cursor,
+        x_norm,
+        y_norm,
     });
     remote.sequence = remote.sequence.saturating_add(1);
     remote.last_send = Instant::now();
