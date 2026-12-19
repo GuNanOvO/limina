@@ -194,6 +194,13 @@ impl Topology {
         if calibrations.is_empty() {
             return Ok(self.announcement());
         }
+        let mut keys = std::collections::HashSet::new();
+        if calibrations
+            .iter()
+            .any(|calibration| !keys.insert(calibration.key.clone()))
+        {
+            return Err(LayoutError::InvalidCalibration);
+        }
         if calibrations
             .iter()
             .any(|calibration| !self.seam_exists(&calibration.key))
@@ -1287,15 +1294,72 @@ mod tests {
             )
             .expect("calibration")
         };
+        let ab_calibration = calibration(ab.clone(), 0, 1920);
+        let bc_calibration = calibration(bc.clone(), 1920, 3840);
         let before = topology.revision();
         let announce = topology
-            .set_calibrations(
-                a,
-                vec![calibration(ab, 0, 1920), calibration(bc, 1920, 3840)],
-            )
+            .set_calibrations(a, vec![ab_calibration.clone(), bc_calibration.clone()])
             .expect("atomic set");
         assert_eq!(announce.revision, before + 1);
         assert_eq!(topology.calibrations().len(), 2);
+
+        let settled = topology.announcement();
+        let missing = SeamKey::new(
+            SeamEnd {
+                peer: a,
+                output: 0,
+                side: Side::Right,
+            },
+            SeamEnd {
+                peer: c,
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        assert!(
+            topology
+                .set_calibrations(a, vec![calibration(missing, 0, 1920)])
+                .is_err()
+        );
+        assert_eq!(topology.announcement(), settled);
+
+        let mut invalid = ab_calibration.clone();
+        invalid.u0 = invalid.u1;
+        assert!(topology.set_calibrations(a, vec![invalid]).is_err());
+        assert_eq!(topology.announcement(), settled);
+
+        assert!(
+            topology
+                .set_calibrations(a, vec![ab_calibration.clone(), ab_calibration.clone()])
+                .is_err()
+        );
+        assert_eq!(topology.announcement(), settled);
+
+        let mut replacement = ab_calibration.clone();
+        replacement.u0 = 150.0;
+        replacement.u1 = 850.0;
+        let before_replace = topology.revision();
+        let replaced = topology
+            .set_calibrations(a, vec![replacement])
+            .expect("replace existing calibration");
+        assert_eq!(replaced.revision, before_replace + 1);
+        assert_eq!(topology.calibrations().len(), 2);
+        assert_eq!(topology.calibration(&ab).expect("ab").u0, 150.0);
+
+        let settled = topology.announcement();
+        assert_eq!(
+            topology
+                .set_calibrations(a, Vec::new())
+                .expect("empty batch"),
+            settled
+        );
+        assert_eq!(topology.announcement(), settled);
+
+        topology.announce.revision = u64::MAX;
+        let saturated = topology
+            .set_calibrations(a, vec![ab_calibration])
+            .expect("saturated revision");
+        assert_eq!(saturated.revision, u64::MAX - 1);
     }
 
     #[test]
