@@ -195,16 +195,16 @@ fn draw_progress_bar(ui: &mut egui::Ui, progress: f32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, canvas());
+    painter.rect_filled(rect, RECT_RADIUS, canvas());
     let filled = egui::Rect::from_min_size(
         rect.min,
         egui::vec2(rect.width() * progress.clamp(0.0, 1.0), rect.height()),
     );
-    painter.rect_filled(filled, 0.0, ink());
+    painter.rect_filled(filled, RECT_RADIUS, accent());
     painter.rect_stroke(
         rect,
-        0.0,
-        egui::Stroke::new(1.0_f32, ink()),
+        RECT_RADIUS,
+        egui::Stroke::new(1.0_f32, border()),
         egui::StrokeKind::Inside,
     );
 }
@@ -244,7 +244,7 @@ impl AgentApp {
     ) {
         Self::pairing_back(ui, actions);
         ui.add_space(18.0);
-        ui.label(display(t(Key::PairingTitle), 32.0));
+        ui.label(type_text(TypeRole::PageTitle, t(Key::PairingTitle)));
         ui.add_space(6.0);
         ui.label(body(t(Key::PairingDescription)));
         if model.public_network {
@@ -252,21 +252,20 @@ impl AgentApp {
             AgentApp::public_network_warning(ui, model, actions);
         }
         ui.add_space(18.0);
-        let width = ui.available_width();
-        if Self::primary_button(
+        if Self::prominent_button(
             ui,
             icons::with_text(Glyph::Monitor, t(Key::PairingShowCodeHere)),
-            width,
         )
         .clicked()
         {
             let _ = actions.send(Action::StartPairing);
         }
-        ui.add_space(10.0);
-        if Self::secondary_button(
+        ui.add_space(SPACE_2);
+        if Self::secondary_button_width_enabled(
             ui,
             icons::with_text(Glyph::Add, t(Key::PairingPairDevice)),
-            width,
+            ControlWidth::Fill,
+            true,
         )
         .clicked()
         {
@@ -282,7 +281,7 @@ impl AgentApp {
         Self::pairing_back(ui, actions);
         ui.add_space(18.0);
         let (title, new_network) = invite_context(model);
-        ui.label(display(&title, 32.0));
+        ui.label(type_text(TypeRole::PageTitle, &title));
         if new_network {
             ui.add_space(6.0);
             ui.label(body(t(Key::PairingNewNetworkHint)));
@@ -302,12 +301,11 @@ impl AgentApp {
             if expired {
                 card_frame()
                     .stroke(egui::Stroke::new(1.0_f32, error_tone()))
-                    .inner_margin(egui::Margin::same(24))
+                    .inner_margin(egui::Margin::same(SPACE_6 as i8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            egui::RichText::new(t(Key::PairingCodeExpired))
-                                .size(BODY_SIZE)
+                            type_text(TypeRole::Body, t(Key::PairingCodeExpired))
                                 .color(error_tone()),
                         );
                     });
@@ -315,7 +313,7 @@ impl AgentApp {
                 egui::Frame::new()
                     .fill(accent())
                     .corner_radius(CORNER_RADIUS)
-                    .inner_margin(egui::Margin::same(24))
+                    .inner_margin(egui::Margin::same(SPACE_6 as i8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
@@ -325,12 +323,16 @@ impl AgentApp {
                                 .color(on_accent()),
                         );
                         ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(grouped_code(&pairing.code))
-                                .monospace()
-                                .size(40.0)
-                                .color(on_accent()),
-                        );
+                        ui.scope(|ui| {
+                            ui.style_mut().interaction.selectable_labels = true;
+                            ui.add(
+                                egui::Label::new(
+                                    type_text(TypeRole::HeroCode, grouped_code(&pairing.code))
+                                        .color(on_accent()),
+                                )
+                                .selectable(true),
+                            );
+                        });
                         ui.add_space(10.0);
                         if let Some(progress) =
                             pairing_code_progress(pairing.expires_at_unix_ms, now_ms)
@@ -414,7 +416,7 @@ impl AgentApp {
     fn pairing_join_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
         Self::pairing_back(ui, actions);
         ui.add_space(18.0);
-        ui.label(display(t(Key::PairingPairDevice), 32.0));
+        ui.label(type_text(TypeRole::PageTitle, t(Key::PairingPairDevice)));
         ui.add_space(6.0);
         ui.label(body(t(Key::PairingDeviceDescription)));
         if model.public_network {
@@ -491,7 +493,7 @@ impl AgentApp {
                     egui::TextEdit::singleline(&mut model.code)
                         .hint_text(egui::RichText::new("1234 5678").color(muted_tone()))
                         .char_limit(12)
-                        .font(egui::FontId::new(15.0, egui::FontFamily::Monospace))
+                        .font(TypeRole::Mono.font_id())
                         .frame(false)
                         .desired_width(f32::INFINITY),
                 );
@@ -511,10 +513,9 @@ impl AgentApp {
             PairingStage::None => model.busy.then_some(Key::PairingStageConnecting),
         };
         ui.horizontal_wrapped(|ui| {
-            if Self::primary_button_enabled(
+            if Self::prominent_button_enabled(
                 ui,
                 icons::with_text(Glyph::ArrowRight, t(Key::PairingConnect)),
-                120.0,
                 ready,
             )
             .clicked()

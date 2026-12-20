@@ -105,7 +105,6 @@ fn init_logging() -> PathBuf {
     PathBuf::from("disabled")
 }
 
-const CAPTURE_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(15);
 const WINDOW_SIZE_SAVE_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
@@ -304,6 +303,67 @@ impl OverlayWindow {
     }
 }
 
+/// Dedicated tier-1 shortcut editor window. It shares the GL display with the
+/// main shell but owns its own winit window, egui context, and painter so the
+/// 960×480 physical keyboard can be shown independently.
+struct ShortcutWindow {
+    window: Arc<Window>,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    surface: glutin::surface::Surface<WindowSurface>,
+    painter: egui_glow::Painter,
+    shown: bool,
+    close_requested: bool,
+    focused: bool,
+}
+
+impl ShortcutWindow {
+    fn render(&mut self, gl: &GlState, model: &mut Model) -> Result<(), String> {
+        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            crate::ui::views::settings::shortcuts::shortcut_child_editor(ctx, model);
+        });
+        self.egui_state
+            .handle_platform_output(&self.window, full_output.platform_output);
+        let primitives = self
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        let size: [u32; 2] = self.window.inner_size().into();
+        if size[0] == 0 || size[1] == 0 {
+            return Ok(());
+        }
+        gl.context
+            .make_current(&self.surface)
+            .map_err(|err| format!("shortcut window context: {err}"))?;
+        self.painter.clear(size, crate::ui::canvas_clear_color());
+        self.painter.paint_and_update_textures(
+            size,
+            full_output.pixels_per_point,
+            &primitives,
+            &full_output.textures_delta,
+        );
+        self.surface
+            .swap_buffers(&gl.context)
+            .map_err(|err| format!("shortcut window swap: {err}"))?;
+        if !self.shown {
+            self.shown = true;
+            self.window.set_visible(true);
+            self.window.focus_window();
+        }
+        Ok(())
+    }
+}
+
+fn shortcut_window_dimensions(monitor_width: f64, monitor_height: f64) -> Option<(f32, f32)> {
+    if monitor_width < 920.0 || monitor_height < 360.0 {
+        return None;
+    }
+    Some((
+        960.0_f64.min(monitor_width) as f32,
+        480.0_f64.min(monitor_height) as f32,
+    ))
+}
+
 struct WinitApp {
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
@@ -316,6 +376,8 @@ struct WinitApp {
     window: Option<Arc<Window>>,
     gl: Option<GlState>,
     overlays: Vec<OverlayWindow>,
+    shortcut_window: Option<ShortcutWindow>,
+    shortcut_window_failed: bool,
     viewport_info: egui::ViewportInfo,
     proxy: EventLoopProxy<ShellEvent>,
     modifiers: u8,
@@ -323,7 +385,6 @@ struct WinitApp {
     resize_edge: Option<platform::ResizeEdge>,
     shortcuts: platform::ShortcutsInhibitor,
     capture_active: bool,
-    last_capture_activity: Instant,
     scroll_normalizer: ScrollNormalizer,
     pending_repaint: Option<Instant>,
     pending_size_save: Option<Instant>,
@@ -548,6 +609,8 @@ impl WinitApp {
             window: None,
             gl: None,
             overlays: Vec::new(),
+            shortcut_window: None,
+            shortcut_window_failed: false,
             viewport_info: egui::ViewportInfo::default(),
             proxy,
             modifiers: 0,
@@ -555,7 +618,6 @@ impl WinitApp {
             resize_edge: None,
             shortcuts: platform::ShortcutsInhibitor::new(),
             capture_active: false,
-            last_capture_activity: Instant::now(),
             scroll_normalizer: ScrollNormalizer::default(),
             pending_repaint: None,
             pending_size_save: None,
@@ -626,12 +688,311 @@ impl WinitApp {
         }
     }
 
+    fn create_shortcut_window(
+        &self,
+        event_loop: &ActiveEventLoop,
+        monitor: &egui_winit::winit::monitor::MonitorHandle,
+        dimensions: (f32, f32),
+    ) -> Result<ShortcutWindow, String> {
+        let gl = self.gl.as_ref().ok_or("OpenGL state is not initialized")?;
+        let (width, height) = dimensions;
+        let scale = monitor.scale_factor().max(0.01);
+        let monitor_size = monitor.size();
+        let monitor_pos = monitor.position();
+        let logical_x = (f64::from(monitor_pos.x)
+            + (f64::from(monitor_size.width) - f64::from(width) * scale) / 2.0)
+            / scale;
+        let logical_y = (f64::from(monitor_pos.y)
+            + (f64::from(monitor_size.height) - f64::from(height) * scale) / 2.0)
+            / scale;
+        let builder = egui::ViewportBuilder::default()
+            .with_title(format!("Limina · {}", t(Key::SettingsShortcutsModalTitle)))
+            .with_inner_size([width, height])
+            .with_position([logical_x as f32, logical_y as f32])
+            .with_min_inner_size([560.0, 360.0])
+            .with_resizable(true)
+            .with_visible(false)
+            .with_active(true);
+        let egui_ctx = egui::Context::default();
+        AgentApp::install_style(&egui_ctx);
+        AgentApp::apply_theme(&egui_ctx, self.settings.theme, self.system_dark);
+        let attributes = egui_winit::create_winit_window_attributes(&egui_ctx, builder.clone());
+        let window = event_loop
+            .create_window(attributes)
+            .map_err(|err| format!("shortcut window: {err}"))?;
+        let window = Arc::new(window);
+        egui_winit::apply_viewport_builder_to_window(&egui_ctx, &window, &builder);
+        let raw_window_handle = window
+            .window_handle()
+            .map_err(|err| format!("shortcut window raw handle: {err}"))?
+            .as_raw();
+        let size = window.inner_size();
+        let surface_width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
+        let surface_height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
+        let surface_attributes = SurfaceAttributesBuilder::<WindowSurface>::new().build(
+            raw_window_handle,
+            surface_width,
+            surface_height,
+        );
+        // SAFETY: raw_window_handle belongs to the live shortcut window and
+        // the surface is created on the same GUI thread as that window.
+        let surface = unsafe {
+            gl.config
+                .display()
+                .create_window_surface(&gl.config, &surface_attributes)
+        }
+        .map_err(|err| format!("shortcut window surface: {err}"))?;
+        if let Err(err) = surface.set_swap_interval(&gl.context, SwapInterval::DontWait) {
+            tracing::debug!(%err, "could not set shortcut window swap interval");
+        }
+        gl.context
+            .make_current(&surface)
+            .map_err(|err| format!("shortcut window make-current: {err}"))?;
+        let display = gl.config.display();
+        // SAFETY: the surface's context is current on this thread and the
+        // loader queries the live GL display that created it.
+        let glow_context = Arc::new(unsafe {
+            glow::Context::from_loader_function_cstr(move |symbol| {
+                display.get_proc_address(symbol) as *const _
+            })
+        });
+        let painter = match egui_glow::Painter::new(glow_context, "", None, true) {
+            Ok(painter) => painter,
+            Err(err) => {
+                let _ = gl.context.make_current(&gl.surface);
+                return Err(format!("shortcut window painter: {err}"));
+            }
+        };
+        let proxy = self.proxy.clone();
+        egui_ctx.set_request_repaint_callback(move |info| {
+            let _ = proxy.send_event(ShellEvent::Repaint(Instant::now() + info.delay));
+        });
+        let max_texture_side = painter.max_texture_side();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            event_loop,
+            Some(window.scale_factor() as f32),
+            event_loop.system_theme(),
+            Some(max_texture_side),
+        );
+        Ok(ShortcutWindow {
+            window,
+            egui_ctx,
+            egui_state,
+            surface,
+            painter,
+            shown: false,
+            close_requested: false,
+            focused: false,
+        })
+    }
+
+    fn sync_shortcut_window(&mut self, event_loop: &ActiveEventLoop) {
+        let capturing = self
+            .model
+            .lock()
+            .map(|model| model.shortcut_capture.is_some() || model.emergency_capture.is_some())
+            .unwrap_or(false);
+        if !capturing {
+            self.shortcut_window_failed = false;
+        }
+        let monitor = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next());
+        let dimensions = monitor.as_ref().and_then(|monitor| {
+            let scale = monitor.scale_factor().max(0.01);
+            let size = monitor.size();
+            shortcut_window_dimensions(
+                f64::from(size.width) / scale,
+                f64::from(size.height) / scale,
+            )
+        });
+        let want = !self.native_wayland
+            && !self.shortcut_window_failed
+            && capturing
+            && dimensions.is_some()
+            && self.gl.is_some();
+        if want && self.shortcut_window.is_none() {
+            let monitor = monitor.expect("dimensions require a monitor");
+            let dimensions = dimensions.expect("want requires dimensions");
+            match self.create_shortcut_window(event_loop, &monitor, dimensions) {
+                Ok(window) => {
+                    self.shortcut_window_failed = false;
+                    if let Ok(mut model) = self.model.lock() {
+                        model.shortcut_child_active = true;
+                    }
+                    self.shortcut_window = Some(window);
+                    if let Some(main) = self.window.as_ref() {
+                        main.request_redraw();
+                    }
+                    self.request_repaint();
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "could not create independent shortcut window; using inline editor"
+                    );
+                    self.shortcut_window_failed = true;
+                    if let Ok(mut model) = self.model.lock() {
+                        model.shortcut_child_active = false;
+                    }
+                }
+            }
+        } else if !want && self.shortcut_window.is_some() {
+            self.teardown_shortcut_window();
+        } else if !want
+            && let Ok(mut model) = self.model.lock()
+            && model.shortcut_child_active
+        {
+            model.shortcut_child_active = false;
+        }
+    }
+
+    fn teardown_shortcut_window(&mut self) {
+        let Some(mut window) = self.shortcut_window.take() else {
+            return;
+        };
+        if let Some(gl) = self.gl.as_ref() {
+            let _ = gl.context.make_current(&gl.surface);
+        }
+        window.painter.destroy();
+        window.window.set_visible(false);
+        if let Ok(mut model) = self.model.lock() {
+            model.shortcut_child_active = false;
+        }
+        if let Some(main) = self.window.as_ref() {
+            main.request_redraw();
+        }
+        self.request_repaint();
+    }
+
+    fn draw_shortcut_window(&mut self, _event_loop: &ActiveEventLoop) {
+        if self
+            .shortcut_window
+            .as_ref()
+            .is_none_or(|window| window.close_requested)
+        {
+            let before = self.model.lock().map(|model| model.clone()).ok();
+            if let Some(before) = before {
+                let mut model = before.clone();
+                crate::ui::views::settings::shortcuts::cancel_shortcut_capture(&mut model);
+                self.commit_overlay_model(&before, &model);
+            }
+            self.teardown_shortcut_window();
+            return;
+        }
+        let Some(gl) = self.gl.as_ref() else {
+            self.teardown_shortcut_window();
+            return;
+        };
+        let before = match self.model.lock() {
+            Ok(model) => model.clone(),
+            Err(_) => return,
+        };
+        let mut model = before.clone();
+        let theme = self.settings.theme;
+        let system_dark = self.system_dark;
+        let render_result = {
+            let window = self.shortcut_window.as_mut().expect("checked above");
+            AgentApp::apply_theme(&window.egui_ctx, theme, system_dark);
+            window.render(gl, &mut model)
+        };
+        if let Err(err) = render_result {
+            tracing::warn!(%err, "shortcut window frame failed");
+            crate::ui::views::settings::shortcuts::cancel_shortcut_capture(&mut model);
+            self.commit_overlay_model(&before, &model);
+            self.teardown_shortcut_window();
+            return;
+        }
+        let capture_active = model.shortcut_capture.is_some() || model.emergency_capture.is_some();
+        self.commit_overlay_model(&before, &model);
+        if !capture_active {
+            self.teardown_shortcut_window();
+        } else {
+            self.request_repaint();
+        }
+    }
+
+    fn shortcut_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.draw_shortcut_window(event_loop);
+            return;
+        }
+        match &event {
+            WindowEvent::CloseRequested => {
+                if let Some(window) = self.shortcut_window.as_mut() {
+                    window.close_requested = true;
+                }
+                self.request_repaint();
+                return;
+            }
+            WindowEvent::Resized(size) => {
+                if size.width > 0
+                    && size.height > 0
+                    && let Some(gl) = self.gl.as_ref()
+                    && let Some(window) = self.shortcut_window.as_ref()
+                {
+                    let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
+                    let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
+                    let _ = gl.context.make_current(&window.surface);
+                    window.surface.resize(&gl.context, width, height);
+                }
+                self.request_repaint();
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                self.system_dark = matches!(theme, winit::window::Theme::Dark);
+                self.request_repaint();
+            }
+            _ => {}
+        }
+        if let WindowEvent::KeyboardInput {
+            event: key_event, ..
+        } = &event
+        {
+            let consumed = self
+                .model
+                .lock()
+                .map(|mut model| self.queue_raw_shortcut_key(&mut model, key_event))
+                .unwrap_or(false);
+            if consumed {
+                // The raw channel consumed this event; do not let egui-winit
+                // pre-process Ctrl+C/X/V or drop lock/media keys.
+                self.request_repaint();
+                return;
+            }
+        }
+        let focus_change = if let WindowEvent::Focused(focused) = &event {
+            Some(*focused)
+        } else {
+            None
+        };
+        let repaint = match self.shortcut_window.as_mut() {
+            Some(window) => {
+                let handle = window.window.clone();
+                let response = window.egui_state.on_window_event(&handle, &event);
+                if let Some(focused) = focus_change {
+                    window.focused = focused;
+                }
+                response.repaint
+            }
+            None => return,
+        };
+        if focus_change.is_some()
+            && let Some(main) = self.window.as_ref().cloned()
+        {
+            self.update_shortcut_inhibitor(&main);
+        }
+        if repaint {
+            self.request_repaint();
+        }
+    }
+
     fn commit_overlay_model(&self, before: &Model, after: &Model) {
         if let Ok(mut real) = self.model.lock() {
             crate::ui::merge_ui_changes(&mut real, before, after);
         }
     }
-
     fn sync_overlay_windows(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1274,33 +1635,63 @@ impl WinitApp {
         }
     }
 
+    /// Consume a physical key before egui-winit can filter it. The UI receives
+    /// it from the lossless queue and decides whether it edits the chord.
+    fn queue_raw_shortcut_key(
+        &self,
+        model: &mut Model,
+        event: &egui_winit::winit::event::KeyEvent,
+    ) -> bool {
+        use egui_winit::winit::event::ElementState as WinitElementState;
+        use egui_winit::winit::keyboard::PhysicalKey;
+        let PhysicalKey::Code(code) = event.physical_key else {
+            return false;
+        };
+        let active = model.shortcut_recording
+            && !model.shortcut_text_focused
+            && (model.shortcut_capture.is_some() || model.emergency_capture.is_some());
+        if !active {
+            return false;
+        }
+        let pressed = match event.state {
+            WinitElementState::Pressed => true,
+            WinitElementState::Released => false,
+        };
+        if pressed && event.repeat {
+            return true;
+        }
+        if let Some(name) = platform::shortcut_key_name(code) {
+            model.raw_shortcut_events.push((name.to_owned(), pressed));
+        }
+        true
+    }
+
+    fn record_raw_shortcut_key(&mut self, event: &egui_winit::winit::event::KeyEvent) -> bool {
+        let consumed = self
+            .model
+            .lock()
+            .map(|mut model| self.queue_raw_shortcut_key(&mut model, event))
+            .unwrap_or(false);
+        if consumed {
+            self.request_repaint();
+        }
+        consumed
+    }
+
     fn update_shortcut_inhibitor(&mut self, window: &Window) {
         let capturing = self
             .model
             .lock()
             .map(|model| model.shortcut_capture.is_some() || model.emergency_capture.is_some())
             .unwrap_or(false);
-        if capturing && !self.capture_active {
-            self.last_capture_activity = Instant::now();
-        }
+        let target = self
+            .shortcut_window
+            .as_ref()
+            .map(|window| Arc::clone(&window.window));
+        let target = target.as_deref().unwrap_or(window);
         self.capture_active = capturing;
         self.shortcuts
-            .set_active(window, capturing && window.has_focus());
-    }
-
-    fn clear_capture(&mut self, window: Option<&Window>) {
-        if let Ok(mut model) = self.model.lock() {
-            model.shortcut_capture = None;
-            model.emergency_capture = None;
-        }
-        self.capture_active = false;
-        self.modifiers = 0;
-        platform::store_shortcut_modifier_mask(&self.egui_ctx, 0);
-        self.shortcuts.release();
-        if let Some(window) = window {
-            window.request_redraw();
-        }
-        self.request_repaint();
+            .set_active(target, capturing && target.has_focus());
     }
 
     fn handle_accesskit(&mut self, event: egui_winit::accesskit_winit::Event) {
@@ -1375,6 +1766,14 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
         window_id: WindowId,
         mut event: WindowEvent,
     ) {
+        if self
+            .shortcut_window
+            .as_ref()
+            .is_some_and(|window| window.window.id() == window_id)
+        {
+            self.shortcut_window_event(event_loop, event);
+            return;
+        }
         if let Some(index) = self
             .overlays
             .iter()
@@ -1398,16 +1797,16 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
                     key_event.physical_key,
                     key_event.state,
                 );
-                self.last_capture_activity = Instant::now();
+                if self.record_raw_shortcut_key(key_event) {
+                    return;
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = Some(*position);
-                self.last_capture_activity = Instant::now();
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_pos = None;
                 self.resize_edge = None;
-                self.last_capture_activity = Instant::now();
                 window.set_cursor(egui_winit::winit::window::CursorIcon::Default);
             }
             WindowEvent::Focused(false) => {
@@ -1420,7 +1819,6 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
             }
             WindowEvent::Focused(true) => {
                 self.focused = true;
-                self.last_capture_activity = Instant::now();
                 self.request_repaint();
             }
             WindowEvent::ThemeChanged(theme) => {
@@ -1429,9 +1827,7 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
             }
             WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. }
-            | WindowEvent::Touch(_) => {
-                self.last_capture_activity = Instant::now();
-            }
+            | WindowEvent::Touch(_) => {}
             _ => {}
         }
         match &event {
@@ -1503,6 +1899,7 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_shortcut_window(event_loop);
         #[cfg(windows)]
         if self.overlays.is_empty() {
             self.sync_window_visibility();
@@ -1511,6 +1908,9 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
         let mut control_flow = ControlFlow::Wait;
         if let Some(when) = self.pending_repaint {
             if when <= now {
+                if let Some(child) = self.shortcut_window.as_ref() {
+                    child.window.request_redraw();
+                }
                 if self.overlays.is_empty() {
                     if let Some(window) = self.window.as_ref() {
                         window.request_redraw();
@@ -1532,21 +1932,11 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
         {
             self.flush_pending_size_save();
         }
-        if self.capture_active
-            && now.duration_since(self.last_capture_activity) >= CAPTURE_INACTIVITY_TIMEOUT
-        {
-            let window = self.window.as_ref().cloned();
-            self.clear_capture(window.as_deref());
-        }
         let mut next = match control_flow {
             ControlFlow::WaitUntil(deadline) => Some(deadline),
             _ => None,
         };
         if let Some(deadline) = self.pending_size_save {
-            next = Some(next.map_or(deadline, |current| current.min(deadline)));
-        }
-        if self.capture_active {
-            let deadline = self.last_capture_activity + CAPTURE_INACTIVITY_TIMEOUT;
             next = Some(next.map_or(deadline, |current| current.min(deadline)));
         }
         if !matches!(control_flow, ControlFlow::Poll) {
@@ -1563,6 +1953,7 @@ impl Drop for WinitApp {
     fn drop(&mut self) {
         self.shortcuts.release();
         self.flush_pending_size_save();
+        self.teardown_shortcut_window();
         self.teardown_overlays();
         if let Some(gl) = self.gl.as_mut() {
             gl.painter.destroy();
@@ -1808,7 +2199,7 @@ mod tests {
         Args, BackendSelection, LINE_SCROLL_SPEED, MonitorRect, MouseScrollDelta, PhysicalPosition,
         ScrollNormalizer, ScrollPlatform, TouchPhase, WINDOWS_DEFAULT_WHEEL_LINES,
         effective_wheel_lines, hidden_window_should_show, monitor_for_output,
-        scroll_delta_logical_points, select_backend,
+        scroll_delta_logical_points, select_backend, shortcut_window_dimensions,
     };
     use clap::Parser;
     use std::time::{Duration, Instant};
@@ -1987,6 +2378,20 @@ mod tests {
             "the removed --wayland flag must not parse"
         );
     }
+    #[test]
+    fn shortcut_window_targets_960x480_and_rejects_narrow_displays() {
+        assert_eq!(
+            shortcut_window_dimensions(1920.0, 1080.0),
+            Some((960.0, 480.0))
+        );
+        assert_eq!(
+            shortcut_window_dimensions(920.0, 400.0),
+            Some((920.0, 400.0))
+        );
+        assert_eq!(shortcut_window_dimensions(919.0, 1080.0), None);
+        assert_eq!(shortcut_window_dimensions(1920.0, 359.0), None);
+    }
+
     #[test]
     fn mixed_dpi_monitor_matching_uses_logical_geometry() {
         let output = limina_proto::OutputAnnounce {

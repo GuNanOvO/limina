@@ -14,7 +14,7 @@ use crate::i18n::{Key, t};
 use crate::model::{Action, Model, ReceiverSettings, View};
 use crate::settings::Settings;
 
-use theme::{BODY_SIZE, CONTENT_MAX_WIDTH, canvas, divider, ink, scrim, semibold};
+use theme::{CONTENT_MAX_WIDTH, TypeRole, canvas, divider, scrim, type_text};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShortcutSettingsTab {
@@ -204,21 +204,12 @@ impl AgentApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.set_max_width((max_width - 44.0).max(120.0));
-                                ui.label(
-                                    egui::RichText::new(&toast.text)
-                                        .size(BODY_SIZE)
-                                        .color(ink()),
+                                ui.label(type_text(theme::TypeRole::Body, &toast.text));
+                                let close = AgentApp::icon_button(
+                                    ui,
+                                    icons::Glyph::Close,
+                                    t(Key::CommonCancel),
                                 );
-                                let close = ui.add(
-                                    egui::Button::new(
-                                        egui::RichText::new("×")
-                                            .size(16.0)
-                                            .color(theme::muted_tone()),
-                                    )
-                                    .frame(false)
-                                    .min_size(egui::vec2(24.0, 24.0)),
-                                );
-                                theme::paint_focus_ring(ui, &close);
                                 if close.clicked() {
                                     dismiss = Some(index);
                                 }
@@ -622,6 +613,31 @@ pub(crate) fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) 
         &after.emergency_capture,
     );
     merge_changed(
+        &mut real.shortcut_recording,
+        &before.shortcut_recording,
+        &after.shortcut_recording,
+    );
+    merge_changed(
+        &mut real.shortcut_text_focused,
+        &before.shortcut_text_focused,
+        &after.shortcut_text_focused,
+    );
+    merge_changed(
+        &mut real.raw_shortcut_events,
+        &before.raw_shortcut_events,
+        &after.raw_shortcut_events,
+    );
+    merge_changed(
+        &mut real.shortcut_child_active,
+        &before.shortcut_child_active,
+        &after.shortcut_child_active,
+    );
+    merge_changed(
+        &mut real.shortcut_edit_backup,
+        &before.shortcut_edit_backup,
+        &after.shortcut_edit_backup,
+    );
+    merge_changed(
         &mut real.topology_reset_generation,
         &before.topology_reset_generation,
         &after.topology_reset_generation,
@@ -836,18 +852,21 @@ impl AgentApp {
                         .inner_margin(egui::Margin::symmetric(16, 8)),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(crate::i18n::format(
-                            Key::SettingsCommuteHint,
-                            &[("network", &network_name)],
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(type_text(
+                            theme::TypeRole::BodyMuted,
+                            crate::i18n::format(
+                                Key::SettingsCommuteHint,
+                                &[("network", &network_name)],
+                            ),
                         ));
-                        if ui.button(t(Key::SettingsCommuteSwitch)).clicked() {
+                        if AgentApp::compact_button(ui, t(Key::SettingsCommuteSwitch)).clicked() {
                             model.commute_hint_dismissed = Some(signature.clone());
                             let _ = self
                                 .actions
                                 .send(Action::NetworkActivate(network_id.clone()));
                         }
-                        if ui.button(t(Key::SettingsCommuteDismiss)).clicked() {
+                        if AgentApp::compact_button(ui, t(Key::SettingsCommuteDismiss)).clicked() {
                             model.commute_hint_dismissed = Some(signature.clone());
                         }
                     });
@@ -943,7 +962,7 @@ impl AgentApp {
                     ui.set_width(width);
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(semibold(t(Key::AppStopping), 15.0));
+                        ui.label(type_text(TypeRole::SectionTitle, t(Key::AppStopping)));
                     });
                 });
         }
@@ -1112,6 +1131,36 @@ mod tests {
             "cancel rollback should apply even when receiver_version changed"
         );
         assert!(real.draft.receiver.visual_cues);
+    }
+
+    #[test]
+    fn merge_propagates_shortcut_recording_queue_and_child_state() {
+        let before = Model::default();
+        let mut after = before.clone();
+        after.shortcut_recording = true;
+        after.raw_shortcut_events.push(("LCtrl".to_owned(), true));
+        after.shortcut_child_active = true;
+        after.shortcut_edit_backup = Some(ReceiverSettings::default());
+        let mut real = before.clone();
+        merge_ui_changes(&mut real, &before, &after);
+        assert!(real.shortcut_recording);
+        assert_eq!(real.raw_shortcut_events, after.raw_shortcut_events);
+        assert!(real.shortcut_child_active);
+        assert_eq!(real.shortcut_edit_backup, after.shortcut_edit_backup);
+
+        let before = real.clone();
+        let mut drained = before.clone();
+        drained.raw_shortcut_events.clear();
+        merge_ui_changes(&mut real, &before, &drained);
+        assert!(
+            real.raw_shortcut_events.is_empty(),
+            "child frame draining the queue must clear the shared queue"
+        );
+        let before = real.clone();
+        let mut recording_off = before.clone();
+        recording_off.shortcut_recording = false;
+        merge_ui_changes(&mut real, &before, &recording_off);
+        assert!(!real.shortcut_recording);
     }
 
     #[test]

@@ -73,7 +73,7 @@ pub(super) fn conflict_and_watchdog_section(
     online: bool,
 ) {
     card_frame()
-        .inner_margin(egui::Margin::same(18))
+        .inner_margin(egui::Margin::same(SPACE_4 as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             icons::label(
@@ -107,7 +107,9 @@ pub(super) fn conflict_and_watchdog_section(
                                     ("exclusive", t(Key::SettingsConflictExclusive)),
                                     ("blend", t(Key::SettingsConflictBlend)),
                                 ] {
-                                    ui.selectable_value(&mut selected, value.to_owned(), label);
+                                    if AgentApp::choice(ui, selected == value, label).clicked() {
+                                        selected = value.to_owned();
+                                    }
                                 }
                             });
                     });
@@ -241,7 +243,7 @@ pub(super) fn security_section(
     online: bool,
 ) {
     card_frame()
-        .inner_margin(egui::Margin::same(18))
+        .inner_margin(egui::Margin::same(SPACE_4 as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             icons::label(
@@ -341,7 +343,7 @@ pub(super) fn sharing_shortcuts_section(
     shortcut_snapshot: &mut Option<ReceiverSettings>,
 ) {
     card_frame()
-        .inner_margin(egui::Margin::same(16))
+        .inner_margin(egui::Margin::same(SPACE_4 as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             icons::label(
@@ -375,8 +377,13 @@ pub(super) fn sharing_shortcuts_section(
                 t(Key::SettingsBlockedShortcuts)
             )));
             ui.add_space(8.0);
-            if AgentApp::secondary_button_enabled(ui, t(Key::SettingsShortcutsEdit), 170.0, online)
-                .clicked()
+            if AgentApp::secondary_button_width_enabled(
+                ui,
+                t(Key::SettingsShortcutsEdit),
+                ControlWidth::Wide,
+                online,
+            )
+            .clicked()
             {
                 if !*shortcuts_modal_open {
                     *shortcut_snapshot = Some(model.draft.receiver.clone());
@@ -401,7 +408,7 @@ pub(super) fn advanced_boundary_section(
     online: bool,
 ) {
     card_frame()
-        .inner_margin(egui::Margin::same(16))
+        .inner_margin(egui::Margin::same(SPACE_4 as i8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             icons::label(
@@ -414,9 +421,9 @@ pub(super) fn advanced_boundary_section(
             );
             ui.add_space(6.0);
             ui.add_enabled_ui(online, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsCornerDeadzone), SECONDARY_SIZE));
-                    let mut deadzone = model.draft.receiver.corner_deadzone_px;
+                let mut deadzone = model.draft.receiver.corner_deadzone_px;
+                let mut deadzone_committed = None;
+                AgentApp::setting_row(ui, t(Key::SettingsCornerDeadzone), |ui| {
                     let response = ui.add(
                         egui::DragValue::new(&mut deadzone)
                             .range(0..=128)
@@ -425,46 +432,47 @@ pub(super) fn advanced_boundary_section(
                     if response.changed() {
                         model.draft.receiver.corner_deadzone_px = deadzone;
                     }
-                    if let Some(committed) = drag_value_commit(ui, &response, u64::from(deadzone)) {
-                        model.draft.receiver.corner_deadzone_px = committed as u16;
-                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                            corner_deadzone_px: Some(committed as u16),
-                            ..Default::default()
-                        }));
-                    }
+                    deadzone_committed = drag_value_commit(ui, &response, u64::from(deadzone));
                 });
-                ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsEdgePush), SECONDARY_SIZE));
-                    let mut push = model.draft.receiver.edge_push_px;
-                    let mut changed = false;
-                    changed |= ui
-                        .selectable_value(&mut push, 0, t(Key::SettingsEdgePushOff))
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut push,
-                            limina_config::DEFAULT_EDGE_PUSH_PX,
-                            t(Key::SettingsEdgePushMedium),
-                        )
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut push,
-                            limina_config::EDGE_PUSH_STRONG_PX,
-                            t(Key::SettingsEdgePushStrong),
-                        )
-                        .changed();
-                    if changed && limina_config::EDGE_PUSH_LEVELS.contains(&push) {
-                        model.draft.receiver.edge_push_px = push;
-                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                            edge_push_px: Some(push),
-                            ..Default::default()
-                        }));
-                    }
+                if let Some(committed) = deadzone_committed {
+                    model.draft.receiver.corner_deadzone_px = committed as u16;
+                    let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                        corner_deadzone_px: Some(committed as u16),
+                        ..Default::default()
+                    }));
+                }
+                let mut push = model.draft.receiver.edge_push_px;
+                let mut push_changed = false;
+                AgentApp::setting_row(ui, t(Key::SettingsEdgePush), |ui| {
+                    ui.horizontal(|ui| {
+                        for (value, label) in [
+                            (0, t(Key::SettingsEdgePushOff)),
+                            (
+                                limina_config::DEFAULT_EDGE_PUSH_PX,
+                                t(Key::SettingsEdgePushMedium),
+                            ),
+                            (
+                                limina_config::EDGE_PUSH_STRONG_PX,
+                                t(Key::SettingsEdgePushStrong),
+                            ),
+                        ] {
+                            if AgentApp::choice(ui, push == value, label).clicked() {
+                                push = value;
+                                push_changed = true;
+                            }
+                        }
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsEdgeDwell), SECONDARY_SIZE));
-                    let mut dwell = model.draft.receiver.edge_dwell_ms;
+                if push_changed && limina_config::EDGE_PUSH_LEVELS.contains(&push) {
+                    model.draft.receiver.edge_push_px = push;
+                    let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                        edge_push_px: Some(push),
+                        ..Default::default()
+                    }));
+                }
+                let mut dwell = model.draft.receiver.edge_dwell_ms;
+                let mut dwell_committed = None;
+                AgentApp::setting_row(ui, t(Key::SettingsEdgeDwell), |ui| {
                     let response = ui.add(
                         egui::DragValue::new(&mut dwell)
                             .range(0..=5000)
@@ -473,18 +481,19 @@ pub(super) fn advanced_boundary_section(
                     if response.changed() {
                         model.draft.receiver.edge_dwell_ms = dwell;
                     }
-                    if let Some(committed) = drag_value_commit(ui, &response, dwell) {
-                        model.draft.receiver.edge_dwell_ms = committed;
-                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                            edge_dwell_ms: Some(committed),
-                            ..Default::default()
-                        }));
-                    }
+                    dwell_committed = drag_value_commit(ui, &response, dwell);
                 });
+                if let Some(committed) = dwell_committed {
+                    model.draft.receiver.edge_dwell_ms = committed;
+                    let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                        edge_dwell_ms: Some(committed),
+                        ..Default::default()
+                    }));
+                }
                 let peers = model.server.status.peers.clone();
                 if !peers.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(muted(t(Key::SettingsPeerPointerScale), SECONDARY_SIZE));
+                    ui.add_space(SPACE_1);
+                    ui.label(label(t(Key::SettingsPeerPointerScale)));
                     for peer in peers {
                         ui.horizontal(|ui| {
                             ui.label(peer.name);
@@ -493,9 +502,12 @@ pub(super) fn advanced_boundary_section(
                                 .receiver
                                 .peer_pointer_scales
                                 .contains_key(&peer.peer_id);
-                            if ui
-                                .checkbox(&mut enabled, t(Key::SettingsPeerPointerOverride))
-                                .changed()
+                            if AgentApp::checkbox(
+                                ui,
+                                &mut enabled,
+                                t(Key::SettingsPeerPointerOverride),
+                            )
+                            .changed()
                             {
                                 if enabled {
                                     model.draft.receiver.peer_pointer_scales.insert(

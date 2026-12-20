@@ -12,11 +12,20 @@ use super::views::status::{
 use super::AgentApp;
 use super::icons;
 use super::theme::{
-    BODY_SIZE, CORNER_RADIUS, SECONDARY_SIZE, VERSION, body, border, canvas, card_bg, display,
-    error_soft, error_tone, focus_ring, label, modal_content_width, modal_frame, paint_focus_ring,
-    request_initial_focus, reset_initial_focus, scrim, secondary, semibold, semibold_family,
-    set_modal_focus_trap,
+    BODY_SIZE, CORNER_RADIUS, ControlSize, ControlWidth, SECONDARY_SIZE, SPACE_1, TypeRole,
+    VERSION, body, border, canvas, card_bg, error_soft, error_tone, focus_ring, label,
+    modal_content_width, modal_frame, muted_tone, paint_focus_ring, request_initial_focus,
+    reset_initial_focus, scrim, secondary, semibold, semibold_family, set_modal_focus_trap,
+    type_text,
 };
+
+pub(crate) fn danger_button_width(
+    ui: &mut egui::Ui,
+    text: impl Into<String>,
+    width: ControlWidth,
+) -> egui::Response {
+    danger_button(ui, text, width.resolve(ui.available_width()))
+}
 
 pub(crate) fn danger_button(
     ui: &mut egui::Ui,
@@ -59,7 +68,7 @@ pub(crate) fn danger_button(
             ui.add(
                 egui::Button::new(button_text)
                     .corner_radius(CORNER_RADIUS)
-                    .min_size(egui::vec2(min_width, 40.0)),
+                    .min_size(egui::vec2(min_width, ControlSize::Prominent.height())),
             )
         })
         .inner;
@@ -89,7 +98,7 @@ impl AgentApp {
             .backdrop_color(scrim())
             .show(ctx, |ui| {
                 ui.set_width(width);
-                ui.label(display(t(Key::DialogCloseTitle), 24.0));
+                ui.label(type_text(TypeRole::ModalTitle, t(Key::DialogCloseTitle)));
                 ui.add_space(6.0);
                 ui.label(body(t(copy.detail)));
                 if let Some(secondary_key) = copy.secondary {
@@ -168,7 +177,10 @@ impl AgentApp {
             .backdrop_color(scrim())
             .show(ctx, |ui| {
                 ui.set_width(width);
-                ui.label(display(t(Key::DialogQuitActiveTitle), 24.0));
+                ui.label(type_text(
+                    TypeRole::ModalTitle,
+                    t(Key::DialogQuitActiveTitle),
+                ));
                 ui.add_space(6.0);
                 ui.label(body(t(Key::DialogQuitActiveDetail)));
                 ui.add_space(16.0);
@@ -330,7 +342,7 @@ pub(crate) fn diagnostics_dialog(
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.set_width((width - 4.0).max(200.0));
-                    ui.label(display(t(Key::DiagnosticsTitle), 24.0));
+                    ui.label(type_text(TypeRole::ModalTitle, t(Key::DiagnosticsTitle)));
                     ui.add_space(6.0);
                     ui.label(body(t(Key::DiagnosticsDescription)));
                     ui.add_space(10.0);
@@ -356,14 +368,13 @@ pub(crate) fn diagnostics_dialog(
                                 .id_salt("diagnostics-local-log")
                                 .max_height(150.0)
                                 .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&tail)
-                                                .monospace()
-                                                .size(SECONDARY_SIZE),
-                                        )
-                                        .wrap(),
-                                    );
+                                    ui.scope(|ui| {
+                                        ui.style_mut().interaction.selectable_labels = true;
+                                        ui.add(
+                                            egui::Label::new(type_text(TypeRole::MonoLog, &tail))
+                                                .wrap(),
+                                        );
+                                    });
                                 });
                         });
                     ui.add_space(10.0);
@@ -386,14 +397,16 @@ pub(crate) fn diagnostics_dialog(
                                 .id_salt("diagnostics-service-log")
                                 .max_height(110.0)
                                 .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&service_tail)
-                                                .monospace()
-                                                .size(SECONDARY_SIZE),
-                                        )
-                                        .wrap(),
-                                    );
+                                    ui.scope(|ui| {
+                                        ui.style_mut().interaction.selectable_labels = true;
+                                        ui.add(
+                                            egui::Label::new(type_text(
+                                                TypeRole::MonoLog,
+                                                &service_tail,
+                                            ))
+                                            .wrap(),
+                                        );
+                                    });
                                 });
                         });
                     if let Some(error) = diagnostics_error.as_ref() {
@@ -406,7 +419,12 @@ pub(crate) fn diagnostics_dialog(
                     }
                     ui.add_space(12.0);
                     ui.horizontal_wrapped(|ui| {
-                        let copy = AgentApp::primary_button(ui, t(Key::DiagnosticsCopy), 150.0);
+                        let copy = AgentApp::primary_button_width_enabled(
+                            ui,
+                            t(Key::DiagnosticsCopy),
+                            ControlWidth::Wide,
+                            true,
+                        );
                         first_focus = Some(copy.id);
                         request_initial_focus(ctx, "limina-diagnostics-modal", &copy);
                         if copy.clicked() {
@@ -417,8 +435,13 @@ pub(crate) fn diagnostics_dialog(
                             ));
                             model.notice = Some(t(Key::DiagnosticsCopied).to_owned());
                         }
-                        if AgentApp::secondary_button(ui, t(Key::DiagnosticsRefresh), 120.0)
-                            .clicked()
+                        if AgentApp::secondary_button_width_enabled(
+                            ui,
+                            t(Key::DiagnosticsRefresh),
+                            ControlWidth::Wide,
+                            true,
+                        )
+                        .clicked()
                         {
                             model.local_log_loaded = false;
                             model.local_log_loading = true;
@@ -428,8 +451,13 @@ pub(crate) fn diagnostics_dialog(
                             let _ = actions.send(Action::LoadLocalLog(log_path.to_path_buf()));
                             let _ = actions.send(Action::LoadNodeLog);
                         }
-                        if AgentApp::secondary_button(ui, t(Key::DiagnosticsOpenLogs), 160.0)
-                            .clicked()
+                        if AgentApp::secondary_button_width_enabled(
+                            ui,
+                            t(Key::DiagnosticsOpenLogs),
+                            ControlWidth::Wide,
+                            true,
+                        )
+                        .clicked()
                         {
                             *diagnostics_error = None;
                             let directory = log_path
@@ -443,7 +471,12 @@ pub(crate) fn diagnostics_dialog(
                                 ));
                             }
                         }
-                        let close_button = AgentApp::ghost_button(ui, t(Key::DiagnosticsClose));
+                        let close_button = AgentApp::secondary_button_width_enabled(
+                            ui,
+                            t(Key::DiagnosticsClose),
+                            ControlWidth::Narrow,
+                            true,
+                        );
                         last_focus = Some(close_button.id);
                         if close_button.clicked() {
                             close = true;
@@ -491,7 +524,10 @@ pub(crate) fn network_switcher_modal(
         .backdrop_color(scrim())
         .show(ctx, |ui| {
             ui.set_width(width);
-            ui.label(display(t(Key::NetworksSelectorTitle), 24.0));
+            ui.label(type_text(
+                TypeRole::ModalTitle,
+                t(Key::NetworksSelectorTitle),
+            ));
             ui.add_space(4.0);
             ui.label(body(t(Key::NetworksSelectorDescription)));
             ui.add_space(10.0);
@@ -499,29 +535,25 @@ pub(crate) fn network_switcher_modal(
                 ui.label(body(t(Key::NetworksEmptyDetail)));
             } else {
                 for network in &networks {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(semibold(
-                            i18n::display_network_name(&network.name),
-                            BODY_SIZE,
-                        ));
-                        let active = network.active
-                            || model.server.status.active_network.as_deref()
-                                == Some(network.id.as_str());
-                        if active {
-                            ui.label(secondary(t(Key::NetworksInUse)));
-                        } else {
-                            let switch =
-                                AgentApp::secondary_button(ui, t(Key::NetworksSwitch), 100.0);
-                            if first_focus.is_none() {
-                                request_initial_focus(ctx, "network-switcher-modal", &switch);
-                                first_focus = Some(switch.id);
-                            }
-                            if switch.clicked() {
-                                activate = Some(network.id.clone());
-                            }
+                    let active = network.active
+                        || model.server.status.active_network.as_deref()
+                            == Some(network.id.as_str());
+                    let switch = AgentApp::entity_header_row(
+                        ui,
+                        i18n::display_network_name(&network.name),
+                        active.then_some((t(Key::NetworksInUse), muted_tone())),
+                        (!active).then_some(t(Key::NetworksSwitch)),
+                    );
+                    if let Some(switch) = switch.as_ref() {
+                        if first_focus.is_none() {
+                            request_initial_focus(ctx, "network-switcher-modal", switch);
+                            first_focus = Some(switch.id);
                         }
-                    });
-                    ui.add_space(4.0);
+                        if switch.clicked() {
+                            activate = Some(network.id.clone());
+                        }
+                    }
+                    ui.add_space(SPACE_1);
                 }
             }
             ui.add_space(10.0);
@@ -654,9 +686,9 @@ pub(crate) fn network_confirm_dialog(
         .backdrop_color(scrim())
         .show(ctx, |ui| {
             ui.set_width(width);
-            ui.label(display(t(title), 24.0));
+            ui.label(type_text(TypeRole::ModalTitle, t(title)));
             ui.add_space(6.0);
-            ui.label(semibold(&name, 15.0));
+            ui.label(type_text(TypeRole::SectionTitle, &name));
             ui.add_space(4.0);
             ui.label(body(detail));
             ui.add_space(16.0);

@@ -200,7 +200,10 @@ fn single_device_card(
     let full_id = peer_hex(local);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(semibold(t(Key::LayoutOnlyThisDevice), 16.0));
+        ui.label(type_text(
+            TypeRole::SectionTitle,
+            t(Key::LayoutOnlyThisDevice),
+        ));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(label(t(Key::CommonThisNode)));
@@ -389,16 +392,18 @@ pub(crate) fn network_name_control(
         }
     } else {
         clear_rename_guard(ui, "network", &network.id);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(label(t(label_key)));
-            ui.label(display(i18n::display_network_name(&network.name), 18.0));
-            if !model.busy && AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
-                model.draft.network_name_draft =
-                    Some(editable_network_name(&model.server.status, &network.id));
-                model.draft.network_name_target = Some(network.id.clone());
-                model.error = None;
-            }
-        });
+        let action = AgentApp::entity_header_row(
+            ui,
+            i18n::display_network_name(&network.name),
+            Some((t(label_key), muted_tone())),
+            (!model.busy).then_some(t(Key::CommonRename)),
+        );
+        if action.is_some_and(|response| response.clicked()) {
+            model.draft.network_name_draft =
+                Some(editable_network_name(&model.server.status, &network.id));
+            model.draft.network_name_target = Some(network.id.clone());
+            model.error = None;
+        }
     }
 }
 
@@ -453,14 +458,17 @@ fn edge_edit_action(
 }
 
 pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
-    ui.add_space(16.0);
-    ui.label(display(t(Key::LayoutTitle), 29.0));
-    ui.add_space(12.0);
+    ui.add_space(SPACE_5);
+    ui.label(type_text(TypeRole::PageTitle, t(Key::LayoutTitle)));
+    ui.add_space(SPACE_2);
     let Some(active) = model.server.status.active_network.clone() else {
         card_frame()
-            .inner_margin(egui::Margin::same(20))
+            .inner_margin(egui::Margin::same(SPACE_5 as i8))
             .show(ui, |ui| {
-                ui.label(semibold(t(Key::LayoutNoActiveNetwork), 16.0));
+                ui.label(type_text(
+                    TypeRole::SectionTitle,
+                    t(Key::LayoutNoActiveNetwork),
+                ));
                 ui.add_space(4.0);
                 ui.label(body(t(Key::LayoutNoActiveNetworkDetail)));
                 ui.add_space(12.0);
@@ -584,7 +592,13 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 }
             });
         }
-        if danger_button(ui, t(Key::CommonCloseNetwork), 120.0).clicked() {
+        if crate::ui::modals::danger_button_width(
+            ui,
+            t(Key::CommonCloseNetwork),
+            ControlWidth::Regular,
+        )
+        .clicked()
+        {
             model.confirm = Some(ConfirmKind::CloseNetwork {
                 id: network.id.clone(),
                 name: network_label.clone(),
@@ -827,7 +841,14 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         t(Key::CommonControlDevice)
                     };
                     let enabled = action_enabled(model, &action);
-                    if AgentApp::secondary_button_enabled(ui, label, 168.0, enabled).clicked() {
+                    if AgentApp::secondary_button_width_enabled(
+                        ui,
+                        label,
+                        ControlWidth::Wide,
+                        enabled,
+                    )
+                    .clicked()
+                    {
                         let _ = actions.send(action);
                     }
                     if !enabled {
@@ -1693,8 +1714,8 @@ mod tests {
             .read_response(egui::Id::new(("network-rename-input", "net-1")))
             .expect("network rename input missing");
         assert!(
-            (network_input.rect.height() - 40.0).abs() < 0.5,
-            "network rename input height {} does not match 40px buttons",
+            (network_input.rect.height() - ControlSize::Standard.height()).abs() < 0.5,
+            "network rename input height {} does not match Standard control height",
             network_input.rect.height()
         );
 
@@ -1708,8 +1729,8 @@ mod tests {
             .read_response(egui::Id::new("device-rename-input"))
             .expect("device rename input missing");
         assert!(
-            (device_input.rect.height() - 40.0).abs() < 0.5,
-            "device rename input height {} does not match 40px buttons",
+            (device_input.rect.height() - ControlSize::Standard.height()).abs() < 0.5,
+            "device rename input height {} does not match Standard control height",
             device_input.rect.height()
         );
     }

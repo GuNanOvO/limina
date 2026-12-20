@@ -421,7 +421,7 @@ pub(super) fn undo_button(
 ) {
     let button_rect = egui::Rect::from_min_size(
         egui::pos2(rect.right() - 92.0, rect.top() + 8.0),
-        egui::vec2(84.0, 24.0),
+        egui::vec2(84.0, crate::ui::theme::ControlSize::Compact.height()),
     );
     // Paint the button in a child UI so it does not move the parent
     // cursor back to the top of the canvas. `Ui::put` allocates in the
@@ -435,7 +435,7 @@ pub(super) fn undo_button(
                 egui::Direction::TopDown,
             )),
     );
-    if undo_ui.add(egui::Button::new(t(Key::CommonUndo))).clicked() {
+    if crate::ui::AgentApp::compact_button(&mut undo_ui, t(Key::CommonUndo)).clicked() {
         if let Some(previous) = undo.take() {
             let _ = actions.send(undo_action(previous, network, base_revision));
         }

@@ -637,7 +637,7 @@ fn draw_handle(
         handle.label_rect.center(),
         egui::Align2::CENTER_CENTER,
         &handle.label,
-        egui::FontId::new(12.0, semibold_family()),
+        TypeRole::Label.font_id(),
         colors.label_text,
     );
 }
