@@ -110,11 +110,32 @@ pub(crate) enum HelperCommand {
     },
 }
 
+/// A stalled helper must not let focus/lease commands grow without limit.
+/// Producers await capacity on this lane; the queue size is large enough for
+/// a normal focus transition burst.
+pub(crate) const CRITICAL_QUEUE: usize = 256;
+
 #[derive(Clone)]
 pub(crate) struct HelperHandle {
     pub(crate) apply: mpsc::Sender<HelperCommand>,
-    pub(crate) critical: mpsc::UnboundedSender<HelperCommand>,
+    pub(crate) critical: mpsc::Sender<HelperCommand>,
     pub(crate) warp: mpsc::Sender<HelperCommand>,
+}
+
+impl HelperHandle {
+    /// Sync critical send for callers that cannot await. A full lane means the
+    /// helper loop is stalled; fail closed and report the command was not
+    /// queued instead of blocking the runtime or growing memory.
+    pub(crate) fn try_critical(&self, command: HelperCommand) -> bool {
+        match self.critical.try_send(command) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!("helper critical queue full; dropping command");
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
 }
 
 pub(crate) fn helper_has_no_devices(err: &io::Error) -> bool {
@@ -393,7 +414,7 @@ pub(crate) struct HelperLoopConfig {
 pub(crate) struct HelperLoopChannels {
     pub(crate) input_tx: mpsc::Sender<InputEvent>,
     pub(crate) commands: mpsc::Receiver<HelperCommand>,
-    pub(crate) critical: mpsc::UnboundedReceiver<HelperCommand>,
+    pub(crate) critical: mpsc::Receiver<HelperCommand>,
     pub(crate) warps: mpsc::Receiver<HelperCommand>,
     pub(crate) node_events: mpsc::Sender<Event>,
 }
@@ -1171,21 +1192,39 @@ pub(crate) async fn release_local_immediate(helper: &Option<HelperHandle>) {
     }
 }
 
+async fn send_critical(helper: &HelperHandle, command: HelperCommand) -> bool {
+    // The runtime loop must not wait indefinitely for a wedged helper. Try
+    // the bounded lane first; only a genuinely full lane waits briefly.
+    let command = match helper.critical.try_send(command) {
+        Ok(()) => return true,
+        Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => command,
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+    };
+    match tokio::time::timeout(Duration::from_millis(500), helper.critical.send(command)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            tracing::warn!("helper critical queue remained full; command dropped");
+            false
+        }
+    }
+}
+
 pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) -> bool {
     let Some(helper) = helper else {
         return false;
     };
-    // The main loop must never block on a full helper queue: a helper
-    // restart or a burst of input would otherwise stall focus handling.
-    // Focus/edge commands use an unbounded critical queue; input batches
-    // are droppable and must never delay those commands.
+    // The main loop must never block on a full apply queue: a helper restart
+    // or a burst of input would otherwise stall focus handling. Focus/edge
+    // commands use the bounded critical lane and await capacity; input
+    // batches are droppable and must never delay those commands.
     match command {
         HelperCommand::Apply(batch) => {
             let has_key = batch.events.iter().any(|event| event.kind == 1);
             if helper.apply.try_send(HelperCommand::Apply(batch)).is_err() {
                 if has_key {
                     // A dropped key event can leave a key/button down.
-                    let _ = helper.critical.send(HelperCommand::ReleaseAll);
+                    let _ = send_critical(helper, HelperCommand::ReleaseAll).await;
                 } else {
                     // Pure pointer motion is safely droppable; releasing
                     // keys on every overloaded mouse frame caused visible
@@ -1217,7 +1256,7 @@ pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCo
         lock @ HelperCommand::LockWorkstation => match helper.apply.try_send(lock) {
             Ok(()) => true,
             Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => {
-                helper.critical.send(command).is_ok()
+                send_critical(helper, command).await
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
         },
@@ -1242,7 +1281,7 @@ pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCo
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
         },
-        command => helper.critical.send(command).is_ok(),
+        command => send_critical(helper, command).await,
     }
 }
 
@@ -1274,28 +1313,31 @@ pub(crate) async fn set_local_capture(
     desired: bool,
     enabled: bool,
 ) {
-    struct CriticalCapture<'a> {
-        helper: &'a Option<HelperHandle>,
+    struct CriticalCapture {
+        queued: Vec<HelperCommand>,
     }
 
-    impl limina_node::release::CaptureSink for CriticalCapture<'_> {
+    impl limina_node::release::CaptureSink for CriticalCapture {
         fn send(&mut self, command: limina_node::release::CaptureCommand) {
             use limina_node::release::CaptureCommand;
-            let Some(helper) = self.helper else {
-                return;
-            };
-            // Critical commands are unbounded, so queueing cannot block the
-            // focus path and the release order is preserved exactly.
             let command = match command {
                 CaptureCommand::GrabLocal => HelperCommand::GrabLocal,
                 CaptureCommand::ReleaseAll => HelperCommand::ReleaseAll,
                 CaptureCommand::ReleaseLocal => HelperCommand::ReleaseLocal,
             };
-            let _ = helper.critical.send(command);
+            // The bounded critical lane is awaited after the transition table
+            // runs, preserving release order without blocking sync callers.
+            self.queued.push(command);
         }
     }
 
-    limina_node::release::apply_capture(&mut CriticalCapture { helper }, capture, desired, enabled);
+    let mut sink = CriticalCapture { queued: Vec::new() };
+    limina_node::release::apply_capture(&mut sink, capture, desired, enabled);
+    if let Some(helper) = helper {
+        for command in sink.queued {
+            let _ = send_critical(helper, command).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1635,9 +1677,9 @@ mod capture_release_tests {
     use super::{HelperCommand, HelperHandle, capture_update_applies, set_local_capture};
     use tokio::sync::mpsc;
 
-    fn fake_helper() -> (Option<HelperHandle>, mpsc::UnboundedReceiver<HelperCommand>) {
+    fn fake_helper() -> (Option<HelperHandle>, mpsc::Receiver<HelperCommand>) {
         let (apply, _apply_rx) = mpsc::channel(8);
-        let (critical, critical_rx) = mpsc::unbounded_channel();
+        let (critical, critical_rx) = mpsc::channel(super::CRITICAL_QUEUE);
         let (warp, _warp_rx) = mpsc::channel(8);
         (
             Some(HelperHandle {
@@ -1647,6 +1689,23 @@ mod capture_release_tests {
             }),
             critical_rx,
         )
+    }
+
+    #[test]
+    fn full_critical_lane_fails_closed_without_growing() {
+        let (apply, _apply_rx) = mpsc::channel(1);
+        let (critical, _critical_rx) = mpsc::channel(1);
+        let (warp, _warp_rx) = mpsc::channel(1);
+        let helper = HelperHandle {
+            apply,
+            critical,
+            warp,
+        };
+        assert!(helper.try_critical(HelperCommand::GrabLocal));
+        assert!(
+            !helper.try_critical(HelperCommand::ReleaseLocal),
+            "a full bounded lane must report failure instead of queueing"
+        );
     }
 
     #[tokio::test]
@@ -1866,7 +1925,7 @@ mod helper_loop_ordering_tests {
 
     struct Fixture {
         commands: mpsc::Sender<HelperCommand>,
-        critical: mpsc::UnboundedSender<HelperCommand>,
+        critical: mpsc::Sender<HelperCommand>,
         warps: mpsc::Sender<HelperCommand>,
         scripted: mpsc::UnboundedSender<WireMessage>,
         observed: mpsc::UnboundedReceiver<Observed>,
@@ -1902,7 +1961,7 @@ mod helper_loop_ordering_tests {
 
         let (input_tx, input_rx) = mpsc::channel(8);
         let (commands, commands_rx) = mpsc::channel(8);
-        let (critical, critical_rx) = mpsc::unbounded_channel();
+        let (critical, critical_rx) = mpsc::channel(super::CRITICAL_QUEUE);
         let (warps, warp_rx) = mpsc::channel(4);
         let (node_tx, node_rx) = mpsc::channel(16);
         let task = tokio::spawn(helper_loop(
@@ -2099,6 +2158,7 @@ mod helper_loop_ordering_tests {
         fixture
             .critical
             .send(HelperCommand::GrabLocal)
+            .await
             .expect("critical grab");
         assert_eq!(next_observed(&mut fixture.observed).await.kind, "grab");
 
@@ -2111,10 +2171,12 @@ mod helper_loop_ordering_tests {
         fixture
             .critical
             .send(HelperCommand::ReleaseAll)
+            .await
             .expect("critical release all");
         fixture
             .critical
             .send(HelperCommand::ReleaseLocal)
+            .await
             .expect("critical release local");
 
         assert_eq!(
@@ -2149,6 +2211,7 @@ mod helper_loop_ordering_tests {
         fixture
             .critical
             .send(HelperCommand::ReleaseAll)
+            .await
             .expect("critical release all");
 
         let apply = next_observed(&mut fixture.observed).await;
@@ -2386,6 +2449,7 @@ mod helper_loop_ordering_tests {
         fixture
             .critical
             .send(HelperCommand::GrabLocal)
+            .await
             .expect("grab");
         assert_eq!(next_observed(&mut fixture.observed).await.kind, "grab");
 
@@ -2404,6 +2468,7 @@ mod helper_loop_ordering_tests {
         fixture
             .critical
             .send(HelperCommand::ReleaseLocalAck(ack_tx))
+            .await
             .expect("immediate release");
         assert_eq!(next_observed(&mut fixture.observed).await.kind, "release");
         assert!(ack_rx.await.expect("release ack"));
@@ -2423,6 +2488,7 @@ mod helper_loop_ordering_tests {
         fixture
             .critical
             .send(HelperCommand::GrabLocal)
+            .await
             .expect("grab");
         assert_eq!(next_observed(&mut fixture.observed).await.kind, "grab");
         // The second grab is queued while the loop is idle; critical commands
@@ -2430,6 +2496,7 @@ mod helper_loop_ordering_tests {
         fixture
             .critical
             .send(HelperCommand::GrabLocal)
+            .await
             .expect("repeated grab");
 
         let mut rest = shutdown(fixture).await;
@@ -2842,7 +2909,7 @@ mod helper_loop_ordering_tests {
 
         let (input_tx, _input_rx) = mpsc::channel(8);
         let (commands, commands_rx) = mpsc::channel(8);
-        let (_critical, critical_rx) = mpsc::unbounded_channel();
+        let (_critical, critical_rx) = mpsc::channel(super::CRITICAL_QUEUE);
         let (_warps, warp_rx) = mpsc::channel(4);
         let (node_tx, mut node_events) = mpsc::channel(16);
         let task = tokio::spawn(helper_loop(
@@ -2979,7 +3046,7 @@ mod helper_loop_ordering_tests {
 
         let (input_tx, _input_rx) = mpsc::channel(8);
         let (commands, commands_rx) = mpsc::channel(8);
-        let (critical, critical_rx) = mpsc::unbounded_channel();
+        let (critical, critical_rx) = mpsc::channel(super::CRITICAL_QUEUE);
         let (_warps, warp_rx) = mpsc::channel(4);
         let (node_tx, _node_rx) = mpsc::channel(32);
         let task = tokio::spawn(helper_loop(
@@ -3001,6 +3068,7 @@ mod helper_loop_ordering_tests {
         ));
         critical
             .send(HelperCommand::GrabLocal)
+            .await
             .expect("request first capture");
         loop {
             let item = tokio::time::timeout(WAIT, observed_rx.recv())
@@ -3073,7 +3141,7 @@ mod helper_loop_ordering_tests {
 
         let (input_tx, mut input_rx) = mpsc::channel(1);
         let (commands, commands_rx) = mpsc::channel(8);
-        let (_critical, critical_rx) = mpsc::unbounded_channel();
+        let (_critical, critical_rx) = mpsc::channel(super::CRITICAL_QUEUE);
         let (_warps, warp_rx) = mpsc::channel(4);
         let (node_tx, mut node_events) = mpsc::channel(32);
         let task = tokio::spawn(helper_loop(
@@ -3219,7 +3287,7 @@ mod helper_loop_ordering_tests {
         });
         let (input_tx, _input_rx) = mpsc::channel(8);
         let (commands, commands_rx) = mpsc::channel(8);
-        let (_critical, critical_rx) = mpsc::unbounded_channel();
+        let (_critical, critical_rx) = mpsc::channel(super::CRITICAL_QUEUE);
         let (_warps, warp_rx) = mpsc::channel(4);
         let (node_tx, _node_rx) = mpsc::channel(32);
         let task = tokio::spawn(helper_loop(

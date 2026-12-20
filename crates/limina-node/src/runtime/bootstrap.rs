@@ -175,7 +175,7 @@ pub(super) async fn run_inner(
                 let _ = network_state.replace_topology(topology.announcement());
             }
         }
-        network_state.set_local_name(&name);
+        network_state.set_local_name_locked(&name)?;
         let _ = project_layout_from_topology(&network_state, &layout, local);
         (store, network_state)
     };
@@ -427,7 +427,8 @@ pub(super) async fn run_inner(
 
     let (input_tx, input_rx) = mpsc::channel::<InputEvent>(1024);
     let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(1024);
-    let (helper_critical_tx, helper_critical_rx) = mpsc::unbounded_channel::<HelperCommand>();
+    let (helper_critical_tx, helper_critical_rx) =
+        mpsc::channel::<HelperCommand>(crate::helper_bridge::CRITICAL_QUEUE);
     let (helper_warp_tx, helper_warp_rx) = mpsc::channel::<HelperCommand>(4);
     #[cfg(windows)]
     let mut portable_helper_guard: Option<Arc<Mutex<PortableHelper>>> = None;

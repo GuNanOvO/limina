@@ -285,7 +285,7 @@ impl Runtime {
                 if let Some(pending) = self.edge_state.pending_push.take() {
                     self.edge_state.push_tracking_armed = false;
                     if let Some(helper) = self.helper.as_ref() {
-                        let _ = helper.critical.send(HelperCommand::PushTrack(false));
+                        let _ = helper.try_critical(HelperCommand::PushTrack(false));
                     }
                     self.on_edge_command(
                         pending.output,

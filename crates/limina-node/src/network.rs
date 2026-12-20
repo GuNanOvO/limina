@@ -57,13 +57,17 @@ impl NetworkState {
         Ok(limina_config::lock_config_state(self.store.path())?)
     }
 
-    pub fn remember_removed_member(&mut self, peer: PeerId) {
+    /// Persist a tombstone while the caller already holds the config-state
+    /// lock. Returning the store error is essential: a snapshot that could not
+    /// durably record the removal must be rejected, not silently accepted.
+    pub fn remember_removed_member(
+        &mut self,
+        peer: PeerId,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if !self.removed_members.insert(peer) {
-            return;
+            return Ok(());
         }
-        if self.lock_state().is_ok() {
-            let _ = self.persist_removed_members();
-        }
+        self.persist_removed_members()
     }
 
     pub fn clear_removed_member(&mut self, peer: PeerId) -> Result<(), Box<dyn std::error::Error>> {
@@ -234,11 +238,20 @@ impl NetworkState {
         if record.closed {
             return Ok(false);
         }
+        let previous_topology = self.topology.clone();
+        let previous_removed = self.removed_members.clone();
         if self.store.active() == Some(id) {
             self.topology = None;
             self.removed_members.clear();
         }
-        Ok(self.store.remove(id)?)
+        match self.store.remove(id) {
+            Ok(removed) => Ok(removed),
+            Err(err) => {
+                self.topology = previous_topology;
+                self.removed_members = previous_removed;
+                Err(err.into())
+            }
+        }
     }
 
     /// Close any known non-closed network with a closed tombstone. Dormant
@@ -255,11 +268,17 @@ impl NetworkState {
         if record.closed {
             return Ok(false);
         }
+        let previous_topology = self.topology.clone();
+        let previous_removed = self.removed_members.clone();
         if self.store.active() == Some(id) {
             self.topology = None;
             self.removed_members.clear();
         }
-        self.store.mark_closed(id, epoch)?;
+        if let Err(err) = self.store.mark_closed(id, epoch) {
+            self.topology = previous_topology;
+            self.removed_members = previous_removed;
+            return Err(err.into());
+        }
         Ok(true)
     }
 
@@ -298,9 +317,15 @@ impl NetworkState {
         let Some(id) = self.store.active().map(ToOwned::to_owned) else {
             return Ok(None);
         };
+        let previous_topology = self.topology.clone();
+        let previous_removed = self.removed_members.clone();
         self.topology = None;
         self.removed_members.clear();
-        self.store.remove(&id)?;
+        if let Err(err) = self.store.remove(&id) {
+            self.topology = previous_topology;
+            self.removed_members = previous_removed;
+            return Err(err.into());
+        }
         Ok(Some(id))
     }
 
@@ -312,9 +337,15 @@ impl NetworkState {
         let Some(id) = self.store.active().map(ToOwned::to_owned) else {
             return Ok(None);
         };
+        let previous_topology = self.topology.clone();
+        let previous_removed = self.removed_members.clone();
         self.topology = None;
         self.removed_members.clear();
-        self.store.mark_closed(&id, epoch)?;
+        if let Err(err) = self.store.mark_closed(&id, epoch) {
+            self.topology = previous_topology;
+            self.removed_members = previous_removed;
+            return Err(err.into());
+        }
         Ok(Some(id))
     }
 
@@ -668,13 +699,20 @@ impl NetworkState {
         Ok(true)
     }
 
-    pub fn set_local_name(&mut self, name: &str) {
-        let _lock = limina_config::lock_config_state(self.store.path()).ok();
+    pub fn set_local_name(&mut self, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
+        self.set_local_name_locked(name)
+    }
+
+    /// Caller holds the config-state lock (or is already inside a persistence
+    /// helper). Keeping this separate avoids nested file locks on the async
+    /// runtime and makes persistence failures visible.
+    pub fn set_local_name_locked(&mut self, name: &str) -> Result<(), Box<dyn std::error::Error>> {
         self.local_name = name.to_owned();
         let local = self.local;
         let changed = {
             let Some(topology) = self.topology.as_mut() else {
-                return;
+                return Ok(());
             };
             match topology.upsert_node(local, name) {
                 Ok(Some(_)) => {
@@ -685,8 +723,9 @@ impl NetworkState {
             }
         };
         if changed {
-            let _ = self.persist_topology();
+            self.persist_topology()?;
         }
+        Ok(())
     }
 
     fn bump_membership(&mut self) -> Result<(), Box<dyn std::error::Error>> {

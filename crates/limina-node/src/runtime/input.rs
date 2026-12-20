@@ -1922,7 +1922,7 @@ mod lock_tests {
         use tokio::sync::oneshot;
 
         let (apply, mut apply_rx) = tokio::sync::mpsc::channel(4);
-        let (critical, _critical_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (critical, _critical_rx) = tokio::sync::mpsc::channel(8);
         let (warp, _warp_rx) = tokio::sync::mpsc::channel(1);
         let helper = Some(HelperHandle {
             apply,
@@ -1973,7 +1973,7 @@ mod lock_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let (apply, mut apply_rx) = tokio::sync::mpsc::channel(4);
-        let (critical, _critical_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (critical, _critical_rx) = tokio::sync::mpsc::channel(8);
         let (warp, _warp_rx) = tokio::sync::mpsc::channel(1);
         let helper = Some(HelperHandle {
             apply,
