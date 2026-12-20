@@ -550,6 +550,7 @@ impl AgentApp {
 
         ui.add_space(16.0);
         egui::CollapsingHeader::new(semibold(t(Key::PairingManualConnect), BODY_SIZE))
+            .icon(icons::collapsing_icon)
             .default_open(false)
             .show(ui, |ui| {
                 ui.label(label(t(Key::PairingAddress)));

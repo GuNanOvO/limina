@@ -31,11 +31,14 @@ pub(crate) enum Glyph {
     Wrench,
     Trash,
     SignOut,
+    CaretDown,
+    CaretUp,
+    CaretRight,
 }
 
 impl Glyph {
     pub(crate) fn from_ch(ch: char) -> Option<Self> {
-        const ALL: [Glyph; 21] = [
+        const ALL: [Glyph; 24] = [
             Glyph::Status,
             Glyph::Layout,
             Glyph::Networks,
@@ -57,6 +60,9 @@ impl Glyph {
             Glyph::Wrench,
             Glyph::Trash,
             Glyph::SignOut,
+            Glyph::CaretDown,
+            Glyph::CaretUp,
+            Glyph::CaretRight,
         ];
         ALL.into_iter().find(|glyph| glyph.ch().starts_with(ch))
     }
@@ -85,6 +91,9 @@ impl Glyph {
             Self::Wrench => p::WRENCH,
             Self::Trash => p::TRASH,
             Self::SignOut => p::SIGN_OUT,
+            Self::CaretDown => p::CARET_DOWN,
+            Self::CaretUp => p::CARET_UP,
+            Self::CaretRight => p::CARET_RIGHT,
         }
     }
 }
@@ -101,10 +110,6 @@ pub(crate) fn with_text(icon: Glyph, text: impl AsRef<str>) -> String {
 
 pub(crate) fn font(size: f32) -> egui::FontId {
     egui::FontId::new(size, family())
-}
-
-pub(crate) fn rich(icon: Glyph, size: f32, color: egui::Color32) -> egui::RichText {
-    egui::RichText::new(icon.ch()).font(font(size)).color(color)
 }
 
 /// Split a leading icon glyph from a label. Buttons paint the icon with the
@@ -150,13 +155,24 @@ pub(crate) fn labelled(
     font: egui::FontId,
     color: egui::Color32,
 ) -> egui::WidgetText {
+    labelled_tone(icon, color, text, size, font, color)
+}
+
+pub(crate) fn labelled_tone(
+    icon: Glyph,
+    icon_color: egui::Color32,
+    text: &str,
+    size: f32,
+    font: egui::FontId,
+    text_color: egui::Color32,
+) -> egui::WidgetText {
     let mut job = egui::text::LayoutJob::default();
     job.append(
         icon.ch(),
         0.0,
         egui::TextFormat {
             font_id: self::font(size),
-            color,
+            color: icon_color,
             ..Default::default()
         },
     );
@@ -165,7 +181,7 @@ pub(crate) fn labelled(
         0.0,
         egui::TextFormat {
             font_id: font.clone(),
-            color,
+            color: text_color,
             ..Default::default()
         },
     );
@@ -174,7 +190,7 @@ pub(crate) fn labelled(
         0.0,
         egui::TextFormat {
             font_id: font,
-            color,
+            color: text_color,
             ..Default::default()
         },
     );
@@ -194,5 +210,34 @@ pub(crate) fn paint(
         icon.ch(),
         font(size),
         color,
+    );
+}
+pub(crate) fn collapsing_icon(ui: &mut egui::Ui, openness: f32, response: &egui::Response) {
+    let glyph = if openness < 0.5 {
+        Glyph::CaretRight
+    } else {
+        Glyph::CaretDown
+    };
+    let color = ui.style().interact(response).fg_stroke.color;
+    paint(ui.painter(), response.rect.center(), glyph, SMALL, color);
+}
+
+pub(crate) fn combo_icon(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    visuals: &egui::style::WidgetVisuals,
+    is_open: bool,
+) {
+    let glyph = if is_open {
+        Glyph::CaretUp
+    } else {
+        Glyph::CaretDown
+    };
+    paint(
+        ui.painter(),
+        rect.center(),
+        glyph,
+        SMALL,
+        visuals.fg_stroke.color,
     );
 }
