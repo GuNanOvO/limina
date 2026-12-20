@@ -89,7 +89,7 @@ fn node_exits_on_invalid_stored_blocked_shortcuts_without_overwriting() {
     fs::create_dir_all(&config_dir).expect("create config dir");
     fs::create_dir_all(&runtime_dir).expect("create runtime dir");
     let settings_path = config_dir.join("settings.toml");
-    let original = "schema_version = 2\nblocked_shortcuts = [\"Power\"]\n";
+    let original = "schema_version = 2\nblocked_shortcuts = [\"SysRq\"]\n";
     fs::write(&settings_path, original).expect("write invalid blocked shortcut");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_limina-node"))

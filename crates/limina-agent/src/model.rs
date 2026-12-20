@@ -423,6 +423,20 @@ pub struct Model {
     pub quit_confirm: bool,
     pub shortcut_capture: Option<ShortcutCapture>,
     pub emergency_capture: Option<ShortcutCapture>,
+    /// Explicit shortcut-recording switch. Only while true does the native
+    /// winit keyboard path enqueue raw physical key events.
+    pub shortcut_recording: bool,
+    /// True while a text edit owns the keyboard; raw recording pauses so
+    /// filter/copy/paste input is never swallowed.
+    pub shortcut_text_focused: bool,
+    /// Lossless raw physical key queue consumed by the virtual keyboard.
+    pub raw_shortcut_events: Vec<(String, bool)>,
+    /// True while the shell owns a separate fixed-size shortcut editor
+    /// window; the main modal then avoids painting a duplicate editor.
+    pub shortcut_child_active: bool,
+    /// Shortcut draft captured when the virtual keyboard opens; Cancel or a
+    /// tab switch restores it, Confirm discards it.
+    pub(crate) shortcut_edit_backup: Option<ReceiverSettings>,
     pub topology_reset_generation: u64,
     pub topology_reset_network: Option<String>,
     pub topology_reset_revision: Option<u64>,
@@ -436,28 +450,34 @@ pub struct Model {
 }
 
 pub(crate) fn pretty_key(name: &str) -> String {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "ctrl" | "control" => "Ctrl".to_owned(),
-        "lctrl" | "leftctrl" | "leftcontrol" => "LCtrl".to_owned(),
+    let lower = name.trim().to_ascii_lowercase();
+    let super_modifier = |left: bool| {
+        let prefix = if left { "L" } else { "R" };
+        if cfg!(windows) {
+            format!("{prefix}-Win")
+        } else {
+            format!("{prefix}-Super")
+        }
+    };
+    match lower.as_str() {
+        "ctrl" | "control" | "lctrl" | "leftctrl" | "leftcontrol" => "LCtrl".to_owned(),
         "rctrl" | "rightctrl" | "rightcontrol" => "RCtrl".to_owned(),
-        "shift" => "Shift".to_owned(),
-        "lshift" | "leftshift" => "LShift".to_owned(),
+        "shift" | "lshift" | "leftshift" => "LShift".to_owned(),
         "rshift" | "rightshift" => "RShift".to_owned(),
-        "alt" | "option" => "Alt".to_owned(),
-        "lalt" | "leftalt" => "LAlt".to_owned(),
+        "alt" | "option" | "lalt" | "leftalt" => "LAlt".to_owned(),
         "ralt" | "rightalt" => "RAlt".to_owned(),
         "super" | "meta" | "leftmeta" | "leftsuper" | "command" | "cmd" | "win" | "lsuper"
-        | "lwin" => "Win".to_owned(),
-        "rsuper" | "rightmeta" | "rightsuper" | "rwin" => "RWin".to_owned(),
-        "leftbrace" => "[".to_owned(),
-        "rightbrace" => "]".to_owned(),
-        "backslash" => "\\".to_owned(),
-        "semicolon" => ";".to_owned(),
-        "apostrophe" => "'".to_owned(),
-        "grave" | "backtick" => "`".to_owned(),
-        "comma" => ",".to_owned(),
-        "period" => ".".to_owned(),
-        "slash" => "/".to_owned(),
+        | "lwin" => super_modifier(true),
+        "rsuper" | "rightmeta" | "rightsuper" | "rwin" => super_modifier(false),
+        "leftbrace" | "[" => "[".to_owned(),
+        "rightbrace" | "]" => "]".to_owned(),
+        "backslash" | "\\" => "\\".to_owned(),
+        "semicolon" | ";" => ";".to_owned(),
+        "apostrophe" | "'" => "'".to_owned(),
+        "grave" | "backtick" | "`" => "`".to_owned(),
+        "comma" | "," => ",".to_owned(),
+        "period" | "dot" | "." => ".".to_owned(),
+        "slash" | "/" => "/".to_owned(),
         "minus" => "-".to_owned(),
         "equal" => "=".to_owned(),
         "space" => "Space".to_owned(),
@@ -475,6 +495,37 @@ pub(crate) fn pretty_key(name: &str) -> String {
         "down" => "Down".to_owned(),
         "left" => "Left".to_owned(),
         "right" => "Right".to_owned(),
+        "capslock" | "caps" => "Caps".to_owned(),
+        "printscreen" | "print" | "sysrq" => "PrtSc".to_owned(),
+        "scrolllock" => "ScrLk".to_owned(),
+        "numlock" => "NumLk".to_owned(),
+        "pause" => "Pause".to_owned(),
+        "menu" => "Menu".to_owned(),
+        "kp0" => "Num 0".to_owned(),
+        "kp1" => "Num 1".to_owned(),
+        "kp2" => "Num 2".to_owned(),
+        "kp3" => "Num 3".to_owned(),
+        "kp4" => "Num 4".to_owned(),
+        "kp5" => "Num 5".to_owned(),
+        "kp6" => "Num 6".to_owned(),
+        "kp7" => "Num 7".to_owned(),
+        "kp8" => "Num 8".to_owned(),
+        "kp9" => "Num 9".to_owned(),
+        "kpasterisk" => "Num *".to_owned(),
+        "kpslash" => "Num /".to_owned(),
+        "kpminus" => "Num -".to_owned(),
+        "kpplus" => "Num +".to_owned(),
+        "kpdot" => "Num .".to_owned(),
+        "kpenter" => "Num Enter".to_owned(),
+        "kpequal" => "Num =".to_owned(),
+        "mute" => "Mute".to_owned(),
+        "volumedown" => "Vol-".to_owned(),
+        "volumeup" => "Vol+".to_owned(),
+        "playpause" => "Play/Pause".to_owned(),
+        "prevsong" | "previoustrack" => "Prev".to_owned(),
+        "nextsong" | "nexttrack" => "Next".to_owned(),
+        "stopcd" => "Stop".to_owned(),
+        "102nd" | "iso102" => "<>".to_owned(),
         other if other.chars().count() == 1 => other.to_ascii_uppercase(),
         other => {
             let mut chars = other.chars();
@@ -494,11 +545,11 @@ pub fn effective_emergency_shortcut_input(status: &Status) -> String {
     } else if status.emergency_single_key {
         "F12".to_owned()
     } else {
-        "Ctrl+Alt+Shift+F12".to_owned()
+        "LCtrl+LAlt+LShift+F12".to_owned()
     }
 }
 
-pub const DEFAULT_EDGE_SUPPRESS_SHORTCUT: &str = "Ctrl+Alt+Shift+Pause";
+pub const DEFAULT_EDGE_SUPPRESS_SHORTCUT: &str = "LCtrl+LAlt+LShift+Pause";
 
 pub fn effective_edge_suppress_shortcut(status: &Status) -> String {
     let configured = status.edge_suppress_shortcut.trim();
@@ -701,35 +752,6 @@ impl ShortcutRow {
     pub fn chord(&self) -> String {
         self.effective_slots().join("+")
     }
-
-    pub fn apply_capture(&mut self, slot: usize, keys: &[String]) {
-        if keys.is_empty() {
-            return;
-        }
-        let original_len = self.slots.len();
-        while self.slots.len() < slot {
-            self.slots.push(String::new());
-        }
-        if slot >= self.slots.len() {
-            self.slots.extend(keys.iter().cloned());
-            self.slots.push(String::new());
-            return;
-        }
-        let was_last = slot + 1 == original_len;
-        self.slots.splice(slot..=slot, keys.iter().cloned());
-        if was_last {
-            self.slots.push(String::new());
-        }
-    }
-
-    pub fn remove_slot(&mut self, slot: usize) {
-        if slot < self.slots.len() {
-            self.slots.remove(slot);
-            if self.slots.is_empty() {
-                self.slots.push(String::new());
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -744,7 +766,7 @@ impl Default for ReceiverSettings {
     fn default() -> Self {
         Self {
             blocked_shortcuts: Vec::new(),
-            emergency_shortcut: ShortcutRow::from_chord("Ctrl+Alt+Shift+F12"),
+            emergency_shortcut: ShortcutRow::from_chord("LCtrl+LAlt+LShift+F12"),
             edge_suppress_shortcut: ShortcutRow::from_chord(DEFAULT_EDGE_SUPPRESS_SHORTCUT),
             emergency_single_key: false,
             emergency_trigger_mode: "press".to_owned(),
@@ -1319,6 +1341,11 @@ impl Default for Model {
             quit_confirm: false,
             shortcut_capture: None,
             emergency_capture: None,
+            shortcut_recording: false,
+            shortcut_text_focused: false,
+            raw_shortcut_events: Vec::new(),
+            shortcut_child_active: false,
+            shortcut_edit_backup: None,
             topology_reset_generation: 0,
             topology_reset_network: None,
             topology_reset_revision: None,
@@ -4486,25 +4513,42 @@ mod tests {
         );
     }
     #[test]
-    fn shortcut_rows_capture_slots_and_validate_conflicts() {
-        set_lang(Lang::En);
-        let mut row = ShortcutRow::from_chord("a+b");
-        row.apply_capture(2, &["c".to_owned()]);
-        assert_eq!(row.chord(), "a+b+c");
-        assert_eq!(row.slots.last().map(String::as_str), Some(""));
-        let mut middle = ShortcutRow::from_chord("Ctrl+Alt+a");
-        middle.apply_capture(1, &["Shift".to_owned()]);
-        assert_eq!(middle.chord(), "Ctrl+Shift+a");
-        let mut multi = ShortcutRow::from_chord("Ctrl+Alt+a");
-        multi.apply_capture(1, &["Shift".to_owned(), "b".to_owned()]);
-        assert_eq!(multi.chord(), "Ctrl+Shift+b+a");
-        assert_eq!(multi.slots, vec!["Ctrl", "Shift", "b", "a"]);
-        multi.remove_slot(1);
-        assert_eq!(multi.chord(), "Ctrl+b+a");
-        multi.remove_slot(0);
-        assert_eq!(multi.chord(), "b+a");
-        assert_eq!(multi.slots, vec!["b", "a"]);
+    fn pretty_key_formats_media_numpad_and_side_modifiers() {
+        let super_left = if cfg!(windows) { "L-Win" } else { "L-Super" };
+        let super_right = if cfg!(windows) { "R-Win" } else { "R-Super" };
+        assert_eq!(pretty_key("lsuper"), super_left);
+        assert_eq!(pretty_key("rsuper"), super_right);
+        assert_eq!(pretty_key("LCtrl"), "LCtrl");
+        assert_eq!(pretty_key("rshift"), "RShift");
+        for (raw, expected) in [
+            ("kp0", "Num 0"),
+            ("kp9", "Num 9"),
+            ("kpasterisk", "Num *"),
+            ("kpslash", "Num /"),
+            ("kpminus", "Num -"),
+            ("kpplus", "Num +"),
+            ("kpdot", "Num ."),
+            ("kpenter", "Num Enter"),
+            ("capslock", "Caps"),
+            ("printscreen", "PrtSc"),
+            ("scrolllock", "ScrLk"),
+            ("pause", "Pause"),
+            ("menu", "Menu"),
+            ("volumedown", "Vol-"),
+            ("volumeup", "Vol+"),
+            ("mute", "Mute"),
+            ("playpause", "Play/Pause"),
+            ("prevsong", "Prev"),
+            ("nextsong", "Next"),
+            ("stopcd", "Stop"),
+        ] {
+            assert_eq!(pretty_key(raw), expected, "{raw}");
+        }
+    }
 
+    #[test]
+    fn shortcut_rows_validate_conflicts_and_reserved_keys() {
+        set_lang(Lang::En);
         let mut rows = vec![ShortcutRow::from_chord("a+b+c")];
         assert_eq!(shortcut_row_errors(&rows), vec![None]);
         rows.push(ShortcutRow::from_chord("c+b+a"));
@@ -4513,7 +4557,7 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error == t(Key::SettingsShortcutDuplicate))
         );
-        rows[1] = ShortcutRow::from_chord("Power");
+        rows[1] = ShortcutRow::from_chord("printscreen");
         assert!(
             shortcut_row_errors(&rows)[1]
                 .as_deref()
@@ -4529,7 +4573,7 @@ mod tests {
         let default = Status::default();
         assert_eq!(
             emergency_shortcut_label(&default),
-            "Ctrl + Alt + Shift + F12"
+            "LCtrl + LAlt + LShift + F12"
         );
         assert_eq!(emergency_trigger_label(&default), "Press once");
 
@@ -5069,7 +5113,7 @@ mod tests {
         let receiver = ReceiverSettings::default();
         assert_eq!(
             receiver.edge_suppress_shortcut.chord(),
-            "Ctrl+Alt+Shift+Pause"
+            "LCtrl+LAlt+LShift+Pause"
         );
         assert!(receiver.edge_suppress_settings_error().is_none());
 

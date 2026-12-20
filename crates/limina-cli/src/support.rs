@@ -841,7 +841,7 @@ pub(crate) fn emergency_shortcut_label(status: &Status) -> &str {
     } else if status.emergency_single_key {
         "F12"
     } else {
-        "Ctrl+Alt+Shift+F12"
+        "LCtrl+LAlt+LShift+F12"
     }
 }
 
@@ -896,7 +896,7 @@ mod tests {
     #[test]
     fn emergency_shortcut_label_tracks_effective_shortcut() {
         let mut status = Status::default();
-        assert_eq!(emergency_shortcut_label(&status), "Ctrl+Alt+Shift+F12");
+        assert_eq!(emergency_shortcut_label(&status), "LCtrl+LAlt+LShift+F12");
         status.emergency_single_key = true;
         assert_eq!(emergency_shortcut_label(&status), "F12");
         status.emergency_shortcut = "RShift".to_owned();

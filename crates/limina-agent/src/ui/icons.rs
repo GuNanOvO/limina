@@ -173,6 +173,7 @@ pub(crate) fn labelled_tone(
         egui::TextFormat {
             font_id: self::font(size),
             color: icon_color,
+            valign: egui::Align::Center,
             ..Default::default()
         },
     );
@@ -182,6 +183,7 @@ pub(crate) fn labelled_tone(
         egui::TextFormat {
             font_id: font.clone(),
             color: text_color,
+            valign: egui::Align::Center,
             ..Default::default()
         },
     );
@@ -191,6 +193,7 @@ pub(crate) fn labelled_tone(
         egui::TextFormat {
             font_id: font,
             color: text_color,
+            valign: egui::Align::Center,
             ..Default::default()
         },
     );

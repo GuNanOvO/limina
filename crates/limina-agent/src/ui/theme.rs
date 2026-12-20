@@ -7,13 +7,171 @@ use super::AgentApp;
 
 pub(crate) const VERSION: &str = env!("LIMINA_VERSION_DISPLAY");
 
+/// Semantic typography scale for every primary surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypeRole {
+    HeroCode,
+    PageTitle,
+    ModalTitle,
+    SectionTitle,
+    Body,
+    BodyMuted,
+    Label,
+    Caption,
+    Mono,
+    MonoLog,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TypeSpec {
+    pub(crate) size: f32,
+    pub(crate) family: egui::FontFamily,
+    pub(crate) line_height: f32,
+    pub(crate) color: egui::Color32,
+}
+
+impl TypeRole {
+    pub(crate) fn spec(self) -> TypeSpec {
+        let (size, family, line_height, color) = match self {
+            Self::HeroCode => (36.0, egui::FontFamily::Monospace, 44.0, ink()),
+            Self::PageTitle => (26.0, display_family(), 32.0, ink()),
+            Self::ModalTitle => (20.0, display_family(), 26.0, ink()),
+            Self::SectionTitle => (15.0, semibold_family(), 22.0, ink()),
+            Self::Body => (14.0, egui::FontFamily::Proportional, 21.0, ink()),
+            Self::BodyMuted => (14.0, egui::FontFamily::Proportional, 21.0, muted_tone()),
+            Self::Label => (12.5, semibold_family(), 18.0, muted_tone()),
+            Self::Caption => (12.0, egui::FontFamily::Proportional, 18.0, muted_tone()),
+            Self::Mono => (13.0, egui::FontFamily::Monospace, 19.0, ink()),
+            Self::MonoLog => (12.0, egui::FontFamily::Monospace, 17.5, muted_tone()),
+        };
+        TypeSpec {
+            size,
+            family,
+            line_height,
+            color,
+        }
+    }
+
+    pub(crate) fn font_family(self) -> egui::FontFamily {
+        self.spec().family
+    }
+
+    pub(crate) fn font_id(self) -> egui::FontId {
+        let spec = self.spec();
+        egui::FontId::new(spec.size, self.font_family())
+    }
+
+    pub(crate) fn color(self) -> egui::Color32 {
+        self.spec().color
+    }
+
+    pub(crate) fn paint(self, text: impl Into<String>) -> egui::RichText {
+        let spec = self.spec();
+        egui::RichText::new(text)
+            .family(self.font_family())
+            .size(spec.size)
+            .line_height(Some(spec.line_height))
+            .color(self.color())
+    }
+}
+
+pub(crate) fn type_text(role: TypeRole, text: impl Into<String>) -> egui::RichText {
+    role.paint(text)
+}
+
+/// Comfortable measure for Chinese (38–42 characters) and Latin (68–75).
+pub(crate) const PROSE_MAX_WIDTH: f32 = 580.0;
+
+/// Render a readable paragraph with an explicit measure and line height.
+pub(crate) fn prose(ui: &mut egui::Ui, role: TypeRole, text: impl Into<String>) -> egui::Response {
+    let width = PROSE_MAX_WIDTH.min(ui.available_width());
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.0),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.set_width(width);
+            ui.add(egui::Label::new(type_text(role, text)).wrap())
+        },
+    )
+    .inner
+}
+
 /// Shared type scale for the agent's primary surfaces. Hierarchy comes from
 /// weight, tone, and spacing rather than shrinking text below readability.
-pub(crate) const LABEL_SIZE: f32 = 12.0;
+pub(crate) const LABEL_SIZE: f32 = 12.5;
 pub(crate) const SECONDARY_SIZE: f32 = 12.0;
 pub(crate) const BODY_SIZE: f32 = 14.0;
-pub(crate) const DEVICE_NAME_SIZE: f32 = 16.0;
+pub(crate) const DEVICE_NAME_SIZE: f32 = 15.0;
 pub(crate) const CONTENT_MAX_WIDTH: f32 = 880.0;
+
+/// 4px spacing lattice. Layout code composes spacing from these tokens only.
+pub(crate) const SPACE_1: f32 = 4.0;
+pub(crate) const SPACE_2: f32 = 8.0;
+pub(crate) const SPACE_3: f32 = 12.0;
+pub(crate) const SPACE_4: f32 = 16.0;
+pub(crate) const SPACE_5: f32 = 20.0;
+pub(crate) const SPACE_6: f32 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlSize {
+    Compact,
+    Standard,
+    Prominent,
+}
+
+impl ControlSize {
+    pub(crate) const fn height(self) -> f32 {
+        match self {
+            Self::Compact => 26.0,
+            Self::Standard => 34.0,
+            Self::Prominent => 40.0,
+        }
+    }
+
+    pub(crate) const fn padding(self) -> egui::Vec2 {
+        match self {
+            Self::Compact => egui::vec2(8.0, 3.0),
+            Self::Standard => egui::vec2(12.0, 6.0),
+            Self::Prominent => egui::vec2(16.0, 8.0),
+        }
+    }
+
+    pub(crate) const fn font_size(self) -> f32 {
+        match self {
+            Self::Compact => 12.5,
+            Self::Standard => 13.5,
+            Self::Prominent => 14.0,
+        }
+    }
+
+    pub(crate) const fn icon_size(self) -> f32 {
+        match self {
+            Self::Compact => 13.0,
+            Self::Standard => 14.0,
+            Self::Prominent => 15.0,
+        }
+    }
+}
+
+/// Explicit semantic width buckets for side-by-side equal alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlWidth {
+    Narrow,
+    Regular,
+    Wide,
+    Fill,
+}
+
+impl ControlWidth {
+    pub(crate) fn resolve(self, available: f32) -> f32 {
+        match self {
+            Self::Narrow => 72.0,
+            Self::Regular => 112.0,
+            Self::Wide => 160.0,
+            Self::Fill => available.max(0.0),
+        }
+    }
+}
 /// Design token: a 2 px micro-bevel reads as machined, not playful.
 pub(crate) const CORNER_RADIUS: u8 = 2;
 pub(crate) const RECT_RADIUS: f32 = 2.0;
@@ -271,7 +429,7 @@ pub(crate) fn modal_frame() -> egui::Frame {
         .fill(card_bg())
         .stroke(egui::Stroke::new(HAIRLINE, border()))
         .corner_radius(CORNER_RADIUS)
-        .inner_margin(egui::Margin::same(20))
+        .inner_margin(egui::Margin::same(SPACE_5 as i8))
 }
 /// Lay out one line of text and truncate with a real galley-measured ellipsis
 /// when it exceeds `max_width`. Never returns a galley wider than the budget
@@ -325,6 +483,9 @@ pub(crate) fn focus_ring() -> egui::Color32 {
 pub(crate) fn disabled_bg() -> egui::Color32 {
     tokens().disabled_bg
 }
+pub(crate) fn disabled_text() -> egui::Color32 {
+    tokens().disabled_text
+}
 pub(crate) fn outline_outer() -> egui::Color32 {
     tokens().outline_outer
 }
@@ -358,29 +519,48 @@ impl CjkCandidate {
 // Font files that carry the CJK glyphs the Chinese interface needs. The
 // first readable file is appended to every family so Latin text keeps using
 // Inter.
-fn cjk_candidates() -> Vec<CjkCandidate> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontWeight {
+    Regular,
+    Bold,
+}
+
+fn cjk_candidates(weight: FontWeight) -> Vec<CjkCandidate> {
     #[cfg(windows)]
     {
-        windows_cjk_candidates(
-            std::env::var_os("SystemRoot")
-                .map(std::path::PathBuf::from)
-                .as_deref(),
-        )
-        .into_iter()
-        .map(|path| CjkCandidate::new(path, 0))
-        .collect()
+        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from);
+        let paths = match weight {
+            FontWeight::Regular => windows_cjk_candidates(root.as_deref()),
+            FontWeight::Bold => windows_cjk_bold_candidates(root.as_deref()),
+        };
+        paths
+            .into_iter()
+            .map(|path| CjkCandidate::new(path, 0))
+            .collect()
     }
     #[cfg(not(windows))]
     {
-        static CANDIDATES: LazyLock<Vec<CjkCandidate>> = LazyLock::new(|| {
+        static REGULAR: LazyLock<Vec<CjkCandidate>> = LazyLock::new(|| {
             let mut candidates = Vec::new();
-            if let Some(candidate) = fontconfig_cjk_candidate() {
+            if let Some(candidate) = fontconfig_cjk_candidate(FontWeight::Regular) {
                 candidates.push(candidate);
             }
             candidates.extend(fallback_cjk_candidates());
             candidates
         });
-        CANDIDATES.clone()
+        static BOLD: LazyLock<Vec<CjkCandidate>> = LazyLock::new(|| {
+            let mut candidates = Vec::new();
+            if let Some(candidate) = fontconfig_cjk_candidate(FontWeight::Bold) {
+                candidates.push(candidate);
+            }
+            candidates.extend(fallback_cjk_bold_candidates());
+            candidates.extend(fallback_cjk_candidates());
+            candidates
+        });
+        match weight {
+            FontWeight::Regular => REGULAR.clone(),
+            FontWeight::Bold => BOLD.clone(),
+        }
     }
 }
 
@@ -413,13 +593,35 @@ fn fallback_cjk_candidates() -> Vec<CjkCandidate> {
 }
 
 #[cfg(not(windows))]
-fn fontconfig_cjk_candidate() -> Option<CjkCandidate> {
+fn fallback_cjk_bold_candidates() -> Vec<CjkCandidate> {
+    const NOTO_SC_INDEX: u32 = 2;
+    [
+        (
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            NOTO_SC_INDEX,
+        ),
+        (
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+            NOTO_SC_INDEX,
+        ),
+        (
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+            NOTO_SC_INDEX,
+        ),
+    ]
+    .into_iter()
+    .map(|(path, index)| CjkCandidate::new(path, index))
+    .collect()
+}
+
+#[cfg(not(windows))]
+fn fontconfig_cjk_candidate(weight: FontWeight) -> Option<CjkCandidate> {
+    let pattern = match weight {
+        FontWeight::Regular => "sans-serif:charset=4e2d:scalable=true:lang=zh-cn:weight=regular",
+        FontWeight::Bold => "sans-serif:charset=4e2d:scalable=true:lang=zh-cn:weight=bold",
+    };
     let output = std::process::Command::new("fc-match")
-        .args([
-            "-f",
-            "%{file}\t%{index}\n",
-            "sans-serif:charset=4e2d:scalable=true:lang=zh-cn",
-        ])
+        .args(["-f", "%{file}\t%{index}\n", pattern])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -486,6 +688,20 @@ fn windows_cjk_candidates(root: Option<&std::path::Path>) -> Vec<std::path::Path
     FILES.iter().map(|name| fonts.join(name)).collect()
 }
 
+/// Windows bold CJK face: Microsoft YaHei Bold, then SimHei. Callers fall
+/// back to the regular face when no bold file is present.
+#[cfg(any(windows, test))]
+fn windows_cjk_bold_candidates(root: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let fonts = match root {
+        Some(root) => root.join("Fonts"),
+        None => std::path::PathBuf::from(r"C:\Windows").join("Fonts"),
+    };
+    ["msyhbd.ttc", "simhei.ttf"]
+        .into_iter()
+        .map(|name| fonts.join(name))
+        .collect()
+}
+
 pub(crate) fn semibold_family() -> egui::FontFamily {
     egui::FontFamily::Name(std::sync::Arc::from("inter-semibold"))
 }
@@ -497,13 +713,6 @@ pub(crate) fn display_family() -> egui::FontFamily {
 pub(crate) fn semibold(text: impl Into<String>, size: f32) -> egui::RichText {
     egui::RichText::new(text)
         .family(semibold_family())
-        .size(size)
-        .color(ink())
-}
-
-pub(crate) fn display(text: impl Into<String>, size: f32) -> egui::RichText {
-    egui::RichText::new(text)
-        .family(display_family())
         .size(size)
         .color(ink())
 }
@@ -524,7 +733,7 @@ pub(crate) fn secondary(text: impl Into<String>) -> egui::RichText {
 }
 
 pub(crate) fn body(text: impl Into<String>) -> egui::RichText {
-    muted(text, BODY_SIZE)
+    type_text(TypeRole::Body, text)
 }
 
 pub(crate) fn paint_focus_ring(ui: &egui::Ui, response: &egui::Response) {
@@ -635,54 +844,76 @@ impl AgentApp {
                 "../../assets/Inter-Bold.ttf"
             ))),
         );
-        let cjk = cjk_candidates().into_iter().find_map(|candidate| {
-            let bytes = std::fs::read(&candidate.path).ok()?;
-            cjk_font_data(&candidate, bytes)
-        });
-        if let Some(data) = cjk {
-            fonts.font_data.insert("cjk".to_owned(), Arc::new(data));
+        let load_cjk = |weight: FontWeight| {
+            cjk_candidates(weight).into_iter().find_map(|candidate| {
+                let bytes = std::fs::read(&candidate.path).ok()?;
+                cjk_font_data(&candidate, bytes).map(Arc::new)
+            })
+        };
+        let cjk = load_cjk(FontWeight::Regular);
+        let cjk_bold = load_cjk(FontWeight::Bold);
+        if let Some(data) = cjk.clone() {
+            fonts.font_data.insert("cjk".to_owned(), data);
+        }
+        if let Some(data) = cjk_bold.clone() {
+            fonts.font_data.insert("cjk-bold".to_owned(), data);
+        }
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        if let Some(data) = fonts.font_data.get_mut("phosphor") {
+            Arc::make_mut(data).tweak.y_offset_factor = 0.1;
         }
         fonts.families.insert(
             egui::FontFamily::Name(std::sync::Arc::from("inter-semibold")),
-            vec!["inter-semibold".to_owned()],
+            vec!["inter-semibold".to_owned(), "phosphor".to_owned()],
         );
         fonts.families.insert(
             egui::FontFamily::Name(std::sync::Arc::from("inter-display")),
-            vec!["inter-display".to_owned()],
+            vec!["inter-display".to_owned(), "phosphor".to_owned()],
         );
-        if fonts.font_data.contains_key("cjk") {
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                family.insert(0, "inter".to_owned());
-                family.push("cjk".to_owned());
-            }
-            for name in ["inter-semibold", "inter-display"] {
-                if let Some(family) = fonts
-                    .families
-                    .get_mut(&egui::FontFamily::Name(std::sync::Arc::from(name)))
-                {
-                    family.push("cjk".to_owned());
-                }
-            }
-            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                family.push("cjk".to_owned());
-            }
-        } else if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            family.insert(0, "inter".to_owned());
-        }
-        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         fonts.families.insert(
             egui::FontFamily::Name(std::sync::Arc::from("phosphor-icons")),
             vec!["phosphor".to_owned()],
         );
+        let emoji_fallbacks: Vec<String> = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .into_iter()
+            .flatten()
+            .filter(|name| *name == "NotoEmoji-Regular" || *name == "emoji-icon-font")
+            .cloned()
+            .collect();
+        let mut proportional = vec!["inter".to_owned(), "phosphor".to_owned()];
+        if cjk.is_some() {
+            proportional.push("cjk".to_owned());
+        }
+        proportional.extend(emoji_fallbacks);
+        fonts
+            .families
+            .insert(egui::FontFamily::Proportional, proportional);
+        let mono_base: Vec<String> = fonts
+            .families
+            .get(&egui::FontFamily::Monospace)
+            .into_iter()
+            .flatten()
+            .filter(|name| name.as_str() != "Ubuntu-Light" && !name.starts_with("cjk"))
+            .cloned()
+            .collect();
+        let mut monospace = mono_base;
+        if cjk.is_some() {
+            monospace.push("cjk".to_owned());
+        }
+        fonts
+            .families
+            .insert(egui::FontFamily::Monospace, monospace);
         for name in ["inter-semibold", "inter-display"] {
             if let Some(family) = fonts
                 .families
                 .get_mut(&egui::FontFamily::Name(std::sync::Arc::from(name)))
             {
-                let cjk = family.iter().any(|font| font == "cjk");
-                family.retain(|font| font != "phosphor");
-                family.insert(1.min(family.len()), "phosphor".to_owned());
-                if cjk && !family.iter().any(|font| font == "cjk") {
+                if cjk_bold.is_some() {
+                    family.push("cjk-bold".to_owned());
+                }
+                if cjk.is_some() {
                     family.push("cjk".to_owned());
                 }
             }
@@ -693,31 +924,28 @@ impl AgentApp {
         ctx.style_mut(|style| {
             style.spacing.item_spacing = egui::vec2(8.0, 8.0);
             style.spacing.button_padding = egui::vec2(12.0, 8.0);
-            style.spacing.interact_size.y = 40.0;
+            style.spacing.interact_size.y = 24.0;
+            style.interaction.selectable_labels = false;
             style.spacing.scroll = egui::style::ScrollStyle::solid();
             style.spacing.scroll.bar_width = 3.0;
             style.spacing.scroll.bar_inner_margin = 8.0;
             style.spacing.scroll.bar_outer_margin = 0.0;
-            style.text_styles.insert(
-                egui::TextStyle::Heading,
-                egui::FontId::new(30.0, display_family()),
-            );
-            style.text_styles.insert(
-                egui::TextStyle::Body,
-                egui::FontId::new(BODY_SIZE, egui::FontFamily::Proportional),
-            );
+            style
+                .text_styles
+                .insert(egui::TextStyle::Heading, TypeRole::PageTitle.font_id());
+            style
+                .text_styles
+                .insert(egui::TextStyle::Body, TypeRole::Body.font_id());
             style.text_styles.insert(
                 egui::TextStyle::Button,
-                egui::FontId::new(BODY_SIZE, semibold_family()),
+                egui::FontId::new(TypeRole::Body.spec().size, semibold_family()),
             );
-            style.text_styles.insert(
-                egui::TextStyle::Small,
-                egui::FontId::new(SECONDARY_SIZE, egui::FontFamily::Proportional),
-            );
-            style.text_styles.insert(
-                egui::TextStyle::Monospace,
-                egui::FontId::new(13.0, egui::FontFamily::Monospace),
-            );
+            style
+                .text_styles
+                .insert(egui::TextStyle::Small, TypeRole::Caption.font_id());
+            style
+                .text_styles
+                .insert(egui::TextStyle::Monospace, TypeRole::Mono.font_id());
         });
     }
 
@@ -1146,6 +1374,88 @@ mod tests {
         let paths = windows_cjk_candidates(None);
         assert_eq!(paths[0].file_name().unwrap(), "msyh.ttc");
         assert_eq!(paths[0].parent().unwrap().file_name().unwrap(), "Fonts");
+    }
+
+    #[test]
+    fn windows_bold_cjk_prefers_yahei_bold_then_simhei() {
+        let root = Path::new("C:\\Windows");
+        let paths = windows_cjk_bold_candidates(Some(root));
+        assert_eq!(paths[0].file_name().unwrap(), "msyhbd.ttc");
+        assert_eq!(paths[1].file_name().unwrap(), "simhei.ttf");
+        let fallback = windows_cjk_bold_candidates(None);
+        assert_eq!(fallback[0].parent().unwrap().file_name().unwrap(), "Fonts");
+    }
+
+    #[test]
+    fn semantic_type_roles_match_the_shared_scale() {
+        let expectations = [
+            (TypeRole::HeroCode, 36.0, 44.0),
+            (TypeRole::PageTitle, 26.0, 32.0),
+            (TypeRole::ModalTitle, 20.0, 26.0),
+            (TypeRole::SectionTitle, 15.0, 22.0),
+            (TypeRole::Body, 14.0, 21.0),
+            (TypeRole::BodyMuted, 14.0, 21.0),
+            (TypeRole::Label, 12.5, 18.0),
+            (TypeRole::Caption, 12.0, 18.0),
+            (TypeRole::Mono, 13.0, 19.0),
+            (TypeRole::MonoLog, 12.0, 17.5),
+        ];
+        for (role, size, line_height) in expectations {
+            let spec = role.spec();
+            assert_eq!(spec.size, size, "{role:?}");
+            assert_eq!(spec.line_height, line_height, "{role:?}");
+            assert!(spec.size >= 11.5, "{role:?} below readability floor");
+        }
+        assert_eq!(PROSE_MAX_WIDTH, 580.0);
+        assert_eq!(TypeRole::Body.spec().color, ink());
+        assert_eq!(TypeRole::BodyMuted.spec().color, muted_tone());
+        assert_eq!(
+            [SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, SPACE_6],
+            [4.0, 8.0, 12.0, 16.0, 20.0, 24.0]
+        );
+        assert_eq!(ControlSize::Compact.height(), 26.0);
+        assert_eq!(ControlSize::Standard.height(), 34.0);
+        assert_eq!(ControlSize::Prominent.height(), 40.0);
+        assert_eq!(ControlSize::Compact.font_size(), 12.5);
+        assert_eq!(ControlSize::Standard.font_size(), 13.5);
+        assert_eq!(ControlSize::Prominent.font_size(), 14.0);
+    }
+
+    #[test]
+    fn body_helper_uses_body_ink_role() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label(body("body ink"));
+            });
+        });
+        fn find_color(shape: &egui::Shape) -> Option<egui::Color32> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == "body ink" => text
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|section| section.format.color),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(find_color),
+                _ => None,
+            }
+        }
+        let color = output
+            .shapes
+            .iter()
+            .find_map(|clipped| find_color(&clipped.shape))
+            .expect("body text shape");
+        assert_eq!(color, ink());
+    }
+
+    #[test]
+    fn install_style_disables_global_text_selection() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        assert!(!ctx.style().interaction.selectable_labels);
+        assert_eq!(ctx.style().spacing.interact_size.y, 24.0);
     }
 
     #[test]

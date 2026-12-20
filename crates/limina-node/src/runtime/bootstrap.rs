@@ -17,7 +17,7 @@ fn normalize_emergency_gesture(settings: &mut LocalSettings, settings_path: &std
     let fallback_shortcut = if fallback.emergency_single_key {
         "F12".to_owned()
     } else {
-        "Ctrl+Alt+Shift+F12".to_owned()
+        "LCtrl+LAlt+LShift+F12".to_owned()
     };
     tracing::warn!(
         target: "limina_node::runtime",
@@ -47,9 +47,9 @@ fn normalize_edge_suppress_shortcut(
         return rule;
     }
     let (text, rule) = [
-        "Ctrl+Alt+Shift+Pause",
-        "Ctrl+Alt+Shift+Menu",
-        "Ctrl+Alt+Shift+F13",
+        "LCtrl+LAlt+LShift+Pause",
+        "LCtrl+LAlt+LShift+Menu",
+        "LCtrl+LAlt+LShift+F13",
     ]
     .into_iter()
     .filter_map(|text| {
@@ -129,7 +129,7 @@ fn prepare_bootstrap(args: &Args) -> Result<PreparedBootstrap, Box<dyn std::erro
         if settings.emergency_single_key {
             "F12".to_owned()
         } else {
-            "Ctrl+Alt+Shift+F12".to_owned()
+            "LCtrl+LAlt+LShift+F12".to_owned()
         }
     } else {
         settings.emergency_shortcut.trim().to_owned()
@@ -820,9 +820,9 @@ mod tests {
             .save(&path)
             .expect("write invalid emergency shortcut");
         normalize_emergency_gesture(&mut settings, &path);
-        assert_eq!(settings.emergency_shortcut, "Ctrl+Alt+Shift+F12");
+        assert_eq!(settings.emergency_shortcut, "LCtrl+LAlt+LShift+F12");
         assert!(EmergencyConfig::from_settings(&settings).is_ok());
         let loaded = LocalSettings::load(&path).expect("load repaired settings");
-        assert_eq!(loaded.emergency_shortcut, "Ctrl+Alt+Shift+F12");
+        assert_eq!(loaded.emergency_shortcut, "LCtrl+LAlt+LShift+F12");
     }
 }

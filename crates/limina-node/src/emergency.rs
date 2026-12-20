@@ -12,7 +12,7 @@ use limina_proto::InputEvent;
 use crate::input_state::{NetworkPresence, PlatformSession};
 
 const EVENT_KEY: u16 = 1;
-const FALLBACK_SHORTCUT: &str = "Ctrl+Alt+Shift+F12";
+const FALLBACK_SHORTCUT: &str = "LCtrl+LAlt+LShift+F12";
 
 #[derive(Debug, Clone)]
 pub struct EmergencyConfig {
@@ -99,13 +99,11 @@ impl EmergencyGesture {
             return false;
         }
         if self.config.uses_single_key() {
-            return event.code == self.config.shortcut.key;
+            return event.code == self.config.shortcut.keys[0];
         }
-        event.code == self.config.shortcut.key
-            && self
-                .config
-                .shortcut
-                .matches(event.code, |code| self.held.contains(&code))
+        self.config
+            .shortcut
+            .matches(event.code, |code| self.held.contains(&code))
     }
 
     fn chord_matches(&self) -> bool {
@@ -484,9 +482,9 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_chord_does_not_fire_and_either_modifier_side_matches() {
+    fn incomplete_chord_does_not_fire_and_opposite_side_does_not_match() {
         let mut gesture = EmergencyGesture::new(
-            EmergencyConfig::from_settings(&settings("Ctrl+Alt+K")).expect("config"),
+            EmergencyConfig::from_settings(&settings("LCtrl+LAlt+K")).expect("config"),
         );
         let now = Instant::now();
         assert!(!gesture.observe(key(29, 1), now));
@@ -495,7 +493,23 @@ mod tests {
         gesture.reset();
         assert!(!gesture.observe(key(97, 1), now));
         assert!(!gesture.observe(key(100, 1), now));
-        assert!(gesture.observe(key(37, 1), now + Duration::from_millis(1)));
+        assert!(!gesture.observe(key(37, 1), now + Duration::from_millis(1)));
+        gesture.reset();
+        assert!(!gesture.observe(key(29, 1), now));
+        assert!(!gesture.observe(key(56, 1), now));
+        assert!(gesture.observe(key(37, 1), now + Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn modifier_chord_fires_when_the_second_key_arrives_in_either_order() {
+        for order in [[42, 29], [29, 42]] {
+            let mut gesture = EmergencyGesture::new(
+                EmergencyConfig::from_settings(&settings("LCtrl+LShift")).expect("config"),
+            );
+            let now = Instant::now();
+            assert!(!gesture.observe(key(order[0], 1), now));
+            assert!(gesture.observe(key(order[1], 1), now));
+        }
     }
 
     #[test]

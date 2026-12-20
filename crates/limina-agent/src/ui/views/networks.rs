@@ -14,9 +14,9 @@ pub(crate) fn networks_view(
     model: &mut Model,
     actions: &UnboundedSender<Action>,
 ) {
-    ui.add_space(16.0);
-    ui.label(display(t(Key::NetworksTitle), 29.0));
-    ui.add_space(12.0);
+    ui.add_space(SPACE_5);
+    ui.label(type_text(TypeRole::PageTitle, t(Key::NetworksTitle)));
+    ui.add_space(SPACE_2);
     if AgentApp::primary_button_enabled(
         ui,
         icons::with_text(Glyph::Add, t(Key::CommonNewNetwork)),
@@ -39,7 +39,10 @@ pub(crate) fn networks_view(
     if networks.is_empty() {
         AgentApp::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(semibold(t(Key::NetworksEmptyTitle), 16.0));
+            ui.label(type_text(
+                TypeRole::SectionTitle,
+                t(Key::NetworksEmptyTitle),
+            ));
             ui.add_space(4.0);
             ui.label(body(t(Key::NetworksEmptyDetail)));
         });
@@ -102,7 +105,13 @@ pub(crate) fn networks_view(
                         },
                     );
                 }
-                if danger_button(ui, t(Key::CommonCloseNetwork), 130.0).clicked() {
+                if crate::ui::modals::danger_button_width(
+                    ui,
+                    t(Key::CommonCloseNetwork),
+                    ControlWidth::Regular,
+                )
+                .clicked()
+                {
                     model.confirm = Some(ConfirmKind::CloseNetwork {
                         id: network.id.clone(),
                         name: i18n::display_network_name(&network.name).to_owned(),

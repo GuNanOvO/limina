@@ -29,9 +29,9 @@ pub(crate) fn about_view(
     actions: &UnboundedSender<Action>,
     log_path: &Path,
 ) {
-    ui.add_space(16.0);
-    ui.label(display(t(Key::AboutTitle), 29.0));
-    ui.add_space(6.0);
+    ui.add_space(SPACE_5);
+    ui.label(type_text(TypeRole::PageTitle, t(Key::AboutTitle)));
+    ui.add_space(SPACE_2);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -39,7 +39,7 @@ pub(crate) fn about_view(
             ui.image((texture.id(), egui::vec2(64.0, 64.0)));
             ui.add_space(8.0);
             ui.vertical(|ui| {
-                ui.label(display(t(Key::AppTitle), 26.0));
+                ui.label(type_text(TypeRole::PageTitle, t(Key::AppTitle)));
                 ui.label(body(t(Key::AboutDescription)));
                 ui.add_space(4.0);
                 ui.label(secondary(i18n::format(
@@ -49,7 +49,14 @@ pub(crate) fn about_view(
             });
         });
         ui.add_space(8.0);
-        if AgentApp::secondary_button(ui, t(Key::AboutCopyVersion), 150.0).clicked() {
+        if AgentApp::secondary_button_width_enabled(
+            ui,
+            t(Key::AboutCopyVersion),
+            ControlWidth::Wide,
+            true,
+        )
+        .clicked()
+        {
             ui.ctx().copy_text(format!("Limina {VERSION}"));
             model.notice = Some(t(Key::AboutVersionCopied).to_owned());
         }
@@ -91,12 +98,22 @@ pub(crate) fn about_view(
                             egui::ScrollArea::vertical()
                                 .max_height(150.0)
                                 .show(ui, |ui| {
-                                    ui.add(egui::Label::new(secondary(notes.clone())).wrap());
+                                    ui.scope(|ui| {
+                                        ui.style_mut().interaction.selectable_labels = true;
+                                        ui.add(egui::Label::new(secondary(notes.clone())).wrap());
+                                    });
                                 });
                         });
                 }
                 ui.add_space(8.0);
-                if AgentApp::primary_button(ui, t(Key::AboutOpenDownload), 180.0).clicked() {
+                if AgentApp::primary_button_width_enabled(
+                    ui,
+                    t(Key::AboutOpenDownload),
+                    ControlWidth::Wide,
+                    true,
+                )
+                .clicked()
+                {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
                 }
             }
@@ -110,8 +127,13 @@ pub(crate) fn about_view(
         }
         ui.add_space(8.0);
         let checking = matches!(check, crate::update::UpdateCheckState::Checking);
-        if AgentApp::secondary_button_enabled(ui, t(Key::AboutCheckUpdate), 160.0, !checking)
-            .clicked()
+        if AgentApp::secondary_button_width_enabled(
+            ui,
+            t(Key::AboutCheckUpdate),
+            ControlWidth::Wide,
+            !checking,
+        )
+        .clicked()
         {
             let _ = actions.send(Action::CheckForUpdate);
         }
@@ -131,13 +153,27 @@ pub(crate) fn about_view(
         ui.label(label(t(Key::AboutDiagnosticsTitle)));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if AgentApp::secondary_button(ui, t(Key::AboutOpenDiagnostics), 150.0).clicked() {
+            if AgentApp::secondary_button_width_enabled(
+                ui,
+                t(Key::AboutOpenDiagnostics),
+                ControlWidth::Wide,
+                true,
+            )
+            .clicked()
+            {
                 model.diagnostics_open = true;
                 model.node_log_tail = None;
                 model.node_log_loading = true;
                 let _ = actions.send(Action::LoadNodeLog);
             }
-            if AgentApp::secondary_button(ui, t(Key::AboutOpenLogFolder), 150.0).clicked() {
+            if AgentApp::secondary_button_width_enabled(
+                ui,
+                t(Key::AboutOpenLogFolder),
+                ControlWidth::Wide,
+                true,
+            )
+            .clicked()
+            {
                 let directory = log_path
                     .parent()
                     .filter(|path| !path.as_os_str().is_empty())

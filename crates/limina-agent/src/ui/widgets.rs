@@ -6,11 +6,18 @@ use crate::settings::CloseBehavior;
 
 use super::AgentApp;
 use super::icons::{self, Glyph};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlTone {
+    Primary,
+    Secondary,
+    Ghost,
+}
+
 use super::theme::{
-    BODY_SIZE, CORNER_RADIUS, LABEL_SIZE, RECT_RADIUS, SECONDARY_SIZE, VERSION, accent,
-    accent_dark, accent_soft, border as border_tone, canvas, card_bg, card_frame, display_family,
-    divider, ellipsize_galley, focus_ring, hover_bg, ink, muted_tone, on_accent, paint_focus_ring,
-    semibold_family, topbar,
+    BODY_SIZE, CORNER_RADIUS, ControlSize, ControlWidth, LABEL_SIZE, RECT_RADIUS, SECONDARY_SIZE,
+    TypeRole, VERSION, accent, accent_dark, accent_soft, border as border_tone, canvas, card_bg,
+    card_frame, display_family, divider, ellipsize_galley, focus_ring, hover_bg, ink, muted_tone,
+    on_accent, paint_focus_ring, semibold_family, topbar, type_text,
 };
 
 impl AgentApp {
@@ -26,7 +33,7 @@ impl AgentApp {
             .fill(card_bg())
             .stroke(egui::Stroke::new(1.0_f32, accent()))
             .corner_radius(CORNER_RADIUS)
-            .inner_margin(egui::Margin::symmetric(14, 12))
+            .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
@@ -35,7 +42,14 @@ impl AgentApp {
                         .color(ink()),
                 );
                 ui.add_space(8.0);
-                if Self::secondary_button(ui, t(Key::StatusOpenNetworkSettings), 190.0).clicked() {
+                if Self::secondary_button_width_enabled(
+                    ui,
+                    t(Key::StatusOpenNetworkSettings),
+                    ControlWidth::Wide,
+                    true,
+                )
+                .clicked()
+                {
                     let _ = actions.send(Action::OpenNetworkSettings);
                 }
             });
@@ -233,7 +247,7 @@ impl AgentApp {
         }
     }
     pub(crate) fn card() -> egui::Frame {
-        card_frame().inner_margin(egui::Margin::symmetric(18, 16))
+        card_frame().inner_margin(egui::Margin::same(crate::ui::theme::SPACE_4 as i8))
     }
 
     pub(crate) fn rename_input(
@@ -246,8 +260,177 @@ impl AgentApp {
             egui::TextEdit::singleline(text)
                 .id(id)
                 .desired_width(width)
-                .min_size(egui::vec2(width, 40.0))
+                .min_size(egui::vec2(width, ControlSize::Standard.height()))
                 .char_limit(128),
+        )
+    }
+
+    fn sized_button_text(
+        icon: Option<Glyph>,
+        label: &str,
+        color: egui::Color32,
+        size: ControlSize,
+    ) -> egui::WidgetText {
+        let font = egui::FontId::new(size.font_size(), semibold_family());
+        match icon {
+            Some(icon) => icons::labelled_tone(icon, color, label, size.icon_size(), font, color),
+            None => egui::RichText::new(label)
+                .family(semibold_family())
+                .size(size.font_size())
+                .color(color)
+                .into(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn control_button(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        size: ControlSize,
+        tone: ControlTone,
+        width: Option<ControlWidth>,
+        fixed_width: f32,
+        enabled: bool,
+    ) -> egui::Response {
+        let raw = text.into();
+        let (icon, label) = icons::split_label(&raw);
+        let label = label.to_owned();
+        let color = match tone {
+            ControlTone::Primary if enabled => on_accent(),
+            ControlTone::Primary => muted_tone(),
+            ControlTone::Secondary | ControlTone::Ghost => {
+                if enabled {
+                    ink()
+                } else {
+                    muted_tone()
+                }
+            }
+        };
+        let button_text = Self::sized_button_text(icon, &label, color, size);
+        let min_width = if fixed_width > 0.0 {
+            fixed_width
+        } else {
+            width.map_or(0.0, |bucket| bucket.resolve(ui.available_width()))
+        };
+        let previous_visuals = ui.visuals().clone();
+        let previous_padding = ui.spacing().button_padding;
+        let previous_interact = ui.style().spacing.interact_size.y;
+        ui.spacing_mut().button_padding = size.padding();
+        ui.style_mut().spacing.interact_size.y = size.height();
+        if tone == ControlTone::Primary {
+            let mut visuals = ui.visuals().clone();
+            visuals.widgets.inactive.bg_fill = accent();
+            visuals.widgets.inactive.weak_bg_fill = accent();
+            visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, accent());
+            visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, on_accent());
+            visuals.widgets.hovered.bg_fill = accent_dark();
+            visuals.widgets.hovered.weak_bg_fill = accent_dark();
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent_dark());
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, on_accent());
+            visuals.widgets.active.bg_fill = accent_dark();
+            visuals.widgets.active.weak_bg_fill = accent_dark();
+            visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, focus_ring());
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, on_accent());
+            ui.style_mut().visuals = visuals;
+        } else if tone == ControlTone::Ghost {
+            let mut visuals = ui.visuals().clone();
+            visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, muted_tone());
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, ink());
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, accent_dark());
+            ui.style_mut().visuals = visuals;
+        }
+        let mut button = egui::Button::new(button_text)
+            .corner_radius(CORNER_RADIUS)
+            .min_size(egui::vec2(min_width, size.height()));
+        if tone == ControlTone::Ghost {
+            button = button.frame(false);
+        }
+        let response = ui.add_enabled(enabled, button);
+        ui.spacing_mut().button_padding = previous_padding;
+        ui.style_mut().spacing.interact_size.y = previous_interact;
+        ui.style_mut().visuals = previous_visuals;
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &label));
+        paint_focus_ring(ui, &response);
+        response
+    }
+
+    pub(crate) fn compact_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+        Self::control_button(
+            ui,
+            text,
+            ControlSize::Compact,
+            ControlTone::Secondary,
+            None,
+            0.0,
+            true,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn standard_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+        Self::control_button(
+            ui,
+            text,
+            ControlSize::Standard,
+            ControlTone::Secondary,
+            None,
+            0.0,
+            true,
+        )
+    }
+
+    pub(crate) fn prominent_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+        Self::prominent_button_enabled(ui, text, true)
+    }
+
+    pub(crate) fn prominent_button_enabled(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        enabled: bool,
+    ) -> egui::Response {
+        Self::control_button(
+            ui,
+            text,
+            ControlSize::Prominent,
+            ControlTone::Primary,
+            Some(ControlWidth::Fill),
+            0.0,
+            enabled,
+        )
+    }
+
+    pub(crate) fn primary_button_width_enabled(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        width: ControlWidth,
+        enabled: bool,
+    ) -> egui::Response {
+        Self::control_button(
+            ui,
+            text,
+            ControlSize::Standard,
+            ControlTone::Primary,
+            Some(width),
+            0.0,
+            enabled,
+        )
+    }
+
+    pub(crate) fn secondary_button_width_enabled(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        width: ControlWidth,
+        enabled: bool,
+    ) -> egui::Response {
+        Self::control_button(
+            ui,
+            text,
+            ControlSize::Standard,
+            ControlTone::Secondary,
+            Some(width),
+            0.0,
+            enabled,
         )
     }
 
@@ -265,42 +448,15 @@ impl AgentApp {
         min_width: f32,
         enabled: bool,
     ) -> egui::Response {
-        let raw = text.into();
-        let (icon, label) = icons::split_label(&raw);
-        let label = label.to_owned();
-        let button_text = button_label(
-            icon,
-            &label,
-            if enabled { on_accent() } else { muted_tone() },
-        );
-        let response = ui
-            .scope(|ui| {
-                let mut visuals = ui.visuals().clone();
-                visuals.widgets.inactive.bg_fill = accent();
-                visuals.widgets.inactive.weak_bg_fill = accent();
-                visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, accent());
-                visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, on_accent());
-                visuals.widgets.hovered.bg_fill = accent_dark();
-                visuals.widgets.hovered.weak_bg_fill = accent_dark();
-                visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent_dark());
-                visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, on_accent());
-                visuals.widgets.active.bg_fill = accent_dark();
-                visuals.widgets.active.weak_bg_fill = accent_dark();
-                visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, focus_ring());
-                visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, on_accent());
-                ui.style_mut().visuals = visuals;
-                ui.add_enabled(
-                    enabled,
-                    egui::Button::new(button_text)
-                        .corner_radius(CORNER_RADIUS)
-                        .min_size(egui::vec2(min_width, 40.0)),
-                )
-            })
-            .inner;
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &label));
-        paint_focus_ring(ui, &response);
-        response
+        Self::control_button(
+            ui,
+            text,
+            ControlSize::Standard,
+            ControlTone::Primary,
+            None,
+            min_width,
+            enabled,
+        )
     }
 
     pub(crate) fn secondary_button(
@@ -317,20 +473,15 @@ impl AgentApp {
         min_width: f32,
         enabled: bool,
     ) -> egui::Response {
-        let raw = text.into();
-        let (icon, label) = icons::split_label(&raw);
-        let label = label.to_owned();
-        let button_text = button_label(icon, &label, if enabled { ink() } else { muted_tone() });
-        let response = ui.add_enabled(
+        Self::control_button(
+            ui,
+            text,
+            ControlSize::Standard,
+            ControlTone::Secondary,
+            None,
+            min_width,
             enabled,
-            egui::Button::new(button_text)
-                .corner_radius(CORNER_RADIUS)
-                .min_size(egui::vec2(min_width, 40.0)),
-        );
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &label));
-        paint_focus_ring(ui, &response);
-        response
+        )
     }
 
     pub(crate) fn list_button(
@@ -363,11 +514,14 @@ impl AgentApp {
                 let button = egui::Button::new(
                     egui::RichText::new(display)
                         .family(semibold_family())
-                        .size(BODY_SIZE),
+                        .size(ControlSize::Standard.font_size()),
                 )
                 .selected(selected)
                 .corner_radius(CORNER_RADIUS)
-                .min_size(egui::vec2(ui.available_width(), 40.0));
+                .min_size(egui::vec2(
+                    ui.available_width(),
+                    ControlSize::Standard.height(),
+                ));
                 let button = if selected {
                     button.stroke(egui::Stroke::new(1.0_f32, accent()))
                 } else {
@@ -397,77 +551,20 @@ impl AgentApp {
         response
     }
 
-    pub(crate) fn borderless_button(
-        ui: &mut egui::Ui,
-        text: egui::RichText,
-        min_size: egui::Vec2,
-    ) -> egui::Response {
-        let response = ui
-            .scope(|ui| Self::add_borderless_button(ui, text, min_size))
-            .inner;
-        paint_focus_ring(ui, &response);
-        response
-    }
-
-    /// Like [`Self::borderless_button`], but applies the style inline so a
-    /// wrapping layout accounts for the button itself instead of an unbounded
-    /// scoped child. Use this inside `horizontal_wrapped` rows.
-    pub(crate) fn borderless_button_wrapped(
-        ui: &mut egui::Ui,
-        text: egui::RichText,
-        min_size: egui::Vec2,
-    ) -> egui::Response {
-        let response = Self::add_borderless_button(ui, text, min_size);
-        paint_focus_ring(ui, &response);
-        response
-    }
-
-    fn add_borderless_button(
-        ui: &mut egui::Ui,
-        text: egui::RichText,
-        min_size: egui::Vec2,
-    ) -> egui::Response {
-        let previous_visuals = ui.visuals().clone();
-        let previous_padding = ui.spacing().button_padding;
-        ui.style_mut().visuals = borderless_visuals(previous_visuals.clone());
-        ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
-        let response = ui.add(
-            egui::Button::new(text)
-                .frame_when_inactive(false)
-                .corner_radius(CORNER_RADIUS)
-                .min_size(min_size),
-        );
-        ui.style_mut().visuals = previous_visuals;
-        ui.spacing_mut().button_padding = previous_padding;
-        response
-    }
-
     pub(crate) fn style_combo(ui: &mut egui::Ui) {
         ui.style_mut().visuals = combo_visuals(ui.visuals().clone());
     }
 
     pub(crate) fn ghost_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
-        let raw = text.into();
-        let (icon, label) = icons::split_label(&raw);
-        let label = label.to_owned();
-        let button_text = button_label(icon, &label, muted_tone());
-        let response = ui
-            .scope(|ui| {
-                let mut visuals = ui.visuals().clone();
-                visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, muted_tone());
-                visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, ink());
-                visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, accent_dark());
-                ui.style_mut().visuals = visuals;
-                ui.add(
-                    egui::Button::new(button_text)
-                        .frame(false)
-                        .min_size(egui::vec2(0.0, 40.0)),
-                )
-            })
-            .inner;
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
-        paint_focus_ring(ui, &response);
-        response
+        Self::control_button(
+            ui,
+            text,
+            ControlSize::Standard,
+            ControlTone::Ghost,
+            None,
+            0.0,
+            true,
+        )
     }
 
     pub(crate) fn checkbox(ui: &mut egui::Ui, checked: &mut bool, text: &str) -> egui::Response {
@@ -558,14 +655,16 @@ impl AgentApp {
                 visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, focus_ring());
                 visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, ink());
                 ui.style_mut().visuals = visuals;
+                ui.spacing_mut().button_padding = ControlSize::Standard.padding();
+                ui.style_mut().spacing.interact_size.y = ControlSize::Standard.height();
                 let button = egui::Button::new(
                     egui::RichText::new(display)
                         .family(semibold_family())
-                        .size(BODY_SIZE),
+                        .size(ControlSize::Standard.font_size()),
                 )
                 .selected(selected)
                 .corner_radius(CORNER_RADIUS)
-                .min_size(egui::vec2(56.0, 34.0));
+                .min_size(egui::vec2(0.0, ControlSize::Standard.height()));
                 let button = if selected {
                     button.stroke(egui::Stroke::new(1.0_f32, accent()))
                 } else {
@@ -576,6 +675,137 @@ impl AgentApp {
             .inner;
         paint_focus_ring(ui, &response);
         response
+    }
+
+    /// Compact icon-only action (toast close, row remove) using the shared
+    /// Compact control height and Phosphor glyphs.
+    pub(crate) fn icon_button(ui: &mut egui::Ui, icon: Glyph, tooltip: &str) -> egui::Response {
+        let size = ControlSize::Compact;
+        let response = Self::control_button(
+            ui,
+            icon.ch(),
+            size,
+            ControlTone::Ghost,
+            None,
+            size.height(),
+            true,
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tooltip));
+        paint_focus_ring(ui, &response);
+        response
+    }
+
+    /// Standard paragraph-with-inline-action row. Wide layouts keep the
+    /// Compact button vertically centered on the right; under 520 px the
+    /// button wraps below the prose with an 8 px gap.
+    pub(crate) fn notice_row(
+        ui: &mut egui::Ui,
+        role: crate::ui::theme::TypeRole,
+        text: impl Into<String>,
+        action: Option<&str>,
+    ) -> Option<egui::Response> {
+        let text = text.into();
+        let available = ui.available_width();
+        let action_width = action.map(|action| {
+            let (icon, label) = icons::split_label(action);
+            let text_width = ui
+                .painter()
+                .layout_no_wrap(
+                    label.to_owned(),
+                    egui::FontId::new(ControlSize::Compact.font_size(), semibold_family()),
+                    ink(),
+                )
+                .size()
+                .x;
+            text_width
+                + if icon.is_some() {
+                    ControlSize::Compact.icon_size() + 4.0
+                } else {
+                    0.0
+                }
+                + 2.0 * ControlSize::Compact.padding().x
+                + 4.0
+        });
+        let stacked = available < 520.0
+            || action.is_none()
+            || action_width.is_some_and(|width| width + 160.0 > available);
+        if stacked {
+            crate::ui::theme::prose(ui, role, text);
+            if let Some(action) = action {
+                ui.add_space(crate::ui::theme::SPACE_2);
+                return Some(Self::compact_button(ui, action));
+            }
+            return None;
+        }
+        let action = action.expect("checked above");
+        let button_width = action_width.expect("action present");
+        let reserved = button_width + 2.0 * crate::ui::theme::SPACE_2 + 4.0;
+        let prose_width = (available - reserved).clamp(120.0, crate::ui::theme::PROSE_MAX_WIDTH);
+        let mut action_response = None;
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(prose_width, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(prose_width);
+                    ui.add(egui::Label::new(type_text(role, text)).wrap());
+                },
+            );
+            ui.add_space(crate::ui::theme::SPACE_2);
+            ui.allocate_ui_with_layout(
+                egui::vec2(reserved, 26.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    action_response = Some(Self::compact_button(ui, action));
+                },
+            );
+        });
+        action_response
+    }
+
+    /// Shared entity header: SectionTitle name + muted status + Compact edit.
+    pub(crate) fn entity_header_row(
+        ui: &mut egui::Ui,
+        name: &str,
+        status: Option<(&str, egui::Color32)>,
+        action: Option<&str>,
+    ) -> Option<egui::Response> {
+        let mut action_response = None;
+        ui.horizontal_wrapped(|ui| {
+            if let Some((status, color)) = status {
+                ui.label(type_text(crate::ui::theme::TypeRole::Caption, status).color(color));
+            }
+            ui.label(type_text(crate::ui::theme::TypeRole::SectionTitle, name));
+            if let Some(action) = action {
+                action_response = Some(Self::compact_button(ui, action));
+            }
+        });
+        action_response
+    }
+
+    /// Label column + right-aligned control row with one vertical rhythm.
+    pub(crate) fn setting_row<R>(
+        ui: &mut egui::Ui,
+        label_text: &str,
+        add_control: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        let available = ui.available_width();
+        let label_width = (available * 0.42).clamp(96.0, 190.0);
+        let mut result = None;
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(label_width, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(label_width);
+                    ui.add(egui::Label::new(type_text(TypeRole::Label, label_text)).wrap());
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                result = Some(add_control(ui));
+            });
+        });
+        result.expect("setting row control executed")
     }
 
     pub(crate) fn status_row(ui: &mut egui::Ui, label_text: &str, value: &str, accent: bool) {
@@ -861,23 +1091,6 @@ fn combo_visuals(mut visuals: egui::Visuals) -> egui::Visuals {
     visuals
 }
 
-fn button_label(icon: Option<Glyph>, text: &str, color: egui::Color32) -> egui::WidgetText {
-    match icon {
-        Some(icon) => icons::labelled(
-            icon,
-            text,
-            BODY_SIZE,
-            egui::FontId::new(BODY_SIZE, semibold_family()),
-            color,
-        ),
-        None => egui::RichText::new(text)
-            .family(semibold_family())
-            .size(BODY_SIZE)
-            .color(color)
-            .into(),
-    }
-}
-
 /// Numeric facts (ports, versions, IDs, dimensions, rates) use tabular
 /// monospace so digits stay aligned across rows.
 fn numeric_value(value: &str) -> bool {
@@ -1088,6 +1301,147 @@ mod tests {
         for value in ["Connected", "已连接", "Office"] {
             assert!(!numeric_value(value), "{value} should stay proportional");
         }
+    }
+
+    #[test]
+    fn control_sizes_render_exact_heights() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 320.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let compact = AgentApp::compact_button(ui, "Compact");
+                    assert!(
+                        (compact.rect.height() - ControlSize::Compact.height()).abs() < 0.5,
+                        "compact height {}",
+                        compact.rect.height()
+                    );
+                    let standard = AgentApp::standard_button(ui, "Standard");
+                    assert!(
+                        (standard.rect.height() - ControlSize::Standard.height()).abs() < 0.5,
+                        "standard height {}",
+                        standard.rect.height()
+                    );
+                    let prominent = AgentApp::prominent_button(ui, "Prominent");
+                    assert!(
+                        (prominent.rect.height() - ControlSize::Prominent.height()).abs() < 0.5,
+                        "prominent height {}",
+                        prominent.rect.height()
+                    );
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn notice_row_wraps_button_below_under_520_px() {
+        for (width, expected_below) in [(460.0, true), (680.0, false)] {
+            let ctx = egui::Context::default();
+            AgentApp::install_style(&ctx);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width + 40.0, 260.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(width);
+                        let top = ui.cursor().top();
+                        let action = AgentApp::notice_row(
+                            ui,
+                            TypeRole::BodyMuted,
+                            "A long notice paragraph that needs to wrap across multiple lines at narrow widths.",
+                            Some("Resume"),
+                        )
+                        .expect("notice action");
+                        assert!(
+                            (action.rect.height() - ControlSize::Compact.height()).abs() < 0.5
+                        );
+                        if expected_below {
+                            assert!(
+                                action.rect.top() > top + 20.0,
+                                "narrow notice button should wrap below prose: top={} action={:?}",
+                                top,
+                                action.rect
+                            );
+                        } else {
+                            assert!(
+                                action.rect.top() < top + 24.0,
+                                "wide notice button should stay on the prose row: top={} action={:?}",
+                                top,
+                                action.rect
+                            );
+                        }
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn notice_row_measures_long_localized_action_without_overlap() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut action_rect = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 240.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(560.0);
+                    let response = AgentApp::notice_row(
+                        ui,
+                        TypeRole::BodyMuted,
+                        "A long notice paragraph that should wrap without colliding with the measured action button.",
+                        Some("Resume sharing"),
+                    )
+                    .expect("notice action");
+                    action_rect = Some(response.rect);
+                });
+            },
+        );
+        let action_rect = action_rect.expect("action rect");
+        crate::ui::assert_text_fits_horizontally(&output, "notice row long action");
+        fn visit(shape: &egui::Shape, prose_right: &mut f32, action: egui::Rect) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    if text.galley.text().starts_with("A long notice") {
+                        let rect = text.visual_bounding_rect();
+                        *prose_right = prose_right.max(rect.right());
+                        assert!(
+                            rect.right() <= action.left() + 1.0,
+                            "prose overlaps measured action: {rect:?} vs {action:?}"
+                        );
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, prose_right, action);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut prose_right = 0.0_f32;
+        for clipped in &output.shapes {
+            visit(&clipped.shape, &mut prose_right, action_rect);
+        }
+        assert!(prose_right > 0.0, "prose text was rendered");
     }
 
     #[test]

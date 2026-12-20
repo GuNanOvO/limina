@@ -460,18 +460,16 @@ pub(crate) fn device_name_control(
             model.error = None;
         }
     } else {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(label(t(Key::StatusDevice)));
-            ui.label(semibold(
-                local_device_label(&model.server.status),
-                DEVICE_NAME_SIZE,
-            ));
-            if AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
-                model.draft.device_name_draft =
-                    Some(editable_local_device_name(&model.server.status));
-                model.error = None;
-            }
-        });
+        let action = AgentApp::entity_header_row(
+            ui,
+            &local_device_label(&model.server.status),
+            Some((t(Key::StatusDevice), muted_tone())),
+            Some(t(Key::CommonRename)),
+        );
+        if action.is_some_and(|response| response.clicked()) {
+            model.draft.device_name_draft = Some(editable_local_device_name(&model.server.status));
+            model.error = None;
+        }
     }
 }
 
@@ -575,21 +573,19 @@ fn status_header(
 ) {
     ui.add_space(20.0);
     let available = ui.available_width();
-    let title_galley = ui.painter().layout_no_wrap(
-        title.to_owned(),
-        egui::FontId::new(29.0, display_family()),
-        ink(),
-    );
+    let title_galley =
+        ui.painter()
+            .layout_no_wrap(title.to_owned(), TypeRole::PageTitle.font_id(), ink());
     let button_width = diagnostics_button_width(ui);
     if status_header_inline_fits(available, title_galley.size().x, button_width) {
         ui.horizontal(|ui| {
-            ui.label(display(title, 29.0));
+            ui.label(type_text(TypeRole::PageTitle, title));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 diagnostics_button(ui, model, actions, button_width);
             });
         });
     } else {
-        ui.label(display(title, 29.0));
+        ui.label(type_text(TypeRole::PageTitle, title));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             diagnostics_button(ui, model, actions, button_width);
@@ -684,7 +680,9 @@ fn status_controls(
         } else {
             t(Key::SettingsEdgeSuppressPause)
         };
-        if AgentApp::secondary_button(ui, suppress_label, 160.0).clicked() {
+        if AgentApp::secondary_button_width_enabled(ui, suppress_label, ControlWidth::Wide, true)
+            .clicked()
+        {
             let _ = actions.send(Action::SetEdgeSuppress(!suppressed));
         }
         let enabled = action_enabled(model, &Action::Reconnect);
@@ -725,7 +723,7 @@ fn layout_warning_banner(ui: &mut egui::Ui) {
         .fill(card_bg())
         .stroke(egui::Stroke::new(1.0_f32, accent()))
         .corner_radius(CORNER_RADIUS)
-        .inner_margin(egui::Margin::symmetric(14, 12))
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let content = banner_label(
@@ -742,7 +740,7 @@ fn status_notice_banner(ui: &mut egui::Ui, text: &str, urgent: bool) {
         .fill(card_bg())
         .stroke(egui::Stroke::new(1.0_f32, tone))
         .corner_radius(CORNER_RADIUS)
-        .inner_margin(egui::Margin::symmetric(14, 12))
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let icon = urgent.then_some((Glyph::Warning, tone));
@@ -912,7 +910,7 @@ fn connection_issue_notice_banner(ui: &mut egui::Ui, text: &str) -> bool {
         .fill(card_bg())
         .stroke(egui::Stroke::new(1.0_f32, tone))
         .corner_radius(CORNER_RADIUS)
-        .inner_margin(egui::Margin::symmetric(14, 12))
+        .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
@@ -1080,21 +1078,17 @@ fn welcome_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
             false,
         );
         ui.add_space(12.0);
-        let width = ui.available_width();
-        if AgentApp::primary_button(
-            ui,
-            icons::with_text(Glyph::Monitor, t(Key::StatusShowCode)),
-            width,
-        )
-        .clicked()
+        if AgentApp::prominent_button(ui, icons::with_text(Glyph::Monitor, t(Key::StatusShowCode)))
+            .clicked()
         {
             let _ = actions.send(Action::StartPairing);
         }
         ui.add_space(6.0);
-        if AgentApp::secondary_button(
+        if AgentApp::secondary_button_width_enabled(
             ui,
             icons::with_text(Glyph::Add, t(Key::StatusConnectOther)),
-            width,
+            ControlWidth::Wide,
+            true,
         )
         .clicked()
         {
@@ -1103,10 +1097,11 @@ fn welcome_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
     });
     if crate::model::service_online(model) && has_saved_networks(model) {
         ui.add_space(10.0);
-        if AgentApp::secondary_button(
+        if AgentApp::secondary_button_width_enabled(
             ui,
             icons::with_text(Glyph::Networks, t(Key::StatusSwitchNetwork)),
-            150.0,
+            ControlWidth::Wide,
+            true,
         )
         .clicked()
         {
@@ -1171,13 +1166,8 @@ fn single_device_status_view(
             );
         }
         ui.add_space(12.0);
-        let width = ui.available_width();
-        if AgentApp::primary_button(
-            ui,
-            icons::with_text(Glyph::Add, t(Key::CommonAddDevice)),
-            width,
-        )
-        .clicked()
+        if AgentApp::prominent_button(ui, icons::with_text(Glyph::Add, t(Key::CommonAddDevice)))
+            .clicked()
         {
             let _ = actions.send(Action::Pair);
         }
@@ -1266,11 +1256,11 @@ impl AgentApp {
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 150.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, canvas());
+        painter.rect_filled(rect, RECT_RADIUS, canvas());
         painter.rect_stroke(
             rect,
-            0.0,
-            egui::Stroke::new(1.5_f32, ink()),
+            RECT_RADIUS,
+            egui::Stroke::new(1.0_f32, border()),
             egui::StrokeKind::Inside,
         );
         let focus_peer = model.server.status.peer.as_deref();
@@ -1369,7 +1359,7 @@ impl AgentApp {
         let pulse = 1.2 + (time * 2.4).sin().abs() * 1.8;
         painter.rect_stroke(
             active.expand(4.0),
-            0.0,
+            RECT_RADIUS,
             egui::Stroke::new(pulse, accent().gamma_multiply(0.8)),
             egui::StrokeKind::Outside,
         );
@@ -2463,7 +2453,7 @@ mod tests {
                     .painter()
                     .layout_no_wrap(
                         t(Key::StatusTitleThisScreen).to_owned(),
-                        egui::FontId::new(29.0, display_family()),
+                        TypeRole::PageTitle.font_id(),
                         ink(),
                     )
                     .size()
@@ -2481,8 +2471,12 @@ mod tests {
             });
         });
         assert!(
-            !status_header_inline_fits(508.0, title_width, button_width),
-            "540px content width must stack the measured diagnostics button: title={title_width}, button={button_width}"
+            !status_header_inline_fits(420.0, title_width, button_width),
+            "narrow content width must stack the measured diagnostics button: title={title_width}, button={button_width}"
+        );
+        assert!(
+            status_header_inline_fits(508.0, title_width, button_width),
+            "540px content width should keep the measured diagnostics button inline: title={title_width}, button={button_width}"
         );
         let mut model = online_multi_model();
         model.server.status.local_name =

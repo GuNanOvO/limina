@@ -24,9 +24,9 @@ impl AgentApp {
         shortcuts_modal_open: &mut bool,
         shortcut_snapshot: &mut Option<ReceiverSettings>,
     ) {
-        ui.add_space(20.0);
-        ui.label(display(t(Key::SettingsTitle), 29.0));
-        ui.add_space(18.0);
+        ui.add_space(SPACE_5);
+        ui.label(type_text(TypeRole::PageTitle, t(Key::SettingsTitle)));
+        ui.add_space(SPACE_2);
 
         if startup::section(ui, settings, actions) {
             settings.apply_language();
@@ -61,15 +61,16 @@ impl AgentApp {
             receiver::advanced_boundary_section(ui, model, actions, online);
         });
         if model.server.status.capture != "on" {
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(secondary(t(Key::SettingsSuspendedNote)));
-                if AgentApp::secondary_button_enabled(ui, t(Key::TrayResumeCapture), 120.0, online)
-                    .clicked()
-                {
-                    let _ = actions.send(Action::Resume);
-                }
-            });
+            ui.add_space(SPACE_2);
+            if let Some(action) = AgentApp::notice_row(
+                ui,
+                TypeRole::BodyMuted,
+                t(Key::SettingsSuspendedNote),
+                online.then_some(t(Key::TrayResumeCapture)),
+            ) && action.clicked()
+            {
+                let _ = actions.send(Action::Resume);
+            }
         }
     }
 }

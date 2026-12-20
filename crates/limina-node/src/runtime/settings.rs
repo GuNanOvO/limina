@@ -144,7 +144,7 @@ pub(super) fn apply_settings_patch_for(
         if settings.emergency_single_key {
             "F12".to_owned()
         } else {
-            "Ctrl+Alt+Shift+F12".to_owned()
+            "LCtrl+LAlt+LShift+F12".to_owned()
         }
     } else {
         settings.emergency_shortcut.trim().to_owned()
