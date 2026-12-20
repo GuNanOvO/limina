@@ -600,31 +600,27 @@ pub(crate) fn device_label(status: &Status, peer_id: &str) -> String {
         .peers
         .iter()
         .find(|peer| peer.peer_id.trim().eq_ignore_ascii_case(peer_id))
+        && let Some(name) = nonempty_name(&peer.name)
     {
-        if let Some(name) = nonempty_name(&peer.name) {
-            return name.to_owned();
-        }
+        return name.to_owned();
     }
-    if let Some(topology) = status.topology.as_ref() {
-        if let Some(node) = topology
+    if let Some(topology) = status.topology.as_ref()
+        && let Some(node) = topology
             .nodes
             .iter()
             .find(|node| hex(&node.peer.0).eq_ignore_ascii_case(peer_id))
-        {
-            if let Some(name) = nonempty_name(&node.name) {
-                return name.to_owned();
-            }
-        }
+        && let Some(name) = nonempty_name(&node.name)
+    {
+        return name.to_owned();
     }
     for network in &status.networks {
         if let Some(member) = network
             .members
             .iter()
             .find(|member| member.peer_id.trim().eq_ignore_ascii_case(peer_id))
+            && let Some(name) = nonempty_name(&member.name)
         {
-            if let Some(name) = nonempty_name(&member.name) {
-                return name.to_owned();
-            }
+            return name.to_owned();
         }
     }
     short_id(peer_id).to_owned()
@@ -691,7 +687,7 @@ pub(crate) fn print_status_summary(status: &Status) {
 }
 
 pub(crate) fn output_scale_label(scale_milli: u16) -> String {
-    if scale_milli % 10 == 0 {
+    if scale_milli.is_multiple_of(10) {
         format!("{}%", scale_milli / 10)
     } else {
         format!("{:.1}%", f64::from(scale_milli) / 10.0)

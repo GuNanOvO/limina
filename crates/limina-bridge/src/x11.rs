@@ -102,10 +102,11 @@ impl EdgeGate {
         if self.latched == Some(key) {
             return None;
         }
-        if let Some((until, output, side)) = self.rejected {
-            if (output, side) == key && now < until {
-                return None;
-            }
+        if let Some((until, output, side)) = self.rejected
+            && (output, side) == key
+            && now < until
+        {
+            return None;
         }
         self.rejected = None;
         Some(hit)
@@ -869,11 +870,11 @@ impl<'a, C: Connection + ?Sized> VisualOverlay<'a, C> {
                 draw_rect(laser, VISUAL_CALIBRATION_RGB, 255);
             }
         }
-        if let Some(ring) = frame.ring {
-            if let Some(segments) = ring_segments(ring, frame.window) {
-                self.connection
-                    .poly_segment(self.window, self.draw_gc, &segments)?;
-            }
+        if let Some(ring) = frame.ring
+            && let Some(segments) = ring_segments(ring, frame.window)
+        {
+            self.connection
+                .poly_segment(self.window, self.draw_gc, &segments)?;
         }
         self.connection.flush()?;
         Ok(())
@@ -1127,18 +1128,15 @@ fn run_loop(
                     if x11_window_geometry(frame.window).is_none() {
                         overlay = None;
                     } else {
-                        if let Some(existing) = overlay.as_mut() {
-                            if existing.rect != frame.window {
-                                if let Err(err) = existing.reconfigure(frame.window) {
-                                    if !overlay_error_logged {
-                                        eprintln!(
-                                            "limina-bridge: visual cue overlay resize failed: {err}"
-                                        );
-                                        overlay_error_logged = true;
-                                    }
-                                    overlay = None;
-                                }
+                        if let Some(existing) = overlay.as_mut()
+                            && existing.rect != frame.window
+                            && let Err(err) = existing.reconfigure(frame.window)
+                        {
+                            if !overlay_error_logged {
+                                eprintln!("limina-bridge: visual cue overlay resize failed: {err}");
+                                overlay_error_logged = true;
                             }
+                            overlay = None;
                         }
                         if overlay.is_none() {
                             match VisualOverlay::create(&connection, root, visual, frame.window) {
@@ -1157,14 +1155,14 @@ fn run_loop(
                                 }
                             }
                         }
-                        if let Some(active) = overlay.as_ref() {
-                            if let Err(err) = active.draw(&frame) {
-                                if !overlay_error_logged {
-                                    eprintln!("limina-bridge: visual cue draw failed: {err}");
-                                    overlay_error_logged = true;
-                                }
-                                overlay = None;
+                        if let Some(active) = overlay.as_ref()
+                            && let Err(err) = active.draw(&frame)
+                        {
+                            if !overlay_error_logged {
+                                eprintln!("limina-bridge: visual cue draw failed: {err}");
+                                overlay_error_logged = true;
                             }
+                            overlay = None;
                         }
                     }
                 }
@@ -1178,10 +1176,10 @@ fn run_loop(
     }
 
     drop(overlay);
-    if cursor.is_hidden() {
-        if let Err(err) = cursor.show() {
-            eprintln!("limina-bridge: failed to restore cursor: {err}");
-        }
+    if cursor.is_hidden()
+        && let Err(err) = cursor.show()
+    {
+        eprintln!("limina-bridge: failed to restore cursor: {err}");
     }
     Ok(())
 }

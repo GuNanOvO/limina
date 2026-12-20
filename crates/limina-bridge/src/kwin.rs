@@ -380,10 +380,10 @@ impl KwinRecovery {
     }
 
     fn clear(&self) {
-        if let Some(path) = self.path.as_deref() {
-            if self.written.swap(false, Ordering::AcqRel) {
-                clear_recovery_state(path);
-            }
+        if let Some(path) = self.path.as_deref()
+            && self.written.swap(false, Ordering::AcqRel)
+        {
+            clear_recovery_state(path);
         }
     }
 }
@@ -647,17 +647,16 @@ pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::err
         recovery.mark_config_changed();
         if recovery.ensure_written() {
             effect_config_changed = write_kwin_setting(Some("1"));
-            if effect_config_changed {
-                if let Ok(proxy) = zbus::Proxy::new(
+            if effect_config_changed
+                && let Ok(proxy) = zbus::Proxy::new(
                     &connection,
                     "org.kde.KWin",
                     "/Effects",
                     "org.kde.kwin.Effects",
                 )
                 .await
-                {
-                    let _: Result<(), _> = proxy.call("reconfigureEffect", &("hidecursor",)).await;
-                }
+            {
+                let _: Result<(), _> = proxy.call("reconfigureEffect", &("hidecursor",)).await;
             }
         }
     }

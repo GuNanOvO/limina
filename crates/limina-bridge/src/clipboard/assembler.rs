@@ -385,10 +385,10 @@ pub(super) fn prune_received_dirs(root: &Path) -> io::Result<()> {
         let mut size = 0u64;
         if let Ok(children) = fs::read_dir(&path) {
             for child in children.flatten() {
-                if let Ok(meta) = fs::symlink_metadata(child.path()) {
-                    if meta.is_file() {
-                        size = size.saturating_add(meta.len());
-                    }
+                if let Ok(meta) = fs::symlink_metadata(child.path())
+                    && meta.is_file()
+                {
+                    size = size.saturating_add(meta.len());
                 }
             }
         }
