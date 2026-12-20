@@ -781,11 +781,11 @@ impl Worker {
             Action::Refresh => refresh(&self.socket, &self.model).await,
             Action::OpenNetworkSettings => {
                 #[cfg(windows)]
-                if let Err(error) = crate::platform::open_network_settings() {
-                    if let Ok(mut model) = self.model.lock() {
-                        let _ = error;
-                        model.error = Some(t(Key::ErrorOpenNetworkSettings).to_owned());
-                    }
+                if let Err(error) = crate::platform::open_network_settings()
+                    && let Ok(mut model) = self.model.lock()
+                {
+                    let _ = error;
+                    model.error = Some(t(Key::ErrorOpenNetworkSettings).to_owned());
                 }
                 wake(&self.repaint, false);
             }

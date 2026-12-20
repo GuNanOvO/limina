@@ -223,12 +223,12 @@ pub(crate) fn serve(primary: Primary, actions: UnboundedSender<Action>) {
                     std::ptr::null_mut(),
                 )
             };
-            if ok != 0 && read > 0 {
-                if let Some(request) = Request::from_bytes(&buffer[..read as usize]) {
-                    if let Some(action) = request.action() {
-                        let _ = actions.send(action);
-                    }
-                }
+            if ok != 0
+                && read > 0
+                && let Some(request) = Request::from_bytes(&buffer[..read as usize])
+                && let Some(action) = request.action()
+            {
+                let _ = actions.send(action);
             }
             // SAFETY: `handle` is a live server instance.
             unsafe { DisconnectNamedPipe(handle) };

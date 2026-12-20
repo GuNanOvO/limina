@@ -529,11 +529,11 @@ fn disable_portable_respawn(handle: &Option<PortableHelperHandle>) {
 
 pub(crate) fn helper_path(base: &std::path::Path, prefix: Option<&str>) -> PathBuf {
     #[cfg(windows)]
-    if let Some(prefix) = prefix {
-        if let Some(session) = limina_ipc::active_session_id() {
-            let privileged = limina_ipc::privileged_helper_enabled();
-            return helper_path_with_privileged(base, Some(prefix), privileged, Some(session));
-        }
+    if let Some(prefix) = prefix
+        && let Some(session) = limina_ipc::active_session_id()
+    {
+        let privileged = limina_ipc::privileged_helper_enabled();
+        return helper_path_with_privileged(base, Some(prefix), privileged, Some(session));
     }
     let _ = prefix;
     base.to_path_buf()
@@ -546,15 +546,15 @@ fn helper_path_with_privileged(
     privileged: bool,
     session: Option<u32>,
 ) -> PathBuf {
-    if let Some(prefix) = prefix {
-        if let Some(session) = session {
-            let effective = if privileged {
-                limina_ipc::WINDOWS_PRIVILEGED_HELPER_PIPE_PREFIX
-            } else {
-                prefix
-            };
-            return PathBuf::from(format!("{effective}{session}"));
-        }
+    if let Some(prefix) = prefix
+        && let Some(session) = session
+    {
+        let effective = if privileged {
+            limina_ipc::WINDOWS_PRIVILEGED_HELPER_PIPE_PREFIX
+        } else {
+            prefix
+        };
+        return PathBuf::from(format!("{effective}{session}"));
     }
     base.to_path_buf()
 }
