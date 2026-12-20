@@ -24,7 +24,7 @@ impl Runtime {
             .network
             .network_state
             .lock()
-            .expect("network state mutex")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active()
             .is_none()
         {
@@ -193,7 +193,7 @@ impl Runtime {
             .network
             .network_state
             .lock()
-            .expect("network state mutex")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active()
             .is_none()
         {

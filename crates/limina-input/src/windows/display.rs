@@ -239,38 +239,36 @@ fn mixed_logical_origins(
                     spans_overlap(monitor.y, monitor.bottom(), neighbour.y, neighbour.bottom());
                 if vertical_overlap {
                     if monitor.right() == neighbour.x {
-                        if let Some(x) = lx[index] {
-                            if lx[other].is_none() {
-                                lx[other] = Some(x + logical_widths[index]);
-                                placed = true;
-                            }
+                        if let Some(x) = lx[index]
+                            && lx[other].is_none()
+                        {
+                            lx[other] = Some(x + logical_widths[index]);
+                            placed = true;
                         }
-                    } else if neighbour.right() == monitor.x {
-                        if let Some(x) = lx[index] {
-                            if lx[other].is_none() {
-                                lx[other] = Some(x - logical_widths[other]);
-                                placed = true;
-                            }
-                        }
+                    } else if neighbour.right() == monitor.x
+                        && let Some(x) = lx[index]
+                        && lx[other].is_none()
+                    {
+                        lx[other] = Some(x - logical_widths[other]);
+                        placed = true;
                     }
                 }
                 let horizontal_overlap =
                     spans_overlap(monitor.x, monitor.right(), neighbour.x, neighbour.right());
                 if horizontal_overlap {
                     if monitor.bottom() == neighbour.y {
-                        if let Some(y) = ly[index] {
-                            if ly[other].is_none() {
-                                ly[other] = Some(y + logical_heights[index]);
-                                placed = true;
-                            }
+                        if let Some(y) = ly[index]
+                            && ly[other].is_none()
+                        {
+                            ly[other] = Some(y + logical_heights[index]);
+                            placed = true;
                         }
-                    } else if neighbour.bottom() == monitor.y {
-                        if let Some(y) = ly[index] {
-                            if ly[other].is_none() {
-                                ly[other] = Some(y - logical_heights[other]);
-                                placed = true;
-                            }
-                        }
+                    } else if neighbour.bottom() == monitor.y
+                        && let Some(y) = ly[index]
+                        && ly[other].is_none()
+                    {
+                        ly[other] = Some(y - logical_heights[other]);
+                        placed = true;
                     }
                 }
                 if placed {
@@ -283,17 +281,17 @@ fn mixed_logical_origins(
     for _ in 0..count {
         let mut changed = false;
         for index in 0..count {
-            if lx[index].is_none() {
-                if let Some(x) = aligned_x_origin(monitors, index, &lx, logical_widths) {
-                    lx[index] = Some(x);
-                    changed = true;
-                }
+            if lx[index].is_none()
+                && let Some(x) = aligned_x_origin(monitors, index, &lx, logical_widths)
+            {
+                lx[index] = Some(x);
+                changed = true;
             }
-            if ly[index].is_none() {
-                if let Some(y) = aligned_y_origin(monitors, index, &ly, logical_heights) {
-                    ly[index] = Some(y);
-                    changed = true;
-                }
+            if ly[index].is_none()
+                && let Some(y) = aligned_y_origin(monitors, index, &ly, logical_heights)
+            {
+                ly[index] = Some(y);
+                changed = true;
             }
         }
         if !changed {
@@ -675,10 +673,10 @@ impl<C: CursorControl> CursorPark<C> {
             if saved.original_position.is_none() {
                 saved.original_position = self.control.position();
             }
-            if let Some((x, y)) = park_point {
-                if self.control.move_to(x, y) {
-                    saved.position_pending = saved.original_position.is_some();
-                }
+            if let Some((x, y)) = park_point
+                && self.control.move_to(x, y)
+            {
+                saved.position_pending = saved.original_position.is_some();
             }
         }
     }

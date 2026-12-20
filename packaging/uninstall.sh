@@ -180,14 +180,20 @@ for file in \
     /usr/local/sbin/limina-setup \
     /usr/lib/limina/limina-askpass \
     /usr/lib/limina/limina-purge \
+    /usr/lib/systemd/system/limina-helper.service \
+    /usr/lib/systemd/system/limina-helper.socket \
+    /usr/lib/systemd/system/limina-system.service \
     /etc/systemd/system/limina-helper.service \
     /etc/systemd/system/limina-helper.socket \
     /etc/systemd/system/limina-system.service \
     /usr/lib/systemd/user/limina-bridge.service \
     /usr/lib/systemd/user/limina-agent.service \
+    /usr/lib/udev/rules.d/70-limina.rules \
     /etc/udev/rules.d/70-limina.rules \
+    /usr/lib/modules-load.d/limina.conf \
     /etc/modules-load.d/limina.conf \
     /usr/share/polkit-1/rules.d/50-limina-helper.rules \
+    /usr/lib/tmpfiles.d/limina.conf \
     /etc/tmpfiles.d/limina.conf \
     /usr/lib/sysusers.d/limina.conf \
     /usr/share/applications/limina-agent.desktop \

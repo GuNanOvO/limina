@@ -42,8 +42,14 @@ jobs:
           while IFS= read -r file; do
             [ -n "$file" ] || continue
             case "$file" in
-              *.md|docs/*|LICENSE*|.github/ISSUE_TEMPLATE/*)
+              docs/*|site/*|LICENSE*|.github/ISSUE_TEMPLATE/*)
                 code=false
+                ;;
+              *.md)
+                case "$file" in
+                  */*) code=true; break ;;
+                  *) code=false ;;
+                esac
                 ;;
               *)
                 code=true
@@ -98,6 +104,14 @@ jobs:
           sh packaging/test-get-limina.sh
           sh packaging/test-uninstall-retention.sh
           python3 tools/check_packaging_security.py
+      - name: Check desktop extension JavaScript syntax
+        run: |
+          for script in \
+            assets/gnome-shell/limina@limina.dev/extension.js \
+            assets/gnome-shell/limina@limina.dev/geometry.js \
+            assets/kwin/limina/contents/code/main.js; do
+            node --check "$script"
+          done
       - name: Test
         run: cargo nextest run --locked --workspace --all-targets
       - name: Doc tests
@@ -126,7 +140,7 @@ jobs:
         run: cargo deny check
 
   sbom:
-    name: CycloneDX SBOM (optional)
+    name: CycloneDX SBOM
     needs: changes
     if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule'
     runs-on: ubuntu-latest

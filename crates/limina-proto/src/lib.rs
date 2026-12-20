@@ -118,7 +118,7 @@ pub fn parse_peer_id_hex(text: &str) -> Option<PeerId> {
         return None;
     }
     let mut id = [0u8; 16];
-    for (slot, pair) in id.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+    for (slot, pair) in id.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
         *slot = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
     }
     Some(PeerId(id))
@@ -127,11 +127,11 @@ pub fn parse_peer_id_hex(text: &str) -> Option<PeerId> {
 /// Decode an ASCII hex string into bytes. Non-ASCII, odd-length, and invalid
 /// hex inputs return `None` without panicking.
 pub fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.is_ascii() || text.len() % 2 != 0 {
+    if !text.is_ascii() || !text.len().is_multiple_of(2) {
         return None;
     }
     let mut bytes = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
+    for pair in text.as_bytes().as_chunks::<2>().0 {
         bytes.push((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?);
     }
     Some(bytes)
@@ -346,13 +346,14 @@ mod base64_bytes {
     }
 
     pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
-        if !text.is_ascii() || text.len() % 4 != 0 {
+        if !text.is_ascii() || !text.len().is_multiple_of(4) {
             return None;
         }
         let bytes = text.as_bytes();
         let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-        let mut chunks = bytes.chunks_exact(4).peekable();
-        while let Some(chunk) = chunks.next() {
+        let (chunks, _) = bytes.as_chunks::<4>();
+        let mut chunks = chunks.iter().peekable();
+        while let Some(chunk) = chunks.next().copied() {
             let last = chunks.peek().is_none();
             let a = value(chunk[0])?;
             let b = value(chunk[1])?;

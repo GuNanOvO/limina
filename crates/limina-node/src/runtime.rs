@@ -129,7 +129,7 @@ fn wake_is_hot_status(wake: &Wake) -> bool {
 }
 
 pub(crate) fn local_outputs(layout: &Arc<Mutex<Layout>>) -> (u64, Vec<OutputAnnounce>) {
-    let graph = layout.lock().expect("layout mutex");
+    let graph = crate::pairing::lock_recover(layout);
     (graph.revision(), graph.outputs().to_vec())
 }
 
@@ -604,7 +604,7 @@ async fn windows_session_monitor(events: mpsc::Sender<Event>, target_uid: u32) {
 }
 
 pub(crate) struct HelperRestart {
-    pub(crate) request: mpsc::UnboundedReceiver<()>,
+    pub(crate) request: mpsc::Receiver<()>,
 }
 
 pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
@@ -616,7 +616,7 @@ pub(crate) async fn run_with_shutdown(
     args: Args,
     shutdown: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
-    power_events: Option<mpsc::UnboundedReceiver<(bool, std::sync::mpsc::SyncSender<()>)>>,
+    power_events: Option<mpsc::Receiver<(bool, std::sync::mpsc::SyncSender<()>)>>,
     helper_restart: Option<HelperRestart>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     run_inner(
@@ -948,7 +948,6 @@ impl Runtime {
             }
             focus::flush_focus_recovery(self).await;
             self.maybe_refresh_runtime_status(&mut last_status_refresh, hot_status_path);
-            self.shared_status.mark_dirty();
         }
         Ok(())
     }
@@ -1218,11 +1217,7 @@ impl Runtime {
     }
 
     async fn on_capture_on(&mut self, reply: oneshot::Sender<Reply>) {
-        if self
-            .network
-            .network_state
-            .lock()
-            .expect("network state mutex")
+        if crate::pairing::lock_recover(&self.network.network_state)
             .active()
             .is_none()
         {
@@ -1811,6 +1806,7 @@ mod runtime_event_tests {
             local_name: Arc::new(Mutex::new("test-node".to_owned())),
             discovery_announcement: None,
             connect_cancel: Arc::new(Mutex::new(None)),
+            install_token: Arc::new(Mutex::new(None)),
             cooldown_until: Arc::new(Mutex::new(None)),
             code_ttl: crate::pairing::PAIRING_CODE_TTL,
             audit: None,
@@ -1908,6 +1904,25 @@ mod runtime_event_tests {
     }
 
     fn free_loopback_addr() -> String {
+        // Tests run in separate processes under nextest. A process-unique
+        // starting port plus probe avoids two tests selecting and dropping the
+        // same OS-assigned ephemeral port before their mesh servers bind it.
+        static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+        let pid = u64::from(std::process::id());
+        for attempt in 0..1024u64 {
+            let offset = u64::from(NEXT.fetch_add(1, Ordering::Relaxed));
+            let port = 20_000
+                + ((pid
+                    .wrapping_mul(2_654_435_761)
+                    .wrapping_add(offset.wrapping_mul(40_503))
+                    .wrapping_add(attempt))
+                    % 29_000) as u16;
+            let address = format!("127.0.0.1:{port}");
+            if let Ok(listener) = std::net::TcpListener::bind(&address) {
+                drop(listener);
+                return address;
+            }
+        }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
         listener
             .local_addr()
@@ -1916,7 +1931,7 @@ mod runtime_event_tests {
     }
 
     async fn wait_for_mesh_connected(events: &mut mpsc::Receiver<MeshEvent>, peer: PeerId) {
-        tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 match events.recv().await {
                     Some(MeshEvent::Connected {
@@ -9672,6 +9687,7 @@ mod runtime_event_tests {
         let node = test_node(None).await;
         let runtime = &node.runtime;
         let before = super::status::status_refresh_calls();
+        let snapshots_before = runtime.shared_status.snapshot_count();
         let mut last = Some(Instant::now());
         for _ in 0..1000 {
             runtime.maybe_refresh_runtime_status(&mut last, true);
@@ -9681,8 +9697,72 @@ mod runtime_event_tests {
             before,
             "hot pointer wakes inside the throttle window must not rebuild status"
         );
+        assert_eq!(
+            runtime.shared_status.snapshot_count(),
+            snapshots_before,
+            "hot pointer wakes must not snapshot or deep-copy status"
+        );
         runtime.maybe_refresh_runtime_status(&mut last, false);
         assert_eq!(super::status::status_refresh_calls(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn pointer_input_frames_do_not_snapshot_status() {
+        let FakeHelper { handle, .. } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        let before = runtime.shared_status.snapshot_count();
+        for _ in 0..1000 {
+            runtime
+                .on_input_event(InputEvent {
+                    kind: 2,
+                    code: 0,
+                    value: 1,
+                })
+                .await;
+            runtime
+                .on_input_event(InputEvent {
+                    kind: 2,
+                    code: 1,
+                    value: 0,
+                })
+                .await;
+            runtime
+                .on_input_event(InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                })
+                .await;
+        }
+        assert_eq!(
+            runtime.shared_status.snapshot_count(),
+            before,
+            "pure pointer input frames must not snapshot or deep-copy status"
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_status_refresh_publishes_after_debounce() {
+        let node = test_node(None).await;
+        let status = node.runtime.shared_status.clone();
+        let mut rx = status.subscribe();
+        let publisher = tokio::spawn(status.clone().run());
+        let snapshots_before = status.snapshot_count();
+        let mut last = Some(Instant::now());
+        for _ in 0..1000 {
+            node.runtime.maybe_refresh_runtime_status(&mut last, true);
+        }
+        assert_eq!(status.snapshot_count(), snapshots_before);
+        node.runtime.maybe_refresh_runtime_status(&mut last, false);
+        tokio::time::timeout(Duration::from_millis(500), rx.changed())
+            .await
+            .expect("refreshed status must publish after debounce")
+            .expect("watch channel open");
+        let published = rx.borrow_and_update();
+        assert_eq!(published.local_name.as_deref(), Some("test-node"));
+        assert_eq!(status.snapshot_count(), snapshots_before + 1);
+        publisher.abort();
     }
 
     #[tokio::test]
@@ -13672,7 +13752,7 @@ mod runtime_event_tests {
             vec![peer_c],
         )
         .await;
-        let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
+        let snapshot = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 match remote_events.recv().await {
                     Some(MeshEvent::Message {

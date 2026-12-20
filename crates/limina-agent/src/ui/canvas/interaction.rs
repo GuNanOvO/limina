@@ -151,32 +151,31 @@ pub(super) fn drag_nodes(
                 viewport: idle_viewport.clone(),
             });
         }
-        if response.dragged() {
-            if let Some(current) = drag.as_mut() {
-                if current.peer == node.peer.0 {
-                    let pointer = response
-                        .interact_pointer_pos()
-                        .or_else(|| ui.input(|input| input.pointer.interact_pos()))
-                        .unwrap_or(current.pointer);
-                    let raw = current.start
-                        + (pointer - current.pointer) / drag_scale(current.viewport.scale());
-                    let snapped = snap_position(
-                        raw,
-                        node.peer,
-                        shape,
-                        topology,
-                        positions,
-                        shapes,
-                        snap_distance(current.viewport.scale()),
-                    );
-                    positions.insert(node.peer.0, snapped.position);
-                    if let Some(x) = snapped.guide_x {
-                        guide_x = Some(x);
-                    }
-                    if let Some(y) = snapped.guide_y {
-                        guide_y = Some(y);
-                    }
-                }
+        if response.dragged()
+            && let Some(current) = drag.as_mut()
+            && current.peer == node.peer.0
+        {
+            let pointer = response
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|input| input.pointer.interact_pos()))
+                .unwrap_or(current.pointer);
+            let raw =
+                current.start + (pointer - current.pointer) / drag_scale(current.viewport.scale());
+            let snapped = snap_position(
+                raw,
+                node.peer,
+                shape,
+                topology,
+                positions,
+                shapes,
+                snap_distance(current.viewport.scale()),
+            );
+            positions.insert(node.peer.0, snapped.position);
+            if let Some(x) = snapped.guide_x {
+                guide_x = Some(x);
+            }
+            if let Some(y) = snapped.guide_y {
+                guide_y = Some(y);
             }
         }
         if response.drag_stopped() && drag.as_ref().is_some_and(|drag| drag.peer == node.peer.0) {
@@ -233,16 +232,14 @@ pub(super) fn commit_positions(
         .values()
         .map(|position| position.x)
         .reduce(f32::min)
-    {
-        if let Some(min_y) = positions
+        && let Some(min_y) = positions
             .values()
             .map(|position| position.y)
             .reduce(f32::min)
-        {
-            for position in positions.values_mut() {
-                position.x -= min_x;
-                position.y -= min_y;
-            }
+    {
+        for position in positions.values_mut() {
+            position.x -= min_x;
+            position.y -= min_y;
         }
     }
     let author = release.local.unwrap_or(release.nodes[0].peer);

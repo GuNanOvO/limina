@@ -40,8 +40,14 @@ jobs:
           while IFS= read -r file; do
             [ -n "$file" ] || continue
             case "$file" in
-              *.md|docs/*|LICENSE*|.github/ISSUE_TEMPLATE/*)
+              docs/*|site/*|LICENSE*|.github/ISSUE_TEMPLATE/*)
                 code=false
+                ;;
+              *.md)
+                case "$file" in
+                  */*) code=true; break ;;
+                  *) code=false ;;
+                esac
                 ;;
               *)
                 code=true
@@ -103,7 +109,7 @@ jobs:
       - name: Test Windows-capable crates
         shell: pwsh
         run: >
-          cargo nextest run --locked --test-threads 1 --target $env:WINDOWS_TARGET --all-targets
+          cargo nextest run --locked --target $env:WINDOWS_TARGET --all-targets
           -p limina-proto -p limina-pair -p limina-config -p limina-input
           -p limina-layout -p limina-discovery -p limina-mesh -p limina-node
           -p limina-ipc -p limina-helper -p limina-tls -p limina-agent -p limina-cli
@@ -141,15 +147,14 @@ jobs:
             try {
               Install-Module PSScriptAnalyzer -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
             } catch {
-              Write-Warning "PSScriptAnalyzer is unavailable: $($_.Exception.Message)"
+              throw "PSScriptAnalyzer is required but could not be installed: $($_.Exception.Message)"
             }
           }
-          if (Get-Module -ListAvailable PSScriptAnalyzer) {
-            $issues = Invoke-ScriptAnalyzer -Path packaging/windows -Recurse -Severity Error
-            if ($issues) {
-              $issues | Format-Table -AutoSize | Out-String | Write-Host
-              throw "PSScriptAnalyzer reported errors"
-            }
+          Import-Module PSScriptAnalyzer -ErrorAction Stop
+          $issues = Invoke-ScriptAnalyzer -Path packaging/windows -Recurse -Severity Error
+          if ($issues) {
+            $issues | Format-Table -AutoSize | Out-String | Write-Host
+            throw "PSScriptAnalyzer reported errors"
           }
       - name: Install WiX
         shell: pwsh

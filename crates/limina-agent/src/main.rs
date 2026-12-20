@@ -1183,10 +1183,10 @@ impl WinitApp {
     }
 
     fn flush_pending_size_save(&mut self) {
-        if self.pending_size_save.take().is_some() {
-            if let Err(err) = self.settings.save() {
-                tracing::warn!(%err, "could not save window size");
-            }
+        if self.pending_size_save.take().is_some()
+            && let Err(err) = self.settings.save()
+        {
+            tracing::warn!(%err, "could not save window size");
         }
     }
 

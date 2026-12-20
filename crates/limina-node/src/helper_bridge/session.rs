@@ -37,6 +37,7 @@ pub(crate) enum Flow {
 }
 
 /// Startup failure classification for the connection/retry loop.
+#[derive(Debug)]
 pub(crate) enum StartFailure {
     /// Retry the connection after the usual backoff.
     Retry,
@@ -317,10 +318,10 @@ impl HelperSession {
                         if ok { Flow::Continue } else { Flow::Reconnect }
                     }
                     HelperCommand::PrepareLocal => {
-                        if !self.captured {
-                            if let Err(err) = self.client.prepare().await {
-                                tracing::debug!(%err, "helper prepare failed");
-                            }
+                        if !self.captured
+                            && let Err(err) = self.client.prepare().await
+                        {
+                            tracing::debug!(%err, "helper prepare failed");
                         }
                         Flow::Continue
                     }
@@ -783,5 +784,322 @@ impl HelperSession {
         if let Some(rx) = self.events.as_mut() {
             while rx.try_recv().is_ok() {}
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use limina_helper::{HelperClient, Request, WireMessage, wire_version};
+    use limina_proto::{InputBatch, InputEvent};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::events::Event;
+
+    struct FakeHelper {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for FakeHelper {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn spawn_fake_helper<F>(handler: F) -> FakeHelper
+    where
+        F: Fn(&Request) -> (bool, String) + Send + 'static,
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("helper.sock");
+        let listener = UnixListener::bind(&path).expect("bind fake helper socket");
+        let task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(request) = serde_json::from_str::<Request>(&line) else {
+                    break;
+                };
+                let apply_fast = matches!(&request, Request::ApplyFast { .. });
+                let (ok, message) = handler(&request);
+                if apply_fast {
+                    continue;
+                }
+                let reply = WireMessage::Reply { ok, message };
+                let mut line = serde_json::to_string(&reply).expect("encode helper reply");
+                line.push('\n');
+                if write.write_all(line.as_bytes()).await.is_err() || write.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        FakeHelper {
+            _dir: dir,
+            path,
+            task,
+        }
+    }
+
+    async fn connected_session(
+        handler: FakeHelper,
+        capture_requested: bool,
+    ) -> (HelperSession, FakeHelper) {
+        let client = HelperClient::connect(handler.path.as_path())
+            .await
+            .expect("connect fake helper");
+        (HelperSession::new(client, capture_requested), handler)
+    }
+
+    fn rel(value: i32) -> InputEvent {
+        InputEvent {
+            kind: 2,
+            code: 0,
+            value,
+        }
+    }
+
+    fn batch(seq: u64, events: Vec<InputEvent>) -> InputBatch {
+        InputBatch {
+            epoch: 0,
+            seq,
+            events,
+        }
+    }
+
+    #[tokio::test]
+    async fn version_mismatch_is_a_retryable_start_failure() {
+        let (mut session, _fake) = connected_session(
+            spawn_fake_helper(|request| match request {
+                Request::Version => (true, "not-the-wire-version".to_owned()),
+                _ => (true, String::new()),
+            })
+            .await,
+            false,
+        )
+        .await;
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        let result = session.start(&node_tx).await;
+        assert!(matches!(result, Err(StartFailure::Retry)));
+        assert!(!session.captured);
+        assert!(session.control_events.is_none());
+    }
+
+    #[tokio::test]
+    async fn grab_failure_during_start_requests_retry_without_claiming_capture() {
+        let (mut session, _fake) = connected_session(
+            spawn_fake_helper(|request| match request {
+                Request::Version => (true, wire_version()),
+                Request::Grab => (false, "grab timed out".to_owned()),
+                _ => (true, String::new()),
+            })
+            .await,
+            true,
+        )
+        .await;
+        let (node_tx, mut node_rx) = mpsc::channel(8);
+        let result = session.start(&node_tx).await;
+        assert!(matches!(result, Err(StartFailure::Retry)));
+        assert!(session.capture_requested);
+        assert!(!session.captured);
+        assert!(session.events.is_none());
+        let event = tokio::time::timeout(Duration::from_secs(1), node_rx.recv())
+            .await
+            .expect("monitor event timeout")
+            .expect("node event channel closed");
+        assert!(matches!(event, Event::LocalMonitor { available: true }));
+    }
+
+    #[tokio::test]
+    async fn queued_apply_batches_coalesce_and_deferred_command_runs_after_flush() {
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<Request>();
+        let (mut session, _fake) = connected_session(
+            spawn_fake_helper(move |request| {
+                let _ = observed_tx.send(request.clone());
+                match request {
+                    Request::Version => (true, wire_version()),
+                    _ => (true, String::new()),
+                }
+            })
+            .await,
+            false,
+        )
+        .await;
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        session.start(&node_tx).await.expect("start fake session");
+        for _ in 0..4 {
+            tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+                .await
+                .expect("startup request timeout")
+                .expect("startup request channel closed");
+        }
+        let (commands_tx, mut commands_rx) = mpsc::channel(8);
+        commands_tx
+            .send(HelperCommand::Apply(batch(2, vec![rel(2)])))
+            .await
+            .expect("queue second apply");
+        commands_tx
+            .send(HelperCommand::ReleaseAll)
+            .await
+            .expect("queue deferred release");
+        let flow = session
+            .handle_command(
+                HelperCommand::Apply(batch(1, vec![rel(1)])),
+                false,
+                &mut commands_rx,
+                &node_tx,
+            )
+            .await;
+        assert_eq!(flow, Flow::Continue);
+        assert!(session.pending_apply.is_empty());
+
+        let first = tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+            .await
+            .expect("apply request timeout")
+            .expect("observed request channel closed");
+        match first {
+            Request::ApplyFast { batch } => assert_eq!(
+                batch.events,
+                vec![
+                    rel(3),
+                    InputEvent {
+                        kind: 0,
+                        code: 0,
+                        value: 0,
+                    }
+                ]
+            ),
+            other => panic!("expected coalesced apply, got {other:?}"),
+        }
+        let second = tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+            .await
+            .expect("release request timeout")
+            .expect("observed request channel closed");
+        assert!(matches!(second, Request::ReleaseAll));
+
+        let flow = session
+            .handle_command(HelperCommand::Shutdown, false, &mut commands_rx, &node_tx)
+            .await;
+        assert_eq!(flow, Flow::Exit);
+        let flow = session
+            .handle_command(HelperCommand::Shutdown, true, &mut commands_rx, &node_tx)
+            .await;
+        assert_eq!(flow, Flow::Reconnect);
+    }
+
+    #[tokio::test]
+    async fn critical_command_absorbs_queued_applies_and_preserves_next_command() {
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<Request>();
+        let (mut session, _fake) = connected_session(
+            spawn_fake_helper(move |request| {
+                let _ = observed_tx.send(request.clone());
+                match request {
+                    Request::Version => (true, wire_version()),
+                    _ => (true, String::new()),
+                }
+            })
+            .await,
+            false,
+        )
+        .await;
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        session.start(&node_tx).await.expect("start fake session");
+        for _ in 0..4 {
+            tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+                .await
+                .expect("startup request timeout")
+                .expect("startup request channel closed");
+        }
+        let (commands_tx, mut commands_rx) = mpsc::channel(8);
+        commands_tx
+            .send(HelperCommand::Apply(batch(1, vec![rel(2)])))
+            .await
+            .expect("queue apply");
+        commands_tx
+            .send(HelperCommand::ApplyNow(batch(2, vec![rel(3)])))
+            .await
+            .expect("queue apply now");
+        commands_tx
+            .send(HelperCommand::PushTrack(true))
+            .await
+            .expect("queue trailing command");
+
+        let flow = session
+            .handle_command(HelperCommand::ReleaseAll, true, &mut commands_rx, &node_tx)
+            .await;
+        assert_eq!(flow, Flow::Continue);
+        assert!(matches!(
+            session.take_deferred_command(),
+            Some(HelperCommand::PushTrack(true))
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+            .await
+            .expect("apply request timeout")
+            .expect("observed request channel closed");
+        match first {
+            Request::ApplyFast { batch } => assert_eq!(
+                batch.events,
+                vec![
+                    rel(5),
+                    InputEvent {
+                        kind: 0,
+                        code: 0,
+                        value: 0,
+                    }
+                ]
+            ),
+            other => panic!("expected absorbed apply, got {other:?}"),
+        }
+        let second = tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+            .await
+            .expect("release request timeout")
+            .expect("observed request channel closed");
+        assert!(matches!(second, Request::ReleaseAll));
+    }
+
+    #[tokio::test]
+    async fn repeated_release_local_does_not_extend_capture_grace_deadline() {
+        let (mut session, _fake) =
+            connected_session(spawn_fake_helper(|_| (true, wire_version())).await, false).await;
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        let (_commands_tx, mut commands_rx) = mpsc::channel(1);
+        session.captured = true;
+        session.capture_requested = true;
+        session.release_deadline = None;
+        assert_eq!(
+            session
+                .handle_command(
+                    HelperCommand::ReleaseLocal,
+                    false,
+                    &mut commands_rx,
+                    &node_tx,
+                )
+                .await,
+            Flow::Continue
+        );
+        let first_deadline = session.release_deadline.expect("grace deadline");
+        assert!(!session.capture_requested);
+        assert!(session.captured);
+        assert_eq!(
+            session
+                .handle_command(
+                    HelperCommand::ReleaseLocal,
+                    false,
+                    &mut commands_rx,
+                    &node_tx,
+                )
+                .await,
+            Flow::Continue
+        );
+        assert_eq!(session.release_deadline, Some(first_deadline));
     }
 }

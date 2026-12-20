@@ -599,10 +599,10 @@ mod win32 {
         let desktop = input_desktop_query();
         // A secure desktop is already decisive; skip token queries that would
         // only fail on the Winlogon desktop.
-        if let DesktopQuery::Named(name) = &desktop {
-            if secure_desktop(name) {
-                return capture_decision_from_parts(desktop, None, ForegroundQuery::NoWindow);
-            }
+        if let DesktopQuery::Named(name) = &desktop
+            && secure_desktop(name)
+        {
+            return capture_decision_from_parts(desktop, None, ForegroundQuery::NoWindow);
         }
         capture_decision_from_parts(desktop, current_integrity(), foreground_query())
     }
@@ -766,12 +766,11 @@ mod win32 {
         // SAFETY: GetThreadDesktop returns the current thread's desktop handle
         // which must not be closed.
         let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
-        if !current.is_null() {
-            if let Ok(name) = desktop_name(current) {
-                if name.eq_ignore_ascii_case("Default") {
-                    return Ok(());
-                }
-            }
+        if !current.is_null()
+            && let Ok(name) = desktop_name(current)
+            && name.eq_ignore_ascii_case("Default")
+        {
+            return Ok(());
         }
         restore_default_desktop()
     }

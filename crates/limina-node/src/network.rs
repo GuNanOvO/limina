@@ -380,11 +380,11 @@ impl NetworkState {
         let Some(id) = self.store.active().map(ToOwned::to_owned) else {
             return Ok(());
         };
-        if let Some(mut record) = self.store.get(&id).cloned() {
-            if record.membership_epoch < epoch {
-                record.membership_epoch = epoch;
-                self.store.upsert(record)?;
-            }
+        if let Some(mut record) = self.store.get(&id).cloned()
+            && record.membership_epoch < epoch
+        {
+            record.membership_epoch = epoch;
+            self.store.upsert(record)?;
         }
         Ok(())
     }

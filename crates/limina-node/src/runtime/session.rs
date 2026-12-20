@@ -42,10 +42,10 @@ pub(super) async fn on_logind_state(runtime: &mut Runtime, state: LogindState) {
     }
     runtime.session_state.session.last_logind = Some(state);
     let label = lock_status_label(state.locked);
-    if let Ok(mut status) = runtime.shared_status.lock() {
-        if status.lock != label {
-            status.lock = label.to_owned();
-        }
+    if let Ok(mut status) = runtime.shared_status.lock()
+        && status.lock != label
+    {
+        status.lock = label.to_owned();
     }
     let previous_remote_lock_allowed = runtime.session_state.session.remote_lock_allowed;
     runtime.session_state.session.remote_lock_allowed = remote_lock_input_allowed(

@@ -714,17 +714,16 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                     };
                     ui.label(secondary(status));
                 });
-                if !is_local {
-                    if let Some(error) = model
+                if !is_local
+                    && let Some(error) = model
                         .server
                         .status
                         .last_peer_error
                         .as_ref()
                         .filter(|error| error.peer_id.as_deref() == Some(full_id.as_str()))
-                    {
-                        ui.add_space(4.0);
-                        ui.label(secondary(peer_error_label(error)).color(error_tone()));
-                    }
+                {
+                    ui.add_space(4.0);
+                    ui.label(secondary(peer_error_label(error)).color(error_tone()));
                 }
                 ui.add_space(6.0);
                 let available = ui.available_width();
@@ -2346,13 +2345,12 @@ fn source_seam_ui(
     }
 
     let pointer_moved = ui.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
-    if pointer_moved || active.is_some() {
-        if let Some(pos) =
+    if (pointer_moved || active.is_some())
+        && let Some(pos) =
             ui.input(|input| input.pointer.hover_pos().or(input.pointer.interact_pos()))
-        {
-            draft.local_cursor = Some(seek_value(rect, side, pos));
-            draft.local_owns_cursor = true;
-        }
+    {
+        draft.local_cursor = Some(seek_value(rect, side, pos));
+        draft.local_owns_cursor = true;
     }
     let local_cursor = if draft.local_owns_cursor {
         draft
@@ -2736,13 +2734,12 @@ fn remote_overlay_interactions(
     }
 
     let pointer_moved = ui.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
-    if pointer_moved || active_gesture {
-        if let Some(pos) =
+    if (pointer_moved || active_gesture)
+        && let Some(pos) =
             ui.input(|input| input.pointer.hover_pos().or(input.pointer.interact_pos()))
-        {
-            remote.local_cursor = Some(seek_value(rect, remote.side, pos));
-            remote.local_owns_cursor = true;
-        }
+    {
+        remote.local_cursor = Some(seek_value(rect, remote.side, pos));
+        remote.local_owns_cursor = true;
     }
     let local_cursor = if remote.local_owns_cursor {
         remote

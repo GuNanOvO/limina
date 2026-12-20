@@ -682,19 +682,19 @@ impl LeaseBook {
             .inbounds
             .iter()
             .position(|lease| lease.source == source);
-        if let Some(index) = existing {
-            if self.inbounds[index].is_expired(now_ms) {
-                self.inbounds.remove(index);
-            }
+        if let Some(index) = existing
+            && self.inbounds[index].is_expired(now_ms)
+        {
+            self.inbounds.remove(index);
         }
         let existing = self
             .inbounds
             .iter()
             .position(|lease| lease.source == source);
-        if let Some(index) = existing {
-            if epoch < self.inbounds[index].epoch {
-                return Err(RejectReason::StaleEpoch);
-            }
+        if let Some(index) = existing
+            && epoch < self.inbounds[index].epoch
+        {
+            return Err(RejectReason::StaleEpoch);
         }
         if mode == ConflictMode::LocalExclusive
             && self

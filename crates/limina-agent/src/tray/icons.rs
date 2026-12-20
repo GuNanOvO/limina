@@ -32,7 +32,7 @@ pub(crate) fn rgba(state: TrayIconState) -> &'static [u8] {
 pub(crate) fn ksni_pixmap(state: TrayIconState) -> ksni::Icon {
     let source = rgba(state);
     let mut data = Vec::with_capacity(source.len());
-    for pixel in source.chunks_exact(4) {
+    for pixel in source.as_chunks::<4>().0 {
         data.extend_from_slice(&[pixel[3], pixel[0], pixel[1], pixel[2]]);
     }
     ksni::Icon {
@@ -58,7 +58,7 @@ pub(crate) fn window_icon() -> egui::IconData {
 
 fn faded_gray(source: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(source.len());
-    for pixel in source.chunks_exact(4) {
+    for pixel in source.as_chunks::<4>().0 {
         let alpha = pixel[3];
         if alpha == 0 {
             out.extend_from_slice(&[0, 0, 0, 0]);
@@ -77,7 +77,7 @@ fn faded_gray(source: &[u8]) -> Vec<u8> {
 
 fn with_alert_dot(source: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(source.len());
-    for pixel in source.chunks_exact(4) {
+    for pixel in source.as_chunks::<4>().0 {
         let faded = u16::from(pixel[3]) * 205 / 255;
         out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], faded as u8]);
     }
@@ -273,7 +273,9 @@ mod tests {
 
     fn color_count(pixels: &[u8], predicate: impl Fn(u8, u8, u8, u8) -> bool) -> usize {
         pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|pixel| predicate(pixel[0], pixel[1], pixel[2], pixel[3]))
             .count()
     }

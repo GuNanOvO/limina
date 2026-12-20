@@ -30,6 +30,15 @@ use super::{
     pointer_button_bit, relative_pointer_delta,
 };
 
+/// Acquire a standard-library mutex without propagating poisoning. A panic in
+/// one worker must not strand capture or monitor state during recovery.
+fn lock_recover<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        eprintln!("warning: recovering a poisoned mutex");
+        poisoned.into_inner()
+    })
+}
+
 /// Enumerate monitorable input devices currently present.
 ///
 /// Touchpads and pure absolute pointers are included so [`LocalMonitor`] can
@@ -440,11 +449,7 @@ async fn monitor_stream_added(
         .next_token
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
-    shared
-        .known
-        .lock()
-        .expect("monitor paths mutex")
-        .insert(path, token);
+    lock_recover(&shared.known).insert(path, token);
     if relative {
         shared.relative_streams.fetch_add(1, Ordering::AcqRel);
         let previous = shared.push_available.swap(true, Ordering::AcqRel);
@@ -473,10 +478,7 @@ async fn monitor_stream_finished(
     relative: bool,
 ) {
     {
-        let mut known = shared
-            .known
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut known = lock_recover(&shared.known);
         if known.get(path) == Some(&token) {
             known.remove(path);
         }
@@ -507,14 +509,8 @@ fn reports_relative_motion(device: &Device) -> bool {
 
 fn refresh_push_availability(shared: &MonitorShared) -> Option<bool> {
     let relative = shared.relative_streams.load(Ordering::Acquire) > 0;
-    let last_relative = *shared
-        .last_relative_motion
-        .lock()
-        .expect("relative motion mutex");
-    let last_absolute = *shared
-        .last_absolute_motion
-        .lock()
-        .expect("absolute motion mutex");
+    let last_relative = *lock_recover(&shared.last_relative_motion);
+    let last_absolute = *lock_recover(&shared.last_absolute_motion);
     let available = relative
         && last_relative.is_none_or(|last| last_absolute.is_none_or(|absolute| last >= absolute));
     (shared.push_available.swap(available, Ordering::AcqRel) != available).then_some(available)
@@ -613,10 +609,7 @@ fn spawn_local_monitor_stream(
                 }
                 EV_REL => {
                     if relative {
-                        *shared
-                            .last_relative_motion
-                            .lock()
-                            .expect("relative motion mutex") = Some(Instant::now());
+                        *lock_recover(&shared.last_relative_motion) = Some(Instant::now());
                     }
                     if shared.push_track.load(Ordering::Acquire)
                         && let Some((dx, dy)) = relative_pointer_delta(wire.code, wire.value)
@@ -631,10 +624,7 @@ fn spawn_local_monitor_stream(
                 // pointer activity too; `is_pointer_motion` treats EV_ABS the
                 // same way for remote injection.
                 EV_ABS => {
-                    *shared
-                        .last_absolute_motion
-                        .lock()
-                        .expect("absolute motion mutex") = Some(Instant::now());
+                    *lock_recover(&shared.last_absolute_motion) = Some(Instant::now());
                 }
                 _ => continue,
             }
@@ -645,10 +635,7 @@ fn spawn_local_monitor_stream(
             }
             let due = {
                 let now = Instant::now();
-                let mut last = shared
-                    .pointer_activity
-                    .lock()
-                    .expect("pointer activity mutex");
+                let mut last = lock_recover(&shared.pointer_activity);
                 if pointer_activity_due(*last, now) {
                     *last = Some(now);
                     true
@@ -690,10 +677,7 @@ async fn monitor_rescan(shared: &MonitorShared, removed: &BTreeSet<PathBuf>, rec
         return;
     }
     if !removed.is_empty() {
-        let mut known = shared
-            .known
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut known = lock_recover(&shared.known);
         for path in removed {
             known.remove(path);
         }
@@ -703,10 +687,7 @@ async fn monitor_rescan(shared: &MonitorShared, removed: &BTreeSet<PathBuf>, rec
     };
     let discovered: BTreeSet<PathBuf> = devices.iter().map(|info| info.path.clone()).collect();
     if reconcile {
-        let mut known = shared
-            .known
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut known = lock_recover(&shared.known);
         known.retain(|path, _| discovered.contains(path));
     }
     for info in devices {
@@ -714,12 +695,7 @@ async fn monitor_rescan(shared: &MonitorShared, removed: &BTreeSet<PathBuf>, rec
             continue;
         }
         let path = info.path.clone();
-        if shared
-            .known
-            .lock()
-            .expect("monitor paths mutex")
-            .contains_key(&path)
-        {
+        if lock_recover(&shared.known).contains_key(&path) {
             continue;
         }
         let open_path = path.clone();
@@ -737,21 +713,12 @@ async fn monitor_rescan(shared: &MonitorShared, removed: &BTreeSet<PathBuf>, rec
         let Ok(stream) = device.into_event_stream() else {
             continue;
         };
-        if shared
-            .known
-            .lock()
-            .expect("monitor paths mutex")
-            .contains_key(&info.path)
-        {
+        if lock_recover(&shared.known).contains_key(&info.path) {
             continue;
         }
         let handle =
             add_local_monitor_stream(stream, info.path, relative, shared.clone(), true).await;
-        shared
-            .tasks
-            .lock()
-            .expect("monitor tasks mutex")
-            .push(handle);
+        lock_recover(&shared.tasks).push(handle);
     }
 }
 
@@ -811,21 +778,13 @@ impl LocalMonitor {
                 false,
             )
             .await;
-            shared
-                .tasks
-                .lock()
-                .expect("monitor tasks mutex")
-                .push(handle);
+            lock_recover(&shared.tasks).push(handle);
         }
         // Close the gap between the caller's discover snapshot and the watch
         // installation with one scan while the watcher is already armed.
         monitor_rescan(&shared, &BTreeSet::new(), false).await;
         let handle = tokio::spawn(monitor_hotplug_loop(watcher, shared.clone()));
-        shared
-            .tasks
-            .lock()
-            .expect("monitor tasks mutex")
-            .push(handle);
+        lock_recover(&shared.tasks).push(handle);
         Ok(Self {
             tasks: shared.tasks.clone(),
             buttons: shared.buttons,
@@ -858,10 +817,7 @@ impl LocalMonitor {
 
     pub fn stop(&mut self) {
         let handles: Vec<_> = {
-            let mut tasks = self
-                .tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut tasks = lock_recover(&self.tasks);
             std::mem::take(&mut *tasks)
         };
         for task in handles {
@@ -901,7 +857,7 @@ pub struct Capture {
 #[derive(Clone)]
 struct CaptureControl {
     token: u64,
-    sender: tokio::sync::mpsc::UnboundedSender<CaptureCommand>,
+    sender: tokio::sync::mpsc::Sender<CaptureCommand>,
 }
 
 #[derive(Clone)]
@@ -926,6 +882,12 @@ enum CaptureCommand {
     Stop,
 }
 
+/// Control commands are low-rate lifecycle requests, not input events. A small
+/// bounded queue keeps pause/resume under backpressure; if a teardown command
+/// finds the queue full, closing the control channel still wakes the reader to
+/// exit after draining the pending commands.
+const CAPTURE_CONTROL_CAPACITY: usize = 16;
+
 /// Register a hotplugged device control only while capture is not paused.
 /// The check and insertion share the controls mutex so `pause()` cannot
 /// snapshot the old list and later overwrite a concurrently added sender.
@@ -934,14 +896,12 @@ fn register_control(
     paused: &AtomicBool,
     path: PathBuf,
     token: u64,
-) -> Option<tokio::sync::mpsc::UnboundedReceiver<CaptureCommand>> {
-    let mut controls = controls
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+) -> Option<tokio::sync::mpsc::Receiver<CaptureCommand>> {
+    let mut controls = lock_recover(controls);
     if paused.load(Ordering::Acquire) || controls.contains_key(&path) {
         return None;
     }
-    let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (control_tx, control_rx) = tokio::sync::mpsc::channel(CAPTURE_CONTROL_CAPACITY);
     controls.insert(
         path,
         CaptureControl {
@@ -1240,19 +1200,13 @@ async fn send_releases_best_effort(
 
 fn cleanup_capture_reader(shared: &CaptureShared, path: &PathBuf, token: u64) {
     {
-        let mut known = shared
-            .known
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut known = lock_recover(&shared.known);
         if known.get(path) == Some(&token) {
             known.remove(path);
         }
     }
     {
-        let mut controls = shared
-            .controls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut controls = lock_recover(&shared.controls);
         if controls
             .get(path)
             .is_some_and(|control| control.token == token)
@@ -1269,7 +1223,7 @@ fn spawn_capture_reader(
     path: PathBuf,
     token: u64,
     shared: CaptureShared,
-    mut control: tokio::sync::mpsc::UnboundedReceiver<CaptureCommand>,
+    mut control: tokio::sync::mpsc::Receiver<CaptureCommand>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stream = stream;
@@ -1287,6 +1241,9 @@ fn spawn_capture_reader(
         let mut paused = false;
         let mut relative = RelativeCoalescer::default();
         'outer: loop {
+            if shared.closed.load(Ordering::Acquire) {
+                break 'outer;
+            }
             while let Some(event) = pending.pop_front() {
                 use tokio::sync::mpsc::error::TrySendError;
                 match event_tx.try_send(event) {
@@ -1533,31 +1490,24 @@ fn spawn_capture_reader(
 }
 
 fn take_pending_capture_paths(pending: &StdMutex<BTreeSet<PathBuf>>) -> Vec<PathBuf> {
-    let mut pending = pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pending = lock_recover(pending);
     std::mem::take(&mut *pending).into_iter().collect()
 }
 
 fn detach_capture_path(shared: &CaptureShared, path: &PathBuf) {
-    shared
-        .known
-        .lock()
-        .expect("capture paths mutex")
-        .remove(path);
-    shared
-        .pending
-        .lock()
-        .expect("capture pending mutex")
-        .remove(path);
-    let control = shared
-        .controls
-        .lock()
-        .expect("capture controls mutex")
-        .remove(path);
-    if let Some(control) = control {
-        let _ = control.sender.send(CaptureCommand::Detach);
+    lock_recover(&shared.known).remove(path);
+    lock_recover(&shared.pending).remove(path);
+    let control = lock_recover(&shared.controls).remove(path);
+    if let Some(control) = control
+        && matches!(
+            control.sender.try_send(CaptureCommand::Detach),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        )
+    {
+        eprintln!("warning: capture control queue full; closing channel to detach reader");
     }
+    // Dropping the removed sender closes the channel if no other handle
+    // remains, so the reader still exits after draining queued commands.
 }
 
 async fn try_attach_capture_paths(
@@ -1570,35 +1520,18 @@ async fn try_attach_capture_paths(
             break;
         }
         if shared.paused.load(Ordering::Acquire) {
-            shared
-                .pending
-                .lock()
-                .expect("capture pending mutex")
-                .insert(path);
+            lock_recover(&shared.pending).insert(path);
             continue;
         }
-        if shared
-            .known
-            .lock()
-            .expect("capture paths mutex")
-            .contains_key(&path)
-        {
+        if lock_recover(&shared.known).contains_key(&path) {
             continue;
         }
         if attach_capture_device(shared, path.clone()).await {
             attached += 1;
         } else if !shared.closed.load(Ordering::Acquire)
-            && !shared
-                .known
-                .lock()
-                .expect("capture paths mutex")
-                .contains_key(&path)
+            && !lock_recover(&shared.known).contains_key(&path)
         {
-            shared
-                .pending
-                .lock()
-                .expect("capture pending mutex")
-                .insert(path);
+            lock_recover(&shared.pending).insert(path);
         }
     }
     attached
@@ -1614,20 +1547,11 @@ async fn attach_capture_device(shared: &CaptureShared, path: PathBuf) -> bool {
     if shared.closed.load(Ordering::Acquire) {
         return false;
     }
-    if shared
-        .known
-        .lock()
-        .expect("capture paths mutex")
-        .contains_key(&path)
-    {
+    if lock_recover(&shared.known).contains_key(&path) {
         return false;
     }
     if shared.paused.load(Ordering::Acquire) {
-        shared
-            .pending
-            .lock()
-            .expect("capture pending mutex")
-            .insert(path);
+        lock_recover(&shared.pending).insert(path);
         return false;
     }
     let open_path = path.clone();
@@ -1655,25 +1579,13 @@ async fn attach_capture_device(shared: &CaptureShared, path: PathBuf) -> bool {
     else {
         let mut stream = stream;
         let _ = stream.device_mut().ungrab();
-        shared
-            .pending
-            .lock()
-            .expect("capture pending mutex")
-            .insert(path);
+        lock_recover(&shared.pending).insert(path);
         return false;
     };
-    shared
-        .known
-        .lock()
-        .expect("capture paths mutex")
-        .insert(path.clone(), token);
+    lock_recover(&shared.known).insert(path.clone(), token);
     shared.active.fetch_add(1, Ordering::AcqRel);
     let handle = spawn_capture_reader(stream, path, token, shared.clone(), control_rx);
-    shared
-        .tasks
-        .lock()
-        .expect("capture tasks mutex")
-        .push(handle);
+    lock_recover(&shared.tasks).push(handle);
     true
 }
 
@@ -1694,10 +1606,7 @@ async fn rescan_capture(shared: &CaptureShared, removed: &BTreeSet<PathBuf>, rec
         Ok(Ok(devices)) => devices,
         _ => {
             if !pending_paths.is_empty() && !shared.paused.load(Ordering::Acquire) {
-                let mut pending = shared
-                    .pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut pending = lock_recover(&shared.pending);
                 pending.extend(pending_paths);
             }
             return;
@@ -1713,10 +1622,7 @@ async fn rescan_capture(shared: &CaptureShared, removed: &BTreeSet<PathBuf>, rec
         .collect();
     if reconcile {
         let stale: Vec<PathBuf> = {
-            let known = shared
-                .known
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let known = lock_recover(&shared.known);
             known
                 .keys()
                 .filter(|path| !discovered_paths.contains(*path))
@@ -1726,38 +1632,21 @@ async fn rescan_capture(shared: &CaptureShared, removed: &BTreeSet<PathBuf>, rec
         for path in stale {
             detach_capture_path(shared, &path);
         }
-        shared
-            .pending
-            .lock()
-            .expect("capture pending mutex")
-            .retain(|path| discovered_paths.contains(path));
+        lock_recover(&shared.pending).retain(|path| discovered_paths.contains(path));
     }
     let mut candidates: BTreeSet<PathBuf> = pending_paths
         .into_iter()
         .filter(|path| !reconcile || discovered_paths.contains(path))
         .collect();
     for info in discovered_capturable {
-        if !shared
-            .known
-            .lock()
-            .expect("capture paths mutex")
-            .contains_key(&info.path)
-        {
+        if !lock_recover(&shared.known).contains_key(&info.path) {
             candidates.insert(info.path);
         }
     }
     if shared.paused.load(Ordering::Acquire) {
-        let mut pending = shared
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = lock_recover(&shared.pending);
         for path in candidates {
-            if !shared
-                .known
-                .lock()
-                .expect("capture paths mutex")
-                .contains_key(&path)
-            {
+            if !lock_recover(&shared.known).contains_key(&path) {
                 pending.insert(path);
             }
         }
@@ -1853,18 +1742,10 @@ impl Capture {
                 let _ = stream.device_mut().ungrab();
                 continue;
             };
-            shared
-                .known
-                .lock()
-                .expect("capture paths mutex")
-                .insert(path.clone(), token);
+            lock_recover(&shared.known).insert(path.clone(), token);
             shared.active.fetch_add(1, Ordering::AcqRel);
             let handle = spawn_capture_reader(stream, path, token, shared.clone(), control_rx);
-            shared
-                .tasks
-                .lock()
-                .expect("capture tasks mutex")
-                .push(handle);
+            lock_recover(&shared.tasks).push(handle);
         }
         if let Some(watcher) = watcher {
             // One scan after the watch is armed closes the discover/prepare
@@ -1874,11 +1755,7 @@ impl Capture {
             let handle = tokio::spawn(async move {
                 capture_hotplug_loop(watcher, watcher_shared).await;
             });
-            shared
-                .tasks
-                .lock()
-                .expect("capture tasks mutex")
-                .push(handle);
+            lock_recover(&shared.tasks).push(handle);
         } else if initial_count == 0 {
             *shared.sender.lock().await = None;
         }
@@ -1899,11 +1776,7 @@ impl Capture {
         }
         self.is_paused = true;
         self.shared.paused.store(true, Ordering::Release);
-        let controls: Vec<(PathBuf, CaptureControl)> = self
-            .shared
-            .controls
-            .lock()
-            .expect("capture controls mutex")
+        let controls: Vec<(PathBuf, CaptureControl)> = lock_recover(&self.shared.controls)
             .iter()
             .map(|(path, control)| (path.clone(), control.clone()))
             .collect();
@@ -1911,7 +1784,12 @@ impl Capture {
         let mut acks = Vec::with_capacity(controls.len());
         for (path, control) in controls {
             let (ack, receiver) = tokio::sync::oneshot::channel();
-            if control.sender.send(CaptureCommand::Pause(ack)).is_ok() {
+            if control
+                .sender
+                .send(CaptureCommand::Pause(ack))
+                .await
+                .is_ok()
+            {
                 alive.insert(path, control.token);
                 acks.push(receiver);
             }
@@ -1919,11 +1797,7 @@ impl Capture {
         for ack in acks {
             let _ = tokio::time::timeout(std::time::Duration::from_millis(250), ack).await;
         }
-        let mut controls = self
-            .shared
-            .controls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut controls = lock_recover(&self.shared.controls);
         controls.retain(|path, control| alive.get(path) == Some(&control.token));
         Ok(())
     }
@@ -1933,18 +1807,19 @@ impl Capture {
             let _ = consume_pending_capture_devices(&self.shared).await;
             return Ok(());
         }
-        let controls: Vec<(PathBuf, CaptureControl)> = self
-            .shared
-            .controls
-            .lock()
-            .expect("capture controls mutex")
+        let controls: Vec<(PathBuf, CaptureControl)> = lock_recover(&self.shared.controls)
             .iter()
             .map(|(path, control)| (path.clone(), control.clone()))
             .collect();
         let mut pending = Vec::with_capacity(controls.len());
         for (path, control) in controls {
             let (ack, receiver) = tokio::sync::oneshot::channel();
-            if control.sender.send(CaptureCommand::Resume(ack)).is_ok() {
+            if control
+                .sender
+                .send(CaptureCommand::Resume(ack))
+                .await
+                .is_ok()
+            {
                 pending.push((path, control, receiver));
             }
         }
@@ -1975,11 +1850,7 @@ impl Capture {
             }
         }
         {
-            let mut controls = self
-                .shared
-                .controls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut controls = lock_recover(&self.shared.controls);
             controls.retain(|path, control| alive.get(path) == Some(&control.token));
         }
         if succeeded == 0 {
@@ -1988,12 +1859,7 @@ impl Capture {
             // rescue the capture pool.
             self.shared.paused.store(false, Ordering::Release);
             let attached = consume_pending_capture_devices(&self.shared).await;
-            let live_controls = !self
-                .shared
-                .controls
-                .lock()
-                .expect("capture controls mutex")
-                .is_empty();
+            let live_controls = !lock_recover(&self.shared.controls).is_empty();
             if attached > 0 || live_controls {
                 self.is_paused = false;
                 return Ok(());
@@ -2021,23 +1887,22 @@ impl Capture {
     fn signal_stop(&self) {
         self.shared.closed.store(true, Ordering::Release);
         self.shared.paused.store(true, Ordering::Release);
-        let mut controls = self
-            .shared
-            .controls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut controls = lock_recover(&self.shared.controls);
         for control in controls.values() {
-            let _ = control.sender.send(CaptureCommand::Stop);
+            if matches!(
+                control.sender.try_send(CaptureCommand::Stop),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+            ) {
+                eprintln!("warning: capture control queue full; closing channel to stop reader");
+            }
         }
+        // Every control handle is removed here; readers observe channel
+        // closure (and the closed flag) even if a queued Stop could not fit.
         controls.clear();
     }
 
     fn abort_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
-        let mut tasks = self
-            .shared
-            .tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut tasks = lock_recover(&self.shared.tasks);
         let handles = std::mem::take(&mut *tasks);
         for task in &handles {
             task.abort();
@@ -3208,7 +3073,7 @@ mod tests {
         let shared = test_capture_shared(Arc::new(tokio::sync::Mutex::new(Some(tx))), pending);
         shared.paused.store(false, Ordering::Release);
         shared.known.lock().unwrap().insert(path.clone(), 7);
-        let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::channel(CAPTURE_CONTROL_CAPACITY);
         shared.controls.lock().unwrap().insert(
             path.clone(),
             CaptureControl {
@@ -3231,6 +3096,56 @@ mod tests {
         cleanup_capture_reader(&shared, &path, 8);
         assert!(!shared.known.lock().unwrap().contains_key(&path));
         assert_eq!(shared.active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn full_control_queue_still_closes_channel_for_teardown() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let path = PathBuf::from("/dev/input/event4");
+        let shared =
+            test_capture_shared(Arc::new(tokio::sync::Mutex::new(Some(tx))), BTreeSet::new());
+        shared.paused.store(false, Ordering::Release);
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::channel(1);
+        control_tx
+            .try_send(CaptureCommand::Stop)
+            .expect("fill control queue");
+        shared.controls.lock().unwrap().insert(
+            path.clone(),
+            CaptureControl {
+                token: 3,
+                sender: control_tx,
+            },
+        );
+        detach_capture_path(&shared, &path);
+        assert!(matches!(control_rx.try_recv(), Ok(CaptureCommand::Stop)));
+        assert!(matches!(
+            control_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::channel(1);
+        control_tx
+            .try_send(CaptureCommand::Stop)
+            .expect("fill stop control queue");
+        let path = PathBuf::from("/dev/input/event5");
+        shared.controls.lock().unwrap().insert(
+            path,
+            CaptureControl {
+                token: 4,
+                sender: control_tx,
+            },
+        );
+        let mut capture = Capture {
+            shared,
+            is_paused: false,
+            events: None,
+        };
+        capture.stop();
+        assert!(matches!(control_rx.try_recv(), Ok(CaptureCommand::Stop)));
+        assert!(matches!(
+            control_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
     }
 
     #[tokio::test]

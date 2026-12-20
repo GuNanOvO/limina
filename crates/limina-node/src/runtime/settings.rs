@@ -243,14 +243,14 @@ impl Runtime {
         };
         let mut next_scaler = self.pointer_scaler.clone();
         self.peer_pointer_scalers.clear();
-        if let Some(milli) = patch.pointer_scale_milli {
-            if !next_scaler.set_scale(f64::from(milli) / 1000.0) {
-                let _ = reply.send(Reply::coded(
-                    ReplyCode::InvalidSettings,
-                    "pointer_scale_milli is out of range",
-                ));
-                return;
-            }
+        if let Some(milli) = patch.pointer_scale_milli
+            && !next_scaler.set_scale(f64::from(milli) / 1000.0)
+        {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::InvalidSettings,
+                "pointer_scale_milli is out of range",
+            ));
+            return;
         }
         let emergency = match EmergencyConfig::from_settings(&settings) {
             Ok(config) => EmergencyRouter::new(config),
@@ -281,34 +281,32 @@ impl Runtime {
                 .pending_push
                 .as_ref()
                 .is_some_and(|pending| pending.push.crossed());
-            if ready {
-                if let Some(pending) = self.edge_state.pending_push.take() {
-                    self.edge_state.push_tracking_armed = false;
-                    if let Some(helper) = self.helper.as_ref() {
-                        let _ = helper.try_critical(HelperCommand::PushTrack(false));
-                    }
-                    self.on_edge_command(
-                        pending.output,
-                        pending.side,
-                        pending.along,
-                        pending.position,
-                        pending.reply,
-                        true,
-                        true,
-                        pending.helper_edge,
-                    )
-                    .await;
+            if ready && let Some(pending) = self.edge_state.pending_push.take() {
+                self.edge_state.push_tracking_armed = false;
+                if let Some(helper) = self.helper.as_ref() {
+                    let _ = helper.try_critical(HelperCommand::PushTrack(false));
                 }
+                self.on_edge_command(
+                    pending.output,
+                    pending.side,
+                    pending.along,
+                    pending.position,
+                    pending.reply,
+                    true,
+                    true,
+                    pending.helper_edge,
+                )
+                .await;
             }
         }
         if !settings.remote_sas {
             self.input_telemetry.sas_armed.clear();
             self.input_telemetry.lock_armed.clear();
         }
-        if !settings.visual_cues {
-            if let Ok(mut status) = self.shared_status.lock() {
-                status.visual_cue = None;
-            }
+        if !settings.visual_cues
+            && let Ok(mut status) = self.shared_status.lock()
+        {
+            status.visual_cue = None;
         }
         if let Ok(mut status) = self.shared_status.lock() {
             status.visual_cues = settings.visual_cues;

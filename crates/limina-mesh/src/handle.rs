@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use limina_proto::{InputBatch, PeerId};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
 use crate::protocol::MeshMessage;
 
@@ -35,11 +35,16 @@ impl Command {
     }
 }
 
+/// Upper bound for control commands deferred while the command lane is full.
+/// Overflow is dropped with an error instead of growing without limit.
+const DEFERRED_COMMAND_QUEUE: usize = 2048;
+
 #[derive(Default)]
 pub(crate) struct DeferredCommands {
     queue: Mutex<VecDeque<Command>>,
-    notify: Notify,
     running: AtomicBool,
+    overflow_reconnect: AtomicBool,
+    network_override: Mutex<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -64,12 +69,14 @@ impl MeshHandle {
             .then(|| self.clipboard_epoch.load(Ordering::SeqCst));
         let command = Command::Send(target, message, clipboard_epoch);
         if self.deferred.running.load(Ordering::SeqCst) {
-            self.defer_control(command);
+            let _ = self.defer_control(command);
             return;
         }
         match self.commands.try_send(command) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(command)) => self.defer_control(command),
+            Err(mpsc::error::TrySendError::Full(command)) => {
+                let _ = self.defer_control(command);
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 tracing::debug!("mesh command channel closed");
             }
@@ -81,12 +88,14 @@ impl MeshHandle {
             .then(|| self.clipboard_epoch.load(Ordering::SeqCst));
         let command = Command::Broadcast(message, clipboard_epoch);
         if self.deferred.running.load(Ordering::SeqCst) {
-            self.defer_control(command);
+            let _ = self.defer_control(command);
             return;
         }
         match self.commands.try_send(command) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(command)) => self.defer_control(command),
+            Err(mpsc::error::TrySendError::Full(command)) => {
+                let _ = self.defer_control(command);
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 tracing::debug!("mesh command channel closed");
             }
@@ -120,7 +129,10 @@ impl MeshHandle {
     /// and fresh TLS/UDP keys; the mesh emits `SessionsRotated` once all
     /// pre-rotation sessions have stopped.
     pub fn rotate_sessions(&self) -> u64 {
-        let mut cutoff = self.rotation_state.lock().expect("mesh rotation mutex");
+        let mut cutoff = self
+            .rotation_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let generation = self.next_id.fetch_add(1, Ordering::SeqCst);
         *cutoff = (*cutoff).max(generation);
         drop(cutoff);
@@ -143,17 +155,48 @@ impl MeshHandle {
 
     /// Hold one overflow command in a single ordered queue. Reliable mesh
     /// callers must not block the runtime loop or silently drop their message.
-    fn defer_control(&self, command: Command) {
+    fn defer_control(&self, command: Command) -> bool {
         let label = command.label();
-        let mut queue = self
-            .deferred
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        queue.push_back(command);
-        drop(queue);
-        self.deferred.notify.notify_one();
-        if !self.deferred.running.swap(true, Ordering::SeqCst) {
+        // The queue lock also serializes the running flag transition with the
+        // drainer: either we enqueue and start a forwarder here, or a live
+        // forwarder is guaranteed to pop this command before it clears
+        // `running`. This avoids a lost wakeup between enqueue and drain.
+        let spawn = {
+            let mut queue = self
+                .deferred
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if queue.len() >= DEFERRED_COMMAND_QUEUE {
+                if let Command::SetNetwork(network) = &command {
+                    *self
+                        .deferred
+                        .network_override
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(network.clone());
+                    self.deferred
+                        .overflow_reconnect
+                        .store(true, Ordering::SeqCst);
+                    tracing::warn!(
+                        capacity = DEFERRED_COMMAND_QUEUE,
+                        "mesh deferred command queue full; coalescing latest network update for recovery"
+                    );
+                    return true;
+                }
+                self.deferred
+                    .overflow_reconnect
+                    .store(true, Ordering::SeqCst);
+                tracing::error!(
+                    command = label,
+                    capacity = DEFERRED_COMMAND_QUEUE,
+                    "mesh deferred command queue full; dropping control command and scheduling reconnect recovery"
+                );
+                return false;
+            }
+            queue.push_back(command);
+            !self.deferred.running.swap(true, Ordering::SeqCst)
+        };
+        if spawn {
             let commands = self.commands.clone();
             let deferred = Arc::clone(&self.deferred);
             match tokio::runtime::Handle::try_current() {
@@ -165,28 +208,39 @@ impl MeshHandle {
                     handle.spawn(async move {
                         drain_deferred_commands(commands, deferred).await;
                     });
+                    return true;
                 }
                 Err(_) => {
-                    self.deferred.running.store(false, Ordering::SeqCst);
+                    {
+                        let mut queue = self
+                            .deferred
+                            .queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        queue.clear();
+                        self.deferred.running.store(false, Ordering::SeqCst);
+                    }
                     tracing::error!(
                         command = label,
                         "mesh command queue full outside a runtime; dropping control command"
                     );
+                    return false;
                 }
             }
         }
+        true
     }
 
-    fn enqueue_control(&self, command: Command) {
+    fn enqueue_control(&self, command: Command) -> bool {
         if self.deferred.running.load(Ordering::SeqCst) {
-            self.defer_control(command);
-            return;
+            return self.defer_control(command);
         }
         match self.commands.try_send(command) {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(command)) => self.defer_control(command),
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 tracing::debug!("mesh command channel closed");
+                false
             }
         }
     }
@@ -199,47 +253,75 @@ impl MeshHandle {
             tracing::warn!("ignoring empty mesh network id");
             return;
         }
-        *self.network.lock().expect("mesh network mutex") = network.clone();
-        self.enqueue_control(Command::SetNetwork(network));
+        if self.enqueue_control(Command::SetNetwork(network.clone())) {
+            *self
+                .network
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = network;
+        } else {
+            tracing::warn!("mesh command queue unavailable; network state unchanged");
+        }
     }
 
     pub fn network(&self) -> String {
-        self.network.lock().expect("mesh network mutex").clone()
+        self.network
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Update the name advertised by future handshakes. Call reconnect for
     /// existing sessions; this is a display name, never an authentication fact.
     pub fn set_name(&self, name: &str) {
-        *self.name.lock().expect("mesh name mutex") = name.to_owned();
+        *self
+            .name
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = name.to_owned();
     }
 }
 
 async fn drain_deferred_commands(commands: mpsc::Sender<Command>, deferred: Arc<DeferredCommands>) {
     loop {
-        let notified = deferred.notify.notified();
-        tokio::pin!(notified);
-        loop {
-            let command = {
-                let mut queue = deferred
-                    .queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                queue.pop_front()
-            };
-            let Some(command) = command else {
-                break;
-            };
-            if commands.send(command).await.is_err() {
-                deferred.running.store(false, Ordering::SeqCst);
-                return;
+        let command = {
+            let mut queue = deferred
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match queue.pop_front() {
+                Some(command) => Some(command),
+                None => {
+                    let network = deferred
+                        .network_override
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(network) = network {
+                        Some(Command::SetNetwork(network))
+                    } else if deferred.overflow_reconnect.swap(false, Ordering::SeqCst) {
+                        // Recovery runs after the drained commands so the
+                        // command loop applies the latest network before
+                        // reconnecting; `running` stays true until then.
+                        Some(Command::Reconnect)
+                    } else {
+                        deferred.running.store(false, Ordering::SeqCst);
+                        None
+                    }
+                }
             }
-        }
-        tokio::select! {
-            _ = notified => {}
-            _ = commands.closed() => {
-                deferred.running.store(false, Ordering::SeqCst);
-                return;
-            }
+        };
+        let Some(command) = command else {
+            return;
+        };
+        if commands.send(command).await.is_err() {
+            tracing::debug!("mesh command channel closed; dropping deferred commands");
+            let mut queue = deferred
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.clear();
+            deferred.overflow_reconnect.store(false, Ordering::SeqCst);
+            deferred.running.store(false, Ordering::SeqCst);
+            return;
         }
     }
 }
@@ -316,5 +398,102 @@ mod tests {
                 _ => panic!("unexpected command variant"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn deferred_command_queue_is_bounded_under_overflow() {
+        let (commands, _rx) = mpsc::channel(1);
+        commands.try_send(Command::Reload).expect("prime lane");
+        let handle = handle_with(commands);
+        // No await in this loop: the spawned forwarder cannot run yet, so the
+        // queue is filled deterministically while it is stalled on the lane.
+        for _ in 0..(DEFERRED_COMMAND_QUEUE + 32) {
+            handle.reconnect();
+        }
+        let queued = handle
+            .deferred
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert_eq!(queued, DEFERRED_COMMAND_QUEUE);
+        assert!(handle.deferred.running.load(Ordering::SeqCst));
+        assert!(handle.deferred.overflow_reconnect.load(Ordering::SeqCst));
+        handle.set_network("accepted");
+        assert_eq!(handle.network(), "accepted");
+        assert_eq!(
+            handle
+                .deferred
+                .network_override
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_deref(),
+            Some("accepted")
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_forwarder_resets_running_and_restores_direct_sends() {
+        let (commands, mut rx) = mpsc::channel(1);
+        commands.try_send(Command::Reload).expect("prime lane");
+        let handle = handle_with(commands);
+        handle.set_network("alpha");
+        assert!(handle.deferred.running.load(Ordering::SeqCst));
+        assert!(matches!(rx.recv().await, Some(Command::Reload)));
+        let forwarded = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("deferred command timed out")
+            .expect("command channel closed");
+        assert!(matches!(&forwarded, Command::SetNetwork(network) if network == "alpha"));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while handle.deferred.running.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("deferred forwarder did not clear running after drain");
+        assert!(
+            handle
+                .deferred
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+
+        // Once the overflow forwarder exits, the bounded lane is the direct
+        // fast path again: no queueing or waiting is needed for a free slot.
+        handle.reload();
+        assert!(!handle.deferred.running.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv(), Ok(Command::Reload)));
+    }
+
+    #[tokio::test]
+    async fn deferred_overflow_schedules_a_reconnect_after_draining() {
+        let (commands, mut rx) = mpsc::channel(1);
+        commands.try_send(Command::Reload).expect("prime lane");
+        let handle = handle_with(commands);
+        for _ in 0..=DEFERRED_COMMAND_QUEUE {
+            handle.set_network("beta");
+        }
+        assert!(handle.deferred.overflow_reconnect.load(Ordering::SeqCst));
+        assert!(matches!(rx.recv().await, Some(Command::Reload)));
+        for _ in 0..DEFERRED_COMMAND_QUEUE {
+            let command = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("deferred command timed out")
+                .expect("command channel closed");
+            assert!(matches!(command, Command::SetNetwork(ref network) if network == "beta"));
+        }
+        let override_update = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("network override timed out")
+            .expect("command channel closed");
+        assert!(matches!(override_update, Command::SetNetwork(ref network) if network == "beta"));
+        let reconnect = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("overflow recovery timed out")
+            .expect("command channel closed");
+        assert!(matches!(reconnect, Command::Reconnect));
     }
 }

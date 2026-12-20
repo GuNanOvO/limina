@@ -236,6 +236,20 @@ class AllowTests(unittest.TestCase):
         data = analyze_source(source)
         self.assertEqual((data["too_many_arguments"], data["dead_code"]), (0, 1))
 
+    def test_test_module_allows_are_excluded(self):
+        source = (
+            "#![allow(dead_code)]\n"
+            "fn production() {}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    #![allow(dead_code)]\n"
+            "    #[allow(clippy::too_many_arguments, dead_code)]\n"
+            "    fn helper(a: u8, b: u8) {}\n"
+            "}\n"
+        )
+        data = analyze_source(source)
+        self.assertEqual((data["too_many_arguments"], data["dead_code"]), (0, 1))
+
 
 class MetricTests(unittest.TestCase):
     def test_duplicate_names_are_ambiguous_not_guessed(self):
@@ -263,6 +277,11 @@ class MetricTests(unittest.TestCase):
                 with self.assertRaises(arch_report.ReportError) as raised:
                     arch_report.load_budget(write_budget(temporary, budget))
                 self.assertIn(metric, str(raised.exception))
+
+    def test_helper_loop_is_not_a_required_metric(self):
+        self.assertNotIn("function_lines:helper_loop", arch_report.REQUIRED_METRICS)
+        self.assertIn("function_lines_max", arch_report.REQUIRED_METRICS)
+        self.assertIn("runtime_production_lines", arch_report.REQUIRED_METRICS)
 
     def test_longest_function_ignores_test_modules(self):
         source = (
@@ -314,6 +333,29 @@ class MetricTests(unittest.TestCase):
         data = analyze_source(source)
         self.assertEqual(data["metrics"]["lock_expects"], 1)
         self.assertEqual(data["metrics"]["unbounded_channels"], 1)
+
+    def test_multiline_lock_expect_counts_outside_test_modules(self):
+        source = (
+            "fn production() {\n"
+            "    let _ = state.lock()\n"
+            "        .expect(\"state\");\n"
+            "    let _ = state.lock()   .expect(\"spaced\");\n"
+            "    let _ = state.lock() // comment\n"
+            "        .expect(\"commented\");\n"
+            "    let text = \".lock()\\n.expect(\";\n"
+            "    // .lock()\n"
+            "    // .expect(\"comment\")\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn setup() {\n"
+            "        state.lock()\n"
+            "            .expect(\"test\");\n"
+            "    }\n"
+            "}\n"
+        )
+        data = analyze_source(source)
+        self.assertEqual(data["metrics"]["lock_expects"], 3)
 
     def test_check_exit_codes(self):
         budget = required_budget(10)

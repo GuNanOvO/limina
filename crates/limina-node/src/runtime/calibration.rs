@@ -77,7 +77,7 @@ fn seam_exists(runtime: &Runtime, seam: &SeamKey) -> bool {
         .network
         .network_state
         .lock()
-        .expect("network state mutex");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(topology) = state.topology() else {
         return false;
     };
@@ -98,7 +98,11 @@ fn seam_exists(runtime: &Runtime, seam: &SeamKey) -> bool {
 }
 
 fn output_extent(runtime: &Runtime, end: SeamEnd) -> Option<u16> {
-    let layout = runtime.network.layout.lock().expect("layout mutex");
+    let layout = runtime
+        .network
+        .layout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let output = layout.outputs().iter().find(|output| {
         output.id == end.output
             && (end.peer == runtime.local
@@ -148,7 +152,7 @@ fn output_announce(runtime: &Runtime, end: SeamEnd) -> Option<limina_proto::Outp
             .network
             .layout
             .lock()
-            .expect("layout mutex")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .outputs()
             .iter()
             .find(|output| output.id == end.output)
@@ -191,7 +195,7 @@ fn active_network(runtime: &Runtime) -> String {
         .network
         .network_state
         .lock()
-        .expect("network state mutex")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .active()
         .unwrap_or_default()
         .to_owned()
@@ -447,7 +451,7 @@ impl Runtime {
                 .network
                 .network_state
                 .lock()
-                .expect("network state mutex");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(topology) = state.topology() else {
                 return Err(CalibrationCloseError::GeometryUnavailable);
             };
@@ -488,14 +492,14 @@ impl Runtime {
             .set_calibrations(self.local, calibrations)
             .map_err(|_| CalibrationCloseError::InvalidRange)?;
         let revision = edited.revision;
-        if let Err(err) = self.persist_alignments(&network, &edited) {
+        if let Err(err) = self.persist_alignments(&network, &edited).await {
             tracing::warn!(%err, "could not persist alignment.toml; keeping calibration open");
             return Err(CalibrationCloseError::Conflict);
         }
         self.network
             .network_state
             .lock()
-            .expect("network state mutex")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace_topology(edited.clone())
             .map_err(|_| CalibrationCloseError::Conflict)?;
         self.mesh
@@ -534,7 +538,7 @@ impl Runtime {
                 .network
                 .network_state
                 .lock()
-                .expect("network state mutex");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state
                 .topology()
                 .map(limina_layout::Topology::announcement)
@@ -549,14 +553,14 @@ impl Runtime {
         }
         let edited = builder.announcement();
         let revision = edited.revision;
-        if let Err(err) = self.persist_alignments(&network, &edited) {
+        if let Err(err) = self.persist_alignments(&network, &edited).await {
             tracing::warn!(%err, "could not persist reset alignments");
             return Err(CalibrationCloseError::Conflict);
         }
         self.network
             .network_state
             .lock()
-            .expect("network state mutex")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace_topology(edited.clone())
             .map_err(|_| CalibrationCloseError::Conflict)?;
         self.mesh
@@ -645,7 +649,7 @@ impl Runtime {
         self.network
             .network_state
             .lock()
-            .expect("network state mutex")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .topology()
             .map(|topology| topology.edges().to_vec())
             .unwrap_or_default()
@@ -911,7 +915,7 @@ impl Runtime {
                         .network
                         .network_state
                         .lock()
-                        .expect("network state mutex")
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .topology()
                         .map(|topology| topology.revision())
                         .unwrap_or(0);

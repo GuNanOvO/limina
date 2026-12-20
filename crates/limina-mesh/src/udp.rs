@@ -104,7 +104,7 @@ pub fn open(key: &[u8; 32], bytes: &[u8]) -> Option<PointerDatagram> {
         )
         .ok()?;
     let mut events = Vec::with_capacity(count);
-    for chunk in plaintext.chunks_exact(EVENT_LEN) {
+    for chunk in plaintext.as_chunks::<EVENT_LEN>().0 {
         let event = InputEvent {
             kind: u16::from_be_bytes(chunk[0..2].try_into().ok()?),
             code: u16::from_be_bytes(chunk[2..4].try_into().ok()?),

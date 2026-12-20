@@ -37,7 +37,9 @@ pub(crate) fn network_views(
     connected: &HashSet<PeerId>,
     active: Option<&str>,
 ) -> Vec<NetworkView> {
-    let store = store.lock().expect("peer store mutex");
+    let store = store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     networks
         .iter()
         .map(|network| NetworkView {
@@ -70,7 +72,9 @@ pub(crate) fn refresh_network_status(
     store: &Arc<Mutex<PeerStore>>,
     connected: &HashSet<PeerId>,
 ) {
-    let state = networks.lock().expect("network state mutex");
+    let state = networks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let active = state.active().map(ToOwned::to_owned);
     let topology = state.topology().map(|topology| topology.announcement());
     let active_members: HashSet<PeerId> = active
@@ -78,7 +82,7 @@ pub(crate) fn refresh_network_status(
         .map(|id| {
             store
                 .lock()
-                .expect("peer store mutex")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter_network(id)
                 .map(|record| record.peer_id)
                 .collect()
@@ -97,7 +101,7 @@ pub(crate) fn refresh_network_status(
         .map(|id| {
             store
                 .lock()
-                .expect("peer store mutex")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter_network(id)
                 .map(|record| peer_view(record, &active_connected))
                 .collect()

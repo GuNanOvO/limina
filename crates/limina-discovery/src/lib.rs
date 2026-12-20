@@ -552,10 +552,10 @@ pub async fn serve_dynamic(
             .lock()
             .ok()
             .and_then(|announcement| announcement.valid().then(|| announcement.clone()));
-        if let Some(current) = current {
-            if let Ok(payload) = serde_json::to_vec(&current) {
-                let _ = socket.send_to(&payload, source).await;
-            }
+        if let Some(current) = current
+            && let Ok(payload) = serde_json::to_vec(&current)
+        {
+            let _ = socket.send_to(&payload, source).await;
         }
     }
 }
@@ -578,13 +578,13 @@ pub async fn discover(
 /// Validate a directed target. The discovery socket is IPv4-only, and port 0
 /// can never reach a responder; reject both instead of silently timing out.
 fn validate_discovery_target(target: Option<SocketAddr>) -> std::io::Result<Option<SocketAddr>> {
-    if let Some(target) = target {
-        if !matches!(target, SocketAddr::V4(ref address) if address.port() != 0) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "discovery target must be IPv4 with a non-zero port",
-            ));
-        }
+    if let Some(target) = target
+        && !matches!(target, SocketAddr::V4(ref address) if address.port() != 0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "discovery target must be IPv4 with a non-zero port",
+        ));
     }
     Ok(target)
 }
@@ -697,10 +697,12 @@ pub async fn pulse_announcement(announcement: &Announcement) -> std::io::Result<
     let socket = bind_udp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
     socket.set_broadcast(true)?;
     let mut targets = broadcast_targets(&InterfaceFilter::from_env());
-    if let Some(target) = target_from_env() {
-        if target.is_ipv4() && target.port() != 0 && !targets.contains(&target) {
-            targets.push(target);
-        }
+    if let Some(target) = target_from_env()
+        && target.is_ipv4()
+        && target.port() != 0
+        && !targets.contains(&target)
+    {
+        targets.push(target);
     }
     send_announcement_pulse_to(&socket, &targets, announcement).await
 }

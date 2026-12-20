@@ -255,14 +255,13 @@ impl Outbox {
 
     async fn close(&mut self) {
         self.sender.take();
-        if let Some(mut task) = self.task.take() {
-            if tokio::time::timeout(WRITE_TIMEOUT, &mut task)
+        if let Some(mut task) = self.task.take()
+            && tokio::time::timeout(WRITE_TIMEOUT, &mut task)
                 .await
                 .is_err()
-            {
-                task.abort();
-                let _ = task.await;
-            }
+        {
+            task.abort();
+            let _ = task.await;
         }
     }
 }
@@ -562,22 +561,22 @@ fn first_request_is_shutdown(line: &str) -> bool {
 
 async fn accept_clients(args: Args, embedded: bool) -> Result<(), Box<dyn std::error::Error>> {
     let own_session = limina_ipc::current_session_id();
-    if let (Some(expected), Some(own)) = (args.session, own_session) {
-        if expected != own {
-            return Err(format!("helper session {own} does not match requested {expected}").into());
-        }
+    if let (Some(expected), Some(own)) = (args.session, own_session)
+        && expected != own
+    {
+        return Err(format!("helper session {own} does not match requested {expected}").into());
     }
     if own_session == Some(0) {
         return Err("the interactive helper must not run in Session 0".into());
     }
-    if let Some(session) = args.session {
-        if !pipe_matches_session(&args.pipe, session) {
-            return Err(format!(
-                "helper pipe {} does not belong to session {session}",
-                args.pipe.display()
-            )
-            .into());
-        }
+    if let Some(session) = args.session
+        && !pipe_matches_session(&args.pipe, session)
+    {
+        return Err(format!(
+            "helper pipe {} does not belong to session {session}",
+            args.pipe.display()
+        )
+        .into());
     }
     let mut listener = if args.privileged {
         bind_system_only(&args.pipe).await?
@@ -794,12 +793,10 @@ impl WindowsState {
             if previous
                 .as_deref()
                 .is_some_and(|previous| !previous.eq_ignore_ascii_case(next))
+                && let Some(injector) = injector.as_mut()
+                && let Err(err) = injector.release_all()
             {
-                if let Some(injector) = injector.as_mut() {
-                    if let Err(err) = injector.release_all() {
-                        tracing::warn!(%err, "desktop switch key release failed");
-                    }
-                }
+                tracing::warn!(%err, "desktop switch key release failed");
             }
         })?;
         self.last_desktop = Some(name);
@@ -808,10 +805,10 @@ impl WindowsState {
     }
 
     fn release_injected(&mut self) {
-        if let Some(injector) = self.injector.as_mut() {
-            if let Err(err) = injector.release_all() {
-                tracing::warn!(%err, "releasing injected input failed");
-            }
+        if let Some(injector) = self.injector.as_mut()
+            && let Err(err) = injector.release_all()
+        {
+            tracing::warn!(%err, "releasing injected input failed");
         }
     }
 
@@ -1243,10 +1240,10 @@ impl HelperBackend for WindowsState {
             .map(|injector| injector.apply(&batch.events))
         {
             Some(Ok(())) => {
-                if batch_has_pointer_motion(batch) {
-                    if let Err(err) = self.report_cursor_edge().await {
-                        tracing::warn!(%err, "immediate edge report failed after apply");
-                    }
+                if batch_has_pointer_motion(batch)
+                    && let Err(err) = self.report_cursor_edge().await
+                {
+                    tracing::warn!(%err, "immediate edge report failed after apply");
                 }
                 Reply::ok("applied")
             }
@@ -1280,10 +1277,10 @@ impl HelperBackend for WindowsState {
             tracing::warn!(%err, "fast apply skipped: input desktop unavailable");
             return None;
         }
-        if self.injector.is_none() {
-            if let Ok(value) = Injector::new() {
-                self.injector = Some(value);
-            }
+        if self.injector.is_none()
+            && let Ok(value) = Injector::new()
+        {
+            self.injector = Some(value);
         }
         self.sync_mouse_keys_for_inbound();
         let mut injected = false;
@@ -1293,10 +1290,11 @@ impl HelperBackend for WindowsState {
                 Err(err) => tracing::warn!(%err, "fast input apply failed"),
             }
         }
-        if injected && batch_has_pointer_motion(batch) {
-            if let Err(err) = self.report_cursor_edge().await {
-                tracing::warn!(%err, "immediate edge report failed after fast apply");
-            }
+        if injected
+            && batch_has_pointer_motion(batch)
+            && let Err(err) = self.report_cursor_edge().await
+        {
+            tracing::warn!(%err, "immediate edge report failed after fast apply");
         }
         None
     }
@@ -1355,13 +1353,13 @@ impl Session for WindowsState {
         {
             self.flush_pending_frames().await?;
         }
-        if let Some(capture) = self.capture.as_ref() {
-            if capture.hook_lost() || capture.hook_thread_exited() {
-                tracing::error!(
-                    "Windows low-level input hook stopped unexpectedly; releasing capture for reinstall"
-                );
-                return Ok(Step::Stop);
-            }
+        if let Some(capture) = self.capture.as_ref()
+            && (capture.hook_lost() || capture.hook_thread_exited())
+        {
+            tracing::error!(
+                "Windows low-level input hook stopped unexpectedly; releasing capture for reinstall"
+            );
+            return Ok(Step::Stop);
         }
         if self.write.failed() {
             return Err(std::io::Error::new(
@@ -1510,10 +1508,10 @@ impl Session for WindowsState {
             // closed channel before the process or connection teardown.
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        if let Some(injector) = self.injector.as_mut() {
-            if let Err(err) = injector.release_all() {
-                tracing::warn!(%err, "finish key release failed");
-            }
+        if let Some(injector) = self.injector.as_mut()
+            && let Err(err) = injector.release_all()
+        {
+            tracing::warn!(%err, "finish key release failed");
         }
         self.restore_mouse_keys();
         self.write.close().await;

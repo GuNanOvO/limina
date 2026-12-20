@@ -60,6 +60,9 @@ for binary in limina-node limina limina-helper limina-agent limina-bridge; do
     fi
 done
 
+# Install the sysusers fragment before invoking systemd-sysusers; keep the
+# explicit fallback below for hosts where systemd-sysusers is unavailable.
+sudo install -Dm644 packaging/sysusers/limina.conf /usr/lib/sysusers.d/limina.conf
 sudo systemd-sysusers /usr/lib/sysusers.d/limina.conf >/dev/null 2>&1 || true
 sudo groupadd --system limina-helper 2>/dev/null || true
 sudo groupadd --system limina 2>/dev/null || true
@@ -87,15 +90,22 @@ sudo rm -f /usr/local/bin/liminad /usr/local/bin/limina \
     /usr/local/libexec/limina-helper /usr/local/bin/limina-setup \
     /usr/local/sbin/limina-setup
 
-sudo install -Dm644 packaging/udev/70-limina.rules /etc/udev/rules.d/70-limina.rules
-sudo install -Dm644 packaging/modules-load/limina.conf /etc/modules-load.d/limina.conf
-sudo install -Dm644 packaging/systemd/limina-helper.service /etc/systemd/system/limina-helper.service
-sudo install -Dm644 packaging/systemd/limina-helper.socket /etc/systemd/system/limina-helper.socket
-sudo install -Dm644 packaging/systemd/limina-system.service /etc/systemd/system/limina-system.service
+sudo install -Dm644 packaging/udev/70-limina.rules /usr/lib/udev/rules.d/70-limina.rules
+sudo install -Dm644 packaging/modules-load/limina.conf /usr/lib/modules-load.d/limina.conf
+sudo install -Dm644 packaging/systemd/limina-helper.service /usr/lib/systemd/system/limina-helper.service
+sudo install -Dm644 packaging/systemd/limina-helper.socket /usr/lib/systemd/system/limina-helper.socket
+sudo install -Dm644 packaging/systemd/limina-system.service /usr/lib/systemd/system/limina-system.service
 sudo install -Dm644 packaging/polkit/50-limina-helper.rules \
     /usr/share/polkit-1/rules.d/50-limina-helper.rules
-sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
-sudo install -Dm644 packaging/sysusers/limina.conf /usr/lib/sysusers.d/limina.conf
+sudo install -Dm644 packaging/tmpfiles/limina.conf /usr/lib/tmpfiles.d/limina.conf
+# Drop source-install copies from /etc so they cannot shadow the /usr/lib
+# files installed above (or keep overriding newer versions later).
+sudo rm -f /etc/systemd/system/limina-helper.service \
+    /etc/systemd/system/limina-helper.socket \
+    /etc/systemd/system/limina-system.service \
+    /etc/udev/rules.d/70-limina.rules \
+    /etc/modules-load.d/limina.conf \
+    /etc/tmpfiles.d/limina.conf
 sudo install -Dm644 packaging/desktop/limina-agent.desktop /usr/share/applications/limina-agent.desktop
 sudo install -Dm644 assets/branding/limina-logo.svg /usr/share/icons/hicolor/scalable/apps/limina.svg
 sudo install -Dm755 packaging/limina-askpass.sh /usr/lib/limina/limina-askpass
@@ -110,6 +120,8 @@ sudo install -Dm644 SECURITY.md /usr/local/share/doc/limina/SECURITY.md
 sudo install -Dm644 CONTRIBUTING.md /usr/local/share/doc/limina/CONTRIBUTING.md
 sudo install -Dm644 docs/PLATFORMS.md /usr/local/share/doc/limina/docs/PLATFORMS.md
 sudo install -Dm644 docs/NETWORKS.md /usr/local/share/doc/limina/docs/NETWORKS.md
+sudo install -Dm644 docs/RELEASE-VERIFICATION.md \
+    /usr/local/share/doc/limina/docs/RELEASE-VERIFICATION.md
 sudo install -Dm644 packaging/README.md /usr/local/share/doc/limina/packaging/README.md
 sudo install -Dm644 packaging/windows/README.md \
     /usr/local/share/doc/limina/packaging/windows/README.md
@@ -118,7 +130,7 @@ sudo install -m644 assets/gnome-shell/limina@limina.dev/metadata.json \
     assets/gnome-shell/limina@limina.dev/extension.js \
     assets/gnome-shell/limina@limina.dev/geometry.js \
     /usr/share/gnome-shell/extensions/limina@limina.dev/
-sudo systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
+sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/limina.conf || true
 sudo /sbin/modprobe uinput || true
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input --action=change

@@ -17,7 +17,8 @@ supplied by the release pipeline.
   is missing, has no `FileVersion` resource, or reports a different version
   from the others. The ZIP contains the binaries, `README.md`,
   `README.zh-CN.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/NETWORKS.md`,
-  `docs/PLATFORMS.md`, `packaging/README.md`, `packaging/windows/README.md`,
+  `docs/PLATFORMS.md`, `docs/RELEASE-VERIFICATION.md`,
+  `packaging/README.md`, `packaging/windows/README.md`,
   `packaging/nfpm.yaml`, `LICENSE-MIT`, `LICENSE-APACHE`, the bundled Inter
   font license under `crates/limina-agent/assets/LICENSE.txt`, and a `scripts/`
   directory with the service install/uninstall/status scripts and package

@@ -181,20 +181,19 @@ fn capture_press(
 ) {
     let mut additions = modifier_slots(modifiers);
     let physical = physical_key.unwrap_or(key);
-    if let Some(name) = shortcut_key_name(physical) {
-        if !additions.iter().any(|slot| slot == name) {
-            additions.push(name.to_owned());
-        }
+    if let Some(name) = shortcut_key_name(physical)
+        && !additions.iter().any(|slot| slot == name)
+    {
+        additions.push(name.to_owned());
     }
     for name in additions {
-        if let Some(family) = modifier_family(&name) {
-            if capture
+        if let Some(family) = modifier_family(&name)
+            && capture
                 .captured
                 .iter()
                 .any(|slot| modifier_family(slot) == Some(family))
-            {
-                continue;
-            }
+        {
+            continue;
         }
         if !capture.captured.iter().any(|slot| slot == &name) {
             capture.captured.push(name);
@@ -346,14 +345,13 @@ fn shortcut_candidate_names(filter: &str) -> Vec<&'static str> {
 }
 
 fn record_precise_modifier(captured: &mut Vec<String>, name: &str) {
-    if let Some(family) = modifier_family(name) {
-        if let Some(existing) = captured
+    if let Some(family) = modifier_family(name)
+        && let Some(existing) = captured
             .iter_mut()
             .find(|slot| modifier_family(slot) == Some(family))
-        {
-            *existing = name.to_owned();
-            return;
-        }
+    {
+        *existing = name.to_owned();
+        return;
     }
     if !captured.iter().any(|slot| slot.eq_ignore_ascii_case(name)) {
         captured.push(name.to_owned());
@@ -508,14 +506,13 @@ fn capture_widget(
                         }
                         if !had_key_event {
                             for name in modifier_transitions(previous, current) {
-                                if let Some(family) = modifier_family(name) {
-                                    if capture
+                                if let Some(family) = modifier_family(name)
+                                    && capture
                                         .captured
                                         .iter()
                                         .any(|slot| modifier_family(slot) == Some(family))
-                                    {
-                                        continue;
-                                    }
+                                {
+                                    continue;
                                 }
                                 if !capture.captured.iter().any(|slot| slot == name) {
                                     capture.captured.push(name.to_owned());
@@ -652,10 +649,10 @@ pub(super) fn capture_panel(ui: &mut egui::Ui, model: &mut Model) {
             return;
         }
         let (chosen, finish) = capture_widget(ui, &mut capture, "blocked-shortcut");
-        if let Some(keys) = chosen {
-            if let Some(row) = model.draft.receiver.blocked_shortcuts.get_mut(capture.row) {
-                row.apply_capture(capture.slot, &keys);
-            }
+        if let Some(keys) = chosen
+            && let Some(row) = model.draft.receiver.blocked_shortcuts.get_mut(capture.row)
+        {
+            row.apply_capture(capture.slot, &keys);
         }
         if !finish {
             model.shortcut_capture = Some(capture);
@@ -1116,23 +1113,21 @@ pub(crate) fn shortcut_settings_modal(
         *open = false;
         reset_initial_focus(ctx, "shortcut-settings-modal");
     }
-    if save {
-        if let Ok(mut patch) = model.draft.receiver.emergency_patch() {
-            let blocked = model
-                .draft
-                .receiver
-                .blocked_shortcuts
-                .iter()
-                .map(ShortcutRow::chord)
-                .collect();
-            patch.blocked_shortcuts = Some(blocked);
-            model.shortcut_capture = None;
-            model.emergency_capture = None;
-            let _ = actions.send(Action::UpdateSettings(patch));
-            snapshot.take();
-            *open = false;
-            reset_initial_focus(ctx, "shortcut-settings-modal");
-        }
+    if save && let Ok(mut patch) = model.draft.receiver.emergency_patch() {
+        let blocked = model
+            .draft
+            .receiver
+            .blocked_shortcuts
+            .iter()
+            .map(ShortcutRow::chord)
+            .collect();
+        patch.blocked_shortcuts = Some(blocked);
+        model.shortcut_capture = None;
+        model.emergency_capture = None;
+        let _ = actions.send(Action::UpdateSettings(patch));
+        snapshot.take();
+        *open = false;
+        reset_initial_focus(ctx, "shortcut-settings-modal");
     }
 }
 
@@ -1383,13 +1378,13 @@ fn blocked_modal_tab(ui: &mut egui::Ui, model: &mut Model) {
         if let Some(row) = model.draft.receiver.blocked_shortcuts.get_mut(row_index) {
             row.remove_slot(slot_index);
         }
-        if let Some(capture) = model.shortcut_capture.as_mut() {
-            if capture.row == row_index {
-                if capture.slot == slot_index {
-                    model.shortcut_capture = None;
-                } else if capture.slot > slot_index {
-                    capture.slot -= 1;
-                }
+        if let Some(capture) = model.shortcut_capture.as_mut()
+            && capture.row == row_index
+        {
+            if capture.slot == slot_index {
+                model.shortcut_capture = None;
+            } else if capture.slot > slot_index {
+                capture.slot -= 1;
             }
         }
     }

@@ -406,10 +406,11 @@ fn default_pair_address(address: &str) -> Result<String, String> {
         if rest.is_empty() {
             return Ok(format!("{address}:7382"));
         }
-        if let Some(port) = rest.strip_prefix(':') {
-            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Ok(address.to_owned());
-            }
+        if let Some(port) = rest.strip_prefix(':')
+            && !port.is_empty()
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Ok(address.to_owned());
         }
         return Err(format!(
             "invalid pairing address {address:?}: port must be numeric"
@@ -610,10 +611,10 @@ fn wait_for_pairing_json(
                 };
                 let mut value =
                     pair_wait_failure_value(start, pairing, &message, last_status.as_ref());
-                if let Some(object) = value.as_object_mut() {
-                    if let Ok(reply_value) = serde_json::to_value(&reply) {
-                        object.insert("status_reply".to_owned(), reply_value);
-                    }
+                if let Some(object) = value.as_object_mut()
+                    && let Ok(reply_value) = serde_json::to_value(&reply)
+                {
+                    object.insert("status_reply".to_owned(), reply_value);
                 }
                 return fail_json_value(&value);
             }

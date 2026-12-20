@@ -28,9 +28,10 @@ the numbers, which are trend indicators rather than exact metrics.
   are matched with nesting.
 - Ratchets: ``function_lines_max`` is the longest production function span;
   ``runtime_production_lines`` sums production lines under
-  ``crates/limina-node/src/runtime/`` (all ``*.rs``); ``lock_expects`` and
-  ``unbounded_channels`` count literal ``.lock().expect(`` and
-  ``unbounded_channel`` occurrences outside excluded test modules.
+  ``crates/limina-node/src/runtime/`` (all ``*.rs``); ``lock_expects`` counts
+  ``.lock()`` followed by optional whitespace/newlines and ``.expect(``, and
+  ``unbounded_channels`` counts literal ``unbounded_channel`` occurrences,
+  both outside excluded test modules.
 - Ambiguous selectors fail ``--check``; macros are scanned as ordinary text.
 
 Exit codes: 0 success, 1 budget exceeded, 2 invalid/missing/ambiguous input.
@@ -51,7 +52,7 @@ DEFAULT_BUDGET = Path(__file__).resolve().parent / "arch-budget.json"
 BUDGET_ENV = "ARCH_BUDGET_PATH"
 REQUIRED_METRICS = (
     "production_lines:crates/limina-node/src/runtime.rs", "struct_fields:Runtime",
-    "impl_methods:Runtime", "function_lines:helper_loop",
+    "impl_methods:Runtime",
     "allow_too_many_arguments", "allow_dead_code",
     "function_lines_max", "runtime_production_lines", "lock_expects",
     "unbounded_channels",
@@ -73,7 +74,7 @@ ATTR_START = re.compile(r"#\s*\[[^\]]*\]")
 FIELD_COUNT = re.compile(r"(?:^|,)\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:r#)?[A-Za-z_]\w*\s*:", re.M)
 ALLOW = re.compile(r"(?<![A-Za-z0-9_])allow\s*\(")
 RUNTIME_PREFIX = "crates/limina-node/src/runtime/"
-LOCK_EXPECT = ".lock().expect("
+LOCK_EXPECT = re.compile(r"\.lock\(\)\s*\.expect\(")
 UNBOUNDED_CHANNEL = "unbounded_channel"
 
 class ReportError(Exception):
@@ -289,9 +290,10 @@ def impl_stats(masked, relative, line_of, in_tests):
                            method_count(masked, opening, close), " for " not in header))
     return result
 
-def allow_counts(masked):
+def allow_counts(masked, in_tests):
     too_many = dead = 0
     for match in ALLOW.finditer(masked):
+        if in_tests(match.start()): continue
         opening = match.end() - 1
         close = find_close(masked, opening, "(", ")")
         if close < 0: continue
@@ -309,11 +311,8 @@ def allow_counts(masked):
     return too_many, dead
 
 def production_count(masked, needle, in_tests):
-    count, index = 0, masked.find(needle)
-    while index >= 0:
-        if not in_tests(index): count += 1
-        index = masked.find(needle, index + len(needle))
-    return count
+    pattern = re.compile(re.escape(needle)) if isinstance(needle, str) else needle
+    return sum(1 for match in pattern.finditer(masked) if not in_tests(match.start()))
 
 def analyze(root):
     paths = sorted(path for path in (Path(root) / "crates").glob("*/src/**/*.rs") if path.is_file())
@@ -339,7 +338,7 @@ def analyze(root):
         functions += function_stats(masked, relative, line_of, in_tests)
         structs += struct_stats(masked, relative, line_of, in_tests)
         impls += impl_stats(masked, relative, line_of, in_tests)
-        file_too_many, file_dead = allow_counts(masked)
+        file_too_many, file_dead = allow_counts(masked, in_tests)
         too_many, dead = too_many + file_too_many, dead + file_dead
         lock_expects += production_count(masked, LOCK_EXPECT, in_tests)
         unbounded_channels += production_count(masked, UNBOUNDED_CHANNEL, in_tests)

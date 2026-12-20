@@ -1155,17 +1155,17 @@ pub(super) async fn update_settings(
 /// click, second launch, navigation); background refreshes merely repaint so
 /// they never steal the user's focus.
 pub(super) fn wake(repaint: &Arc<Mutex<Option<egui::Context>>>, activate: bool) {
-    if let Ok(ctx) = repaint.lock() {
-        if let Some(ctx) = ctx.as_ref() {
-            if activate {
-                // A window minimized with the title-bar button keeps
-                // `model.visible == true`, so this is the only restore.
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
-            ctx.request_repaint();
+    if let Ok(ctx) = repaint.lock()
+        && let Some(ctx) = ctx.as_ref()
+    {
+        if activate {
+            // A window minimized with the title-bar button keeps
+            // `model.visible == true`, so this is the only restore.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        ctx.request_repaint();
     }
 }
 
@@ -1173,20 +1173,20 @@ pub(super) fn wake(repaint: &Arc<Mutex<Option<egui::Context>>>, activate: bool) 
 /// sending `Visible(false)`; that path is now explicit so a Hide does not
 /// degrade to a taskbar minimize with an unpainted restored window.
 pub(super) fn hide(repaint: &Arc<Mutex<Option<egui::Context>>>) {
-    if let Ok(ctx) = repaint.lock() {
-        if let Some(ctx) = ctx.as_ref() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            ctx.request_repaint();
-        }
+    if let Ok(ctx) = repaint.lock()
+        && let Some(ctx) = ctx.as_ref()
+    {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.request_repaint();
     }
 }
 
 /// Real taskbar minimize; hiding to the tray stays with `Action::Hide`.
 pub(super) fn minimize(repaint: &Arc<Mutex<Option<egui::Context>>>) {
-    if let Ok(ctx) = repaint.lock() {
-        if let Some(ctx) = ctx.as_ref() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            ctx.request_repaint();
-        }
+    if let Ok(ctx) = repaint.lock()
+        && let Some(ctx) = ctx.as_ref()
+    {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        ctx.request_repaint();
     }
 }

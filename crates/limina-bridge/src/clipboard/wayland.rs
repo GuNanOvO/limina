@@ -448,10 +448,10 @@ impl ClipboardState {
         let Some(published) = self.published.as_ref() else {
             return;
         };
-        if published.source.id() == source.id() {
-            if let Some(published) = self.published.take() {
-                published.source.destroy();
-            }
+        if published.source.id() == source.id()
+            && let Some(published) = self.published.take()
+        {
+            published.source.destroy();
         }
     }
 
@@ -782,13 +782,13 @@ fn cancel_expired_assemblies(
             "limina-bridge: clipboard transfer {} timed out",
             hex_id(transfer_id)
         );
-        if pending.len() >= MAX_PENDING_CANCELS {
-            if let Some(dropped) = pending.pop_front() {
-                eprintln!(
-                    "limina-bridge: pending clipboard cancel queue full; dropping oldest cancel for {}",
-                    hex_id(dropped.transfer_id())
-                );
-            }
+        if pending.len() >= MAX_PENDING_CANCELS
+            && let Some(dropped) = pending.pop_front()
+        {
+            eprintln!(
+                "limina-bridge: pending clipboard cancel queue full; dropping oldest cancel for {}",
+                hex_id(dropped.transfer_id())
+            );
         }
         pending.push_back(ClipboardMessage::Cancel {
             transfer_id,

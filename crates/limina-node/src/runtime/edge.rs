@@ -278,7 +278,11 @@ impl Runtime {
         along: u16,
     ) -> Option<ResolvedSeam> {
         let (local_output, edges) = {
-            let layout = self.network.layout.lock().expect("layout mutex");
+            let layout = self
+                .network
+                .layout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let local_output = layout
                 .outputs()
                 .iter()
@@ -296,7 +300,7 @@ impl Runtime {
                 .network
                 .network_state
                 .lock()
-                .expect("network state mutex");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let calibrations = state
                 .topology()
                 .map(|topology| topology.calibrations().to_vec())
@@ -997,7 +1001,7 @@ impl Runtime {
                 .network
                 .network_state
                 .lock()
-                .expect("network state mutex");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state
                 .topology()
                 .and_then(|topology| {

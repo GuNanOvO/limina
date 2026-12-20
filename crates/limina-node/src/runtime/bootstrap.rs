@@ -6,6 +6,8 @@ use crate::audit::AuditLog;
 use crate::helper_bridge::HelperSessionSource;
 #[cfg(windows)]
 use crate::helper_bridge::{PortableHelper, portable_helper_plan};
+use limina_ipc::{NetworkView, PeerView};
+use limina_proto::LayoutAnnounce;
 
 fn normalize_emergency_gesture(settings: &mut LocalSettings, settings_path: &std::path::Path) {
     if EmergencyConfig::from_settings(settings).is_ok() {
@@ -75,13 +77,17 @@ fn normalize_edge_suppress_shortcut(
     rule
 }
 
-pub(super) async fn run_inner(
-    args: Args,
-    shutdown: Option<Arc<AtomicBool>>,
-    drained: Option<Arc<AtomicBool>>,
-    power_events: Option<mpsc::UnboundedReceiver<(bool, std::sync::mpsc::SyncSender<()>)>>,
-    helper_restart: Option<super::HelperRestart>,
-) -> Result<(), Box<dyn std::error::Error>> {
+struct PreparedBootstrap {
+    paths: Paths,
+    audit: Option<Arc<AuditLog>>,
+    settings_path: PathBuf,
+    settings: LocalSettings,
+    shortcut_rules: Vec<Shortcut>,
+    suppress_rule: Shortcut,
+    pointer_scaler: PointerScaler,
+}
+
+fn prepare_bootstrap(args: &Args) -> Result<PreparedBootstrap, Box<dyn std::error::Error>> {
     let paths = match (&args.config_dir, &args.runtime_dir) {
         (Some(config), Some(runtime)) => Paths::from_dirs(config, runtime),
         (None, None) => Paths::from_env()?,
@@ -138,20 +144,34 @@ pub(super) async fn run_inner(
     if !pointer_scaler.set_scale(settings.pointer_scale) {
         tracing::warn!(target: "limina_node::runtime", "invalid pointer_scale in local settings; using 1.0");
     }
-    let identity = Arc::new(Identity::load_or_create(&paths.config_dir)?);
-    let layout = Arc::new(Mutex::new(Layout::new()));
-    let local = identity.peer_id();
-    let daemon_uid = libc_getuid();
-    let uid = args.target_uid.unwrap_or(daemon_uid);
-    let hostname = gethostname::gethostname()
-        .into_string()
-        .ok()
-        .and_then(|name| (!name.trim().is_empty()).then_some(name));
-    let name = limina_node::naming::resolve_device_name(
-        args.name.as_deref(),
-        settings.device_name.as_deref(),
-        hostname.as_deref(),
-    );
+    Ok(PreparedBootstrap {
+        paths,
+        audit,
+        settings_path,
+        settings,
+        shortcut_rules,
+        suppress_rule,
+        pointer_scaler,
+    })
+}
+
+struct RuntimeStores {
+    store: Arc<Mutex<PeerStore>>,
+    network_state: Arc<Mutex<NetworkState>>,
+    initial_peers: Vec<PeerView>,
+    initial_layout: LayoutAnnounce,
+    initial_active: Option<String>,
+    initial_networks: Vec<NetworkView>,
+    initial_topology: Option<TopologyAnnounce>,
+    initial_presence: NetworkPresence,
+}
+
+fn load_runtime_stores(
+    paths: &Paths,
+    local: PeerId,
+    name: &str,
+    layout: &Arc<Mutex<Layout>>,
+) -> Result<RuntimeStores, Box<dyn std::error::Error>> {
     let (store, network_state) = {
         let _config_lock = limina_config::lock_config_dir(&paths.config_dir)?;
         let store = Arc::new(Mutex::new(PeerStore::load(paths.peers_path())?));
@@ -175,15 +195,25 @@ pub(super) async fn run_inner(
                 let _ = network_state.replace_topology(topology.announcement());
             }
         }
-        network_state.set_local_name_locked(&name)?;
-        let _ = project_layout_from_topology(&network_state, &layout, local);
+        network_state.set_local_name_locked(name)?;
+        let _ = project_layout_from_topology(&network_state, layout, local);
         (store, network_state)
     };
     let network_state = Arc::new(Mutex::new(network_state));
-    let initial_peers = peer_views(&store.lock().expect("peer store mutex"), &HashSet::new());
-    let initial_layout = layout.lock().expect("layout mutex").announcement();
+    let initial_peers = peer_views(
+        &store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        &HashSet::new(),
+    );
+    let initial_layout = layout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .announcement();
     let (initial_active, initial_networks, initial_topology) = {
-        let state = network_state.lock().expect("network state mutex");
+        let state = network_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let active = state.active().map(ToOwned::to_owned);
         let networks = network_views(state.store(), &store, &HashSet::new(), active.as_deref());
         let topology = state.topology().map(|topology| topology.announcement());
@@ -194,35 +224,80 @@ pub(super) async fn run_inner(
     } else {
         NetworkPresence::Left
     };
-    let listen: std::net::SocketAddr = args.listen.parse()?;
-    let discovery_announcement: Option<Arc<Mutex<limina_discovery::Announcement>>> = if args
-        .discovery
-    {
-        let pair_port = args
-            .pair_listen
-            .parse::<std::net::SocketAddr>()
-            .map(|address| address.port())
-            .unwrap_or(7382);
-        let (network_id, network_name) = {
-            let state = network_state.lock().expect("network state mutex");
-            let network_id = state.active().map(ToOwned::to_owned);
-            let network_name = network_id.as_ref().and_then(|id| {
-                state
-                    .store()
-                    .get(id)
-                    .map(|record| limina_node::naming::network_display_name(Some(&record.name)))
-            });
-            (network_id, network_name)
-        };
-        Some(Arc::new(Mutex::new(
-            limina_discovery::Announcement::node(identity.peer_id(), name.clone(), listen.port())
-                .with_pair_port(pair_port)
-                .with_network(network_id, network_name),
-        )))
-    } else {
-        None
+    Ok(RuntimeStores {
+        store,
+        network_state,
+        initial_peers,
+        initial_layout,
+        initial_active,
+        initial_networks,
+        initial_topology,
+        initial_presence,
+    })
+}
+
+fn build_discovery_announcement(
+    args: &Args,
+    local: PeerId,
+    name: &str,
+    listen_port: u16,
+    network_state: &Arc<Mutex<NetworkState>>,
+) -> Option<Arc<Mutex<limina_discovery::Announcement>>> {
+    if !args.discovery {
+        return None;
+    }
+    let pair_port = args
+        .pair_listen
+        .parse::<std::net::SocketAddr>()
+        .map(|address| address.port())
+        .unwrap_or(7382);
+    let (network_id, network_name) = {
+        let state = network_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let network_id = state.active().map(ToOwned::to_owned);
+        let network_name = network_id.as_ref().and_then(|id| {
+            state
+                .store()
+                .get(id)
+                .map(|record| limina_node::naming::network_display_name(Some(&record.name)))
+        });
+        (network_id, network_name)
     };
-    let status = Arc::new(StatusFeed::new(Status {
+    Some(Arc::new(Mutex::new(
+        limina_discovery::Announcement::node(local, name.to_owned(), listen_port)
+            .with_pair_port(pair_port)
+            .with_network(network_id, network_name),
+    )))
+}
+
+struct StatusInit<'a> {
+    args: &'a Args,
+    settings: &'a LocalSettings,
+    local: PeerId,
+    name: &'a str,
+    peers: Vec<PeerView>,
+    layout: LayoutAnnounce,
+    active_network: Option<String>,
+    networks: Vec<NetworkView>,
+    topology: Option<TopologyAnnounce>,
+    presence: NetworkPresence,
+}
+
+fn build_initial_status(init: StatusInit<'_>) -> Status {
+    let StatusInit {
+        args,
+        settings,
+        local,
+        name,
+        peers,
+        layout,
+        active_network,
+        networks,
+        topology,
+        presence,
+    } = init;
+    Status {
         local_peer_id: hex(&local.0),
         mode: "Focus: self".to_owned(),
         lock: "Unknown".to_owned(),
@@ -235,7 +310,7 @@ pub(super) async fn run_inner(
         clipboard_enabled: args.clipboard,
         visual_cues: settings.visual_cues,
         connected: false,
-        layout_revision: Some(initial_layout.revision),
+        layout_revision: Some(layout.revision),
         remote_unlock: settings.remote_unlock,
         allow_admin_windows: settings.allow_admin_windows,
         seat: args.seat.clone(),
@@ -244,7 +319,7 @@ pub(super) async fn run_inner(
         emergency_trigger_mode: settings.emergency_trigger_mode.as_str().to_owned(),
         emergency_tap_count: settings.emergency_tap_count,
         watchdog_last_action: String::new(),
-        peers: initial_peers,
+        peers,
         last_peer_error: None,
         network_sync_error: None,
         visual_cue: None,
@@ -252,11 +327,11 @@ pub(super) async fn run_inner(
         input_latency_p50_ms: None,
         input_latency_p99_ms: None,
         input_latency_samples: 0,
-        layout: Some(initial_layout),
+        layout: Some(layout),
         layout_warning: None,
-        active_network: initial_active,
-        networks: initial_networks,
-        topology: initial_topology,
+        active_network,
+        networks,
+        topology,
         peer_outputs: Vec::new(),
         pairing_active: false,
         pairing: None,
@@ -271,7 +346,7 @@ pub(super) async fn run_inner(
         edge_suppressed: false,
         edge_suppress_shortcut: settings.effective_edge_suppress_shortcut(),
         edge_suppress_notice: None,
-        presence: match initial_presence {
+        presence: match presence {
             NetworkPresence::Active => "active",
             NetworkPresence::Away => "away",
             NetworkPresence::Left => "left",
@@ -296,10 +371,67 @@ pub(super) async fn run_inner(
         watchdog_enabled: settings.watchdog_enabled,
         watchdog_timeout_ms: settings.watchdog_timeout_ms,
         watchdog_threshold: settings.watchdog_threshold,
-        local_name: Some(name.clone()),
+        local_name: Some(name.to_owned()),
         pairing_peer_name: None,
         pairing_peer_fingerprint: None,
-    }));
+    }
+}
+
+pub(super) async fn run_inner(
+    args: Args,
+    shutdown: Option<Arc<AtomicBool>>,
+    drained: Option<Arc<AtomicBool>>,
+    power_events: Option<mpsc::Receiver<(bool, std::sync::mpsc::SyncSender<()>)>>,
+    helper_restart: Option<super::HelperRestart>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let PreparedBootstrap {
+        paths,
+        audit,
+        settings_path,
+        settings,
+        shortcut_rules,
+        suppress_rule,
+        pointer_scaler,
+    } = prepare_bootstrap(&args)?;
+    let identity = Arc::new(Identity::load_or_create(&paths.config_dir)?);
+    let layout = Arc::new(Mutex::new(Layout::new()));
+    let local = identity.peer_id();
+    let daemon_uid = libc_getuid();
+    let uid = args.target_uid.unwrap_or(daemon_uid);
+    let hostname = gethostname::gethostname()
+        .into_string()
+        .ok()
+        .and_then(|name| (!name.trim().is_empty()).then_some(name));
+    let name = limina_node::naming::resolve_device_name(
+        args.name.as_deref(),
+        settings.device_name.as_deref(),
+        hostname.as_deref(),
+    );
+    let RuntimeStores {
+        store,
+        network_state,
+        initial_peers,
+        initial_layout,
+        initial_active,
+        initial_networks,
+        initial_topology,
+        initial_presence,
+    } = load_runtime_stores(&paths, local, &name, &layout)?;
+    let listen: std::net::SocketAddr = args.listen.parse()?;
+    let discovery_announcement =
+        build_discovery_announcement(&args, local, &name, listen.port(), &network_state);
+    let status = Arc::new(StatusFeed::new(build_initial_status(StatusInit {
+        args: &args,
+        settings: &settings,
+        local,
+        name: &name,
+        peers: initial_peers,
+        layout: initial_layout,
+        active_network: initial_active,
+        networks: initial_networks,
+        topology: initial_topology,
+        presence: initial_presence,
+    })));
     tokio::spawn(status.clone().run());
     let (events_tx, events_rx) = mpsc::channel::<Event>(CONTROL_CHANNEL);
     #[cfg(windows)]
@@ -349,6 +481,7 @@ pub(super) async fn run_inner(
         local_name: Arc::new(Mutex::new(name.clone())),
         discovery_announcement: discovery_announcement.clone(),
         connect_cancel: Arc::new(Mutex::new(None)),
+        install_token: Arc::new(Mutex::new(None)),
         cooldown_until: Arc::new(Mutex::new(None)),
         code_ttl: crate::pairing::PAIRING_CODE_TTL,
         audit: audit.clone(),
@@ -408,7 +541,7 @@ pub(super) async fn run_inner(
     }
     let active_network_for_mesh = network_state
         .lock()
-        .expect("network state mutex")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .active()
         .unwrap_or("__inactive__")
         .to_owned();
@@ -448,6 +581,7 @@ pub(super) async fn run_inner(
         let require_signature = args.require_signature;
         #[cfg(not(windows))]
         let require_signature = false;
+        let critical_retry = Arc::new(crate::helper_bridge::CriticalRetry::default());
         tokio::spawn(helper_loop(
             HelperLoopConfig {
                 path,
@@ -456,6 +590,7 @@ pub(super) async fn run_inner(
                 require_signature,
                 session_source: HelperSessionSource::Active,
                 portable_helper: None,
+                critical_retry: Arc::clone(&critical_retry),
             },
             HelperLoopChannels {
                 input_tx,
@@ -469,7 +604,7 @@ pub(super) async fn run_inner(
             apply: helper_tx,
             critical: helper_critical_tx,
             warp: helper_warp_tx,
-            critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
+            critical_retry,
         })
     } else {
         #[cfg(windows)]
@@ -502,6 +637,7 @@ pub(super) async fn run_inner(
                 };
                 portable_helper_guard = Some(Arc::clone(&portable));
                 let input_tx = input_tx.clone();
+                let critical_retry = Arc::new(crate::helper_bridge::CriticalRetry::default());
                 tokio::spawn(helper_loop(
                     HelperLoopConfig {
                         path,
@@ -510,6 +646,7 @@ pub(super) async fn run_inner(
                         require_signature: false,
                         session_source: HelperSessionSource::Current,
                         portable_helper: Some(portable),
+                        critical_retry: Arc::clone(&critical_retry),
                     },
                     HelperLoopChannels {
                         input_tx,
@@ -523,7 +660,7 @@ pub(super) async fn run_inner(
                     apply: helper_tx,
                     critical: helper_critical_tx,
                     warp: helper_warp_tx,
-                    critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
+                    critical_retry,
                 })
             } else {
                 None

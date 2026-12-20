@@ -145,7 +145,7 @@ pub(super) fn edge_global_exit(
         .network
         .network_state
         .lock()
-        .expect("network state mutex")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .topology()
         .and_then(|topology| {
             topology
@@ -194,7 +194,7 @@ fn return_warp_entry(
             .network
             .network_state
             .lock()
-            .expect("network state mutex");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let topology = state.topology()?;
         let source_node = topology
             .nodes()
@@ -244,7 +244,7 @@ fn return_warp_entry(
             .network
             .network_state
             .lock()
-            .expect("network state mutex");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let topology = state.topology()?;
         let active = state.active().unwrap_or("");
         let source_end = limina_layout::SeamEnd {
@@ -528,7 +528,7 @@ fn absolute_warp_for(
         .network
         .layout
         .lock()
-        .expect("layout mutex")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .outputs()
         .to_vec();
     crate::helper_bridge::physical_absolute_warp_position(side, along, output_id, &outputs, entry)
@@ -623,7 +623,7 @@ impl Runtime {
                 .network
                 .network_state
                 .lock()
-                .expect("network state mutex");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.topology().and_then(|topology| {
                 topology
                     .nodes()
@@ -706,7 +706,11 @@ impl Runtime {
     ) {
         let source_side = side.opposite();
         let selected = {
-            let layout = self.network.layout.lock().expect("layout mutex");
+            let layout = self
+                .network
+                .layout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut selected = None;
             for output in layout.outputs() {
                 if let Some((peer, to_output)) = layout.resolve(output.id, source_side)
@@ -780,7 +784,7 @@ impl Runtime {
                 .network
                 .network_state
                 .lock()
-                .expect("network state mutex");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state
                 .topology()
                 .and_then(|topology| {
@@ -840,18 +844,16 @@ impl Runtime {
         let acknowledged = self.pending_input_ack.as_ref().is_some_and(|pending| {
             pending.peer == peer && pending.epoch == epoch && pending.seq <= seq
         });
-        if acknowledged {
-            if let Some(pending) = self.pending_input_ack.take() {
-                self.input_telemetry.latency.push_back(
-                    pending
-                        .sent_at
-                        .elapsed()
-                        .as_millis()
-                        .min(u128::from(u32::MAX)) as u32,
-                );
-                if self.input_telemetry.latency.len() > 256 {
-                    self.input_telemetry.latency.pop_front();
-                }
+        if acknowledged && let Some(pending) = self.pending_input_ack.take() {
+            self.input_telemetry.latency.push_back(
+                pending
+                    .sent_at
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u32::MAX)) as u32,
+            );
+            if self.input_telemetry.latency.len() > 256 {
+                self.input_telemetry.latency.pop_front();
             }
         }
         self.input_telemetry.last_applied = Some((peer, epoch, seq));
@@ -1016,7 +1018,7 @@ impl Runtime {
                 .network
                 .network_state
                 .lock()
-                .expect("network state mutex")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .active()
                 .is_some();
             if active {
@@ -1701,7 +1703,7 @@ impl Runtime {
             .network
             .network_state
             .lock()
-            .expect("network state mutex")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active()
             == Some(network.as_str());
         if !active_matches || !self.network.connected.contains(&peer) {

@@ -411,10 +411,10 @@ impl Session for UnixBackend {
         if let Some(mut monitor) = state.monitor.take() {
             monitor.stop();
         }
-        if let Some(injector) = state.injector.as_mut() {
-            if let Err(err) = injector.release_all() {
-                tracing::warn!(%err, "helper cleanup could not release keys");
-            }
+        if let Some(injector) = state.injector.as_mut()
+            && let Err(err) = injector.release_all()
+        {
+            tracing::warn!(%err, "helper cleanup could not release keys");
         }
     }
 }
@@ -633,14 +633,14 @@ async fn handle_warmup(state: &mut ClientState) -> Reply {
             Err(err) => return Reply::error(format!("uinput failed: {err}")),
         }
     }
-    if state.prepared.is_none() {
-        if let Ok(devices) = discover_capturable() {
-            if devices.is_empty() {
-                state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
-            } else {
-                state.no_input_until = None;
-                state.prepared = Capture::prepare(&devices).ok();
-            }
+    if state.prepared.is_none()
+        && let Ok(devices) = discover_capturable()
+    {
+        if devices.is_empty() {
+            state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
+        } else {
+            state.no_input_until = None;
+            state.prepared = Capture::prepare(&devices).ok();
         }
     }
     Reply::ok("warm")
@@ -753,10 +753,11 @@ async fn pause_capture(state: &mut ClientState, release_keys: bool) -> Reply {
     // Focus moved away while a prewarm was in flight. Do not create a capture
     // behind the caller's back; the completion will only prepare devices.
     state.grab_requested = false;
-    if release_keys && let Some(injector) = state.injector.as_mut() {
-        if let Err(err) = injector.release_all() {
-            tracing::warn!(%err, "uinput release during helper release failed");
-        }
+    if release_keys
+        && let Some(injector) = state.injector.as_mut()
+        && let Err(err) = injector.release_all()
+    {
+        tracing::warn!(%err, "uinput release during helper release failed");
     }
     if let Some(capture) = state.capture.as_mut() {
         let _ = capture.pause().await;

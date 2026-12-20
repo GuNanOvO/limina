@@ -38,10 +38,10 @@ pub fn logind_policy(state: &LogindState, target_uid: u32) -> LogindPolicy {
     if state.active == Some(false) {
         return LogindPolicy::Inactive;
     }
-    if let Some(uid) = state.active_uid {
-        if uid != target_uid {
-            return LogindPolicy::UserMismatch { uid };
-        }
+    if let Some(uid) = state.active_uid
+        && uid != target_uid
+    {
+        return LogindPolicy::UserMismatch { uid };
     }
     if state.locked.is_none() || state.active.is_none() || state.active_uid.is_none() {
         return LogindPolicy::Unknown;

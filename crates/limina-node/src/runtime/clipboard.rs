@@ -71,10 +71,11 @@ impl ClipboardCoordinator {
         hash: [u8; 32],
         now: Instant,
     ) {
-        if !self.active.contains_key(&transfer_id) && self.active.len() >= CLIPBOARD_ACTIVE_LIMIT {
-            if let Some(oldest) = self.active.keys().next().copied() {
-                self.forget_transfer(oldest);
-            }
+        if !self.active.contains_key(&transfer_id)
+            && self.active.len() >= CLIPBOARD_ACTIVE_LIMIT
+            && let Some(oldest) = self.active.keys().next().copied()
+        {
+            self.forget_transfer(oldest);
         }
         self.active.insert(transfer_id, owner);
         self.active_meta.insert(
@@ -328,10 +329,10 @@ impl ClipboardCoordinator {
                     && is_text_clipboard_mime(&offer.mime)
                     && offer.total > 0
                 {
-                    if self.incoming.len() >= CLIPBOARD_INCOMING_LIMIT {
-                        if let Some(oldest) = self.incoming.keys().next().copied() {
-                            self.forget_transfer(oldest);
-                        }
+                    if self.incoming.len() >= CLIPBOARD_INCOMING_LIMIT
+                        && let Some(oldest) = self.incoming.keys().next().copied()
+                    {
+                        self.forget_transfer(oldest);
                     }
                     self.incoming.insert(
                         offer.transfer_id,

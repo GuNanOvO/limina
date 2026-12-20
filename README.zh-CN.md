@@ -34,6 +34,22 @@ Limina 是一款面向 Linux 与 Windows 的对称、点对点软件 KVM。一�
 - **可选剪贴板同步** — Linux 通过 Wayland data-control 后端（`limina-bridge`）支持文本、PNG 图片和 `text/uri-list` 文件；Windows 支持有界 Unicode 文本和 PNG 图片。Linux、便携与脚本安装默认关闭剪贴板传输；Windows MSI 默认启用可在功能树中取消的 `Clipboard` 功能。
 - **托盘界面与 CLI** — 浅色/深色 `egui` 桌面界面覆盖配对、网络、拓扑、状态、诊断、设置与快捷键；`limina` 提供状态、发现、配对、拓扑、租约和诊断命令。
 
+## 界面预览
+
+<p align="center">
+  <img src="docs/screenshots/status-zh.png" alt="状态页：已暂停共享，并显示两台已连接设备" width="620">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/layout-zh.png" alt="当前网络与屏幕拓扑页：两台已连接设备的屏幕左右相邻，并显示校准屏幕接缝按钮" width="680">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/calibration-zh.png" alt="全屏屏幕接缝校准覆层：范围线与保存、恢复默认、取消控件" width="680">
+</p>
+
+截图展示简体中文桌面界面，拍摄于 Linux/X11 环境，使用回环网络上的两个 dry-run 节点。
+
 ## 安装
 
 ### Linux
@@ -68,6 +84,17 @@ Linux 软件包会创建专用的 `limina` 系统用户与 `limina-helper` 用�
 请从 [GitHub Releases](https://github.com/GuNanOvO/limina/releases) 下载 MSI 或便携 ZIP。当前公开构建是**未签名的开发包**（除非对应 Release 已配置签名）；Windows 代码签名不是运行应用的必要条件，但未签名下载可能触发 SmartScreen 提示。
 
 MSI 会把 `limina-node.exe` 安装为 `LiminaNode` 服务，创建 Domain/Private 防火墙规则、开始菜单快捷方式、按机器自启，以及可选剪贴板功能（交互式功能树中默认勾选 `Clipboard`，可以取消）。交互式安装或升级完成后，它会通过 Explorer 拉起中等完整性级别的 agent。关闭窗口遵循本地“隐藏/询问/完全退出”设置；**退出 Limina** 会释放捕获并停止服务、helper 与 bridge。登录自启开关也会调整服务启动类型，并在关闭时移除旧的机器级 Run 项。便携 ZIP 可以不安装服务，直接运行相同的四个二进制；其中附带的 `scripts/install-service.ps1` 会注册与 MSI 相同的 LocalSystem 服务和每会话 helper 布局，并接受 `-Clipboard`，但不会安装或自启托盘 agent。未签名的开发 ZIP 需在检查二进制后向脚本传入 `-RequireSignature:$false`；已签名发布使用默认签名校验。便携与脚本安装默认关闭剪贴板共享。WiX/manifest 细节见 [`packaging/windows/README.md`](packaging/windows/README.md)。
+
+### 校验发布产物
+
+官方 Release 提供 `SHA256SUMS.txt`、`SHA256SUMS`，并为所有上传的资产提供 GitHub 构建来源证明。安装前请先校验校验和与来源证明：
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS.txt
+gh attestation verify limina_0.4.0_amd64.deb --repo GuNanOvO/limina
+```
+
+Linux 软件包、Windows ZIP/MSI 与 `get-limina.sh` 的完整资产列表和校验命令见 [`docs/RELEASE-VERIFICATION.md`](docs/RELEASE-VERIFICATION.md)。
 
 ## 快速开始
 
@@ -150,6 +177,7 @@ Limina 是一个包含 14 个 crate 的 Rust workspace（Rust stable，edition 2
 
 - [`docs/PLATFORMS.md`](docs/PLATFORMS.md) — 公开平台/能力矩阵与硬件验证边界
 - [`docs/NETWORKS.md`](docs/NETWORKS.md) — 网络、配对流程、租约、拓扑算法、持久化与兼容性限制
+- [`docs/RELEASE-VERIFICATION.md`](docs/RELEASE-VERIFICATION.md) — 发布产物的校验和与 GitHub 构建来源证明校验
 - [`packaging/README.md`](packaging/README.md) — Linux 打包、systemd/udev、setup、升级与卸载
 - [`packaging/windows/README.md`](packaging/windows/README.md) — Windows ZIP/MSI 布局、WiX 要求与验收脚本
 - [`SECURITY.md`](SECURITY.md) — 漏洞报告与安全边界
@@ -175,7 +203,7 @@ cargo audit
 cargo deny check
 ```
 
-`limina-bridge` 仅支持 Linux，不会进入 Windows 目标检查。Windows 工作流使用 MSVC 工具链构建 Windows 可用 crate、验证双语 PE 资源、构建未签名 MSI 并执行 PowerShell/WiX 检查。Linux CI 执行格式检查、Clippy、单元/集成测试、安装脚本检查、依赖审计/策略检查，以及可选的 CycloneDX SBOM 生成。完整贡献流程见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+`limina-bridge` 仅支持 Linux，不会进入 Windows 目标检查。Windows 工作流使用 MSVC 工具链构建 Windows 可用 crate、验证双语 PE 资源、构建未签名 MSI 并执行 PowerShell/WiX 检查。Linux CI 执行格式检查、Clippy、单元/集成测试、安装脚本检查、依赖审计/策略检查，以及 CycloneDX SBOM 生成。完整贡献流程见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 uinput 冒烟测试默认被忽略，因为 `/dev/uinput` 通常受 root 或用户组限制。临时把测试用户加入 `limina-helper` 后：
 

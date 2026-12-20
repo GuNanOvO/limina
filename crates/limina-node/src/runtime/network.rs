@@ -1,4 +1,5 @@
 use super::*;
+use crate::pairing::lock_recover;
 
 /// A persistence failure carrying an optional machine-readable rejection code.
 /// The code is used by snapshot handling; command handlers map the message to
@@ -9,10 +10,22 @@ fn persist_failure(message: impl Into<String>) -> PersistFailure {
     (None, message.into())
 }
 
-fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn persist_alignments_for(
+    store_path: &std::path::Path,
+    network: &str,
+    topology: &TopologyAnnounce,
+) -> Result<(), String> {
+    let Some(path) = store_path
+        .parent()
+        .map(|parent| parent.join(limina_config::ALIGNMENT_FILE))
+    else {
+        return Ok(());
+    };
+    let _config_lock = limina_config::lock_config_state(&path).map_err(|err| err.to_string())?;
+    let mut store = limina_config::AlignmentStore::load(&path).map_err(|err| err.to_string())?;
+    store
+        .replace(network, topology.alignments.clone())
+        .map_err(|err| err.to_string())
 }
 
 /// Run one network-state read-modify-write on the blocking pool. The config
@@ -61,24 +74,26 @@ where
         let mut store = lock_recover(&store);
         let state_before = state.clone();
         let store_before = store.clone();
-        let result = (|| {
+        (|| {
             let _config_lock = limina_config::lock_config_state(store.path())
                 .map_err(|err| persist_failure(format!("config state lock failed: {err}")))?;
-            mutate(&mut state, &mut store)
-        })();
-        if result.is_err() {
-            *state = state_before;
-            *store = store_before;
-            // A failure may have persisted only one side already. Put both
-            // restored snapshots back on disk while the locks are still held.
-            if let Err(err) = state.persist_store() {
-                tracing::error!(%err, "could not restore networks.toml after failed transaction");
+            let result = mutate(&mut state, &mut store);
+            if result.is_err() {
+                *state = state_before;
+                *store = store_before;
+                // Keep the config lock held while restoring both snapshots.
+                if let Err(err) = state.persist_store() {
+                    tracing::error!(
+                        %err,
+                        "could not restore networks.toml after failed transaction"
+                    );
+                }
+                if let Err(err) = store.persist() {
+                    tracing::error!(%err, "could not restore peers.toml after failed transaction");
+                }
             }
-            if let Err(err) = store.persist() {
-                tracing::error!(%err, "could not restore peers.toml after failed transaction");
-            }
-        }
-        result
+            result
+        })()
     })
     .await
     {
@@ -833,18 +848,31 @@ impl Runtime {
             return;
         }
         let topology_for_store = topology.clone();
+        let network_for_persist = network.clone();
         let local_presence = if self.network.network_presence == NetworkPresence::Away {
             NodePresence::Away
         } else {
             NodePresence::Active
         };
-        let applied = persist_state(&self.network.network_state, move |state| {
-            let applied = state.apply_topology(topology).is_ok();
-            if applied {
-                let _ = state.set_local_presence(local_presence);
-            }
-            Ok(applied)
-        })
+        let applied = persist_state_and_store(
+            &self.network.network_state,
+            &self.network.peer_store,
+            move |state, store| {
+                let applied = state
+                    .apply_topology(topology)
+                    .map_err(|err| persist_failure(format!("topology failed: {err}")))?;
+                if applied {
+                    let _ = state.set_local_presence(local_presence);
+                    persist_alignments_for(store.path(), &network_for_persist, &topology_for_store)
+                        .map_err(|err| {
+                            persist_failure(format!(
+                                "topology alignments could not be persisted: {err}"
+                            ))
+                        })?;
+                }
+                Ok(applied)
+            },
+        )
         .await;
         let applied = match applied {
             Ok(applied) => applied,
@@ -860,7 +888,6 @@ impl Runtime {
             }
         };
         if applied {
-            let _ = self.persist_alignments(&network, &topology_for_store);
             refresh_network_status(
                 &self.shared_status,
                 &self.network.network_state,
@@ -1764,26 +1791,23 @@ impl Runtime {
         let _ = reply.send(Reply::ok(format!("network {network} closed"), None));
     }
 
-    pub(super) fn persist_alignments(
+    pub(super) async fn persist_alignments(
         &self,
         network: &str,
         topology: &TopologyAnnounce,
     ) -> Result<(), String> {
-        let path = self
-            .network
-            .peer_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .path()
-            .parent()
-            .map(|parent| parent.join(limina_config::ALIGNMENT_FILE));
-        let Some(path) = path else {
-            return Ok(());
-        };
-        let mut store = limina_config::AlignmentStore::load(path).map_err(|err| err.to_string())?;
-        store
-            .replace(network, topology.alignments.clone())
-            .map_err(|err| err.to_string())
+        let store = Arc::clone(&self.network.peer_store);
+        let network = network.to_owned();
+        let topology = topology.clone();
+        match tokio::task::spawn_blocking(move || {
+            let path = lock_recover(&store).path().to_path_buf();
+            persist_alignments_for(&path, &network, &topology)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => Err(format!("alignment persistence task failed: {err}")),
+        }
     }
 
     pub(super) async fn on_set_topology(
@@ -1891,6 +1915,11 @@ impl Runtime {
                     state
                         .replace_topology(topology.clone())
                         .map_err(|err| persist_failure(format!("topology failed: {err}")))?;
+                    persist_alignments_for(store.path(), &network, &topology).map_err(|err| {
+                        persist_failure(format!(
+                            "topology alignments could not be persisted: {err}"
+                        ))
+                    })?;
                     Ok(Ok(topology))
                 }
             })
@@ -1931,7 +1960,6 @@ impl Runtime {
                 return;
             }
         };
-        let _ = self.persist_alignments(&network, &topology);
         self.mesh
             .broadcast(MeshMessage::Topology {
                 network: network.clone(),
@@ -3938,4 +3966,647 @@ fn merge_same_epoch_topology(
     limina_layout::Topology::from_announcement(merged.clone())
         .ok()
         .map(|_| merged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::network_state::{NetworkRuntimeState, member_info};
+    use super::super::{
+        InboundShortcutFilter, InputTelemetry, calibration, clipboard, edge, focus, session_state,
+    };
+    use super::*;
+    use crate::pairing::PairingService;
+    use crate::status_feed::StatusFeed;
+    use limina_config::{Identity, LocalSettings, NetworkStore, PeerRecord, PeerStore};
+    use limina_input::pointer::PointerScaler;
+    use limina_layout::Layout;
+    use limina_mesh::start as start_mesh;
+    use limina_node::input_state::NetworkPresence;
+    use limina_node::network::NetworkState;
+    use limina_node::session::SessionGate;
+    use limina_node::watchdog::FocusWatchdog;
+    use std::time::Duration;
+
+    struct TestNode {
+        runtime: Runtime,
+        dir: tempfile::TempDir,
+    }
+
+    async fn test_node() -> TestNode {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).expect("create config dir");
+        let identity = Arc::new(Identity::load_or_create(&config_dir).expect("identity"));
+        let local = identity.peer_id();
+        let listen = "127.0.0.1:0";
+        let session_port = listen
+            .parse::<std::net::SocketAddr>()
+            .map(|address| address.port())
+            .unwrap_or(0);
+        let store = Arc::new(Mutex::new(
+            PeerStore::load(dir.path().join("peers.toml")).expect("peer store"),
+        ));
+        let networks = NetworkStore::load(dir.path().join("networks.toml")).expect("network store");
+        let network_state = Arc::new(Mutex::new(
+            NetworkState::load(networks, local).expect("network state"),
+        ));
+        let layout = Arc::new(Mutex::new(Layout::new()));
+        let status = Arc::new(StatusFeed::new(Status::default()));
+        let (events_tx, events_rx) = mpsc::channel(CONTROL_CHANNEL);
+        let (mesh_tx, mesh_rx) = mpsc::channel(64);
+        let mesh = start_mesh(
+            identity.clone(),
+            "test-node".to_owned(),
+            "__inactive__".to_owned(),
+            store.clone(),
+            listen.parse().expect("listen address"),
+            0,
+            None,
+            mesh_tx,
+        )
+        .await
+        .expect("mesh starts on loopback");
+        let pairing = Arc::new(PairingService {
+            identity: identity.clone(),
+            store: store.clone(),
+            status: status.clone(),
+            local,
+            default_listen: "127.0.0.1:0".to_owned(),
+            session_port,
+            task: Arc::new(Mutex::new(None)),
+            events: events_tx.clone(),
+            operation: Arc::new(tokio::sync::Mutex::new(())),
+            networks: network_state.clone(),
+            local_name: Arc::new(Mutex::new("test-node".to_owned())),
+            discovery_announcement: None,
+            connect_cancel: Arc::new(Mutex::new(None)),
+            install_token: Arc::new(Mutex::new(None)),
+            cooldown_until: Arc::new(Mutex::new(None)),
+            code_ttl: crate::pairing::PAIRING_CODE_TTL,
+            audit: None,
+        });
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (clipboard_tx, _clipboard_rx) = broadcast::channel(16);
+        let (clipboard_gate_tx, _clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
+        let settings = LocalSettings::default();
+        let mut watchdog = tokio::time::interval(Duration::from_secs(5));
+        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut focus_announce = tokio::time::interval(Duration::from_millis(200));
+        focus_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut outputs_announce = tokio::time::interval(Duration::from_secs(5));
+        outputs_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let clipboard_mesh = mesh.clone();
+        let runtime = Runtime {
+            network: NetworkRuntimeState {
+                peer_store: store,
+                layout,
+                local,
+                name: "test-node".to_owned(),
+                network_state,
+                identity,
+                pairing,
+                peer_outputs: HashMap::new(),
+                discovery_announcement: None,
+                away_network: None,
+                network_presence: NetworkPresence::Left,
+                connected: HashSet::new(),
+                outputs_revision: 0,
+            },
+            local,
+            shared_status: status.clone(),
+            mesh,
+            helper: None,
+            events_rx,
+            mesh_rx,
+            input_rx,
+            _input_keepalive: input_tx,
+            focus_state: focus::FocusWatchdogCoordinator::new(
+                local,
+                status,
+                1,
+                dir.path().join("focus.generation"),
+                FocusWatchdog::default(),
+            ),
+            seq: 0,
+            pending: Vec::new(),
+            last_input: HashMap::new(),
+            watchdog,
+            focus_announce,
+            outputs_announce,
+            edge_state: edge::EdgeCoordinator::new(None),
+            inbound_held: HashMap::new(),
+            session_state: session_state::SessionGateCoordinator::new(SessionGate::default(), 0),
+            leases: LeaseBook::with_conflict_mode(settings.conflict_mode),
+            last_input_reject: None,
+            seat: "seat-test".to_owned(),
+            conflict_cooldown_ms: settings.conflict_cooldown_ms,
+            conflict_pointer_preempts: settings.conflict_pointer_preempts,
+            conflict_mode: settings.conflict_mode,
+            clipboard: clipboard::ClipboardCoordinator::new(
+                local,
+                clipboard_mesh,
+                false,
+                clipboard_tx,
+                clipboard_gate_tx,
+            ),
+            calibration: calibration::CalibrationCoordinator::default(),
+            shutdown_requested: false,
+            shutdown: None,
+            drained: None,
+            settings_path: dir.path().join("settings.toml"),
+            settings,
+            shortcut_filter: InboundShortcutFilter::new(Vec::new()),
+            pointer_scaler: PointerScaler::default(),
+            peer_pointer_scalers: HashMap::new(),
+            events_tx,
+            pending_lease: None,
+            input_telemetry: InputTelemetry::default(),
+            pending_input_ack: None,
+            last_remote_pointer_at: None,
+            last_local_pointer_at: None,
+            released_outbounds: Vec::new(),
+            presence_events: Vec::new(),
+            presence_broadcast_mesh: Vec::new(),
+            topology_sent: Vec::new(),
+        };
+        TestNode { runtime, dir }
+    }
+
+    fn valid_identity(seed: u8) -> (PeerId, Vec<u8>) {
+        let tls = limina_tls::TlsIdentity::from_ed25519_key([seed; 32]).expect("test TLS identity");
+        let (peer, _) = limina_tls::verify_self_signed_ed25519_cert(tls.cert_der())
+            .expect("valid test certificate");
+        (peer, tls.cert_der().to_vec())
+    }
+
+    fn peer_record(peer: PeerId, cert: Vec<u8>, name: &str, network: &str) -> PeerRecord {
+        PeerRecord::new_with_cert(peer, name, cert)
+            .expect("peer record")
+            .with_network(network.to_owned())
+            .expect("network membership")
+    }
+
+    fn create_active(runtime: &mut Runtime, name: &str) -> String {
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active(name)
+            .expect("active network")
+    }
+
+    #[tokio::test]
+    async fn topology_message_persists_member_update_and_alignments() {
+        let TestNode { mut runtime, dir } = test_node().await;
+        runtime.network.network_presence = NetworkPresence::Active;
+        let local = runtime.local;
+        let network = create_active(&mut runtime, "home");
+        let (member, cert) = valid_identity(0x91);
+        runtime
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .insert_if_absent(peer_record(member, cert, "node-member", &network))
+            .expect("store member");
+
+        let mut base = limina_layout::Topology::empty(local, "test-node");
+        base.upsert_node(member, "node-member")
+            .expect("member node");
+        let base_announce = base.announcement();
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .replace_topology(base_announce.clone())
+            .expect("store base topology");
+
+        let mut graph =
+            limina_layout::Topology::from_announcement(base_announce.clone()).expect("graph");
+        let mut updated = graph
+            .upsert_node(member, "member-renamed")
+            .expect("rename member")
+            .expect("changed");
+        updated.author = member;
+        assert!(updated.revision > base_announce.revision);
+
+        runtime
+            .on_topology_message(member, network.clone(), updated.clone())
+            .await;
+
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        let applied = state.topology().expect("topology").announcement();
+        assert_eq!(applied.revision, updated.revision);
+        let member_node = applied
+            .nodes
+            .iter()
+            .find(|node| node.peer == member)
+            .expect("updated member");
+        assert_eq!(member_node.name, "member-renamed");
+        drop(state);
+
+        let stored =
+            limina_config::AlignmentStore::load(dir.path().join(limina_config::ALIGNMENT_FILE))
+                .expect("alignment store");
+        assert_eq!(stored.network_id(), network);
+    }
+
+    #[tokio::test]
+    async fn snapshot_updates_member_record_and_adds_new_member() {
+        let mut node = test_node().await;
+        let runtime = &mut node.runtime;
+        runtime.network.network_presence = NetworkPresence::Active;
+        let local = runtime.local;
+        let network = create_active(runtime, "home");
+        let (sender, sender_cert) = valid_identity(0x92);
+        let sender_record = peer_record(sender, sender_cert.clone(), "node-old", &network);
+        runtime
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .insert_if_absent(sender_record)
+            .expect("store sender");
+        let epoch = {
+            let mut state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            state.add_member(sender, "node-old").expect("add sender");
+            state.membership_epoch()
+        };
+        let (new_peer, new_cert) = valid_identity(0x93);
+        let local_record = PeerRecord::new_with_cert(
+            local,
+            "test-node",
+            runtime.network.identity.tls().cert_der().to_vec(),
+        )
+        .expect("local record")
+        .with_network(network.clone())
+        .expect("local membership");
+        let updated_sender = peer_record(sender, sender_cert, "node-new", &network);
+        let new_record = peer_record(new_peer, new_cert, "node-added", &network);
+        runtime
+            .on_network_snapshot(
+                sender,
+                network.clone(),
+                epoch + 1,
+                vec![
+                    member_info(&local_record),
+                    member_info(&updated_sender),
+                    member_info(&new_record),
+                ],
+                None,
+                None,
+            )
+            .await;
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        assert_eq!(state.membership_epoch(), epoch + 1);
+        let topology = state.topology().expect("topology");
+        assert!(
+            topology
+                .nodes()
+                .iter()
+                .any(|node| node.peer == sender && node.name == "node-new")
+        );
+        assert!(
+            topology
+                .nodes()
+                .iter()
+                .any(|node| node.peer == new_peer && node.name == "node-added")
+        );
+        drop(state);
+        let store = runtime.network.peer_store.lock().expect("peer store mutex");
+        assert_eq!(
+            store.get_in(&network, sender).expect("sender record").name,
+            "node-new"
+        );
+        assert!(store.contains_in(&network, new_peer));
+    }
+
+    #[tokio::test]
+    async fn newer_snapshot_removes_offline_member_and_tombstones_it() {
+        let mut node = test_node().await;
+        let runtime = &mut node.runtime;
+        runtime.network.network_presence = NetworkPresence::Active;
+        let local = runtime.local;
+        let network = create_active(runtime, "home");
+        let (sender, sender_cert) = valid_identity(0x94);
+        let (offline, offline_cert) = valid_identity(0x95);
+        let sender_record = peer_record(sender, sender_cert, "node-sender", &network);
+        runtime
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .insert_if_absent(sender_record.clone())
+            .expect("store sender");
+        runtime
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .insert_if_absent(peer_record(offline, offline_cert, "node-offline", &network))
+            .expect("store offline");
+        let epoch = {
+            let mut state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            state.add_member(sender, "node-sender").expect("add sender");
+            state
+                .add_member(offline, "node-offline")
+                .expect("add offline");
+            state.membership_epoch()
+        };
+        let local_record = PeerRecord::new_with_cert(
+            local,
+            "test-node",
+            runtime.network.identity.tls().cert_der().to_vec(),
+        )
+        .expect("local record")
+        .with_network(network.clone())
+        .expect("local membership");
+        runtime
+            .on_network_snapshot(
+                sender,
+                network.clone(),
+                epoch + 1,
+                vec![member_info(&local_record), member_info(&sender_record)],
+                None,
+                None,
+            )
+            .await;
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        assert_eq!(state.membership_epoch(), epoch + 1);
+        assert!(state.removed_members().contains(&offline));
+        let nodes: HashSet<PeerId> = state
+            .topology()
+            .expect("topology")
+            .nodes()
+            .iter()
+            .map(|node| node.peer)
+            .collect();
+        assert!(nodes.contains(&local));
+        assert!(nodes.contains(&sender));
+        assert!(!nodes.contains(&offline));
+        drop(state);
+        let store = runtime.network.peer_store.lock().expect("peer store mutex");
+        assert!(!store.contains_in(&network, offline));
+        assert!(store.contains_in(&network, sender));
+    }
+
+    #[tokio::test]
+    async fn stale_topology_revision_is_rejected_without_state_change() {
+        let mut node = test_node().await;
+        let runtime = &mut node.runtime;
+        runtime.network.network_presence = NetworkPresence::Active;
+        let local = runtime.local;
+        let network = create_active(runtime, "home");
+        let base = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("base topology")
+            .announcement();
+        let mut graph =
+            limina_layout::Topology::from_announcement(base.clone()).expect("base graph");
+        let first = graph
+            .set_position(local, local, 100, 20)
+            .expect("move")
+            .expect("changed");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_set_topology(first, network.clone(), base.revision, reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("reply").ok);
+        let before = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("topology")
+            .announcement();
+        assert!(before.revision > base.revision);
+
+        let mut stale_graph =
+            limina_layout::Topology::from_announcement(before.clone()).expect("graph");
+        let stale = stale_graph
+            .set_position(local, local, 500, 500)
+            .expect("move")
+            .expect("changed");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_set_topology(stale, network.clone(), base.revision, reply_tx)
+            .await;
+        let reply = reply_rx.await.expect("reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::TopologyRejected));
+        assert!(reply.message.contains("revision"), "{}", reply.message);
+        assert_eq!(
+            runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .topology()
+                .expect("topology")
+                .announcement(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn alignment_persistence_failure_rolls_back_topology_and_recovers() {
+        let TestNode { mut runtime, dir } = test_node().await;
+        runtime.network.network_presence = NetworkPresence::Active;
+        let local = runtime.local;
+        let network = create_active(&mut runtime, "home");
+        let base = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("base topology")
+            .announcement();
+        let alignment_path = dir.path().join(limina_config::ALIGNMENT_FILE);
+        std::fs::create_dir_all(&alignment_path).expect("block alignment path");
+        let mut graph =
+            limina_layout::Topology::from_announcement(base.clone()).expect("base graph");
+        let updated = graph
+            .set_position(local, local, 140, 30)
+            .expect("move")
+            .expect("changed");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_set_topology(updated, network.clone(), base.revision, reply_tx)
+            .await;
+        let reply = reply_rx.await.expect("reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::TopologyRejected));
+        assert!(reply.message.contains("alignment"), "{}", reply.message);
+        assert_eq!(
+            runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .topology()
+                .expect("topology")
+                .announcement(),
+            base
+        );
+        let networks =
+            NetworkStore::load(dir.path().join("networks.toml")).expect("reload networks");
+        assert_eq!(
+            networks
+                .get(&network)
+                .expect("network record")
+                .topology
+                .as_ref()
+                .expect("persisted topology"),
+            &base
+        );
+
+        std::fs::remove_dir_all(&alignment_path).expect("remove blocker");
+        let mut retry_graph =
+            limina_layout::Topology::from_announcement(base.clone()).expect("base graph");
+        let retry = retry_graph
+            .set_position(local, local, 140, 30)
+            .expect("move")
+            .expect("changed");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_set_topology(retry.clone(), network.clone(), base.revision, reply_tx)
+            .await;
+        let reply = reply_rx.await.expect("reply");
+        assert!(reply.ok, "{reply:?}");
+        let applied = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("topology")
+            .announcement();
+        assert_eq!(applied.revision, retry.revision);
+        let alignment =
+            limina_config::AlignmentStore::load(alignment_path).expect("alignment store");
+        assert_eq!(alignment.network_id(), network);
+    }
+
+    #[tokio::test]
+    async fn failed_state_store_transaction_restores_memory_and_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([0x44; 16]);
+        let store = Arc::new(Mutex::new(
+            PeerStore::load(dir.path().join("peers.toml")).expect("peer store"),
+        ));
+        let networks = NetworkState::load(
+            NetworkStore::load(dir.path().join("networks.toml")).expect("network store"),
+            local,
+        )
+        .expect("network state");
+        let networks = Arc::new(Mutex::new(networks));
+        let network = networks
+            .lock()
+            .expect("network state mutex")
+            .create_active("home")
+            .expect("create network");
+        let (peer, cert) = valid_identity(0x96);
+        let record = peer_record(peer, cert.clone(), "node-x", &network);
+        let result = persist_state_and_store(&networks, &store, {
+            let network = network.clone();
+            move |state, store| {
+                state
+                    .rename(&network, "renamed")
+                    .map_err(|err| persist_failure(format!("rename failed: {err}")))?;
+                store
+                    .upsert(record)
+                    .map_err(|err| persist_failure(format!("peer failed: {err}")))?;
+                Err::<(), PersistFailure>(persist_failure("injected failure"))
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            networks
+                .lock()
+                .expect("network state mutex")
+                .store()
+                .get(&network)
+                .expect("network record")
+                .name,
+            "home"
+        );
+        assert!(
+            !store
+                .lock()
+                .expect("peer store mutex")
+                .contains_in(&network, peer)
+        );
+        let reloaded_store =
+            PeerStore::load(dir.path().join("peers.toml")).expect("reload peer store");
+        assert!(!reloaded_store.contains_in(&network, peer));
+        let reloaded_networks =
+            NetworkStore::load(dir.path().join("networks.toml")).expect("reload network store");
+        assert_eq!(
+            reloaded_networks
+                .get(&network)
+                .expect("network record")
+                .name,
+            "home"
+        );
+
+        let recovered = persist_state_and_store(&networks, &store, {
+            let network = network.clone();
+            move |state, store| {
+                state
+                    .rename(&network, "recovered")
+                    .map_err(|err| persist_failure(format!("rename failed: {err}")))?;
+                store
+                    .upsert(peer_record(peer, cert, "node-x", &network))
+                    .map_err(|err| persist_failure(format!("peer failed: {err}")))?;
+                Ok::<(), PersistFailure>(())
+            }
+        })
+        .await;
+        assert!(recovered.is_ok());
+        assert_eq!(
+            networks
+                .lock()
+                .expect("network state mutex")
+                .store()
+                .get(&network)
+                .expect("network record")
+                .name,
+            "recovered"
+        );
+        assert!(
+            store
+                .lock()
+                .expect("peer store mutex")
+                .contains_in(&network, peer)
+        );
+    }
 }
