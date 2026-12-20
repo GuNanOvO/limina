@@ -49,8 +49,8 @@ esac
 # for every workspace member, which would pull limina-agent's system Wayland
 # features into the bridge build.
 "$CARGO" build --release --locked -p limina-bridge
-if "$CARGO" tree -p limina-bridge -e features -i wayland-sys 2>/dev/null \
-    | grep -q 'wayland-sys feature "client"'; then
+if grep -q 'wayland-sys feature "client"' \
+    < <("$CARGO" tree -p limina-bridge -e features -i wayland-sys 2>/dev/null); then
     echo "error: limina-bridge selected the system libwayland backend" >&2
     exit 1
 fi

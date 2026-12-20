@@ -255,8 +255,8 @@ capabilities are in [`docs/PLATFORMS.md`](docs/PLATFORMS.md),
 ## Architecture
 
 Limina is a 14-crate Rust workspace (Rust stable, edition 2024; `Cargo.toml`
-declares a workspace `rust-version = 1.85`, while current locked dependencies
-may require a newer stable release):
+declares a workspace `rust-version = 1.89`, which the current locked
+dependencies require):
 
 | Crate | Purpose | Platform |
 |---|---|---|

@@ -2,7 +2,7 @@
 # Static and dry-run checks for the POSIX one-line installer.
 set -eu
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 SCRIPT=$ROOT/get-limina.sh
 
 sh -n "$SCRIPT"

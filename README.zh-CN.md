@@ -125,7 +125,7 @@ Linux 支持 Unicode 文本、PNG 图片和 `text/uri-list` 文件；接收到�
 
 ## 架构
 
-Limina 是一个包含 14 个 crate 的 Rust workspace（Rust stable，edition 2024；`Cargo.toml` 声明 workspace `rust-version = 1.85`，但当前锁定的依赖可能需要更新的 stable 发行版）：
+Limina 是一个包含 14 个 crate 的 Rust workspace（Rust stable，edition 2024；`Cargo.toml` 声明 workspace `rust-version = 1.89`，当前锁定的依赖需要该版本）：
 
 | Crate | 作用 | 平台 |
 |---|---|---|

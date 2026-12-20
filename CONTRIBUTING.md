@@ -6,8 +6,7 @@ expected in a pull request, and the repository's public-documentation rules.
 ## Prerequisites
 
 - Rust stable (edition 2024). `Cargo.toml` declares the workspace
-  `rust-version = 1.85`, while current locked dependencies may require a newer
-  stable toolchain.
+  `rust-version = 1.89`; the locked dependencies require that toolchain.
 - Linux builds need the system development packages used by the release and
   packaging workflow (`pkg-config`, Mesa/GL, Wayland, X11/XCB, libudev,
   xkbcommon, and X11 cursor/randr/input development headers). The CI check job

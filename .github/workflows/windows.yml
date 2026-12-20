@@ -8,8 +8,53 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  changes:
+    name: Classify Windows change scope
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Decide whether Windows checks are required
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          git diff --name-only --no-renames FETCH_HEAD HEAD > "$RUNNER_TEMP/changed-files"
+          code=true
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            case "$file" in
+              *.md|docs/*|LICENSE*|.github/ISSUE_TEMPLATE/*)
+                code=false
+                ;;
+              *)
+                code=true
+                break
+                ;;
+            esac
+          done < "$RUNNER_TEMP/changed-files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   windows-build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+
     name: Windows build, test, and unsigned package
     runs-on: windows-latest
     env:
@@ -24,11 +69,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: clippy, rustfmt
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Format
-        shell: pwsh
-        run: cargo fmt --all -- --check
+      - name: Install nextest
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.99
       - name: Read workspace version
         id: version
         shell: pwsh
@@ -57,7 +103,14 @@ jobs:
       - name: Test Windows-capable crates
         shell: pwsh
         run: >
-          cargo test --locked --target $env:WINDOWS_TARGET --all-targets
+          cargo nextest run --locked --target $env:WINDOWS_TARGET --all-targets
+          -p limina-proto -p limina-pair -p limina-config -p limina-input
+          -p limina-layout -p limina-discovery -p limina-mesh -p limina-node
+          -p limina-ipc -p limina-helper -p limina-tls -p limina-agent -p limina-cli
+      - name: Doc tests
+        shell: pwsh
+        run: >
+          cargo test --locked --target $env:WINDOWS_TARGET --doc
           -p limina-proto -p limina-pair -p limina-config -p limina-input
           -p limina-layout -p limina-discovery -p limina-mesh -p limina-node
           -p limina-ipc -p limina-helper -p limina-tls -p limina-agent -p limina-cli
@@ -149,3 +202,31 @@ jobs:
             dist/windows-ci/*.msi
             dist/windows-ci/*.exe
           if-no-files-found: error
+
+  windows-gate:
+    name: windows-gate
+    needs: [changes, windows-build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce Windows gate
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          WINDOWS_RESULT: ${{ needs['windows-build'].result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::Windows change classification failed"
+            exit 1
+          fi
+          if [ "$CODE" != "true" ]; then
+            echo "documentation-only change; Windows build intentionally skipped"
+            exit 0
+          fi
+          if [ "$WINDOWS_RESULT" != "success" ]; then
+            echo "::error::Windows build did not succeed: $WINDOWS_RESULT"
+            exit 1
+          fi
+          echo "Windows build passed"

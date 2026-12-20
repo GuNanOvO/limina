@@ -78,33 +78,26 @@ detects immutable ostree/NixOS/SteamOS layouts, and only reads prompts from
 `packaging/test-get-limina.sh` for syntax, bashism, hardcoding, and dry-run
 checks.
 
-The release workflow builds static repositories after the package artifact:
+The release workflow builds Linux and Windows packages in parallel, verifies
+the complete asset set, writes `SHA256SUMS.txt` (plus `SHA256SUMS` for
+`get-limina.sh` compatibility), attests the staged artifacts, and publishes
+only after all checks pass. It creates a draft release first, uploads and
+verifies every asset, then makes the release public; a failed upload therefore
+leaves a draft, not a partial public release. Static APT/RPM Pages publishing
+remains intentionally disabled.
 
-- APT: `apt/dists/limina/main/binary-amd64/Packages.gz`, `Release`, and
-  `InRelease`/`Release.gpg` when `LIMINA_GPG_PRIVATE_KEY` is configured.
-- RPM: `rpm/x86_64/repodata/` via `createrepo_c`.
-- Raw packages and `SHA256SUMS`: `packages/`.
-
-The Pages URL is repository-specific and therefore never committed. Enable
-GitHub Pages in the repository settings for the `publish-repo` job to deploy.
-Without `LIMINA_GPG_PRIVATE_KEY`, APT metadata is published unsigned and must
-be marked `[trusted=yes]`; with the secret configured, use the exported
-`limina.gpg` key.
-
-For a signed Pages deployment (replace `<pages-base>` with your deployment URL):
+Release assets include the three Linux packages, the Windows ZIP/MSI (signed
+when the signing secret is configured), `get-limina.sh`, and both checksum
+files. Verify a downloaded artifact with:
 
 ```bash
-sudo curl -fsSL https://<pages-base>/limina.gpg -o /usr/share/keyrings/limina.gpg
-echo "deb [signed-by=/usr/share/keyrings/limina.gpg] https://<pages-base>/apt limina main" \
-  | sudo tee /etc/apt/sources.list.d/limina.list
-sudo apt-get update
-sudo apt-get install limina
+sha256sum -c --ignore-missing SHA256SUMS.txt
+gh attestation verify limina_0.4.0_amd64.deb --repo GuNanOvO/limina
 ```
 
-For unsigned Pages metadata, use `[trusted=yes]` and understand the trust
-tradeoff. The RPM repository and packages are not signed, so `gpgcheck=1`
-cannot be used against it; verify `SHA256SUMS` out of band or install the
-downloaded package directly.
+`gh attestation verify` uses the GitHub CLI and checks the build provenance
+attestation against this repository; it does not require a commercial code
+signing certificate.
 
 ## Install
 
