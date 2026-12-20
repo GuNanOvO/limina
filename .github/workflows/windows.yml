@@ -103,7 +103,7 @@ jobs:
       - name: Test Windows-capable crates
         shell: pwsh
         run: >
-          cargo nextest run --locked --target $env:WINDOWS_TARGET --all-targets
+          cargo nextest run --locked --test-threads 1 --target $env:WINDOWS_TARGET --all-targets
           -p limina-proto -p limina-pair -p limina-config -p limina-input
           -p limina-layout -p limina-discovery -p limina-mesh -p limina-node
           -p limina-ipc -p limina-helper -p limina-tls -p limina-agent -p limina-cli
