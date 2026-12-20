@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod keymap;
+pub mod monitor;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

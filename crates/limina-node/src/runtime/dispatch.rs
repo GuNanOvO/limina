@@ -286,39 +286,46 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 tracing::info!(available, "local input monitor health changed");
             }
         }
-        Event::CalibrationPreview {
+        Event::CalibrationOpen { session } => {
+            runtime.on_calibration_open(session).await;
+        }
+        Event::CalibrationDraft {
             session,
             seam,
-            u0,
-            u1,
-            v0,
-            v1,
-            cursor,
+            start,
+            end,
+            revision,
+        } => {
+            runtime
+                .on_calibration_draft(calibration::LocalDraft {
+                    session,
+                    seam,
+                    start,
+                    end,
+                    revision,
+                })
+                .await;
+        }
+        Event::CalibrationPointer {
+            session,
+            output,
             x_norm,
             y_norm,
         } => {
             runtime
-                .on_calibration_preview(calibration::PreviewDraft {
+                .on_calibration_pointer(calibration::LocalPointer {
                     session,
-                    seam,
-                    u0,
-                    u1,
-                    v0,
-                    v1,
-                    cursor,
+                    output,
                     x_norm,
                     y_norm,
                 })
                 .await;
         }
-        Event::CalibrationEnd { session } => {
-            runtime.on_calibration_end(session).await;
-        }
         Event::CalibrationGesture { session, dragging } => {
             calibration::gesture(runtime, session, dragging);
         }
         Event::CalibrationAction { session, action } => {
-            calibration::action(runtime, session, action).await;
+            runtime.on_calibration_action(session, action).await;
         }
         Event::IdentifyScreen {
             target,
@@ -565,6 +572,14 @@ async fn on_outputs_reported(
 pub(super) async fn on_outputs_tick(runtime: &mut Runtime) {
     runtime.clipboard.expire_incoming(Instant::now());
     let (_layout_revision, outputs) = local_outputs(&runtime.network.layout);
+    if runtime
+        .network
+        .peer_outputs
+        .get(&runtime.local)
+        .is_some_and(|(_, existing)| existing == &outputs)
+    {
+        return;
+    }
     let revision = next_outputs_revision(runtime);
     runtime
         .network

@@ -73,10 +73,6 @@ const VISUAL_MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 const VISUAL_CUE_RED: u32 = limina_ipc::VISUAL_CUE_RED as u32;
 const VISUAL_CUE_GREEN: u32 = limina_ipc::VISUAL_CUE_GREEN as u32;
 const VISUAL_CUE_BLUE: u32 = limina_ipc::VISUAL_CUE_BLUE as u32;
-const VISUAL_CALIBRATION_ACCENT: u32 = (limina_ipc::VISUAL_CUE_RED as u32) << 16
-    | (limina_ipc::VISUAL_CUE_GREEN as u32) << 8
-    | limina_ipc::VISUAL_CUE_BLUE as u32;
-const VISUAL_CALIBRATION_PROTECTED: u32 = 145 << 16 | 150 << 8 | 165;
 const VISUAL_SIDES: [CueSide; 4] = [CueSide::Left, CueSide::Right, CueSide::Top, CueSide::Bottom];
 
 /// Edges may be reported one logical pixel off due to fractional scaling.
@@ -496,14 +492,6 @@ impl VisualCueState {
     /// cue cancel an active overlay immediately; repeated sequences are
     /// ignored between status polls.
     fn observe(&mut self, enabled: bool, cue: Option<VisualCue>, now: Instant) {
-        if cue
-            .as_ref()
-            .is_some_and(|cue| cue.kind == VisualCueKind::Calibration)
-        {
-            self.last_sequence = None;
-            self.active = None;
-            return;
-        }
         if !enabled {
             self.last_sequence = None;
             self.active = None;
@@ -723,164 +711,6 @@ fn draw_visual_ring(
 }
 
 /// Draw one cue frame into a bounded output-local ARGB8888 buffer.
-fn calibration_band_rect(
-    rect: VisualRect,
-    side: CueSide,
-    start: u16,
-    end: u16,
-    thickness: i32,
-) -> Option<VisualRect> {
-    if !rect.is_valid() || start >= end || end > 1000 {
-        return None;
-    }
-    let (extent, offset) = match side {
-        CueSide::Left | CueSide::Right => (rect.height, rect.y),
-        CueSide::Top | CueSide::Bottom => (rect.width, rect.x),
-    };
-    let extent = extent.max(1);
-    let begin = offset + i32::from(start) * extent / 1000;
-    let length = (offset + i32::from(end) * extent / 1000 - begin).max(1);
-    let thickness = thickness.min(rect.width.min(rect.height)).max(1);
-    Some(match side {
-        CueSide::Left => VisualRect {
-            x: rect.x,
-            y: begin,
-            width: thickness,
-            height: length,
-        },
-        CueSide::Right => VisualRect {
-            x: rect.x + rect.width - thickness,
-            y: begin,
-            width: thickness,
-            height: length,
-        },
-        CueSide::Top => VisualRect {
-            x: begin,
-            y: rect.y,
-            width: length,
-            height: thickness,
-        },
-        CueSide::Bottom => VisualRect {
-            x: begin,
-            y: rect.y + rect.height - thickness,
-            width: length,
-            height: thickness,
-        },
-    })
-}
-
-fn calibration_laser_rect(
-    rect: VisualRect,
-    side: CueSide,
-    cursor: u16,
-    thickness: i32,
-) -> Option<VisualRect> {
-    if !rect.is_valid() || cursor > 1000 {
-        return None;
-    }
-    let thickness = thickness.clamp(1, rect.width.min(rect.height));
-    let length = 34.min(match side {
-        CueSide::Left | CueSide::Right => rect.width,
-        CueSide::Top | CueSide::Bottom => rect.height,
-    });
-    Some(match side {
-        CueSide::Left => VisualRect {
-            x: rect.x,
-            y: rect.y + i32::from(cursor) * rect.height.max(1) / 1000,
-            width: length,
-            height: thickness,
-        },
-        CueSide::Right => VisualRect {
-            x: rect.x + rect.width - length,
-            y: rect.y + i32::from(cursor) * rect.height.max(1) / 1000,
-            width: length,
-            height: thickness,
-        },
-        CueSide::Top => VisualRect {
-            x: rect.x + i32::from(cursor) * rect.width.max(1) / 1000,
-            y: rect.y,
-            width: thickness,
-            height: length,
-        },
-        CueSide::Bottom => VisualRect {
-            x: rect.x + i32::from(cursor) * rect.width.max(1) / 1000,
-            y: rect.y + rect.height - length,
-            width: thickness,
-            height: length,
-        },
-    })
-}
-
-fn draw_calibration(pixels: &mut [u8], width: i32, height: i32, cue: &VisualCue) {
-    let (Some(side), Some(calibration)) = (cue.side, cue.calibration) else {
-        return;
-    };
-    let rect = VisualRect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
-    if let Some(protected) = edge_flash_rect(rect, side, 2) {
-        fill_visual_rect_rgb(
-            pixels,
-            width,
-            height,
-            protected,
-            (
-                VISUAL_CALIBRATION_PROTECTED >> 16,
-                (VISUAL_CALIBRATION_PROTECTED >> 8) & 0xff,
-                VISUAL_CALIBRATION_PROTECTED & 0xff,
-            ),
-            70,
-        );
-    }
-    if let Some(band) = calibration_band_rect(rect, side, calibration.start, calibration.end, 8) {
-        fill_visual_rect_rgb(
-            pixels,
-            width,
-            height,
-            band,
-            (
-                VISUAL_CALIBRATION_ACCENT >> 16,
-                (VISUAL_CALIBRATION_ACCENT >> 8) & 0xff,
-                VISUAL_CALIBRATION_ACCENT & 0xff,
-            ),
-            220,
-        );
-    }
-    if let Some(cursor) = calibration.cursor {
-        if let Some(glow) = calibration_laser_rect(rect, side, cursor, 4) {
-            fill_visual_rect_rgb(
-                pixels,
-                width,
-                height,
-                glow,
-                (
-                    VISUAL_CALIBRATION_ACCENT >> 16,
-                    (VISUAL_CALIBRATION_ACCENT >> 8) & 0xff,
-                    VISUAL_CALIBRATION_ACCENT & 0xff,
-                ),
-                70,
-            );
-        }
-        if let Some(laser) = calibration_laser_rect(rect, side, cursor, 2) {
-            fill_visual_rect_rgb(
-                pixels,
-                width,
-                height,
-                laser,
-                (
-                    VISUAL_CALIBRATION_ACCENT >> 16,
-                    (VISUAL_CALIBRATION_ACCENT >> 8) & 0xff,
-                    VISUAL_CALIBRATION_ACCENT & 0xff,
-                ),
-                255,
-            );
-        }
-    }
-}
-
 fn render_visual_cue(pixels: &mut [u8], width: i32, height: i32, cue: &VisualCue, elapsed_ms: u32) {
     let Some((_, bytes)) = visual_buffer_layout(width, height) else {
         return;
@@ -891,10 +721,6 @@ fn render_visual_cue(pixels: &mut [u8], width: i32, height: i32, cue: &VisualCue
     let pixels = &mut pixels[..bytes];
     pixels.fill(0);
     if !cue.valid() {
-        return;
-    }
-    if cue.kind == VisualCueKind::Calibration {
-        draw_calibration(pixels, width, height, cue);
         return;
     }
     let alpha = cue_alpha(elapsed_ms, cue.duration_ms);
@@ -933,7 +759,6 @@ fn render_visual_cue(pixels: &mut [u8], width: i32, height: i32, cue: &VisualCue
                 draw_edge_band(pixels, width, height, side, base_alpha);
             }
         }
-        VisualCueKind::Calibration => {}
     }
 }
 
@@ -2678,92 +2503,6 @@ mod tests {
         state.observe(false, Some(cue), now + Duration::from_millis(470));
         assert!(state.frame(now + Duration::from_millis(480)).is_none());
         assert_eq!(state.last_sequence, None);
-    }
-
-    #[test]
-    fn calibration_overlay_draws_accent_band_and_laser() {
-        let width = 120;
-        let height = 90;
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        let cue = VisualCue::calibration(
-            1,
-            0,
-            CueSide::Left,
-            limina_ipc::VisualCalibration {
-                session: 0,
-                start: 200,
-                end: 800,
-                cursor: Some(500),
-                peer_start: None,
-                peer_end: None,
-            },
-        );
-        render_visual_cue(&mut pixels, width, height, &cue, 0);
-        let band = pixel(&pixels, width, 2, 45);
-        assert!((band >> 24) > 0);
-        let blue = band & 0xff;
-        let green = (band >> 8) & 0xff;
-        let red = (band >> 16) & 0xff;
-        assert!(red > blue && blue > green);
-        let laser = pixel(&pixels, width, 10, 45);
-        assert!((laser >> 24) > 0);
-    }
-
-    #[test]
-    fn calibration_draws_protected_edge_band_and_laser() {
-        let width = 120;
-        let height = 90;
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        let cue = VisualCue::calibration(
-            1,
-            0,
-            CueSide::Left,
-            limina_ipc::VisualCalibration {
-                session: 0,
-                start: 200,
-                end: 800,
-                cursor: Some(500),
-                peer_start: None,
-                peer_end: None,
-            },
-        );
-        draw_calibration(&mut pixels, width, height, &cue);
-        let band = pixel(&pixels, width, 2, 45);
-        assert!((band >> 24) > 0, "band must be visible");
-        let laser = pixel(&pixels, width, 10, 45);
-        assert!((laser >> 24) > 0, "laser must be visible");
-        assert_eq!(
-            pixel(&pixels, width, 60, 5),
-            0,
-            "calibration must not paint outside its band and laser"
-        );
-
-        let mut without_cursor = cue;
-        without_cursor
-            .calibration
-            .as_mut()
-            .expect("calibration payload")
-            .cursor = None;
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        draw_calibration(&mut pixels, width, height, &without_cursor);
-        assert!((pixel(&pixels, width, 2, 45) >> 24) > 0);
-        assert_eq!(
-            pixel(&pixels, width, 10, 20),
-            0,
-            "without a cursor no laser is painted"
-        );
-    }
-
-    #[test]
-    fn calibration_uses_the_single_accent() {
-        assert_eq!(
-            (
-                VISUAL_CALIBRATION_ACCENT >> 16,
-                (VISUAL_CALIBRATION_ACCENT >> 8) & 0xff,
-                VISUAL_CALIBRATION_ACCENT & 0xff,
-            ),
-            (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE)
-        );
     }
 
     #[test]

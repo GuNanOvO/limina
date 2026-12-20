@@ -5,7 +5,6 @@
 
 use crate::windows_convert::{VirtualDesktop, absolute_normalized as normalize_absolute};
 use limina_proto::OutputAnnounce;
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 /// Recovery sentinel prefixes for session-scoped temporary Windows state.
@@ -122,39 +121,31 @@ pub fn sort_monitors(monitors: &mut [DisplayMonitor]) {
 /// keep the exact absolute physical-to-logical mapping. The index is the
 /// stable output id; invalid or oversized rectangles are skipped.
 pub fn output_announces(monitors: &[DisplayMonitor]) -> Vec<OutputAnnounce> {
-    let logical_widths: Vec<i32> = monitors
+    let physical: Vec<limina_proto::monitor::PhysicalMonitor> = monitors
         .iter()
-        .map(|monitor| limina_proto::physical_to_logical(monitor.width, monitor.scale_milli))
+        .map(|monitor| limina_proto::monitor::PhysicalMonitor {
+            x: monitor.x,
+            y: monitor.y,
+            width: monitor.width,
+            height: monitor.height,
+            scale_milli: monitor.scale_milli,
+        })
         .collect();
-    let logical_heights: Vec<i32> = monitors
-        .iter()
-        .map(|monitor| limina_proto::physical_to_logical(monitor.height, monitor.scale_milli))
-        .collect();
-    let origins = match uniform_effective_scale(monitors) {
-        Some(scale) => monitors
-            .iter()
-            .map(|monitor| {
-                (
-                    limina_proto::physical_to_logical(monitor.x, scale),
-                    limina_proto::physical_to_logical(monitor.y, scale),
-                )
-            })
-            .collect(),
-        None => mixed_logical_origins(monitors, &logical_widths, &logical_heights),
-    };
-    monitors
-        .iter()
+    limina_proto::monitor::logical_monitors(&physical)
+        .into_iter()
+        .zip(monitors)
         .enumerate()
-        .filter_map(|(index, monitor)| {
-            let (x, y) = origins[index];
-            let width = logical_widths[index];
-            let height = logical_heights[index];
-            let width = u16::try_from(width).ok().filter(|width| *width > 0)?;
-            let height = u16::try_from(height).ok().filter(|height| *height > 0)?;
+        .filter_map(|(index, (logical, monitor))| {
+            let width = u16::try_from(logical.width)
+                .ok()
+                .filter(|width| *width > 0)?;
+            let height = u16::try_from(logical.height)
+                .ok()
+                .filter(|height| *height > 0)?;
             Some(OutputAnnounce {
                 id: u16::try_from(index).ok()?,
-                x,
-                y,
+                x: logical.x,
+                y: logical.y,
                 width,
                 height,
                 scale_milli: monitor.scale_milli,
@@ -162,237 +153,6 @@ pub fn output_announces(monitors: &[DisplayMonitor]) -> Vec<OutputAnnounce> {
             })
         })
         .collect()
-}
-
-fn effective_scale_milli(scale_milli: u16) -> u16 {
-    if scale_milli == 0 { 1000 } else { scale_milli }
-}
-
-fn uniform_effective_scale(monitors: &[DisplayMonitor]) -> Option<u16> {
-    let first = effective_scale_milli(monitors.first()?.scale_milli);
-    monitors
-        .iter()
-        .all(|monitor| effective_scale_milli(monitor.scale_milli) == first)
-        .then_some(first)
-}
-
-fn spans_overlap(a_start: i32, a_end: i32, b_start: i32, b_end: i32) -> bool {
-    a_start.max(b_start) < a_end.min(b_end)
-}
-
-/// Anchor and propagate logical origins through the physical seam graph.
-/// A side-by-side monitor inherits its left/right origin from its neighbour's
-/// scaled width; a stacked monitor inherits its top/bottom origin from its
-/// neighbour's scaled height. Remaining axes align on shared physical edges
-/// or centres, then fall back to a relative offset from an overlapping placed
-/// monitor.
-fn mixed_logical_origins(
-    monitors: &[DisplayMonitor],
-    logical_widths: &[i32],
-    logical_heights: &[i32],
-) -> Vec<(i32, i32)> {
-    let count = monitors.len();
-    if count == 0 {
-        return Vec::new();
-    }
-    let primary = monitors
-        .iter()
-        .position(|monitor| {
-            monitor.x <= 0 && 0 < monitor.right() && monitor.y <= 0 && 0 < monitor.bottom()
-        })
-        .or_else(|| {
-            monitors
-                .iter()
-                .position(|monitor| monitor.x == 0 && monitor.y == 0)
-        })
-        .unwrap_or(0);
-    let mut lx: Vec<Option<i32>> = vec![None; count];
-    let mut ly: Vec<Option<i32>> = vec![None; count];
-    let mut component_seen = vec![false; count];
-    let mut roots = Vec::with_capacity(count);
-    roots.push(primary);
-    roots.extend((0..count).filter(|&index| index != primary));
-    for root in roots {
-        if component_seen[root] {
-            continue;
-        }
-        let root_monitor = &monitors[root];
-        lx[root] = Some(limina_proto::physical_to_logical(
-            root_monitor.x,
-            root_monitor.scale_milli,
-        ));
-        ly[root] = Some(limina_proto::physical_to_logical(
-            root_monitor.y,
-            root_monitor.scale_milli,
-        ));
-        component_seen[root] = true;
-        let mut queue = VecDeque::from([root]);
-        while let Some(index) = queue.pop_front() {
-            let monitor = &monitors[index];
-            for other in 0..count {
-                if other == index {
-                    continue;
-                }
-                let neighbour = &monitors[other];
-                let mut placed = false;
-                let vertical_overlap =
-                    spans_overlap(monitor.y, monitor.bottom(), neighbour.y, neighbour.bottom());
-                if vertical_overlap {
-                    if monitor.right() == neighbour.x {
-                        if let Some(x) = lx[index]
-                            && lx[other].is_none()
-                        {
-                            lx[other] = Some(x + logical_widths[index]);
-                            placed = true;
-                        }
-                    } else if neighbour.right() == monitor.x
-                        && let Some(x) = lx[index]
-                        && lx[other].is_none()
-                    {
-                        lx[other] = Some(x - logical_widths[other]);
-                        placed = true;
-                    }
-                }
-                let horizontal_overlap =
-                    spans_overlap(monitor.x, monitor.right(), neighbour.x, neighbour.right());
-                if horizontal_overlap {
-                    if monitor.bottom() == neighbour.y {
-                        if let Some(y) = ly[index]
-                            && ly[other].is_none()
-                        {
-                            ly[other] = Some(y + logical_heights[index]);
-                            placed = true;
-                        }
-                    } else if neighbour.bottom() == monitor.y
-                        && let Some(y) = ly[index]
-                        && ly[other].is_none()
-                    {
-                        ly[other] = Some(y - logical_heights[other]);
-                        placed = true;
-                    }
-                }
-                if placed {
-                    component_seen[other] = true;
-                    queue.push_back(other);
-                }
-            }
-        }
-    }
-    for _ in 0..count {
-        let mut changed = false;
-        for index in 0..count {
-            if lx[index].is_none()
-                && let Some(x) = aligned_x_origin(monitors, index, &lx, logical_widths)
-            {
-                lx[index] = Some(x);
-                changed = true;
-            }
-            if ly[index].is_none()
-                && let Some(y) = aligned_y_origin(monitors, index, &ly, logical_heights)
-            {
-                ly[index] = Some(y);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    (0..count)
-        .map(|index| {
-            let monitor = &monitors[index];
-            (
-                lx[index].unwrap_or_else(|| {
-                    limina_proto::physical_to_logical(monitor.x, monitor.scale_milli)
-                }),
-                ly[index].unwrap_or_else(|| {
-                    limina_proto::physical_to_logical(monitor.y, monitor.scale_milli)
-                }),
-            )
-        })
-        .collect()
-}
-
-fn aligned_x_origin(
-    monitors: &[DisplayMonitor],
-    index: usize,
-    placed: &[Option<i32>],
-    logical_widths: &[i32],
-) -> Option<i32> {
-    let monitor = &monitors[index];
-    let mut relative = None;
-    for (other_index, other_x) in placed.iter().enumerate() {
-        if other_index == index {
-            continue;
-        }
-        let Some(other_x) = *other_x else {
-            continue;
-        };
-        let other = &monitors[other_index];
-        if monitor.x == other.x {
-            return Some(other_x);
-        }
-        if monitor.right() == other.right() {
-            return Some(other_x + logical_widths[other_index] - logical_widths[index]);
-        }
-        if 2 * i64::from(monitor.x) + i64::from(monitor.width)
-            == 2 * i64::from(other.x) + i64::from(other.width)
-        {
-            return Some(other_x + (logical_widths[other_index] - logical_widths[index]) / 2);
-        }
-        if relative.is_none()
-            && spans_overlap(monitor.x, monitor.right(), other.x, other.right())
-            && (spans_overlap(monitor.y, monitor.bottom(), other.y, other.bottom())
-                || monitor.bottom() == other.y
-                || other.bottom() == monitor.y)
-        {
-            relative = Some(
-                other_x + limina_proto::physical_to_logical(monitor.x - other.x, other.scale_milli),
-            );
-        }
-    }
-    relative
-}
-
-fn aligned_y_origin(
-    monitors: &[DisplayMonitor],
-    index: usize,
-    placed: &[Option<i32>],
-    logical_heights: &[i32],
-) -> Option<i32> {
-    let monitor = &monitors[index];
-    let mut relative = None;
-    for (other_index, other_y) in placed.iter().enumerate() {
-        if other_index == index {
-            continue;
-        }
-        let Some(other_y) = *other_y else {
-            continue;
-        };
-        let other = &monitors[other_index];
-        if monitor.y == other.y {
-            return Some(other_y);
-        }
-        if monitor.bottom() == other.bottom() {
-            return Some(other_y + logical_heights[other_index] - logical_heights[index]);
-        }
-        if 2 * i64::from(monitor.y) + i64::from(monitor.height)
-            == 2 * i64::from(other.y) + i64::from(other.height)
-        {
-            return Some(other_y + (logical_heights[other_index] - logical_heights[index]) / 2);
-        }
-        if relative.is_none()
-            && spans_overlap(monitor.y, monitor.bottom(), other.y, other.bottom())
-            && (spans_overlap(monitor.x, monitor.right(), other.x, other.right())
-                || monitor.right() == other.x
-                || other.right() == monitor.x)
-        {
-            relative = Some(
-                other_y + limina_proto::physical_to_logical(monitor.y - other.y, other.scale_milli),
-            );
-        }
-    }
-    relative
 }
 
 impl DisplayMonitor {

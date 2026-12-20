@@ -8,7 +8,6 @@ use limina_proto::Side;
 use serde::{Deserialize, Serialize};
 
 pub const VISUAL_EDGE_FLASH_MS: u32 = 350;
-pub const VISUAL_CALIBRATION_MS: u32 = 1_000;
 pub const VISUAL_RING_MS: u32 = 300;
 pub const VISUAL_EDGE_THICKNESS: i32 = 6;
 pub const VISUAL_RING_RADIUS: i32 = 28;
@@ -26,39 +25,6 @@ pub enum VisualCueKind {
     EdgeFlash,
     Enter,
     IdentifyScreen,
-    Calibration,
-}
-
-/// Persistent calibration overlay bounds, normalized 0..=1000 along the edge.
-/// The renderer draws the accent range between `start` and `end`, a faint
-/// protected zone outside it, and a laser line at `cursor` when present.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VisualCalibration {
-    /// Calibration draft session that produced this cue. Zero for passive
-    /// renderer fixtures and older producers.
-    #[serde(default)]
-    pub session: u64,
-    pub start: u16,
-    pub end: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_start: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_end: Option<u16>,
-}
-
-impl VisualCalibration {
-    pub fn valid(self) -> bool {
-        self.start < self.end
-            && self.end <= 1000
-            && self.cursor.is_none_or(|cursor| cursor <= 1000)
-            && match (self.peer_start, self.peer_end) {
-                (Some(start), Some(end)) => start < end && end <= 1000,
-                (None, None) => true,
-                _ => false,
-            }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,8 +54,6 @@ pub struct VisualCue {
     pub x: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<VisualCalibration>,
     pub duration_ms: u32,
 }
 
@@ -102,7 +66,6 @@ impl VisualCue {
             side: Some(side),
             x: None,
             y: None,
-            calibration: None,
             duration_ms: VISUAL_EDGE_FLASH_MS,
         }
     }
@@ -115,7 +78,6 @@ impl VisualCue {
             side: Some(side),
             x: Some(x),
             y: Some(y),
-            calibration: None,
             duration_ms: VISUAL_RING_MS,
         }
     }
@@ -128,26 +90,7 @@ impl VisualCue {
             side: None,
             x: None,
             y: None,
-            calibration: None,
             duration_ms: VISUAL_EDGE_FLASH_MS,
-        }
-    }
-
-    pub fn calibration(
-        sequence: u64,
-        output: u16,
-        side: Side,
-        calibration: VisualCalibration,
-    ) -> Self {
-        Self {
-            sequence,
-            kind: VisualCueKind::Calibration,
-            output,
-            side: Some(side),
-            x: None,
-            y: None,
-            calibration: Some(calibration),
-            duration_ms: VISUAL_CALIBRATION_MS,
         }
     }
 
@@ -160,12 +103,6 @@ impl VisualCue {
                 VisualCueKind::Enter => self.side.is_some() && self.x.is_some() && self.y.is_some(),
                 VisualCueKind::IdentifyScreen => {
                     self.side.is_none() && self.x.is_none() && self.y.is_none()
-                }
-                VisualCueKind::Calibration => {
-                    self.side.is_some()
-                        && self.x.is_none()
-                        && self.y.is_none()
-                        && self.calibration.is_some_and(VisualCalibration::valid)
                 }
             }
     }
@@ -302,45 +239,6 @@ mod tests {
         let mut identify = VisualCue::identify_screen(3, 0);
         identify.side = Some(Side::Top);
         assert!(!identify.valid());
-    }
-
-    #[test]
-    fn calibration_cues_require_ordered_normalized_ranges() {
-        let cue = VisualCue::calibration(
-            1,
-            2,
-            Side::Right,
-            VisualCalibration {
-                session: 1,
-                start: 120,
-                end: 880,
-                cursor: Some(500),
-                peer_start: None,
-                peer_end: None,
-            },
-        );
-        assert!(cue.valid());
-        let json = serde_json::to_string(&cue).expect("serialize");
-        assert!(json.contains("\"calibration\""));
-        let mut invalid = cue.clone();
-        invalid.calibration = Some(VisualCalibration {
-            session: 1,
-            start: 900,
-            end: 100,
-            cursor: None,
-            peer_start: None,
-            peer_end: None,
-        });
-        assert!(!invalid.valid());
-        invalid.calibration = Some(VisualCalibration {
-            session: 1,
-            start: 100,
-            end: 900,
-            cursor: Some(1001),
-            peer_start: None,
-            peer_end: None,
-        });
-        assert!(!invalid.valid());
     }
 
     #[test]

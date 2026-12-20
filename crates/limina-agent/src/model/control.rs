@@ -9,7 +9,12 @@ pub(super) fn command_timeout(command: &Command) -> Duration {
         | Command::StatusSubscribe
         | Command::Shutdown
         | Command::PrepareQuit
-        | Command::ReadNodeLog { .. } => Duration::from_secs(2),
+        | Command::ReadNodeLog { .. }
+        | Command::CalibrationOpen { .. }
+        | Command::CalibrationDraft { .. }
+        | Command::CalibrationPointer { .. }
+        | Command::CalibrationGesture { .. }
+        | Command::CalibrationAction { .. } => Duration::from_secs(2),
         _ => Duration::from_secs(40),
     }
 }
@@ -21,7 +26,10 @@ fn connect_error(socket: &Path, err: std::io::Error) -> String {
     )
 }
 
-async fn exchange(client: &mut ControlClient, command: &Command) -> Result<Reply, String> {
+pub(super) async fn exchange(
+    client: &mut ControlClient,
+    command: &Command,
+) -> Result<Reply, String> {
     let line = serde_json::to_string(command).map_err(|_| t(Key::ErrorInvalidReply).to_owned())?;
     client
         .write_line(&line)
@@ -40,6 +48,35 @@ pub(super) async fn control(socket: &Path, command: &Command) -> Result<Reply, S
     control_with_backend(socket, command)
         .await
         .map(|(reply, _)| reply)
+}
+
+/// Send idempotent calibration updates over one persistent control connection.
+/// A broken connection is reconnected once; stale queued updates are already
+/// collapsed to latest-wins by the caller's outbox.
+pub(super) async fn calibration_command(
+    socket: &Path,
+    client: &mut Option<ControlClient>,
+    command: &Command,
+) -> Result<Reply, String> {
+    tokio::time::timeout(command_timeout(command), async {
+        if client.is_none() {
+            let (connected, _backend) = connect_control(socket).await?;
+            *client = Some(connected);
+        }
+        let Some(active) = client.as_mut() else {
+            return Err(t(Key::ErrorDaemonTimeout).to_owned());
+        };
+        if let Ok(reply) = exchange(active, command).await {
+            return Ok(reply);
+        }
+        *client = None;
+        let (mut fresh, _backend) = connect_control(socket).await?;
+        let reply = exchange(&mut fresh, command).await?;
+        *client = Some(fresh);
+        Ok(reply)
+    })
+    .await
+    .map_err(|_| t(Key::ErrorDaemonTimeout).to_owned())?
 }
 
 pub(super) async fn control_with_backend(

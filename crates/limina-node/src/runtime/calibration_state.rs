@@ -1,19 +1,21 @@
-//! One global calibration session and canonical seam drafts.
+//! One network-wide calibration session with per-endpoint range ownership.
 //!
-//! The session opener serializes drafts: it validates one owner/range/seam
-//! tuple, assigns the session sequence, and broadcasts the canonical entry.
-//! Other nodes only apply entries received from that opener. Drafts are
-//! transient, bounded, and never persisted.
+//! Every seam has two independent sides. An endpoint may only replace the
+//! range it owns; the other endpoint's latest revision is preserved. Drafts
+//! are transient, bounded, and never persisted directly. Saving converts the
+//! combined table to `SeamCalibration` entries in the topology.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use limina_mesh::CalibrationSessionId as SessionId;
-use limina_proto::{PeerId, SeamKey, TopologyEdge};
+use limina_proto::{PeerId, SeamCalibration, SeamEnd, SeamKey, TopologyEdge};
 
 /// Hard ceiling for the live table. The per-topology ceiling is derived from
 /// the current edge count and is usually much smaller.
 pub(super) const MAX_DRAFT_ENTRIES: usize = 4096;
 const MAX_CLOSED_SESSIONS: usize = 256;
+pub(super) const RANGE_MIN: u16 = 0;
+pub(super) const RANGE_MAX: u16 = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Session {
@@ -22,32 +24,51 @@ pub(super) struct Session {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct DraftRange {
-    pub u0: u16,
-    pub u1: u16,
-    pub v0: u16,
-    pub v1: u16,
+pub(super) struct SideRange {
+    pub start: u16,
+    pub end: u16,
+    pub revision: u64,
+}
+
+impl Default for SideRange {
+    fn default() -> Self {
+        Self {
+            start: RANGE_MIN,
+            end: RANGE_MAX,
+            revision: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Draft {
+    pub first: SideRange,
+    pub second: SideRange,
+}
+
+/// Compatibility helper for callers that need the full four-value view.
+impl Draft {
+    #[cfg(test)]
+    pub(super) fn full_range(&self) -> (u16, u16, u16, u16) {
+        (
+            self.first.start,
+            self.first.end,
+            self.second.start,
+            self.second.end,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DraftFrame<'a> {
     pub network: &'a str,
     pub id: SessionId,
-    pub seq: u64,
     pub owner: PeerId,
     pub seam: &'a SeamKey,
-    pub range: DraftRange,
+    pub start: u16,
+    pub end: u16,
+    pub revision: u64,
     pub active: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Draft {
-    pub owner: PeerId,
-    pub seq: u64,
-    pub u0: u16,
-    pub u1: u16,
-    pub v0: u16,
-    pub v1: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,22 +78,17 @@ pub(super) enum CalibrationStateError {
     SessionMismatch,
     NetworkMismatch,
     SessionClosed,
-    SequenceOverflow,
-    #[allow(dead_code)]
-    NotSessionOwner,
     UnknownSeam,
     NotSeamEndpoint,
     InvalidRange,
     TableFull,
-    StaleSequence,
+    StaleRevision,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct CalibrationState {
     session: Option<Session>,
     drafts: HashMap<SeamKey, Draft>,
-    touched: HashSet<SeamKey>,
-    next_seq: u64,
     closed: VecDeque<SessionId>,
 }
 
@@ -81,14 +97,13 @@ impl CalibrationState {
         self.session.as_ref()
     }
 
-    #[allow(dead_code)]
     pub(super) fn drafts(&self) -> &HashMap<SeamKey, Draft> {
         &self.drafts
     }
 
-    #[allow(dead_code)]
-    pub(super) fn touched(&self) -> &HashSet<SeamKey> {
-        &self.touched
+    #[cfg(test)]
+    pub(super) fn draft(&self, seam: &SeamKey) -> Option<&Draft> {
+        self.drafts.get(seam)
     }
 
     pub(super) fn open(
@@ -100,6 +115,9 @@ impl CalibrationState {
         if self.session.is_some() {
             return Err(CalibrationStateError::SessionActive);
         }
+        if id.counter == 0 || id.boot == 0 {
+            return Err(CalibrationStateError::InvalidRange);
+        }
         if self.closed.contains(&id) {
             return Err(CalibrationStateError::SessionClosed);
         }
@@ -107,8 +125,6 @@ impl CalibrationState {
             return Err(CalibrationStateError::SessionMismatch);
         }
         self.drafts.clear();
-        self.touched.clear();
-        self.next_seq = 0;
         self.session = Some(Session {
             network: network.into(),
             id,
@@ -116,11 +132,89 @@ impl CalibrationState {
         Ok(())
     }
 
+    /// Insert full-edge default drafts for every seam currently in topology.
+    pub(super) fn seed_edges(&mut self, edges: &[TopologyEdge]) {
+        if self.session.is_none() {
+            return;
+        }
+        let limit = Self::table_limit(edges.len());
+        for edge in edges {
+            let Some(key) = seam_key_for_edge(edge) else {
+                continue;
+            };
+            if self.drafts.contains_key(&key) {
+                continue;
+            }
+            if self.drafts.len() >= limit {
+                break;
+            }
+            self.drafts.insert(key, Draft::default());
+        }
+    }
+
+    /// Load persisted alignments over the full-edge defaults. Stale geometry is
+    /// filtered by the runtime before this method is called.
+    pub(super) fn seed_calibrations(&mut self, calibrations: &[SeamCalibration]) {
+        if self.session.is_none() {
+            return;
+        }
+        for calibration in calibrations {
+            let Some(draft) = self.drafts.get_mut(&calibration.key) else {
+                continue;
+            };
+            let normalize = |value: f64, extent: f64| -> Option<u16> {
+                if !value.is_finite() || !extent.is_finite() || extent <= 0.0 {
+                    return None;
+                }
+                Some(((value / extent) * 1000.0).round().clamp(0.0, 1000.0) as u16)
+            };
+            let min_units = |extent: f64| -> u16 {
+                let min_px = (extent * 0.1).max(80.0).min(extent);
+                ((min_px * 1000.0) / extent).ceil().clamp(1.0, 1000.0) as u16
+            };
+            let widen = |start: u16, end: u16, min: u16| -> (u16, u16) {
+                if end <= start {
+                    return (start, end);
+                }
+                if end - start >= min {
+                    return (start, end);
+                }
+                if start.saturating_add(min) <= 1000 {
+                    (start, start + min)
+                } else {
+                    (1000_u16.saturating_sub(min), 1000)
+                }
+            };
+            let u_extent = calibration
+                .geometry
+                .first
+                .along_extent(calibration.key.first.side);
+            let v_extent = calibration
+                .geometry
+                .second
+                .along_extent(calibration.key.second.side);
+            let (Some(u0), Some(u1), Some(v0), Some(v1)) = (
+                normalize(calibration.u0, u_extent),
+                normalize(calibration.u1, u_extent),
+                normalize(calibration.v0, v_extent),
+                normalize(calibration.v1, v_extent),
+            ) else {
+                continue;
+            };
+            if u0 < u1 && v0 < v1 {
+                let (u0, u1) = widen(u0, u1, min_units(u_extent));
+                let (v0, v1) = widen(v0, v1, min_units(v_extent));
+                draft.first.start = u0;
+                draft.first.end = u1;
+                draft.second.start = v0;
+                draft.second.end = v1;
+            }
+        }
+    }
+
     pub(super) fn close(&mut self) -> Option<Session> {
         let session = self.session.take()?;
         self.drafts.clear();
-        self.touched.clear();
-        self.next_seq = 0;
         if self.closed.len() == MAX_CLOSED_SESSIONS {
             self.closed.pop_front();
         }
@@ -128,42 +222,16 @@ impl CalibrationState {
         Some(session)
     }
 
-    pub(super) fn counter_closed(&self, counter: u64) -> bool {
-        self.closed.iter().any(|id| id.counter == counter)
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn is_closed(&self, id: SessionId) -> bool {
-        self.closed.contains(&id)
-    }
-
-    /// End the session when its opener is no longer online. The caller
-    /// supplies the verified member view.
-    #[allow(dead_code)]
-    pub(super) fn reconcile_membership(&mut self, online: &[PeerId]) -> bool {
-        let Some(session) = self.session.as_ref() else {
-            return false;
-        };
-        if online.contains(&session.id.opened_by) {
-            return false;
-        }
-        self.close().is_some()
+    pub(super) fn is_closed(&self, id: &SessionId) -> bool {
+        self.closed.contains(id)
     }
 
     pub(super) fn table_limit(edge_count: usize) -> usize {
         edge_count.clamp(64, MAX_DRAFT_ENTRIES)
     }
 
-    pub(super) fn next_sequence(&mut self) -> Result<u64, CalibrationStateError> {
-        self.next_seq = self
-            .next_seq
-            .checked_add(1)
-            .ok_or(CalibrationStateError::SequenceOverflow)?;
-        Ok(self.next_seq)
-    }
-
-    /// Apply one canonical entry. The opener calls this after assigning
-    /// `seq`; a passive node applies the same tuple from the opener wire.
+    /// Apply one owner-scoped edit. Only the owner's own endpoint range is
+    /// replaced; the sibling endpoint range and revision stay untouched.
     pub(super) fn apply_draft(
         &mut self,
         frame: DraftFrame<'_>,
@@ -172,10 +240,11 @@ impl CalibrationState {
         let DraftFrame {
             network,
             id,
-            seq,
             owner,
             seam,
-            range,
+            start,
+            end,
+            revision,
             active,
         } = frame;
         let session = self
@@ -195,57 +264,69 @@ impl CalibrationState {
             return Err(CalibrationStateError::NotSeamEndpoint);
         }
         if !active {
-            return Ok(match self.drafts.get(seam) {
-                Some(current) if current.owner == owner && seq >= current.seq => {
-                    self.drafts.remove(seam);
-                    None
-                }
-                _ => None,
-            });
+            return Ok(None);
         }
-        if !valid_range(range.u0, range.u1, range.v0, range.v1) {
+        if start >= end || end > RANGE_MAX {
             return Err(CalibrationStateError::InvalidRange);
         }
-        if let Some(current) = self.drafts.get(seam)
-            && seq <= current.seq
-        {
-            return Err(CalibrationStateError::StaleSequence);
-        }
-        if self.drafts.len() >= Self::table_limit(edges.len()) && !self.drafts.contains_key(seam) {
+        let current_revision = match self.drafts.get(seam) {
+            Some(existing) if owner == seam.first.peer => Some(existing.first.revision),
+            Some(existing) => Some(existing.second.revision),
+            None => None,
+        };
+        if let Some(current) = current_revision {
+            if revision <= current {
+                return Err(CalibrationStateError::StaleRevision);
+            }
+        } else if self.drafts.len() >= Self::table_limit(edges.len()) {
             return Err(CalibrationStateError::TableFull);
         }
-        let draft = Draft {
-            owner,
-            seq,
-            u0: range.u0,
-            u1: range.u1,
-            v0: range.v0,
-            v1: range.v1,
+        let draft = self.drafts.entry(seam.clone()).or_default();
+        let side = if owner == seam.first.peer {
+            &mut draft.first
+        } else {
+            &mut draft.second
         };
-        self.drafts.insert(seam.clone(), draft.clone());
-        self.touched.insert(seam.clone());
-        Ok(Some(draft))
+        side.start = start;
+        side.end = end;
+        side.revision = revision;
+        Ok(Some(*draft))
     }
 
-    #[allow(dead_code)]
-    pub(super) fn validate_source(
-        &self,
-        sender: PeerId,
-        origin: PeerId,
-    ) -> Result<(), CalibrationStateError> {
-        let session = self
-            .session
-            .as_ref()
-            .ok_or(CalibrationStateError::NoSession)?;
-        if sender != origin || session.id.opened_by != origin {
-            return Err(CalibrationStateError::NotSessionOwner);
+    #[cfg(test)]
+    pub(super) fn clear_owner(&mut self, seam: &SeamKey, owner: PeerId) -> bool {
+        let Some(draft) = self.drafts.get_mut(seam) else {
+            return false;
+        };
+        if owner == seam.first.peer {
+            draft.first = SideRange::default();
+            true
+        } else if owner == seam.second.peer {
+            draft.second = SideRange::default();
+            true
+        } else {
+            false
         }
-        Ok(())
     }
 }
 
-pub(super) fn valid_range(u0: u16, u1: u16, v0: u16, v1: u16) -> bool {
-    u0 < u1 && u1 <= 1000 && v0 < v1 && v1 <= 1000
+pub(super) fn seam_key_for_edge(edge: &TopologyEdge) -> Option<SeamKey> {
+    if edge.from == edge.to {
+        return None;
+    }
+    let side = edge.side;
+    let other = side.opposite();
+    let from = SeamEnd {
+        peer: edge.from,
+        output: edge.from_output,
+        side,
+    };
+    let to = SeamEnd {
+        peer: edge.to,
+        output: edge.to_output,
+        side: other,
+    };
+    Some(SeamKey::new(from, to))
 }
 
 fn seam_exists(edges: &[TopologyEdge], seam: &SeamKey) -> bool {
@@ -271,7 +352,7 @@ fn seam_exists(edges: &[TopologyEdge], seam: &SeamKey) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use limina_proto::{SeamEnd, Side};
+    use limina_proto::{PeerId, SeamEnd, Side, TopologyEdge};
 
     fn peer(byte: u8) -> PeerId {
         PeerId([byte; 16])
@@ -293,13 +374,22 @@ mod tests {
     }
 
     fn edges() -> Vec<TopologyEdge> {
-        vec![TopologyEdge {
-            from: peer(1),
-            side: Side::Right,
-            to: peer(2),
-            from_output: 0,
-            to_output: 0,
-        }]
+        vec![
+            TopologyEdge {
+                from: peer(1),
+                side: Side::Right,
+                to: peer(2),
+                from_output: 0,
+                to_output: 0,
+            },
+            TopologyEdge {
+                from: peer(2),
+                side: Side::Left,
+                to: peer(1),
+                from_output: 0,
+                to_output: 0,
+            },
+        ]
     }
 
     fn id(counter: u64) -> SessionId {
@@ -313,98 +403,191 @@ mod tests {
     fn active_state() -> CalibrationState {
         let mut state = CalibrationState::default();
         state.open("net", id(1), peer(1)).expect("open");
+        state.seed_edges(&edges());
         state
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn frame(
-        seam: &SeamKey,
-        seq: u64,
-        owner: PeerId,
-        u0: u16,
-        u1: u16,
-        v0: u16,
-        v1: u16,
-        active: bool,
-    ) -> DraftFrame<'_> {
+    fn frame(seam: &SeamKey, owner: PeerId, start: u16, end: u16, revision: u64) -> DraftFrame<'_> {
         DraftFrame {
             network: "net",
             id: id(1),
-            seq,
             owner,
             seam,
-            range: DraftRange { u0, u1, v0, v1 },
-            active,
+            start,
+            end,
+            revision,
+            active: true,
         }
     }
 
     #[test]
-    fn membership_change_ends_the_session() {
+    fn opening_seeds_full_edge_defaults_for_every_seam() {
+        let state = active_state();
+        let draft = state.draft(&seam()).expect("default draft");
+        assert_eq!(draft.first, SideRange::default());
+        assert_eq!(draft.second, SideRange::default());
+        assert_eq!(draft.full_range(), (0, 1000, 0, 1000));
+        assert_eq!(state.drafts().len(), 1);
+    }
+
+    #[test]
+    fn saved_alignments_seed_exact_normalized_ranges() {
         let mut state = active_state();
-        assert!(!state.reconcile_membership(&[peer(1), peer(2)]));
-        assert!(state.reconcile_membership(&[peer(2), peer(3)]));
+        let geometry = limina_proto::GeometryFingerprint {
+            network_id: "net".to_owned(),
+            first: limina_proto::OutputFingerprint {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 1000,
+                scale_milli: 1000,
+            },
+            second: limina_proto::OutputFingerprint {
+                x: 1000,
+                y: 0,
+                width: 1000,
+                height: 1000,
+                scale_milli: 1000,
+            },
+        };
+        let calibration =
+            SeamCalibration::new(seam(), geometry, 200.0, 800.0, 250.0, 750.0).expect("valid");
+        state.seed_calibrations(&[calibration]);
+        let draft = state.draft(&seam()).expect("loaded draft");
+        assert_eq!(
+            draft.full_range(),
+            (200, 800, 250, 750),
+            "saved ranges reload without an extrapolation reset"
+        );
+    }
+
+    #[test]
+    fn zero_session_identity_is_rejected() {
+        let mut state = CalibrationState::default();
+        let zero_counter = SessionId {
+            opened_by: peer(1),
+            boot: 7,
+            counter: 0,
+        };
+        assert_eq!(
+            state.open("net", zero_counter, peer(1)),
+            Err(CalibrationStateError::InvalidRange)
+        );
+        let zero_boot = SessionId {
+            opened_by: peer(1),
+            boot: 0,
+            counter: 9,
+        };
+        assert_eq!(
+            state.open("net", zero_boot, peer(1)),
+            Err(CalibrationStateError::InvalidRange)
+        );
         assert!(state.session().is_none());
     }
 
     #[test]
-    fn canonical_entry_overwrites_the_same_seam() {
+    fn saved_minimum_pixel_span_rounds_up_to_remain_savable() {
         let mut state = active_state();
-        let first = state
-            .apply_draft(frame(&seam(), 1, peer(1), 10, 900, 20, 800, true), &edges())
-            .expect("first")
-            .expect("draft");
-        assert_eq!(first.owner, peer(1));
-        let second = state
-            .apply_draft(frame(&seam(), 2, peer(2), 30, 700, 40, 600, true), &edges())
-            .expect("second")
-            .expect("draft");
-        assert_eq!(second.owner, peer(2));
-        assert_eq!(state.drafts().len(), 1);
-        assert_eq!(state.touched().len(), 1);
+        let geometry = limina_proto::GeometryFingerprint {
+            network_id: "net".to_owned(),
+            first: limina_proto::OutputFingerprint {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 768,
+                scale_milli: 1000,
+            },
+            second: limina_proto::OutputFingerprint {
+                x: 1000,
+                y: 0,
+                width: 1000,
+                height: 768,
+                scale_milli: 1000,
+            },
+        };
+        let calibration =
+            SeamCalibration::new(seam(), geometry, 80.0, 160.0, 80.0, 160.0).expect("valid min");
+        state.seed_calibrations(&[calibration]);
+        let draft = state.draft(&seam()).expect("loaded draft");
+        assert!(
+            (draft.first.end - draft.first.start) as f64 / 1000.0 * 768.0 >= 80.0,
+            "reloaded normalized range must still satisfy the pixel minimum: {draft:?}"
+        );
+        assert!(
+            (draft.second.end - draft.second.start) as f64 / 1000.0 * 768.0 >= 80.0,
+            "both sides must preserve the pixel minimum: {draft:?}"
+        );
     }
 
     #[test]
-    fn stale_sequence_and_non_endpoint_are_rejected() {
+    fn opposite_endpoints_merge_independently_without_overwriting() {
         let mut state = active_state();
         state
-            .apply_draft(frame(&seam(), 5, peer(1), 10, 900, 20, 800, true), &edges())
-            .expect("draft");
+            .apply_draft(frame(&seam(), peer(1), 200, 800, 1), &edges())
+            .expect("first edit");
+        state
+            .apply_draft(frame(&seam(), peer(2), 100, 900, 1), &edges())
+            .expect("second edit");
+        let draft = state.draft(&seam()).expect("merged draft");
         assert_eq!(
-            state.apply_draft(frame(&seam(), 5, peer(1), 10, 900, 20, 800, true), &edges()),
-            Err(CalibrationStateError::StaleSequence)
+            draft.first,
+            SideRange {
+                start: 200,
+                end: 800,
+                revision: 1
+            }
         );
         assert_eq!(
-            state.apply_draft(frame(&seam(), 7, peer(3), 10, 900, 20, 800, true), &edges()),
+            draft.second,
+            SideRange {
+                start: 100,
+                end: 900,
+                revision: 1
+            }
+        );
+    }
+
+    #[test]
+    fn same_owner_stale_or_equal_revision_is_rejected() {
+        let mut state = active_state();
+        state
+            .apply_draft(frame(&seam(), peer(1), 200, 800, 5), &edges())
+            .expect("edit");
+        assert_eq!(
+            state.apply_draft(frame(&seam(), peer(1), 100, 900, 5), &edges()),
+            Err(CalibrationStateError::StaleRevision)
+        );
+        assert_eq!(
+            state.apply_draft(frame(&seam(), peer(1), 100, 900, 4), &edges()),
+            Err(CalibrationStateError::StaleRevision)
+        );
+        assert!(
+            state
+                .apply_draft(frame(&seam(), peer(1), 100, 900, 6), &edges())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn non_endpoint_cannot_edit_a_seam() {
+        let mut state = active_state();
+        assert_eq!(
+            state.apply_draft(frame(&seam(), peer(3), 10, 900, 1), &edges()),
             Err(CalibrationStateError::NotSeamEndpoint)
         );
     }
 
     #[test]
-    fn inactive_only_clears_the_current_owner() {
+    fn malformed_ranges_and_unknown_seams_are_rejected_without_mutation() {
         let mut state = active_state();
-        state
-            .apply_draft(frame(&seam(), 1, peer(1), 10, 900, 20, 800, true), &edges())
-            .expect("draft");
         assert_eq!(
-            state
-                .apply_draft(frame(&seam(), 2, peer(2), 0, 0, 0, 0, false), &edges())
-                .expect("ignored"),
-            None
+            state.apply_draft(frame(&seam(), peer(1), 5, 5, 1), &edges()),
+            Err(CalibrationStateError::InvalidRange)
         );
-        assert_eq!(state.drafts().len(), 1);
         assert_eq!(
-            state
-                .apply_draft(frame(&seam(), 2, peer(1), 0, 0, 0, 0, false), &edges())
-                .expect("clear"),
-            None
+            state.apply_draft(frame(&seam(), peer(1), 0, 1001, 1), &edges()),
+            Err(CalibrationStateError::InvalidRange)
         );
-        assert!(state.drafts().is_empty());
-        assert!(state.touched().contains(&seam()));
-    }
-
-    #[test]
-    fn malformed_second_side_is_rejected() {
-        let mut state = active_state();
         let bad = SeamKey::new(
             SeamEnd {
                 peer: peer(1),
@@ -418,105 +601,10 @@ mod tests {
             },
         );
         assert_eq!(
-            state.apply_draft(frame(&bad, 1, peer(1), 10, 900, 20, 800, true), &edges()),
+            state.apply_draft(frame(&bad, peer(1), 10, 900, 1), &edges()),
             Err(CalibrationStateError::UnknownSeam)
         );
-    }
-
-    #[test]
-    fn source_must_be_the_session_opener() {
-        let state = active_state();
-        assert!(state.validate_source(peer(1), peer(1)).is_ok());
-        assert_eq!(
-            state.validate_source(peer(2), peer(1)),
-            Err(CalibrationStateError::NotSessionOwner)
-        );
-    }
-
-    #[test]
-    fn a_full_table_rejects_new_seams_but_allows_overwrite() {
-        let mut state = active_state();
-        let mut edges = Vec::new();
-        let mut seams = Vec::new();
-        for i in 2..=65u8 {
-            let seam = SeamKey::new(
-                SeamEnd {
-                    peer: peer(1),
-                    output: 0,
-                    side: Side::Right,
-                },
-                SeamEnd {
-                    peer: peer(i),
-                    output: 0,
-                    side: Side::Left,
-                },
-            );
-            edges.push(TopologyEdge {
-                from: peer(1),
-                side: Side::Right,
-                to: peer(i),
-                from_output: 0,
-                to_output: 0,
-            });
-            seams.push(seam);
-        }
-        for (index, seam) in seams.iter().enumerate() {
-            state
-                .apply_draft(
-                    frame(seam, index as u64 + 1, peer(1), 10, 900, 20, 800, true),
-                    &edges,
-                )
-                .expect("fill");
-        }
-        assert_eq!(state.drafts().len(), 64);
-        let extra = SeamKey::new(
-            SeamEnd {
-                peer: peer(1),
-                output: 0,
-                side: Side::Right,
-            },
-            SeamEnd {
-                peer: peer(66),
-                output: 0,
-                side: Side::Left,
-            },
-        );
-        let mut extra_edges = edges[..63].to_vec();
-        extra_edges.push(TopologyEdge {
-            from: peer(1),
-            side: Side::Right,
-            to: peer(66),
-            from_output: 0,
-            to_output: 0,
-        });
-        assert_eq!(
-            state.apply_draft(
-                frame(&extra, 100, peer(1), 10, 900, 20, 800, true),
-                &extra_edges
-            ),
-            Err(CalibrationStateError::TableFull)
-        );
-        assert_eq!(state.drafts().len(), 64);
-        assert!(
-            state
-                .apply_draft(
-                    frame(&seams[0], 101, peer(2), 30, 700, 40, 600, true),
-                    &edges
-                )
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn range_and_table_limits_are_explicit() {
-        let mut state = active_state();
-        assert_eq!(
-            state.apply_draft(frame(&seam(), 1, peer(1), 9, 9, 0, 10, true), &edges()),
-            Err(CalibrationStateError::InvalidRange)
-        );
-        assert_eq!(CalibrationState::table_limit(0), 64);
-        assert_eq!(CalibrationState::table_limit(100), 100);
-        assert_eq!(CalibrationState::table_limit(usize::MAX), MAX_DRAFT_ENTRIES);
+        assert_eq!(state.draft(&seam()).expect("draft"), &Draft::default());
     }
 
     #[test]
@@ -524,7 +612,7 @@ mod tests {
         let mut state = active_state();
         let first = id(1);
         state.close().expect("close");
-        assert!(state.is_closed(first));
+        assert!(state.is_closed(&first));
         assert_eq!(
             state.open("net", first, peer(1)),
             Err(CalibrationStateError::SessionClosed)
@@ -533,15 +621,31 @@ mod tests {
             state.open("net", id(counter), peer(1)).expect("open");
             state.close().expect("close");
         }
-        assert!(!state.is_closed(first));
+        assert!(!state.is_closed(&first));
     }
+
     #[test]
-    fn a_closed_counter_cannot_be_reused_by_another_peer() {
+    fn clear_owner_resets_only_that_endpoints_range() {
         let mut state = active_state();
-        let first = id(1);
-        state.close().expect("close");
-        assert!(state.counter_closed(1));
-        assert!(!state.counter_closed(2));
-        let _ = first;
+        state
+            .apply_draft(frame(&seam(), peer(1), 200, 800, 2), &edges())
+            .expect("first");
+        state
+            .apply_draft(frame(&seam(), peer(2), 100, 900, 3), &edges())
+            .expect("second");
+        assert!(state.clear_owner(&seam(), peer(1)));
+        assert_eq!(
+            state.draft(&seam()).expect("draft").first,
+            SideRange::default()
+        );
+        assert_eq!(
+            state.draft(&seam()).expect("draft").second,
+            SideRange {
+                start: 100,
+                end: 900,
+                revision: 3
+            }
+        );
+        assert!(!state.clear_owner(&seam(), peer(3)));
     }
 }

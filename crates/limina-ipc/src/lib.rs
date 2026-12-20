@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Version of the daemon/client control protocol. Clients send
 /// [`Command::Hello`] before any operational command on every new connection.
-pub const IPC_PROTOCOL_VERSION: u16 = 5;
+pub const IPC_PROTOCOL_VERSION: u16 = 6;
 
 /// Human-readable message returned when an upgraded or stale client speaks a
 /// different control protocol version.
@@ -59,10 +59,9 @@ pub use transport::{
 #[cfg(windows)]
 pub use transport::{connect_privileged, connect_user, verify_authenticode};
 pub use visual::{
-    VISUAL_CALIBRATION_MS, VISUAL_CUE_BLUE, VISUAL_CUE_GREEN, VISUAL_CUE_RED, VISUAL_EDGE_FLASH_MS,
-    VISUAL_EDGE_THICKNESS, VISUAL_RING_MS, VISUAL_RING_RADIUS, VISUAL_RING_STROKE,
-    VisualCalibration, VisualCue, VisualCueKind, VisualRect, cue_alpha, edge_flash_rect,
-    edge_point, ring_radius,
+    VISUAL_CUE_BLUE, VISUAL_CUE_GREEN, VISUAL_CUE_RED, VISUAL_EDGE_FLASH_MS, VISUAL_EDGE_THICKNESS,
+    VISUAL_RING_MS, VISUAL_RING_RADIUS, VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect,
+    cue_alpha, edge_flash_rect, edge_point, ring_radius,
 };
 
 /// Resolve the daemon control endpoint. `LIMINA_CONTROL_SOCKET` overrides
@@ -284,26 +283,27 @@ pub enum Command {
     ReadNodeLog {
         max_lines: u16,
     },
-    /// Live draft for a seam editor. Values are normalized 0..=1000 along the
-    /// two edges. The daemon publishes a passive local cue and relays the
-    /// draft over the encrypted mesh; it never persists these values.
-    CalibrationPreview {
+    /// Open a network-wide calibration session for every online output.
+    CalibrationOpen {
+        session: u64,
+    },
+    /// Edit the submitting peer's own side of one seam. `start` and `end` are
+    /// normalized 0..=1000 along the local edge. `revision` is the
+    /// submitting peer's monotonic revision for its side of this seam.
+    CalibrationDraft {
         session: u64,
         seam: SeamKey,
-        u0: u16,
-        u1: u16,
-        v0: u16,
-        v1: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cursor: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        x_norm: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        y_norm: Option<u16>,
+        start: u16,
+        end: u16,
+        revision: u64,
     },
-    /// End a live calibration draft and clear its overlays.
-    CalibrationEnd {
+    /// Report actual pointer movement on one local output while calibration
+    /// is active. Coordinates are normalized 0..=1000.
+    CalibrationPointer {
         session: u64,
+        output: u16,
+        x_norm: u16,
+        y_norm: u16,
     },
     /// Temporarily suppress edge switching while a calibration handle is
     /// being dragged. This is transient and never persisted.
@@ -311,7 +311,7 @@ pub enum Command {
         session: u64,
         dragging: bool,
     },
-    /// Ask the peer's editor to save, reset, or cancel the shared draft.
+    /// Ask the session opener to save, reset, or cancel the shared draft.
     CalibrationAction {
         session: u64,
         action: String,
@@ -635,10 +635,32 @@ pub struct NetworkSyncError {
     pub timestamp_ms: u64,
 }
 
+/// One seam draft in the authoritative calibration session table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CalibrationRequest {
-    pub session: u64,
-    pub action: String,
+pub struct CalibrationSeamDraftView {
+    pub seam_key: SeamKey,
+    /// Range on the canonical first endpoint's side, normalized 0..=1000.
+    pub u0: u16,
+    pub u1: u16,
+    /// Range on the canonical second endpoint's side, normalized 0..=1000.
+    pub v0: u16,
+    pub v1: u16,
+    /// Revision of the local agent's currently owned side when this status
+    /// belongs to an endpoint; otherwise the highest side revision.
+    #[serde(default)]
+    pub seq: u64,
+}
+
+/// Network-wide calibration session and full active draft table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationSessionView {
+    pub session_id: u64,
+    pub opened_by: String,
+    pub network: String,
+    #[serde(default)]
+    pub drafts: Vec<CalibrationSeamDraftView>,
+    #[serde(default)]
+    pub pointer: Option<CalibrationPointerView>,
 }
 
 /// Network-wide active pointer position, normalized per output.
@@ -649,6 +671,18 @@ pub struct CalibrationPointerView {
     pub x_norm: u16,
     pub y_norm: u16,
     pub seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationErrorView {
+    Conflict,
+    InvalidRange,
+    StaleRevision,
+    TableFull,
+    GeometryUnavailable,
+    NotOwner,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,13 +723,13 @@ pub struct Status {
     /// Most recent passive visual cue for local overlay renderers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_cue: Option<VisualCue>,
+    /// Authoritative network-wide seam calibration session, including all
+    /// active draft ranges and the unique active pointer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration_request: Option<CalibrationRequest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration_pointer: Option<CalibrationPointerView>,
+    pub calibration_session: Option<CalibrationSessionView>,
     /// Last failed calibration save/commit, shown by the editor overlay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration_error: Option<String>,
+    pub calibration_error: Option<CalibrationErrorView>,
     /// Latest helper-process descriptors/handles sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_metrics: Option<HelperMetrics>,
@@ -1075,8 +1109,7 @@ mod tests {
                 enabled: true,
                 connected: true,
                 clipboard_enabled: false,
-                calibration_request: None,
-                calibration_pointer: None,
+                calibration_session: None,
                 calibration_error: None,
                 layout_revision: Some(3),
                 remote_unlock: true,

@@ -92,21 +92,24 @@ pub(crate) enum Event {
     },
     /// Latest helper descriptor/handle sample for diagnostics.
     HelperMetrics(limina_ipc::HelperMetrics),
-    /// Live seam-calibration draft from the editor.
-    CalibrationPreview {
+    /// Open a network-wide calibration session for all online outputs.
+    CalibrationOpen {
+        session: u64,
+    },
+    /// Edit the submitting node's own side range of one seam.
+    CalibrationDraft {
         session: u64,
         seam: SeamKey,
-        u0: u16,
-        u1: u16,
-        v0: u16,
-        v1: u16,
-        cursor: Option<u16>,
-        x_norm: Option<u16>,
-        y_norm: Option<u16>,
+        start: u16,
+        end: u16,
+        revision: u64,
     },
-    /// Clear one live seam-calibration draft.
-    CalibrationEnd {
+    /// Report local pointer movement on one output during calibration.
+    CalibrationPointer {
         session: u64,
+        output: u16,
+        x_norm: u16,
+        y_norm: u16,
     },
     /// Transient drag state for a live calibration draft.
     CalibrationGesture {

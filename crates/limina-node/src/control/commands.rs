@@ -232,36 +232,54 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
             Outcome::Reply(Reply::ok("edge cancel acknowledged", None))
         }
         command @ Command::Edge { .. } => edge(command, context).await,
-        Command::CalibrationPreview {
+        Command::CalibrationOpen { session } => {
+            let _ = context
+                .events
+                .send(Event::CalibrationOpen { session })
+                .await;
+            Outcome::Reply(Reply::ok("calibration session", None))
+        }
+        Command::CalibrationDraft {
             session,
             seam,
-            u0,
-            u1,
-            v0,
-            v1,
-            cursor,
+            start,
+            end,
+            revision,
+        } => {
+            if start >= end || end > 1000 {
+                return Outcome::Reply(Reply::error("invalid calibration range"));
+            }
+            let _ = context
+                .events
+                .send(Event::CalibrationDraft {
+                    session,
+                    seam,
+                    start,
+                    end,
+                    revision,
+                })
+                .await;
+            Outcome::Reply(Reply::ok("calibration draft", None))
+        }
+        Command::CalibrationPointer {
+            session,
+            output,
             x_norm,
             y_norm,
         } => {
+            if x_norm > 1000 || y_norm > 1000 {
+                return Outcome::Reply(Reply::error("invalid calibration pointer"));
+            }
             let _ = context
                 .events
-                .send(Event::CalibrationPreview {
+                .send(Event::CalibrationPointer {
                     session,
-                    seam,
-                    u0,
-                    u1,
-                    v0,
-                    v1,
-                    cursor,
+                    output,
                     x_norm,
                     y_norm,
                 })
                 .await;
-            Outcome::Reply(Reply::ok("calibration preview", None))
-        }
-        Command::CalibrationEnd { session } => {
-            let _ = context.events.send(Event::CalibrationEnd { session }).await;
-            Outcome::Reply(Reply::ok("calibration preview ended", None))
+            Outcome::Reply(Reply::ok("calibration pointer", None))
         }
         Command::CalibrationGesture { session, dragging } => {
             let _ = context

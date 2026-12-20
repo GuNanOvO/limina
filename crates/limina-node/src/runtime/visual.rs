@@ -11,28 +11,6 @@ pub(super) fn publish(runtime: &mut Runtime, cue: limina_ipc::VisualCue) {
     publish_any(runtime, cue);
 }
 
-/// Explicit calibration drafts are user-initiated and override the passive
-/// visual-cue preference; closing the editor clears them immediately.
-pub(super) fn publish_calibration(runtime: &mut Runtime, cue: limina_ipc::VisualCue) {
-    publish_any(runtime, cue);
-}
-
-pub(super) fn clear_calibration(runtime: &mut Runtime) {
-    let mut status = runtime
-        .shared_status
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if status
-        .visual_cue
-        .as_ref()
-        .is_some_and(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration)
-    {
-        status.visual_cue = None;
-        drop(status);
-        runtime.shared_status.mark_dirty();
-    }
-}
-
 fn publish_any(runtime: &mut Runtime, mut cue: limina_ipc::VisualCue) {
     // Runtime-level monotonic counter: expiry clears `status.visual_cue` but
     // must not reset the sequence seen by overlays and status watchers.

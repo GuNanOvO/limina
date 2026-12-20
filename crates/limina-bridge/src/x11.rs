@@ -34,8 +34,6 @@ const STATUS_POLL: Duration = Duration::from_millis(50);
 const REPORT_RETRY: Duration = Duration::from_millis(1000);
 /// Opaque accent rose used by the passive visual-cue overlay.
 const VISUAL_CUE_RGB: (u8, u8, u8) = (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE);
-const VISUAL_CALIBRATION_RGB: (u8, u8, u8) = (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE);
-const VISUAL_CALIBRATION_PROTECTED_RGB: (u8, u8, u8) = (145, 150, 165);
 const VISUAL_CUE_MAX_ALPHA: u8 = 255;
 const RING_SEGMENTS: usize = 48;
 /// XFixes 2.0 introduced `SetWindowShapeRegion` with `ShapeInput`.
@@ -375,14 +373,6 @@ pub struct CueFrame {
     pub bands: [VisualRect; 4],
     pub band_count: usize,
     pub ring: Option<RingShape>,
-    pub calibration: Option<CalibrationShape>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CalibrationShape {
-    pub protected: VisualRect,
-    pub band: VisualRect,
-    pub laser: Option<VisualRect>,
 }
 
 fn empty_rect() -> VisualRect {
@@ -410,21 +400,13 @@ pub fn cue_frame(cue: &VisualCue, output: VisualRect, elapsed_ms: u32) -> Option
     if !cue.valid() || !output.is_valid() || elapsed_ms >= cue.duration_ms {
         return None;
     }
-    let envelope = if cue.kind == VisualCueKind::Calibration {
-        1.0
-    } else {
-        cue_alpha(elapsed_ms, cue.duration_ms)
-    };
+    let envelope = cue_alpha(elapsed_ms, cue.duration_ms);
     if envelope <= 0.0 {
         return None;
     }
-    let alpha = if cue.kind == VisualCueKind::Calibration {
-        VISUAL_CUE_MAX_ALPHA
-    } else {
-        (envelope * f32::from(VISUAL_CUE_MAX_ALPHA))
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
+    let alpha = (envelope * f32::from(VISUAL_CUE_MAX_ALPHA))
+        .round()
+        .clamp(0.0, 255.0) as u8;
     if alpha == 0 {
         return None;
     }
@@ -434,10 +416,8 @@ pub fn cue_frame(cue: &VisualCue, output: VisualRect, elapsed_ms: u32) -> Option
         bands: [empty_rect(); 4],
         band_count: 0,
         ring: None,
-        calibration: None,
     };
     match cue.kind {
-        VisualCueKind::Calibration => return None,
         VisualCueKind::EdgeFlash => {
             push_band(&mut frame, output, cue.side?)?;
         }
@@ -480,11 +460,6 @@ impl VisualCueState {
     /// immediately and the sequence baseline resets so a later re-enable is
     /// accepted.
     pub fn observe(&mut self, enabled: bool, cue: Option<&VisualCue>, now: Instant) {
-        if cue.is_some_and(|cue| cue.kind == VisualCueKind::Calibration) {
-            self.active = None;
-            self.last_sequence = None;
-            return;
-        }
         let cue = if enabled { cue } else { None };
         let Some(cue) = cue else {
             self.active = None;
@@ -846,30 +821,6 @@ impl<'a, C: Connection + ?Sized> VisualOverlay<'a, C> {
                 .poly_fill_rectangle(self.window, self.draw_gc, &rects[..count])?;
         }
 
-        if let Some(calibration) = frame.calibration {
-            let draw_rect = |rect: VisualRect, color: (u8, u8, u8), alpha: u8| {
-                if let Some(local) = local_rect(rect, frame.window) {
-                    let pixel = argb_pixel_rgb(self.visual, color, alpha);
-                    let aux = ChangeGCAux::new().foreground(pixel);
-                    let _ = self.connection.change_gc(self.draw_gc, &aux);
-                    let _ =
-                        self.connection
-                            .poly_fill_rectangle(self.window, self.draw_gc, &[local]);
-                }
-            };
-            draw_rect(calibration.protected, VISUAL_CALIBRATION_PROTECTED_RGB, 70);
-            draw_rect(calibration.band, VISUAL_CALIBRATION_RGB, 220);
-            if let Some(laser) = calibration.laser {
-                let glow = VisualRect {
-                    width: laser.width + 2,
-                    height: laser.height + 2,
-                    x: laser.x.saturating_sub(1),
-                    y: laser.y.saturating_sub(1),
-                };
-                draw_rect(glow, VISUAL_CALIBRATION_RGB, 70);
-                draw_rect(laser, VISUAL_CALIBRATION_RGB, 255);
-            }
-        }
         if let Some(ring) = frame.ring
             && let Some(segments) = ring_segments(ring, frame.window)
         {
@@ -1546,30 +1497,10 @@ mod tests {
             side: None,
             x: None,
             y: None,
-            calibration: None,
             duration_ms: 350,
         };
         state.observe(true, Some(&invalid), t0 + Duration::from_millis(70));
         assert_eq!(state.active_sequence(), Some(5));
-    }
-
-    #[test]
-    fn calibration_cue_is_skipped_by_x11_bridge() {
-        let rect = visual_rect(100, 50, 1920, 1080);
-        let cue = VisualCue::calibration(
-            1,
-            0,
-            Side::Right,
-            limina_ipc::VisualCalibration {
-                session: 0,
-                start: 250,
-                end: 750,
-                cursor: Some(500),
-                peer_start: None,
-                peer_end: None,
-            },
-        );
-        assert!(cue_frame(&cue, rect, 0).is_none());
     }
 
     #[test]

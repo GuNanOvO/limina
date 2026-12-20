@@ -12,11 +12,13 @@ pub use limina_proto::{
 pub mod calibration;
 mod edge;
 mod layout;
+pub mod ray;
 mod topology;
 
 pub use calibration::*;
 pub use edge::*;
 pub use layout::*;
+pub use ray::*;
 pub use topology::*;
 
 #[cfg(test)]
