@@ -728,7 +728,12 @@ impl NetworkState {
                     topology.set_author(local);
                     true
                 }
-                _ => false,
+                Ok(None) => false,
+                Err(err) => {
+                    self.local_name = previous_name;
+                    self.topology = previous_topology;
+                    return Err(err.into());
+                }
             }
         };
         if changed && let Err(err) = self.persist_topology() {

@@ -1545,6 +1545,7 @@ impl Runtime {
             ));
             return;
         };
+        let previous_settings = self.settings.clone();
         let mut settings = self.settings.clone();
         settings.device_name = Some(name.clone());
         if let Err(err) = settings.save(&self.settings_path) {
@@ -1567,6 +1568,9 @@ impl Runtime {
         })
         .await;
         if let Err((_, err)) = persisted {
+            // The settings file was written first; restore it so a network
+            // topology failure cannot leave a half-applied device name.
+            let _ = previous_settings.save(&self.settings_path);
             let _ = reply.send(Reply::coded(ReplyCode::SettingsRejected, err));
             return;
         }
