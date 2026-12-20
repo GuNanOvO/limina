@@ -116,12 +116,38 @@ pub(crate) enum HelperCommand {
 /// Producers await capacity on this lane; the queue size is large enough for
 /// a normal focus transition burst.
 pub(crate) const CRITICAL_QUEUE: usize = 256;
+/// Upper bound for emergency commands deferred behind a full critical lane.
+/// Coalesced command classes do not consume extra slots; unique overflow is
+/// dropped with an error instead of growing without limit.
+pub(crate) const CRITICAL_RETRY_QUEUE: usize = 2048;
 
-#[derive(Default)]
 pub(crate) struct CriticalRetry {
     queue: std::sync::Mutex<VecDeque<HelperCommand>>,
-    notify: tokio::sync::Notify,
     running: AtomicBool,
+    recovery: tokio::sync::Notify,
+    cancel: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for CriticalRetry {
+    fn default() -> Self {
+        let (cancel, _) = tokio::sync::watch::channel(0);
+        Self {
+            queue: std::sync::Mutex::default(),
+            running: AtomicBool::default(),
+            recovery: tokio::sync::Notify::new(),
+            cancel,
+        }
+    }
+}
+
+impl CriticalRetry {
+    fn request_recovery(&self) {
+        self.recovery.notify_one();
+    }
+
+    pub(crate) async fn recovery_requested(&self) {
+        self.recovery.notified().await;
+    }
 }
 
 pub(crate) struct HelperHandle {
@@ -133,29 +159,53 @@ pub(crate) struct HelperHandle {
 
 impl HelperHandle {
     fn defer_critical(&self, command: HelperCommand) -> bool {
-        let mut queue = self
-            .critical_retry
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // These emergency commands are idempotent: one pending release/grab
-        // is enough, and coalescing prevents a key storm from growing the
-        // queue without losing the final state.
-        let coalesced = matches!(
-            command,
-            HelperCommand::ReleaseAll
-                | HelperCommand::ReleaseLocal
-                | HelperCommand::GrabLocal
-                | HelperCommand::LockWorkstation
-        ) && queue
-            .iter()
-            .any(|queued| std::mem::discriminant(queued) == std::mem::discriminant(&command));
-        if !coalesced {
-            queue.push_back(command);
+        // The queue lock serializes enqueue and drainer ownership so a
+        // concurrently enqueued retry can never be stranded after the
+        // forwarder clears its running flag.
+        let mut recovery = false;
+        let spawn = {
+            let mut queue = self
+                .critical_retry
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // These emergency commands are idempotent. Coalesce only with
+            // the newest queued command so alternating state changes keep
+            // their final ordering.
+            let coalesced = matches!(
+                command,
+                HelperCommand::ReleaseAll
+                    | HelperCommand::ReleaseLocal
+                    | HelperCommand::GrabLocal
+                    | HelperCommand::LockWorkstation
+            ) && queue.back().is_some_and(|queued| {
+                std::mem::discriminant(queued) == std::mem::discriminant(&command)
+            });
+            if !coalesced {
+                if queue.len() >= CRITICAL_RETRY_QUEUE {
+                    queue.clear();
+                    self.critical_retry
+                        .cancel
+                        .send_modify(|generation| *generation = generation.wrapping_add(1));
+                    tracing::error!(
+                        capacity = CRITICAL_RETRY_QUEUE,
+                        "helper critical retry queue full; dropping stale retries and requesting helper recovery"
+                    );
+                    recovery = true;
+                    false
+                } else {
+                    queue.push_back(command);
+                    !self.critical_retry.running.swap(true, Ordering::SeqCst)
+                }
+            } else {
+                !self.critical_retry.running.swap(true, Ordering::SeqCst)
+            }
+        };
+        if recovery {
+            self.critical_retry.request_recovery();
+            return false;
         }
-        drop(queue);
-        self.critical_retry.notify.notify_one();
-        if !self.critical_retry.running.swap(true, Ordering::SeqCst) {
+        if spawn {
             let sender = self.critical.clone();
             let retry = Arc::clone(&self.critical_retry);
             match tokio::runtime::Handle::try_current() {
@@ -164,6 +214,12 @@ impl HelperHandle {
                     return true;
                 }
                 Err(_) => {
+                    let mut queue = self
+                        .critical_retry
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    queue.clear();
                     self.critical_retry.running.store(false, Ordering::SeqCst);
                     return false;
                 }
@@ -190,29 +246,51 @@ impl HelperHandle {
 }
 
 async fn drain_critical_retries(sender: mpsc::Sender<HelperCommand>, retry: Arc<CriticalRetry>) {
+    let mut cancel = retry.cancel.subscribe();
     loop {
-        let notified = retry.notify.notified();
-        tokio::pin!(notified);
-        loop {
-            let command = {
-                let mut queue = retry
-                    .queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                queue.pop_front()
-            };
-            let Some(command) = command else { break };
-            if sender.send(command).await.is_err() {
-                retry.running.store(false, Ordering::SeqCst);
-                return;
+        let (command, generation) = {
+            let mut queue = retry
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match queue.pop_front() {
+                Some(command) => (Some(command), *cancel.borrow()),
+                None => {
+                    retry.running.store(false, Ordering::SeqCst);
+                    (None, *cancel.borrow())
+                }
             }
-        }
-        tokio::select! {
-            _ = notified => {}
-            _ = sender.closed() => {
-                retry.running.store(false, Ordering::SeqCst);
-                return;
-            }
+        };
+        let Some(command) = command else {
+            return;
+        };
+        let send = sender.send(command);
+        tokio::pin!(send);
+        let sent: Result<(), ()> = tokio::select! {
+            biased;
+            changed = cancel.wait_for(|value| *value != generation) => match changed {
+                Ok(_) => {
+                    tracing::warn!(
+                        "dropping stale helper critical retry after overflow recovery"
+                    );
+                    continue;
+                }
+                Err(_) => Err(()),
+            },
+            result = &mut send => result.map_err(|_| ()),
+        };
+        if sent.is_err() {
+            tracing::debug!("helper critical lane closed; dropping retry commands");
+            let mut queue = retry
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.clear();
+            retry
+                .cancel
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+            retry.running.store(false, Ordering::SeqCst);
+            return;
         }
     }
 }
@@ -488,6 +566,7 @@ pub(crate) struct HelperLoopConfig {
     pub(crate) require_signature: bool,
     pub(crate) session_source: HelperSessionSource,
     pub(crate) portable_helper: Option<PortableHelperHandle>,
+    pub(crate) critical_retry: Arc<CriticalRetry>,
 }
 
 pub(crate) struct HelperLoopChannels {
@@ -734,6 +813,11 @@ impl HelperLoopState {
             } else {
                 tokio::select! {
                     biased;
+                    _ = config.critical_retry.recovery_requested() => {
+                        tracing::warn!("helper critical queue overflow; reconnecting helper");
+                        while critical.try_recv().is_ok() {}
+                        Flow::Reconnect
+                    }
                     _ = async {
                         match session.release_deadline {
                             Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -844,7 +928,9 @@ impl HelperLoopState {
 }
 
 pub(crate) fn workspace_geometry(layout: &Arc<Mutex<Layout>>) -> (i32, i32, u16, u16) {
-    let graph = layout.lock().expect("layout mutex");
+    let graph = layout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_x = i32::MIN;
@@ -872,7 +958,7 @@ pub(crate) fn output_rect(
 ) -> Option<(i32, i32, u16, u16)> {
     layout
         .lock()
-        .expect("layout mutex")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .outputs()
         .iter()
         .find(|candidate| candidate.id == output)
@@ -1738,6 +1824,184 @@ mod inbound_input_tests {
 }
 
 #[cfg(test)]
+mod critical_retry_tests {
+    use super::{CRITICAL_RETRY_QUEUE, CriticalRetry, HelperCommand, HelperHandle};
+    use limina_proto::InputBatch;
+    use tokio::sync::mpsc;
+
+    fn helper_with(critical_capacity: usize) -> (HelperHandle, mpsc::Receiver<HelperCommand>) {
+        let (apply, _apply_rx) = mpsc::channel(8);
+        let (critical, critical_rx) = mpsc::channel(critical_capacity);
+        let (warp, _warp_rx) = mpsc::channel(8);
+        (
+            HelperHandle {
+                apply,
+                critical,
+                warp,
+                critical_retry: std::sync::Arc::new(CriticalRetry::default()),
+            },
+            critical_rx,
+        )
+    }
+
+    fn apply(seq: u64) -> HelperCommand {
+        HelperCommand::Apply(InputBatch {
+            epoch: 0,
+            seq,
+            events: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn critical_retry_queue_is_bounded_and_coalesces_emergency_commands() {
+        let (helper, _critical_rx) = helper_with(1);
+        assert!(helper.try_critical(HelperCommand::GrabLocal));
+        assert!(helper.try_critical(HelperCommand::ReleaseLocal));
+        for seq in 1..u64::from(CRITICAL_RETRY_QUEUE as u32) {
+            assert!(helper.try_critical(apply(seq)), "queued unique retry {seq}");
+        }
+        let queued = helper
+            .critical_retry
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert_eq!(queued, CRITICAL_RETRY_QUEUE);
+
+        // With the newest queued command being a non-emergency batch, a new
+        // emergency command overflows, drops stale retries, and requests
+        // helper session recovery instead of leaving a full queue to replay.
+        assert!(!helper.try_critical(HelperCommand::GrabLocal));
+        let queued = helper
+            .critical_retry
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert_eq!(queued, 0, "overflow must drop stale retries");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                helper.critical_retry.recovery_requested()
+            )
+            .await
+            .is_ok(),
+            "critical retry overflow must request helper recovery"
+        );
+        assert!(helper.try_critical(apply(0)));
+    }
+
+    #[tokio::test]
+    async fn critical_retry_forwarder_drains_coalesced_command_and_resets_running() {
+        let (helper, mut critical_rx) = helper_with(1);
+        assert!(helper.try_critical(HelperCommand::GrabLocal));
+        assert!(helper.try_critical(HelperCommand::ReleaseLocal));
+        assert!(helper.try_critical(HelperCommand::ReleaseLocal));
+        assert!(helper.try_critical(HelperCommand::GrabLocal));
+        let queued = helper
+            .critical_retry
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert_eq!(
+            queued, 2,
+            "alternating emergency commands must retain their final order"
+        );
+
+        assert!(matches!(
+            critical_rx.recv().await,
+            Some(HelperCommand::GrabLocal)
+        ));
+        assert!(matches!(
+            critical_rx.recv().await,
+            Some(HelperCommand::ReleaseLocal)
+        ));
+        assert!(matches!(
+            critical_rx.recv().await,
+            Some(HelperCommand::GrabLocal)
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while helper
+                .critical_retry
+                .running
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("critical retry forwarder did not reset running after drain");
+
+        assert!(helper.try_critical(HelperCommand::ReleaseAll));
+        assert!(matches!(
+            critical_rx.try_recv(),
+            Ok(HelperCommand::ReleaseAll)
+        ));
+        assert!(
+            !helper
+                .critical_retry
+                .running
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn critical_retry_overflow_cancels_inflight_and_drops_stale_queue() {
+        let (helper, mut critical_rx) = helper_with(1);
+        assert!(helper.try_critical(HelperCommand::GrabLocal));
+        assert!(helper.try_critical(apply(1)));
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !helper
+                .critical_retry
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drainer did not take the first retry");
+        for seq in 2..=(CRITICAL_RETRY_QUEUE as u64 + 1) {
+            assert!(helper.try_critical(apply(seq)));
+        }
+        assert!(!helper.try_critical(HelperCommand::ReleaseAll));
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                helper.critical_retry.recovery_requested()
+            )
+            .await
+            .is_ok(),
+            "overflow must request helper recovery"
+        );
+        assert!(matches!(
+            critical_rx.recv().await,
+            Some(HelperCommand::GrabLocal)
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), critical_rx.recv())
+                .await
+                .is_err(),
+            "stale in-flight and queued retries must not reach the helper lane"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while helper
+                .critical_retry
+                .running
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("critical retry forwarder did not reset running after overflow");
+    }
+}
+
+#[cfg(test)]
 mod capture_release_tests {
     use super::{HelperCommand, HelperHandle, capture_update_applies, set_local_capture};
     use tokio::sync::mpsc;
@@ -1757,8 +2021,8 @@ mod capture_release_tests {
         )
     }
 
-    #[test]
-    fn full_critical_lane_fails_closed_without_growing() {
+    #[tokio::test]
+    async fn full_critical_lane_defers_without_unbounded_growth() {
         let (apply, _apply_rx) = mpsc::channel(1);
         let (critical, _critical_rx) = mpsc::channel(1);
         let (warp, _warp_rx) = mpsc::channel(1);
@@ -1770,8 +2034,17 @@ mod capture_release_tests {
         };
         assert!(helper.try_critical(HelperCommand::GrabLocal));
         assert!(
-            !helper.try_critical(HelperCommand::ReleaseLocal),
-            "a full bounded lane must report failure instead of queueing"
+            helper.try_critical(HelperCommand::ReleaseLocal),
+            "within the bounded retry capacity the lane defers in order"
+        );
+        assert_eq!(
+            helper
+                .critical_retry
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
         );
     }
 
@@ -2039,6 +2312,7 @@ mod helper_loop_ordering_tests {
                 require_signature: false,
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
+                critical_retry: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -2988,6 +3262,7 @@ mod helper_loop_ordering_tests {
                 require_signature: false,
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
+                critical_retry: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -3125,6 +3400,7 @@ mod helper_loop_ordering_tests {
                 require_signature: false,
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
+                critical_retry: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -3220,6 +3496,7 @@ mod helper_loop_ordering_tests {
                 require_signature: false,
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
+                critical_retry: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -3366,6 +3643,7 @@ mod helper_loop_ordering_tests {
                 require_signature: false,
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
+                critical_retry: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,

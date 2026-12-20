@@ -132,11 +132,11 @@ pub(super) async fn accept_client(
         return Ok(());
     }
     if let Some(cred) = creds {
-        if let Some(user) = args.require_user.as_deref() {
-            if uid_for_name(user) != Some(cred.uid) {
-                tracing::warn!(uid = cred.uid, user, "helper client uid rejected");
-                return Ok(());
-            }
+        if let Some(user) = args.require_user.as_deref()
+            && uid_for_name(user) != Some(cred.uid)
+        {
+            tracing::warn!(uid = cred.uid, user, "helper client uid rejected");
+            return Ok(());
         }
         if let Some(unit) = args.require_unit.as_deref() {
             let Some(pid) = cred.pid else {
