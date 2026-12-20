@@ -23,6 +23,8 @@ use tokio::sync::mpsc;
 
 use crate::auth::{ClientSlot, accept_client};
 use crate::serve::{self, LineReader, RequestReader, Session, Step};
+#[cfg(target_os = "linux")]
+mod seccomp;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,12 +45,23 @@ pub(crate) struct Args {
     pub(crate) require_user: Option<String>,
 }
 
+/// Install the process-wide syscall/ioctl policy before the Tokio runtime
+/// spawns worker threads. Installation failure is fatal: an input helper with
+/// device access must never fall back to an unfiltered process.
+pub(crate) fn harden_process() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    seccomp::install()?;
+    Ok(())
+}
+
 #[tokio::main]
 pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();
     let args = Args::parse();
+    #[cfg(target_os = "linux")]
+    tracing::info!("limina-helper seccomp policy active");
     let listener = match activated_listener_fd() {
         Some(fd) => {
             if args.socket_group.is_some() {

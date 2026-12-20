@@ -1812,6 +1812,7 @@ mod runtime_event_tests {
             connect_cancel: Arc::new(Mutex::new(None)),
             cooldown_until: Arc::new(Mutex::new(None)),
             code_ttl: crate::pairing::PAIRING_CODE_TTL,
+            audit: None,
         });
         let (input_tx, input_rx) = mpsc::channel(16);
         let (clipboard_tx, _clipboard_rx) = broadcast::channel(16);

@@ -17,6 +17,7 @@ WINDOWS_INSTALLER = ROOT / "packaging/windows/install-service.ps1"
 WINDOWS_MSI = ROOT / "packaging/windows/limina.wxs"
 WINDOWS_STATUS = ROOT / "packaging/windows/service-status.ps1"
 AGENT_UNIT = ROOT / "packaging/systemd/limina-agent.service"
+HELPER_UNIT = ROOT / "packaging/systemd/limina-helper.service"
 SETUP_SCRIPT = ROOT / "packaging/limina-setup.sh"
 AGENT_SETTINGS = ROOT / "crates/limina-agent/src/settings.rs"
 WINDOWS_PLATFORM = ROOT / "crates/limina-agent/src/platform/windows.rs"
@@ -125,6 +126,39 @@ def check_windows_sddl(sddl: str) -> None:
     status = read(WINDOWS_STATUS)
     if "sdshow" not in status:
         fail(f"{WINDOWS_STATUS} must expose the effective service ACL")
+
+
+def check_helper_hardening() -> None:
+    unit = read(HELPER_UNIT)
+    for token in (
+        "CapabilityBoundingSet=\n",
+        "DeviceAllow=char-input rw",
+        "DeviceAllow=/dev/uinput rw",
+        "NoNewPrivileges=yes",
+        "RestrictAddressFamilies=AF_UNIX",
+        "SystemCallArchitectures=native",
+        "SystemCallFilter=@system-service",
+        "SystemCallErrorNumber=EPERM",
+        "RestrictNamespaces=yes",
+    ):
+        if token not in unit:
+            fail(f"{HELPER_UNIT} is missing hardening token {token!r}")
+    if "CAP_SYS_ADMIN" in unit or "CapabilityBoundingSet=CAP" in unit:
+        fail("helper must keep an empty capability bounding set")
+    postinstall = read(ROOT / "packaging/nfpm/postinstall.sh")
+    if "systemd-sysusers" not in postinstall:
+        fail("postinstall must apply the package sysusers fragment")
+    if "install -d -m 0700 -o limina" in postinstall:
+        fail("postinstall must tolerate rpm-ostree's deferred user creation")
+    nfpm = read(NFPM)
+    if "/usr/lib/sysusers.d/limina.conf" not in nfpm:
+        fail("package must ship /usr/lib/sysusers.d/limina.conf")
+    tmpfiles = read(ROOT / "packaging/tmpfiles/limina.conf")
+    if "d /var/lib/limina 0700 limina limina -" not in tmpfiles:
+        fail("tmpfiles must repair /var/lib/limina ownership after boot")
+    for forbidden in ("/dev/mem", "/dev/kmem", "/dev/port", "DeviceAllow=/dev/input"):
+        if forbidden in unit:
+            fail(f"helper unit grants forbidden device scope {forbidden}")
 
 
 def check_linux_polkit() -> None:
@@ -323,6 +357,7 @@ def main() -> int:
     try:
         check_windows_sddl(windows_sddl())
         check_linux_polkit()
+        check_helper_hardening()
         check_lifecycle()
         check_uninstall_retention()
     except CheckError as error:

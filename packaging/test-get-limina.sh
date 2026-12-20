@@ -46,8 +46,36 @@ check_dry_run() {
 check_dry_run apt LIMINA_TEST_ID=ubuntu LIMINA_TEST_LIKE=debian LIMINA_VERSION=0.4.0
 check_dry_run dnf LIMINA_TEST_ID=fedora LIMINA_TEST_LIKE=fedora LIMINA_VERSION=0.4.0
 check_dry_run pacman LIMINA_TEST_ID=arch LIMINA_TEST_LIKE=none LIMINA_VERSION=v0.4.0
-check_dry_run immutable LIMINA_TEST_ID=steamos LIMINA_VERSION=0.4.0
-check_dry_run immutable LIMINA_TEST_ID=nixos LIMINA_TEST_LIKE=none LIMINA_VERSION=0.4.0
+check_dry_run ostree LIMINA_TEST_ID=silverblue LIMINA_TEST_LIKE=none LIMINA_VERSION=0.4.0
+check_dry_run ostree LIMINA_TEST_ID=kinoite LIMINA_TEST_LIKE=none LIMINA_VERSION=0.4.0
+check_dry_run ostree LIMINA_TEST_ID=bazzite LIMINA_TEST_LIKE=none LIMINA_VERSION=0.4.0
+check_dry_run steamos LIMINA_TEST_ID=steamos LIMINA_TEST_LIKE=none LIMINA_VERSION=0.4.0
+check_dry_run nixos LIMINA_TEST_ID=nixos LIMINA_TEST_LIKE=none LIMINA_VERSION=0.4.0
+
+for id in steamos nixos; do
+    set +e
+    LIMINA_TEST_ID=$id LIMINA_TEST_LIKE=none LIMINA_VERSION=0.4.0 \
+        sh "$SCRIPT" >/dev/null 2>&1
+    status=$?
+    set -e
+    if [ "$status" -ne 2 ]; then
+        printf '%s must be rejected with exit 2, got %s\n' "$id" "$status" >&2
+        exit 1
+    fi
+done
+
+if ! grep -q 'rpm-ostree install --idempotent' "$SCRIPT"; then
+    printf 'ostree layering path is missing from %s\n' "$SCRIPT" >&2
+    exit 1
+fi
+if ! grep -q 'SystemCallFilter=@system-service' "$ROOT/systemd/limina-helper.service"; then
+    printf 'helper systemd syscall allowlist is missing\n' >&2
+    exit 1
+fi
+if ! grep -q '/run/ostree-booted' "$ROOT/install.sh"; then
+    printf 'source installer does not reject immutable layouts\n' >&2
+    exit 1
+fi
 
 env LIMINA_TEST_ID=ubuntu LIMINA_TEST_LIKE=debian sh "$SCRIPT" --help >/dev/null
 

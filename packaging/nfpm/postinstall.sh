@@ -28,23 +28,31 @@ ensure_user() {
         --no-create-home --shell "$NOLOGIN" "$name"
 }
 
+if command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/lib/sysusers.d/limina.conf >/dev/null 2>&1 || true
+fi
+
 ensure_group limina-helper
 ensure_group limina
 ensure_user limina limina /var/lib/limina
 ensure_user limina-helper limina-helper /var/lib/limina-helper
 
-install -d -m 0700 -o limina -g limina /var/lib/limina
-install -d -m 0755 -o limina -g limina /run/limina
-install -d -m 0755 -o limina-helper -g limina-helper /run/limina-helper
+install -d -m 0700 /var/lib/limina
+install -d -m 0755 /run/limina
+install -d -m 0755 /run/limina-helper
 install -d -m 0755 /etc/limina
-# State written by older packages or the daemon itself can be root-owned after
-# an upgrade; keep the whole state directory private to the daemon user.
-chown -R limina:limina /var/lib/limina
+# rpm-ostree defers intercepted useradd/groupadd calls to the next boot. Make
+# the scriptlet idempotent when the accounts are not materialized yet; the
+# installed tmpfiles rule repairs ownership on first boot.
+if id -u limina >/dev/null 2>&1; then
+    chown -R limina:limina /var/lib/limina
+    chown limina:limina /run/limina
+fi
+if id -u limina-helper >/dev/null 2>&1; then
+    chown limina-helper:limina-helper /run/limina-helper
+fi
 chmod 0700 /var/lib/limina
-chown limina:limina /run/limina
-chmod 0755 /run/limina
-chown limina-helper:limina-helper /run/limina-helper
-chmod 0755 /run/limina-helper
+chmod 0755 /run/limina /run/limina-helper
 
 if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf >/dev/null 2>&1 || true

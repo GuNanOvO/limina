@@ -51,7 +51,7 @@ curl -fsSL https://github.com/GuNanOvO/limina/releases/latest/download/get-limin
 LIMINA_VERSION=0.4.0 ./packaging/get-limina.sh
 ```
 
-安装脚本会识别 APT/DNF/pacman 发行版，下载对应包和 `SHA256SUMS`，校验后安装，并在存在控制终端时询问是否执行 setup。不可变的 ostree/NixOS/SteamOS 系统会收到分层安装说明，而不是被强行写入 `/usr`。`LIMINA_REPO_BASE` 可以指向镜像或 [`packaging/README.md`](packaging/README.md) 中描述的静态软件仓库。
+安装脚本会识别 APT/DNF/pacman 发行版，下载对应包和 `SHA256SUMS`，校验后安装，并在存在控制终端时询问是否执行 setup。不可变的 ostree 系统（Silverblue/Kinoite/Bazzite）会通过 `rpm-ostree` 分层安装 RPM 并提示重启；SteamOS 与 NixOS 会明确提示为不支持的包目标，而不是强行写入 `/usr`。`LIMINA_REPO_BASE` 可以指向镜像或 [`packaging/README.md`](packaging/README.md) 中描述的静态软件仓库。
 
 本地构建使用 [`packaging/nfpm.yaml`](https://github.com/GuNanOvO/limina/blob/main/packaging/nfpm.yaml) 生成 `.deb`、`.rpm` 和 Arch `.pkg.tar.zst`：
 

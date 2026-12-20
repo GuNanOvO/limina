@@ -1987,6 +1987,7 @@ version = "0.4.0"
 dependencies = [
  "clap",
  "embed-resource",
+ "libc",
  "limina-input",
  "limina-ipc",
  "limina-proto",
@@ -2058,6 +2059,7 @@ dependencies = [
  "embed-resource",
  "gethostname",
  "getrandom 0.2.17",
+ "libc",
  "limina-config",
  "limina-discovery",
  "limina-helper",
@@ -2069,6 +2071,7 @@ dependencies = [
  "limina-proto",
  "limina-tls",
  "sd-notify",
+ "serde",
  "serde_json",
  "sha2",
  "socket2",

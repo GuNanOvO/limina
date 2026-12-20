@@ -19,6 +19,10 @@ mod windows_main;
 
 #[cfg(unix)]
 fn main() {
+    if let Err(err) = unix::harden_process() {
+        eprintln!("limina-helper: {err}");
+        std::process::exit(1);
+    }
     if let Err(err) = unix::run() {
         eprintln!("limina-helper: {err}");
         std::process::exit(1);

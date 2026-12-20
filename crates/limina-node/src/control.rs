@@ -13,6 +13,7 @@ use limina_ipc::{
 use limina_layout::Layout;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::audit::AuditLog;
 use crate::events::Event;
 use crate::pairing::PairingService;
 #[cfg(unix)]
@@ -148,6 +149,7 @@ pub(crate) async fn serve_control(
     events: mpsc::Sender<Event>,
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
     clipboard_gate: watch::Receiver<u64>,
+    audit: Option<Arc<AuditLog>>,
 ) {
     #[cfg(unix)]
     {
@@ -251,6 +253,11 @@ pub(crate) async fn serve_control(
                 }
             }
             Err(reject) => {
+                if let Some(audit) = audit.as_ref()
+                    && let Err(err) = audit.control_rejected(reject.audit_kind())
+                {
+                    tracing::warn!(%err, "control audit write failed");
+                }
                 tracing::warn!(pid = ?peer_pid, reason = %reject, "control peer rejected");
                 continue;
             }
@@ -261,6 +268,7 @@ pub(crate) async fn serve_control(
         let events = events.clone();
         let clipboard_tx = clipboard_tx.clone();
         let clipboard_gate = clipboard_gate.clone();
+        let audit = audit.clone();
         let service_mode = mode.service_mode;
         tokio::spawn(async move {
             if let Err(err) = handle_control(
@@ -273,6 +281,7 @@ pub(crate) async fn serve_control(
                 clipboard_gate,
                 control_peer,
                 service_mode,
+                audit,
             )
             .await
             {
@@ -293,6 +302,7 @@ pub(crate) async fn handle_control(
     clipboard_gate: watch::Receiver<u64>,
     peer: PeerIdentity,
     service_mode: bool,
+    audit: Option<Arc<AuditLog>>,
 ) -> io::Result<()> {
     let context = CommandContext {
         status,
@@ -301,6 +311,7 @@ pub(crate) async fn handle_control(
         events,
         peer,
         service_mode,
+        audit,
     };
     // Keep the control connection alive. The desktop bridge deliberately uses
     // one long-lived socket for Approach/Edge; closing after one request made
@@ -315,6 +326,11 @@ pub(crate) async fn handle_control(
             BoundedLine::Eof => return Ok(()),
             BoundedLine::Line(_) => {}
             BoundedLine::TooLarge => {
+                if let Some(audit) = context.audit.as_ref()
+                    && let Err(err) = audit.control_rejected("command_too_large")
+                {
+                    tracing::warn!(%err, "control audit write failed");
+                }
                 connection
                     .write_json_line(&Reply::coded(
                         ReplyCode::CommandTooLarge,
@@ -327,6 +343,11 @@ pub(crate) async fn handle_control(
         let command: Command = match serde_json::from_str(line.trim()) {
             Ok(command) => command,
             Err(err) if negotiated => {
+                if let Some(audit) = context.audit.as_ref()
+                    && let Err(audit_err) = audit.control_rejected("invalid_command")
+                {
+                    tracing::warn!(%audit_err, "control audit write failed");
+                }
                 connection
                     .write_json_line(&Reply::coded(
                         ReplyCode::InvalidCommand,
@@ -336,6 +357,11 @@ pub(crate) async fn handle_control(
                 return Ok(());
             }
             Err(_) => {
+                if let Some(audit) = context.audit.as_ref()
+                    && let Err(audit_err) = audit.control_rejected("invalid_command")
+                {
+                    tracing::warn!(%audit_err, "control audit write failed");
+                }
                 connection
                     .write_json_line(&version_mismatch_reply(None))
                     .await?;

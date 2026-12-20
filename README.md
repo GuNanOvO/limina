@@ -88,8 +88,10 @@ LIMINA_VERSION=0.4.0 ./packaging/get-limina.sh
 
 The installer detects APT/DNF/pacman distributions, downloads the matching
 package plus `SHA256SUMS`, verifies the checksum, installs it, and offers setup
-when a controlling terminal is available. Immutable ostree/NixOS/SteamOS
-systems receive layering instructions instead of a forced `/usr` write.
+when a controlling terminal is available. Immutable ostree systems
+(Silverblue/Kinoite/Bazzite) layer the RPM through `rpm-ostree` and ask for a
+reboot instead of writing into `/usr`; SteamOS and NixOS are reported as
+unsupported package targets with guidance instead of a forced install.
 `LIMINA_REPO_BASE` can point at a mirror or a static repository described in
 [`packaging/README.md`](packaging/README.md).
 

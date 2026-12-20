@@ -2,6 +2,7 @@
 
 use super::*;
 
+use crate::audit::AuditLog;
 use crate::helper_bridge::HelperSessionSource;
 #[cfg(windows)]
 use crate::helper_bridge::{PortableHelper, portable_helper_plan};
@@ -91,6 +92,23 @@ pub(super) async fn run_inner(
     limina_config::secure_directory(&paths.config_dir)?;
     #[cfg(unix)]
     let _ = fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700));
+    #[cfg(windows)]
+    if let Some(path) = args.audit_log.as_deref() {
+        let parent = path
+            .parent()
+            .ok_or("--audit-log must name a file inside the service config directory")?;
+        if !parent.starts_with(&paths.config_dir) {
+            return Err(
+                "--audit-log must be inside the service config directory on Windows".into(),
+            );
+        }
+    }
+    let audit = args
+        .audit_log
+        .as_deref()
+        .map(AuditLog::open)
+        .transpose()?
+        .map(Arc::new);
     fs::create_dir_all(&paths.runtime_dir)?;
     let settings_path = paths.settings_path();
     #[allow(unused_mut)]
@@ -333,6 +351,7 @@ pub(super) async fn run_inner(
         connect_cancel: Arc::new(Mutex::new(None)),
         cooldown_until: Arc::new(Mutex::new(None)),
         code_ttl: crate::pairing::PAIRING_CODE_TTL,
+        audit: audit.clone(),
     });
     #[cfg(unix)]
     let socket = args
@@ -360,6 +379,7 @@ pub(super) async fn run_inner(
         events_tx.clone(),
         clipboard_tx.clone(),
         clipboard_gate_rx.clone(),
+        audit,
     ));
     #[cfg(unix)]
     {

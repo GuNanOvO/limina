@@ -122,6 +122,10 @@ contents:
     dst: /etc/tmpfiles.d/limina.conf
     file_info:
       mode: 0644
+  - src: packaging/sysusers/limina.conf
+    dst: /usr/lib/sysusers.d/limina.conf
+    file_info:
+      mode: 0644
   - src: packaging/modules-load/limina.conf
     dst: /etc/modules-load.d/limina.conf
     file_info:
