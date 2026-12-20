@@ -58,7 +58,7 @@ impl LocalToggle {
             return (true, false);
         }
         if !self.fired
-            && event.code == shortcut.key
+            && shortcut.keys.contains(&event.code)
             && shortcut.matches_held(|code| self.held.contains(&code))
         {
             self.fired = true;
@@ -286,6 +286,22 @@ mod tests {
             code,
             value,
         }
+    }
+
+    #[test]
+    fn modifier_only_chord_triggers_in_either_press_order() {
+        let shortcut = parse_shortcut("LCtrl+LShift").expect("shortcut");
+        for order in [[29u16, 42u16], [42, 29]] {
+            let mut local = LocalToggle::default();
+            assert_eq!(local.observe(&key(order[0], 1), &shortcut), (false, false));
+            assert_eq!(local.observe(&key(order[1], 1), &shortcut), (true, true));
+            assert_eq!(local.observe(&key(order[1], 0), &shortcut), (true, false));
+            assert_eq!(local.observe(&key(order[0], 0), &shortcut), (false, false));
+        }
+        let mut local = LocalToggle::default();
+        let wrong_side = parse_shortcut("LCtrl+LShift").expect("shortcut");
+        assert_eq!(local.observe(&key(97, 1), &wrong_side), (false, false));
+        assert_eq!(local.observe(&key(42, 1), &wrong_side), (false, false));
     }
 
     #[test]

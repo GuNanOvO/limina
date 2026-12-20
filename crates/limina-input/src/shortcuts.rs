@@ -9,20 +9,29 @@ use limina_proto::InputEvent as WireEvent;
 
 use crate::{EV_KEY, HeldInput};
 
-const MOD_CTRL: u8 = 1 << 0;
-const MOD_SHIFT: u8 = 1 << 1;
-const MOD_ALT: u8 = 1 << 2;
-const MOD_SUPER: u8 = 1 << 3;
+const MOD_LCTRL: u8 = 1 << 0;
+const MOD_RCTRL: u8 = 1 << 1;
+const MOD_LSHIFT: u8 = 1 << 2;
+const MOD_RSHIFT: u8 = 1 << 3;
+const MOD_LALT: u8 = 1 << 4;
+const MOD_RALT: u8 = 1 << 5;
+const MOD_LSUPER: u8 = 1 << 6;
+const MOD_RSUPER: u8 = 1 << 7;
 
-/// Required modifiers for a shortcut.
+/// Required physical modifier keys for a shortcut. Left and right sides are
+/// distinct keys; no matcher ever collapses a pair into a modifier family.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModifierMask(u8);
 
 impl ModifierMask {
-    pub const CTRL: Self = Self(MOD_CTRL);
-    pub const SHIFT: Self = Self(MOD_SHIFT);
-    pub const ALT: Self = Self(MOD_ALT);
-    pub const SUPER: Self = Self(MOD_SUPER);
+    pub const LCTRL: Self = Self(MOD_LCTRL);
+    pub const RCTRL: Self = Self(MOD_RCTRL);
+    pub const LSHIFT: Self = Self(MOD_LSHIFT);
+    pub const RSHIFT: Self = Self(MOD_RSHIFT);
+    pub const LALT: Self = Self(MOD_LALT);
+    pub const RALT: Self = Self(MOD_RALT);
+    pub const LSUPER: Self = Self(MOD_LSUPER);
+    pub const RSUPER: Self = Self(MOD_RSUPER);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -173,69 +182,13 @@ impl Shortcut {
     }
 
     pub fn matches(&self, key: u16, is_held: impl Fn(u16) -> bool) -> bool {
-        if self.keys.len() == 1 && modifier_bit(self.key) != 0 {
-            return self.key == key;
-        }
-        if self.keys.iter().all(|code| modifier_bit(*code) != 0) {
-            let key_bit = modifier_bit(key);
-            if key_bit == 0 || (key_bit & self.modifiers.0) == 0 {
-                return false;
-            }
-            let family_held = |mask: u8| match mask {
-                MOD_CTRL => is_held(29) || is_held(97) || key_bit == MOD_CTRL,
-                MOD_SHIFT => is_held(42) || is_held(54) || key_bit == MOD_SHIFT,
-                MOD_ALT => is_held(56) || is_held(100) || key_bit == MOD_ALT,
-                MOD_SUPER => is_held(125) || is_held(126) || key_bit == MOD_SUPER,
-                _ => false,
-            };
-            return [MOD_CTRL, MOD_SHIFT, MOD_ALT, MOD_SUPER]
-                .into_iter()
-                .filter(|mask| self.modifiers.0 & *mask != 0)
-                .all(family_held);
-        }
-        modifier_bit(key) == 0
-            && self.keys.iter().all(|code| {
-                *code == key
-                    || match modifier_bit(*code) {
-                        MOD_CTRL => is_held(29) || is_held(97),
-                        MOD_SHIFT => is_held(42) || is_held(54),
-                        MOD_ALT => is_held(56) || is_held(100),
-                        MOD_SUPER => is_held(125) || is_held(126),
-                        _ => is_held(*code),
-                    }
-            })
+        self.keys.contains(&key) && self.keys.iter().all(|code| *code == key || is_held(*code))
     }
 
-    /// Match against the exact set of currently held keys. Unlike `matches`,
-    /// the key being evaluated is not implicitly treated as held.
+    /// Match when every required physical key is currently held. Evaluation
+    /// order is irrelevant; callers supply the live held-key set.
     pub fn matches_held(&self, is_held: impl Fn(u16) -> bool) -> bool {
-        if self.keys.len() == 1 && modifier_bit(self.key) != 0 {
-            return is_held(self.key);
-        }
-        if self.keys.iter().all(|code| modifier_bit(*code) != 0) {
-            let family_held = |mask: u8| match mask {
-                MOD_CTRL => is_held(29) || is_held(97),
-                MOD_SHIFT => is_held(42) || is_held(54),
-                MOD_ALT => is_held(56) || is_held(100),
-                MOD_SUPER => is_held(125) || is_held(126),
-                _ => false,
-            };
-            return [MOD_CTRL, MOD_SHIFT, MOD_ALT, MOD_SUPER]
-                .into_iter()
-                .filter(|mask| self.modifiers.0 & *mask != 0)
-                .all(family_held);
-        }
-        is_held(self.key)
-            && self.keys.iter().all(|code| {
-                *code == self.key
-                    || match modifier_bit(*code) {
-                        MOD_CTRL => is_held(29) || is_held(97),
-                        MOD_SHIFT => is_held(42) || is_held(54),
-                        MOD_ALT => is_held(56) || is_held(100),
-                        MOD_SUPER => is_held(125) || is_held(126),
-                        _ => is_held(*code),
-                    }
-            })
+        self.keys.iter().all(|code| is_held(*code))
     }
 }
 
@@ -257,6 +210,9 @@ pub fn is_safe_single_key(shortcut: &Shortcut) -> bool {
         return false;
     };
     let name = name.to_ascii_lowercase();
+    if name == "power" || name == "116" {
+        return false;
+    }
     let function_key = name
         .strip_prefix('f')
         .and_then(|digits| digits.parse::<u8>().ok())
@@ -283,27 +239,23 @@ pub fn is_safe_single_key(shortcut: &Shortcut) -> bool {
 /// True when one chord equals or covers the other closely enough to shadow it
 /// in the remote-input shortcut filter.
 pub fn shortcuts_conflict(first: &Shortcut, second: &Shortcut) -> bool {
-    fn equivalent(left: u16, right: u16) -> bool {
-        left == right || (modifier_bit(left) != 0 && modifier_bit(left) == modifier_bit(right))
-    }
     fn covers(outer: &Shortcut, inner: &Shortcut) -> bool {
-        outer
-            .keys
-            .iter()
-            .all(|key| inner.keys.iter().any(|other| equivalent(*key, *other)))
+        outer.keys.iter().all(|key| inner.keys.contains(key))
     }
     covers(first, second) || covers(second, first)
 }
 
 fn modifier_code(name: &str) -> Option<u16> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "ctrl" | "control" | "leftctrl" | "leftcontrol" => Some(29),
+        "lctrl" | "leftctrl" | "leftcontrol" | "ctrl" | "control" => Some(29),
         "rctrl" | "rightctrl" | "rightcontrol" => Some(97),
-        "shift" | "leftshift" => Some(42),
+        "lshift" | "leftshift" | "shift" => Some(42),
         "rshift" | "rightshift" => Some(54),
-        "alt" | "option" | "leftalt" => Some(56),
+        "lalt" | "leftalt" | "alt" | "option" => Some(56),
         "ralt" | "rightalt" => Some(100),
-        "super" | "meta" | "win" | "command" | "cmd" | "leftmeta" | "leftsuper" => Some(125),
+        "lsuper" | "leftmeta" | "leftsuper" | "super" | "meta" | "win" | "command" | "cmd" => {
+            Some(125)
+        }
         "rsuper" | "rightmeta" | "rightsuper" => Some(126),
         _ => None,
     }
@@ -407,7 +359,7 @@ pub const KEY_NAMES: &[&str] = &[
     "mute",
     "volumedown",
     "volumeup",
-    "power",
+    "102nd",
     "kpequal",
     "pause",
     "menu",
@@ -431,14 +383,15 @@ pub const KEY_NAMES: &[&str] = &[
 
 pub fn key_name(code: u16) -> Option<&'static str> {
     match code {
-        29 => return Some("Ctrl"),
+        29 => return Some("LCtrl"),
         97 => return Some("RCtrl"),
-        42 => return Some("Shift"),
+        42 => return Some("LShift"),
         54 => return Some("RShift"),
-        56 => return Some("Alt"),
+        56 => return Some("LAlt"),
         100 => return Some("RAlt"),
-        125 => return Some("Super"),
+        125 => return Some("LSuper"),
         126 => return Some("RSuper"),
+        86 => return Some("102nd"),
         _ => {}
     }
     KEY_NAMES
@@ -519,10 +472,14 @@ impl ShortcutFilter {
 
 fn modifier_bit(code: u16) -> u8 {
     match code {
-        29 | 97 => MOD_CTRL,
-        42 | 54 => MOD_SHIFT,
-        56 | 100 => MOD_ALT,
-        125 | 126 => MOD_SUPER,
+        29 => MOD_LCTRL,
+        97 => MOD_RCTRL,
+        42 => MOD_LSHIFT,
+        54 => MOD_RSHIFT,
+        56 => MOD_LALT,
+        100 => MOD_RALT,
+        125 => MOD_LSUPER,
+        126 => MOD_RSUPER,
         _ => 0,
     }
 }
@@ -551,17 +508,18 @@ mod tests {
 
     #[test]
     fn parses_single_keys_and_chords_with_aliases() {
+        assert!(parse_shortcut("Power").is_err());
         assert_eq!(
-            parse_shortcut("Power").expect("power"),
+            parse_shortcut("F12").expect("f12"),
             Shortcut {
                 modifiers: ModifierMask::empty(),
-                key: 116,
-                keys: vec![116],
+                key: 88,
+                keys: vec![88],
             }
         );
         assert_eq!(
             parse_shortcut("Super+L").expect("super l").modifiers,
-            ModifierMask::SUPER
+            ModifierMask::LSUPER
         );
         assert_eq!(
             parse_shortcut(" ctrl + alt + delete ").expect("cad").key,
@@ -570,7 +528,7 @@ mod tests {
         assert_eq!(
             parse_shortcut("RShift").expect("rshift"),
             Shortcut {
-                modifiers: ModifierMask::SHIFT,
+                modifiers: ModifierMask::RSHIFT,
                 key: 54,
                 keys: vec![54],
             }
@@ -578,7 +536,7 @@ mod tests {
         assert_eq!(
             parse_shortcut("RCtrl").expect("rctrl"),
             Shortcut {
-                modifiers: ModifierMask::CTRL,
+                modifiers: ModifierMask::RCTRL,
                 key: 97,
                 keys: vec![97],
             }
@@ -587,7 +545,7 @@ mod tests {
             parse_shortcut("Ctrl+Shift")
                 .expect("modifier chord")
                 .chord(),
-            "Ctrl+Shift"
+            "LCtrl+LShift"
         );
         assert!(parse_shortcut("Ctrl+Nope").is_err());
         assert!(parse_shortcut("Ctrl++L").is_err());
@@ -602,8 +560,8 @@ mod tests {
 
     #[test]
     fn blocks_press_and_release_for_a_single_key() {
-        let mut filter = ShortcutFilter::new(vec![parse_shortcut("Power").expect("rule")]);
-        let forwarded = filter.filter(&[key(116, 1), key(116, 0), key(30, 1), key(30, 0)]);
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("F12").expect("rule")]);
+        let forwarded = filter.filter(&[key(88, 1), key(88, 0), key(30, 1), key(30, 0)]);
         assert_eq!(codes(&forwarded), vec![(30, 1), (30, 0)]);
     }
 
@@ -653,34 +611,34 @@ mod tests {
 
     #[test]
     fn reset_and_rule_update_preserve_the_blocked_latch() {
-        let mut filter = ShortcutFilter::new(vec![parse_shortcut("Power").expect("rule")]);
-        assert!(filter.filter(&[key(116, 1)]).is_empty());
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("F12").expect("rule")]);
+        assert!(filter.filter(&[key(88, 1)]).is_empty());
         filter.set_rules(Vec::new());
         // The already-dropped press still owns its release.
-        assert!(filter.filter(&[key(116, 0)]).is_empty());
-        assert_eq!(codes(&filter.filter(&[key(116, 1)])), vec![(116, 1)]);
+        assert!(filter.filter(&[key(88, 0)]).is_empty());
+        assert_eq!(codes(&filter.filter(&[key(88, 1)])), vec![(88, 1)]);
 
-        let mut filter = ShortcutFilter::new(vec![parse_shortcut("Power").expect("rule")]);
-        assert!(filter.filter(&[key(116, 1)]).is_empty());
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("F12").expect("rule")]);
+        assert!(filter.filter(&[key(88, 1)]).is_empty());
         filter.reset();
         assert!(
-            filter.filter(&[key(116, 1)]).is_empty(),
+            filter.filter(&[key(88, 1)]).is_empty(),
             "rules survive reset"
         );
         filter.set_rules(Vec::new());
-        assert!(filter.filter(&[key(116, 1)]).is_empty());
-        assert!(filter.filter(&[key(116, 0)]).is_empty());
+        assert!(filter.filter(&[key(88, 1)]).is_empty());
+        assert!(filter.filter(&[key(88, 0)]).is_empty());
     }
 
     #[test]
     fn sync_events_pass_even_when_a_key_was_blocked() {
-        let mut filter = ShortcutFilter::new(vec![parse_shortcut("Power").expect("rule")]);
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("F12").expect("rule")]);
         let sync = WireEvent {
             kind: 0,
             code: SYN_REPORT,
             value: 0,
         };
-        assert_eq!(filter.filter(&[key(116, 1), sync]), vec![sync]);
+        assert_eq!(filter.filter(&[key(88, 1), sync]), vec![sync]);
     }
 
     #[test]
@@ -716,13 +674,13 @@ mod tests {
 
     #[test]
     fn reserved_combinations_are_flagged_without_breaking_parsing() {
+        assert!(parse_shortcut("Power").is_err());
         for input in [
-            "Power",
             "SysRq",
-            "Ctrl+Alt+Delete",
-            "Ctrl+Alt+F1",
-            "Ctrl+Alt+F11",
-            "Ctrl+Alt+F12",
+            "LCtrl+LAlt+Delete",
+            "LCtrl+LAlt+F1",
+            "LCtrl+LAlt+F11",
+            "LCtrl+LAlt+F12",
         ] {
             let shortcut = parse_shortcut(input).expect(input);
             assert!(shortcut.reserved_reason().is_some(), "{input}");
@@ -744,15 +702,16 @@ mod tests {
     }
 
     #[test]
-    fn modifier_only_chords_match_both_sides_when_complete() {
-        let chord = parse_shortcut("Ctrl+Shift").expect("modifier chord");
-        assert!(!chord.matches(54, |_| false));
-        assert!(chord.matches(54, |code| code == 97));
-        assert!(chord.matches(42, |code| code == 29));
+    fn modifier_only_chords_match_only_exact_physical_keys() {
+        let chord = parse_shortcut("LCtrl+LShift").expect("modifier chord");
         assert!(!chord.matches(42, |_| false));
+        assert!(chord.matches(42, |code| code == 29));
+        assert!(chord.matches(29, |code| code == 42));
+        assert!(!chord.matches(54, |code| code == 29));
+        assert!(!chord.matches(29, |code| code == 97));
         assert!(!chord.matches(30, |code| code == 29 || code == 42));
-        assert!(!chord.matches_held(|code| code == 97));
-        assert!(chord.matches_held(|code| code == 97 || code == 54));
+        assert!(!chord.matches_held(|code| code == 97 || code == 54));
+        assert!(chord.matches_held(|code| code == 29 || code == 42));
         assert!(!chord.matches_held(|code| code == 30));
     }
 
@@ -769,15 +728,56 @@ mod tests {
         assert!(filter.filter(&[key(0x110, 1)]).is_empty());
     }
     #[test]
-    fn standard_modifier_rules_match_either_side() {
-        let mut filter = ShortcutFilter::new(vec![parse_shortcut("Ctrl+K").expect("rule")]);
+    fn right_ctrl_k_requires_the_right_ctrl_physical_key() {
+        for (modifier, blocked) in [(29u16, false), (97u16, true)] {
+            let mut filter = ShortcutFilter::new(vec![parse_shortcut("RCtrl+K").expect("rule")]);
+            let forwarded =
+                filter.filter(&[key(modifier, 1), key(37, 1), key(37, 0), key(modifier, 0)]);
+            let visible = codes(&forwarded);
+            if blocked {
+                assert_eq!(visible, vec![(modifier, 1), (modifier, 0)]);
+            } else {
+                assert_eq!(
+                    visible,
+                    vec![(modifier, 1), (37, 1), (37, 0), (modifier, 0)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn left_and_right_ctrl_chord_requires_both_physical_keys() {
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("LCtrl+RCtrl").expect("rule")]);
+        let forwarded = filter.filter(&[key(29, 1), key(29, 0), key(97, 1), key(97, 0)]);
+        assert_eq!(
+            codes(&forwarded),
+            vec![(29, 1), (29, 0), (97, 1), (97, 0)],
+            "one side alone must not trigger a two-side physical chord"
+        );
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("LCtrl+RCtrl").expect("rule")]);
+        let forwarded = filter.filter(&[key(29, 1), key(97, 1), key(97, 0), key(29, 0)]);
+        assert_eq!(codes(&forwarded), vec![(29, 1), (29, 0)]);
+    }
+
+    #[test]
+    fn left_and_right_shift_are_independent_and_never_conflict() {
+        let left = parse_shortcut("LShift").expect("left");
+        let right = parse_shortcut("RShift").expect("right");
+        assert!(!shortcuts_conflict(&left, &right));
+        assert!(left.matches_held(|code| code == 42));
+        assert!(!left.matches_held(|code| code == 54));
+    }
+
+    #[test]
+    fn standard_modifier_rules_do_not_match_the_opposite_side() {
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("LCtrl+K").expect("rule")]);
         let forwarded = filter.filter(&[key(97, 1), key(37, 1), key(37, 0), key(97, 0)]);
-        assert_eq!(codes(&forwarded), vec![(97, 1), (97, 0)]);
+        assert_eq!(codes(&forwarded), vec![(97, 1), (37, 1), (37, 0), (97, 0)]);
     }
 
     #[test]
     fn modifier_order_never_blocks_the_modifier_itself() {
-        let mut filter = ShortcutFilter::new(vec![parse_shortcut("a+Ctrl").expect("rule")]);
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("a+LCtrl").expect("rule")]);
         let forwarded = filter.filter(&[key(29, 1), key(30, 1), key(30, 0), key(29, 0)]);
         assert_eq!(codes(&forwarded), vec![(29, 1), (29, 0)]);
     }
@@ -839,18 +839,18 @@ mod tests {
             );
         }
         assert!(
-            shortcuts_conflict(
+            !shortcuts_conflict(
                 &parse_shortcut("RCtrl+Alt+Shift+F12").expect("right ctrl"),
                 &emergency
             ),
-            "right/left modifier families must conflict"
+            "left and right Ctrl are independent physical keys"
         );
-        assert!(shortcuts_conflict(
-            &parse_shortcut("Ctrl+Alt+Shift+F12").expect("left ctrl"),
+        assert!(!shortcuts_conflict(
+            &parse_shortcut("LCtrl+Alt+Shift+F12").expect("left ctrl"),
             &parse_shortcut("RCtrl+Alt+Shift+F12").expect("right ctrl")
         ));
         assert!(!shortcuts_conflict(
-            &parse_shortcut("Ctrl+Shift+A").expect("safe"),
+            &parse_shortcut("LCtrl+LShift+A").expect("safe"),
             &emergency
         ));
         assert!(!shortcuts_conflict(

@@ -933,7 +933,7 @@ pub fn evdev_from_name(name: &str) -> Option<u16> {
         "leftbrace" | "[" => 26,
         "rightbrace" | "]" => 27,
         "enter" | "return" => 28,
-        "leftctrl" | "leftcontrol" => 29,
+        "lctrl" | "leftctrl" | "leftcontrol" | "ctrl" | "control" => 29,
         "a" => 30,
         "s" => 31,
         "d" => 32,
@@ -946,7 +946,7 @@ pub fn evdev_from_name(name: &str) -> Option<u16> {
         "semicolon" | ";" => 39,
         "apostrophe" | "\'" => 40,
         "grave" | "`" => 41,
-        "leftshift" => 42,
+        "lshift" | "leftshift" | "shift" => 42,
         "backslash" | "\\" => 43,
         "z" => 44,
         "x" => 45,
@@ -958,9 +958,9 @@ pub fn evdev_from_name(name: &str) -> Option<u16> {
         "comma" | "," => 51,
         "period" | "dot" | "." => 52,
         "slash" | "/" => 53,
-        "rightshift" => 54,
+        "rshift" | "rightshift" => 54,
         "kpasterisk" => 55,
-        "leftalt" => 56,
+        "lalt" | "leftalt" | "alt" => 56,
         "space" => 57,
         "capslock" => 58,
         "f1" => 59,
@@ -991,10 +991,10 @@ pub fn evdev_from_name(name: &str) -> Option<u16> {
         "f11" => 87,
         "f12" => 88,
         "kpenter" => 96,
-        "rightctrl" | "rightcontrol" => 97,
+        "rctrl" | "rightctrl" | "rightcontrol" => 97,
         "kpslash" => 98,
         "printscreen" | "print" | "sysrq" => 99,
-        "rightalt" => 100,
+        "ralt" | "rightalt" => 100,
         "home" => 102,
         "up" => 103,
         "pageup" | "pgup" => 104,
@@ -1008,14 +1008,14 @@ pub fn evdev_from_name(name: &str) -> Option<u16> {
         "mute" => 113,
         "volumedown" => 114,
         "volumeup" => 115,
-        "power" => 116,
+        "102nd" | "iso102" => 86,
         "kpequal" => 117,
         "pause" => 119,
         "sleep" => 142,
         "wakeup" | "wake" => 143,
         "suspend" => 205,
-        "leftmeta" | "leftsuper" | "super" | "win" | "command" => 125,
-        "rightmeta" | "rightsuper" => 126,
+        "lsuper" | "leftmeta" | "leftsuper" | "super" | "win" | "command" => 125,
+        "rsuper" | "rightmeta" | "rightsuper" => 126,
         "menu" => 127,
         "nextsong" | "nexttrack" => 163,
         "playpause" => 164,
@@ -1396,7 +1396,12 @@ mod tests {
 
     #[test]
     fn configuration_names_resolve_common_keys_and_aliases() {
-        assert_eq!(evdev_from_name("Power"), Some(116));
+        assert_eq!(evdev_from_name("Power"), None);
+        assert_eq!(evdev_from_name("102nd"), Some(86));
+        assert_eq!(evdev_from_name("LCtrl"), Some(29));
+        assert_eq!(evdev_from_name("RCtrl"), Some(97));
+        assert_eq!(evdev_from_name("LAlt"), Some(56));
+        assert_eq!(evdev_from_name("RSuper"), Some(126));
         assert_eq!(evdev_from_name("printscreen"), Some(99));
         assert_eq!(evdev_from_name("DEL"), Some(111));
         assert_eq!(evdev_from_name("PageUp"), Some(104));

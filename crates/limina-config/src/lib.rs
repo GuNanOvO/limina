@@ -818,19 +818,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
         let settings = LocalSettings {
-            blocked_shortcuts: vec!["Super+L".to_owned(), "Power".to_owned()],
+            blocked_shortcuts: vec!["LSuper+L".to_owned(), "RCtrl+Q".to_owned()],
             corner_deadzone_px: 32,
             edge_dwell_ms: 250,
             edge_push_px: 120,
             pointer_scale: 1.5,
             peer_pointer_scales: std::collections::BTreeMap::from([("0a".repeat(16), 1500)]),
-            edge_suppress_shortcut: "Ctrl+Alt+Shift+F11".to_owned(),
+            edge_suppress_shortcut: "LCtrl+LAlt+LShift+F11".to_owned(),
             device_name: Some("Desk".to_owned()),
             remote_unlock: true,
             allow_admin_windows: true,
             visual_cues: false,
             remote_sas: true,
-            emergency_shortcut: "Ctrl+Alt+Shift+F12".to_owned(),
+            emergency_shortcut: "LCtrl+LAlt+LShift+F12".to_owned(),
             emergency_single_key: false,
             emergency_hold_ms: 1200,
             emergency_double_tap_ms: 350,
@@ -846,6 +846,20 @@ mod tests {
         };
         settings.save(&path).expect("save settings");
         assert_eq!(LocalSettings::load(&path).expect("load settings"), settings);
+
+        std::fs::write(
+            &path,
+            "schema_version = 2\nblocked_shortcuts = [\"Super+L\"]\nedge_suppress_shortcut = \"Ctrl+Alt+Shift+Pause\"\nemergency_shortcut = \"Ctrl+Alt+Shift+F12\"\n",
+        )
+        .expect("write legacy settings");
+        let migrated = LocalSettings::load(&path).expect("migrate legacy settings");
+        assert_eq!(migrated.blocked_shortcuts, vec!["LSuper+L"]);
+        assert_eq!(migrated.edge_suppress_shortcut, "LCtrl+LAlt+LShift+Pause");
+        assert_eq!(migrated.emergency_shortcut, "LCtrl+LAlt+LShift+F12");
+        let rewritten = std::fs::read_to_string(&path).expect("rewritten config");
+        assert!(rewritten.contains("LCtrl+LAlt+LShift+Pause"));
+        assert!(!rewritten.contains("\"Ctrl+Alt+Shift"));
+        assert!(!rewritten.contains("\"Super+L\""));
 
         let invalid = LocalSettings {
             peer_pointer_scales: std::collections::BTreeMap::from([(

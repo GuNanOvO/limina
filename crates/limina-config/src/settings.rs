@@ -138,7 +138,29 @@ fn default_pointer_scale() -> f64 {
     1.0
 }
 
-pub const DEFAULT_EDGE_SUPPRESS_SHORTCUT: &str = "Ctrl+Alt+Shift+Pause";
+pub const DEFAULT_EDGE_SUPPRESS_SHORTCUT: &str = "LCtrl+LAlt+LShift+Pause";
+
+/// One-time config migration for the pre-side-specific modifier names.
+pub fn normalize_legacy_shortcut(input: &str) -> String {
+    input
+        .split('+')
+        .map(|part| {
+            let trimmed = part.trim();
+            match trimmed.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" | "leftctrl" | "leftcontrol" => "LCtrl",
+                "alt" | "option" | "leftalt" => "LAlt",
+                "shift" | "leftshift" => "LShift",
+                "super" | "meta" | "win" | "command" | "cmd" | "leftmeta" | "leftsuper" => "LSuper",
+                "rctrl" | "rightctrl" | "rightcontrol" => "RCtrl",
+                "rshift" | "rightshift" => "RShift",
+                "ralt" | "rightalt" => "RAlt",
+                "rsuper" | "rightmeta" | "rightsuper" => "RSuper",
+                _ => trimmed,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
 
 /// Default corner deadzone. Covers the usual 24–32 px window controls and
 /// taskbar corner target without making edges feel sticky.
@@ -241,6 +263,23 @@ impl Default for LocalSettings {
 }
 
 impl LocalSettings {
+    fn migrate_legacy_shortcuts(&mut self) -> bool {
+        let mut changed = false;
+        let mut migrate = |value: &mut String| {
+            let normalized = normalize_legacy_shortcut(value);
+            if normalized != *value {
+                *value = normalized;
+                changed = true;
+            }
+        };
+        migrate(&mut self.edge_suppress_shortcut);
+        migrate(&mut self.emergency_shortcut);
+        for shortcut in &mut self.blocked_shortcuts {
+            migrate(shortcut);
+        }
+        changed
+    }
+
     pub fn effective_edge_suppress_shortcut(&self) -> String {
         let shortcut = self.edge_suppress_shortcut.trim();
         if shortcut.is_empty() {
@@ -265,8 +304,14 @@ impl LocalSettings {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(ConfigError::Io(err)),
         };
-        let settings: Self = parse_config_toml(path, &text)?;
+        let mut settings: Self = parse_config_toml(path, &text)?;
+        let migrated = settings.migrate_legacy_shortcuts();
         settings.validate()?;
+        if migrated {
+            let mut encoded = encode_config_toml(path, &settings)?;
+            encoded = format!("schema_version = {CONFIG_SCHEMA_VERSION}\n{encoded}");
+            write_private(path, encoded.as_bytes())?;
+        }
         Ok(settings)
     }
 

@@ -1510,7 +1510,20 @@ mod local_settings_tests {
 
     #[test]
     fn reserved_shortcuts_are_rejected_by_the_patch_path() {
-        for shortcut in ["Power", "SysRq", "Ctrl+Alt+Delete", "Ctrl+Alt+F1"] {
+        let removed_power = SettingsPatch {
+            blocked_shortcuts: Some(vec!["Power".to_owned()]),
+            ..Default::default()
+        };
+        assert!(
+            apply_settings_patch(LocalSettings::default(), &removed_power).is_err(),
+            "Power is no longer a selectable shortcut"
+        );
+        for shortcut in [
+            "SysRq",
+            "LCtrl+LAlt+Delete",
+            "LCtrl+LAlt+F1",
+            "LCtrl+LAlt+F12",
+        ] {
             let patch = SettingsPatch {
                 blocked_shortcuts: Some(vec![shortcut.to_owned()]),
                 ..Default::default()
@@ -11637,7 +11650,7 @@ mod runtime_event_tests {
         {
             let status = runtime.shared_status.lock().expect("status");
             assert!(status.edge_suppressed);
-            assert_eq!(status.edge_suppress_shortcut, "Ctrl+Alt+Shift+Pause");
+            assert_eq!(status.edge_suppress_shortcut, "LCtrl+LAlt+LShift+Pause");
             assert_eq!(
                 status
                     .edge_suppress_notice
