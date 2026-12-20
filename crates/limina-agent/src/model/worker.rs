@@ -210,10 +210,10 @@ fn apply_status_update(
                 .as_ref()
                 .is_some_and(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration)
                 && !model.calibration.open
-                && !model
+                && model
                     .calibration
                     .remote_ignore_until
-                    .is_some_and(|until| std::time::Instant::now() < until);
+                    .is_none_or(|until| std::time::Instant::now() >= until);
             if incoming_remote_calibration && !model.visible {
                 model.visible = true;
             }
