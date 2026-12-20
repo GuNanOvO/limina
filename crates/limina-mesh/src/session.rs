@@ -9,7 +9,7 @@ use limina_tls::{
     UdpKeys, accept, client_config, connect, export_udp_keys, server_config,
     server_peer_certificate, verify_self_signed_ed25519_cert,
 };
-use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -82,10 +82,12 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
 const HANDSHAKE_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Bounded realtime control lane per session. Reliable input, button, lease,
-/// and membership frames wait for capacity instead of growing without limit.
+/// and membership frames must not grow without limit; a full lane disconnects
+/// only the stalled peer instead of blocking the global command loop.
 const CONTROL_QUEUE: usize = 256;
-/// Bounded mesh command lane. `MeshHandle` awaits capacity for message sends
-/// and retries control commands asynchronously when the lane is full.
+/// Bounded mesh command lane. `MeshHandle` uses non-blocking sends and
+/// forwards control commands asynchronously through a bounded deferred queue
+/// when the lane is full.
 const COMMAND_QUEUE: usize = 1024;
 
 fn next_error_backoff(current: Duration) -> Duration {
@@ -240,14 +242,18 @@ async fn reject_after_handshake(
     detail: &str,
 ) {
     // Control frames are bounded; a full queue means the writer is stalled.
-    // Wait for capacity rather than letting the rejection disappear.
-    let _ = control
-        .send(MeshMessage::Reject {
-            code,
-            message: detail.to_owned(),
-            app_version: Some(crate::APP_VERSION.to_owned()),
-        })
-        .await;
+    // Do not block the per-connection read loop waiting for a stalled writer.
+    match control.try_send(MeshMessage::Reject {
+        code,
+        message: detail.to_owned(),
+        app_version: Some(crate::APP_VERSION.to_owned()),
+    }) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!(peer = %hex(&peer.0), "mesh control queue full; dropping rejection");
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
     emit_handshake_failure(events, Some(peer), network, code, peer_version).await;
     // Give the writer task a moment to flush the readable refusal before the
     // caller aborts it. This is best-effort; a broken socket still closes.
@@ -348,13 +354,11 @@ async fn install_session(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let removed = sessions.get(&peer).is_some_and(|session| session.id == id);
-            if removed {
-                if let Some(session) = sessions.remove(&peer) {
-                    let _ = session.stop.send(StopRequest {
-                        graceful: false,
-                        done: None,
-                    });
-                }
+            if removed && let Some(session) = sessions.remove(&peer) {
+                let _ = session.stop.send(StopRequest {
+                    graceful: false,
+                    done: None,
+                });
             }
             removed
         };
@@ -373,6 +377,391 @@ async fn install_session(
         })
         .await;
     Some(id)
+}
+
+struct HandshakeParams<'a> {
+    local: PeerId,
+    local_name: &'a Arc<Mutex<String>>,
+    network: &'a str,
+    expected: Option<PeerId>,
+    local_udp_port: u16,
+    local_session_port: u16,
+}
+
+struct HandshakeInfo {
+    peer: PeerId,
+    name: String,
+    udp_port: u16,
+    announced_session_port: u16,
+    peer_version: Option<String>,
+}
+
+enum HandshakeResult {
+    Ready(HandshakeInfo),
+    Done(StreamOutcome),
+}
+
+async fn perform_handshake<R, W>(
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+    params: &HandshakeParams<'_>,
+    events: &mpsc::Sender<MeshEvent>,
+) -> Result<HandshakeResult, MeshError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let local_name = params
+        .local_name
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    // Both peers write Hello immediately; a peer that never completes the
+    // first frame must not hold the dialer's in_flight slot forever.
+    let hello_line = tokio::time::timeout(HELLO_TIMEOUT, async {
+        write_line(
+            writer,
+            &hello(
+                params.local,
+                &local_name,
+                params.network,
+                params.local_udp_port,
+                params.local_session_port,
+            ),
+        )
+        .await
+        .map_err(MeshError::Io)?;
+        writer.flush().await?;
+        read_line(reader).await.map_err(MeshError::Io)
+    })
+    .await;
+    let line = match hello_line {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => return Ok(HandshakeResult::Done(StreamOutcome::Closed)),
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            tracing::warn!(peer = %hex(&params.local.0), "mesh handshake Hello timed out");
+            return Ok(HandshakeResult::Done(StreamOutcome::Closed));
+        }
+    };
+    let message: MeshMessage = match serde_json::from_str(line.trim()) {
+        Ok(message) => message,
+        Err(err) => {
+            return Ok(HandshakeResult::Done(
+                reject_handshake(
+                    writer,
+                    events,
+                    params.expected,
+                    params.network,
+                    PeerErrorCode::UnknownFrame,
+                    None,
+                    &format!("mesh handshake frame is not valid JSON: {err}"),
+                )
+                .await,
+            ));
+        }
+    };
+    let (peer, name, udp_port, announced_session_port, peer_version) = match message {
+        MeshMessage::Reject {
+            code,
+            message: reason,
+            app_version,
+        } => {
+            tracing::warn!(peer = %hex(&params.expected.unwrap_or(params.local).0), %reason, "mesh peer refused handshake");
+            emit_handshake_failure(events, params.expected, params.network, code, app_version)
+                .await;
+            return Ok(HandshakeResult::Done(StreamOutcome::HandshakeFailed(code)));
+        }
+        MeshMessage::Hello {
+            version,
+            peer_id,
+            name,
+            network_id,
+            udp_port,
+            session_port,
+            app_version,
+            min_mesh_version,
+        } => {
+            let peer = match parse_peer_id(&peer_id) {
+                Some(peer) => peer,
+                None => {
+                    return Ok(HandshakeResult::Done(
+                        reject_handshake(
+                            writer,
+                            events,
+                            None,
+                            params.network,
+                            PeerErrorCode::Unauthenticated,
+                            app_version,
+                            "mesh Hello has an invalid peer id",
+                        )
+                        .await,
+                    ));
+                }
+            };
+            if version != MESH_VERSION {
+                let detail = format!(
+                    "mesh version mismatch: peer wire version {version}, local wire version {MESH_VERSION}"
+                );
+                return Ok(HandshakeResult::Done(
+                    reject_handshake(
+                        writer,
+                        events,
+                        Some(peer),
+                        params.network,
+                        PeerErrorCode::VersionMismatch,
+                        app_version,
+                        &detail,
+                    )
+                    .await,
+                ));
+            }
+            if min_mesh_version.is_some_and(|minimum| minimum > MESH_VERSION) {
+                let minimum = min_mesh_version.unwrap_or(MESH_VERSION);
+                let detail = format!(
+                    "mesh version mismatch: peer requires wire version {minimum}, local wire version {MESH_VERSION}"
+                );
+                return Ok(HandshakeResult::Done(
+                    reject_handshake(
+                        writer,
+                        events,
+                        Some(peer),
+                        params.network,
+                        PeerErrorCode::VersionMismatch,
+                        app_version,
+                        &detail,
+                    )
+                    .await,
+                ));
+            }
+            if network_id.trim().is_empty() {
+                return Ok(HandshakeResult::Done(
+                    reject_handshake(
+                        writer,
+                        events,
+                        Some(peer),
+                        params.network,
+                        PeerErrorCode::NetworkMismatch,
+                        app_version,
+                        "mesh Hello has an empty network id",
+                    )
+                    .await,
+                ));
+            }
+            if network_id != params.network {
+                let detail = format!(
+                    "mesh network mismatch: peer network {network_id:?}, local network {:?}",
+                    params.network
+                );
+                return Ok(HandshakeResult::Done(
+                    reject_handshake(
+                        writer,
+                        events,
+                        Some(peer),
+                        params.network,
+                        PeerErrorCode::NetworkMismatch,
+                        app_version,
+                        &detail,
+                    )
+                    .await,
+                ));
+            }
+            if params.expected.is_some_and(|expected| expected != peer) {
+                return Ok(HandshakeResult::Done(
+                    reject_handshake(
+                        writer,
+                        events,
+                        Some(peer),
+                        params.network,
+                        PeerErrorCode::Unauthenticated,
+                        app_version,
+                        "mesh peer id does not match the pinned certificate",
+                    )
+                    .await,
+                ));
+            }
+            (peer, name, udp_port, session_port, app_version)
+        }
+        _ => {
+            return Ok(HandshakeResult::Done(
+                reject_handshake(
+                    writer,
+                    events,
+                    params.expected,
+                    params.network,
+                    PeerErrorCode::UnknownFrame,
+                    None,
+                    "expected a mesh Hello as the first frame",
+                )
+                .await,
+            ));
+        }
+    };
+    Ok(HandshakeResult::Ready(HandshakeInfo {
+        peer,
+        name,
+        udp_port,
+        announced_session_port,
+        peer_version,
+    }))
+}
+
+struct WriterContext<'a> {
+    peer: PeerId,
+    session_id: u64,
+    network: &'a str,
+    clipboard_epoch: &'a AtomicU64,
+    sessions: &'a Sessions,
+    events: &'a mpsc::Sender<MeshEvent>,
+}
+
+async fn run_writer<W>(
+    mut writer: W,
+    control_rx: &mut mpsc::Receiver<MeshMessage>,
+    rx: &mut mpsc::Receiver<MeshMessage>,
+    bulk_rx: &mut mpsc::Receiver<(u64, MeshMessage)>,
+    stop_rx: &mut oneshot::Receiver<()>,
+    ctx: &WriterContext<'_>,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let peer = ctx.peer;
+    let id = ctx.session_id;
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(2));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut backlog: VecDeque<MeshMessage> = VecDeque::new();
+    let mut draining = false;
+    loop {
+        // High-priority lanes (control/input/pointer) always win. Bulk
+        // clipboard traffic is only dequeued when those lanes are idle.
+        let (first, bulk_only) = if let Some(message) = backlog.pop_front() {
+            (message, false)
+        } else if let Ok(message) = control_rx.try_recv() {
+            (message, false)
+        } else if let Ok(message) = rx.try_recv() {
+            (message, false)
+        } else if draining {
+            match bulk_rx.try_recv() {
+                Ok((epoch, message)) if epoch == ctx.clipboard_epoch.load(Ordering::SeqCst) => {
+                    (message, true)
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        } else {
+            match tokio::select! {
+                biased;
+                _ = &mut *stop_rx => {
+                    draining = true;
+                    continue;
+                }
+                message = control_rx.recv() => match message {
+                    Some(message) => Ok((message, false)),
+                    None => Err(()),
+                },
+                message = rx.recv() => match message {
+                    Some(message) => Ok((message, false)),
+                    None => Err(()),
+                },
+                message = next_bulk_message(bulk_rx, ctx.clipboard_epoch) => match message {
+                    Some(message) => Ok((message, true)),
+                    None => Err(()),
+                },
+                _ = heartbeat.tick() => Ok((MeshMessage::Ping, false)),
+            } {
+                Ok(value) => value,
+                Err(()) => break,
+            }
+        };
+        let mut batch = Vec::with_capacity(16);
+        batch.push(first);
+        if !bulk_only {
+            // Coalesce high-priority traffic only. Bulk clipboard chunks
+            // must never be pulled into this batch ahead of control/input.
+            while batch.len() < 64 {
+                if let Some(message) = backlog.pop_front() {
+                    batch.push(message);
+                    continue;
+                }
+                if let Ok(message) = control_rx.try_recv() {
+                    batch.push(message);
+                    continue;
+                }
+                match rx.try_recv() {
+                    Ok(message) => {
+                        batch.push(message);
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                }
+            }
+        } else if control_rx.is_empty() && rx.is_empty() {
+            // Low-priority idle: take at most one extra clipboard chunk so
+            // a large paste still makes progress without a bulk bursts
+            // blocking the next keyboard frame.
+            if let Ok((epoch, message)) = bulk_rx.try_recv()
+                && epoch == ctx.clipboard_epoch.load(Ordering::SeqCst)
+            {
+                batch.push(message);
+            }
+        }
+        let (bytes, consumed) = encode_batch(&batch, LINE_LIMIT);
+        if consumed < batch.len() {
+            let tail: Vec<MeshMessage> = batch.drain(consumed..).collect();
+            for message in tail.into_iter().rev() {
+                // The backlog intentionally carries only control and
+                // pointer traffic; never requeue clipboard chunks there.
+                if bulk_only && matches!(message, MeshMessage::Clipboard { .. }) {
+                    tracing::warn!(peer = %hex(&peer.0), "mesh clipboard chunk exceeds line budget; dropping");
+                } else if backlog.len() >= 2048 {
+                    tracing::warn!(peer = %hex(&peer.0), "mesh writer backlog full; dropping message");
+                } else {
+                    backlog.push_front(message);
+                }
+            }
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        let result = async {
+            tokio::time::timeout(Duration::from_secs(5), writer.write_all(&bytes)).await??;
+            tokio::time::timeout(Duration::from_secs(5), writer.flush()).await??;
+            Ok::<(), std::io::Error>(())
+        }
+        .await;
+        if let Err(err) = result {
+            tracing::warn!(peer = %hex(&peer.0), %err, "mesh write failed");
+            let removed = {
+                let mut sessions = ctx
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let removed = sessions.get(&peer).is_some_and(|session| session.id == id);
+                if removed {
+                    sessions.remove(&peer);
+                }
+                removed
+            };
+            if removed {
+                // Never hold the control receiver while waiting for the
+                // runtime event lane; a full event lane would otherwise
+                // deadlock the command loop and the runtime together.
+                if ctx
+                    .events
+                    .try_send(MeshEvent::Disconnected {
+                        peer,
+                        network: ctx.network.to_owned(),
+                        generation: id,
+                    })
+                    .is_err()
+                {
+                    tracing::warn!(peer = %hex(&peer.0), "mesh event lane full; disconnect notification dropped");
+                }
+            }
+            break;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -401,172 +790,29 @@ where
     let (read, write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let mut writer = write;
-    let local_name = local_name
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    // Both peers write Hello immediately; a peer that never completes the
-    // first frame must not hold the dialer's in_flight slot forever.
-    let hello_line = tokio::time::timeout(HELLO_TIMEOUT, async {
-        write_line(
-            &mut writer,
-            &hello(
-                local,
-                &local_name,
-                network,
-                local_udp_port,
-                local_session_port,
-            ),
-        )
-        .await
-        .map_err(MeshError::Io)?;
-        writer.flush().await?;
-        read_line(&mut reader).await.map_err(MeshError::Io)
-    })
-    .await;
-    let line = match hello_line {
-        Ok(Ok(Some(line))) => line,
-        Ok(Ok(None)) => return Ok(StreamOutcome::Closed),
-        Ok(Err(err)) => return Err(err),
-        Err(_) => {
-            tracing::warn!(peer = %hex(&local.0), "mesh handshake Hello timed out");
-            return Ok(StreamOutcome::Closed);
-        }
-    };
-    let message: MeshMessage = match serde_json::from_str(line.trim()) {
-        Ok(message) => message,
-        Err(err) => {
-            return Ok(reject_handshake(
-                &mut writer,
-                &events,
-                expected,
-                network,
-                PeerErrorCode::UnknownFrame,
-                None,
-                &format!("mesh handshake frame is not valid JSON: {err}"),
-            )
-            .await);
-        }
-    };
-    let (peer, name, udp_port, announced_session_port, peer_version) = match message {
-        MeshMessage::Reject {
-            code,
-            message: reason,
-            app_version,
-        } => {
-            tracing::warn!(peer = %hex(&expected.unwrap_or(local).0), %reason, "mesh peer refused handshake");
-            emit_handshake_failure(&events, expected, network, code, app_version).await;
-            return Ok(StreamOutcome::HandshakeFailed(code));
-        }
-        MeshMessage::Hello {
-            version,
-            peer_id,
-            name,
-            network_id,
-            udp_port,
-            session_port,
-            app_version,
-            min_mesh_version,
-        } => {
-            let peer = match parse_peer_id(&peer_id) {
-                Some(peer) => peer,
-                None => {
-                    return Ok(reject_handshake(
-                        &mut writer,
-                        &events,
-                        None,
-                        network,
-                        PeerErrorCode::Unauthenticated,
-                        app_version,
-                        "mesh Hello has an invalid peer id",
-                    )
-                    .await);
-                }
-            };
-            if version != MESH_VERSION {
-                let detail = format!(
-                    "mesh version mismatch: peer wire version {version}, local wire version {MESH_VERSION}"
-                );
-                return Ok(reject_handshake(
-                    &mut writer,
-                    &events,
-                    Some(peer),
-                    network,
-                    PeerErrorCode::VersionMismatch,
-                    app_version,
-                    &detail,
-                )
-                .await);
-            }
-            if min_mesh_version.is_some_and(|minimum| minimum > MESH_VERSION) {
-                let minimum = min_mesh_version.unwrap_or(MESH_VERSION);
-                let detail = format!(
-                    "mesh version mismatch: peer requires wire version {minimum}, local wire version {MESH_VERSION}"
-                );
-                return Ok(reject_handshake(
-                    &mut writer,
-                    &events,
-                    Some(peer),
-                    network,
-                    PeerErrorCode::VersionMismatch,
-                    app_version,
-                    &detail,
-                )
-                .await);
-            }
-            if network_id.trim().is_empty() {
-                return Ok(reject_handshake(
-                    &mut writer,
-                    &events,
-                    Some(peer),
-                    network,
-                    PeerErrorCode::NetworkMismatch,
-                    app_version,
-                    "mesh Hello has an empty network id",
-                )
-                .await);
-            }
-            if network_id != network {
-                let detail = format!(
-                    "mesh network mismatch: peer network {network_id:?}, local network {network:?}"
-                );
-                return Ok(reject_handshake(
-                    &mut writer,
-                    &events,
-                    Some(peer),
-                    network,
-                    PeerErrorCode::NetworkMismatch,
-                    app_version,
-                    &detail,
-                )
-                .await);
-            }
-            if expected.is_some_and(|expected| expected != peer) {
-                return Ok(reject_handshake(
-                    &mut writer,
-                    &events,
-                    Some(peer),
-                    network,
-                    PeerErrorCode::Unauthenticated,
-                    app_version,
-                    "mesh peer id does not match the pinned certificate",
-                )
-                .await);
-            }
-            (peer, name, udp_port, session_port, app_version)
-        }
-        _ => {
-            return Ok(reject_handshake(
-                &mut writer,
-                &events,
-                expected,
-                network,
-                PeerErrorCode::UnknownFrame,
-                None,
-                "expected a mesh Hello as the first frame",
-            )
-            .await);
-        }
+    let handshake = perform_handshake(
+        &mut reader,
+        &mut writer,
+        &HandshakeParams {
+            local,
+            local_name,
+            network,
+            expected,
+            local_udp_port,
+            local_session_port,
+        },
+        &events,
+    )
+    .await?;
+    let HandshakeInfo {
+        peer,
+        name,
+        udp_port,
+        announced_session_port,
+        peer_version,
+    } = match handshake {
+        HandshakeResult::Ready(info) => info,
+        HandshakeResult::Done(outcome) => return Ok(outcome),
     };
     let udp_addr = if udp_port == 0 {
         None
@@ -623,141 +869,23 @@ where
     let (write_cancel_tx, mut write_cancel_rx) = oneshot::channel();
     let (write_stop_tx, mut write_stop_rx) = oneshot::channel::<()>();
     let mut write_task = tokio::spawn(async move {
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(2));
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut backlog: VecDeque<MeshMessage> = VecDeque::new();
-        let mut draining = false;
-        loop {
-            // High-priority lanes (control/input/pointer) always win. Bulk
-            // clipboard traffic is only dequeued when those lanes are idle.
-            let (first, bulk_only) = if let Some(message) = backlog.pop_front() {
-                (message, false)
-            } else if let Ok(message) = control_rx.try_recv() {
-                (message, false)
-            } else if let Ok(message) = rx.try_recv() {
-                (message, false)
-            } else if draining {
-                match bulk_rx.try_recv() {
-                    Ok((epoch, message))
-                        if epoch == write_clipboard_epoch.load(Ordering::SeqCst) =>
-                    {
-                        (message, true)
-                    }
-                    Ok(_) => continue,
-                    Err(_) => break,
-                }
-            } else {
-                match tokio::select! {
-                    biased;
-                    _ = &mut write_stop_rx => {
-                        draining = true;
-                        continue;
-                    }
-                    message = control_rx.recv() => match message {
-                        Some(message) => Ok((message, false)),
-                        None => Err(()),
-                    },
-                    message = rx.recv() => match message {
-                        Some(message) => Ok((message, false)),
-                        None => Err(()),
-                    },
-                    message = next_bulk_message(&mut bulk_rx, &write_clipboard_epoch) => match message {
-                        Some(message) => Ok((message, true)),
-                        None => Err(()),
-                    },
-                    _ = heartbeat.tick() => Ok((MeshMessage::Ping, false)),
-                } {
-                    Ok(value) => value,
-                    Err(()) => break,
-                }
-            };
-            let mut batch = Vec::with_capacity(16);
-            batch.push(first);
-            if !bulk_only {
-                // Coalesce high-priority traffic only. Bulk clipboard chunks
-                // must never be pulled into this batch ahead of control/input.
-                while batch.len() < 64 {
-                    if let Some(message) = backlog.pop_front() {
-                        batch.push(message);
-                        continue;
-                    }
-                    if let Ok(message) = control_rx.try_recv() {
-                        batch.push(message);
-                        continue;
-                    }
-                    match rx.try_recv() {
-                        Ok(message) => {
-                            batch.push(message);
-                            continue;
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => break,
-                    }
-                }
-            } else if control_rx.is_empty() && rx.is_empty() {
-                // Low-priority idle: take at most one extra clipboard chunk so
-                // a large paste still makes progress without a bulk bursts
-                // blocking the next keyboard frame.
-                if let Ok((epoch, message)) = bulk_rx.try_recv()
-                    && epoch == write_clipboard_epoch.load(Ordering::SeqCst)
-                {
-                    batch.push(message);
-                }
-            }
-            let (bytes, consumed) = encode_batch(&batch, LINE_LIMIT);
-            if consumed < batch.len() {
-                let tail: Vec<MeshMessage> = batch.drain(consumed..).collect();
-                for message in tail.into_iter().rev() {
-                    // The backlog intentionally carries only control and
-                    // pointer traffic; never requeue clipboard chunks there.
-                    if bulk_only && matches!(message, MeshMessage::Clipboard { .. }) {
-                        tracing::warn!(peer = %hex(&peer.0), "mesh clipboard chunk exceeds line budget; dropping");
-                    } else if backlog.len() >= 2048 {
-                        tracing::warn!(peer = %hex(&peer.0), "mesh writer backlog full; dropping message");
-                    } else {
-                        backlog.push_front(message);
-                    }
-                }
-            }
-            if bytes.is_empty() {
-                continue;
-            }
-            let result = async {
-                tokio::time::timeout(Duration::from_secs(5), writer.write_all(&bytes)).await??;
-                tokio::time::timeout(Duration::from_secs(5), writer.flush()).await??;
-                Ok::<(), std::io::Error>(())
-            }
-            .await;
-            if let Err(err) = result {
-                tracing::warn!(peer = %hex(&peer.0), %err, "mesh write failed");
-                let removed = {
-                    let mut sessions = write_sessions
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let removed = sessions.get(&peer).is_some_and(|session| session.id == id);
-                    if removed {
-                        sessions.remove(&peer);
-                    }
-                    removed
-                };
-                if removed {
-                    // Never hold the control receiver while waiting for the
-                    // runtime event lane; a full event lane would otherwise
-                    // deadlock the command loop and the runtime together.
-                    if write_events
-                        .try_send(MeshEvent::Disconnected {
-                            peer,
-                            network: write_network.clone(),
-                            generation: id,
-                        })
-                        .is_err()
-                    {
-                        tracing::warn!(peer = %hex(&peer.0), "mesh event lane full; disconnect notification dropped");
-                    }
-                }
-                break;
-            }
-        }
+        let ctx = WriterContext {
+            peer,
+            session_id: id,
+            network: &write_network,
+            clipboard_epoch: write_clipboard_epoch.as_ref(),
+            sessions: &write_sessions,
+            events: &write_events,
+        };
+        run_writer(
+            writer,
+            &mut control_rx,
+            &mut rx,
+            &mut bulk_rx,
+            &mut write_stop_rx,
+            &ctx,
+        )
+        .await;
         // Wake the read loop immediately when the writer fails or closes.
         let _ = write_cancel_tx.send(());
     });
@@ -1443,6 +1571,91 @@ async fn run_dial_loop(
     }
 }
 
+/// Stop every session for an explicit network switch or reconnect and notify
+/// the runtime for each peer so connected state and leases cannot stay stale.
+fn disconnect_all_sessions(
+    sessions: &Sessions,
+    events: &mpsc::Sender<MeshEvent>,
+    network: &Arc<Mutex<String>>,
+) {
+    let dropped: Vec<(PeerId, u64, oneshot::Sender<StopRequest>)> = {
+        let mut guard = sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .drain()
+            .map(|(peer, session)| (peer, session.id, session.stop))
+            .collect()
+    };
+    let network_name = network
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for (peer, generation, stop) in dropped {
+        let _ = stop.send(StopRequest {
+            graceful: true,
+            done: None,
+        });
+        if let Err(err) = events.try_send(MeshEvent::Disconnected {
+            peer,
+            network: network_name.clone(),
+            generation,
+        }) {
+            tracing::warn!(
+                peer = %hex(&peer.0),
+                ?err,
+                "mesh event lane full or closed; disconnect notification dropped"
+            );
+        }
+    }
+}
+
+/// Remove one peer's session when its control lane stalls. Only that peer is
+/// stopped; healthy peers continue on the shared command loop.
+fn disconnect_peer_session(
+    sessions: &Sessions,
+    peer: PeerId,
+    expected_id: Option<u64>,
+    dial_notify: &Notify,
+    events: &mpsc::Sender<MeshEvent>,
+    network: &Arc<Mutex<String>>,
+) -> bool {
+    let stopped = {
+        let mut guard = sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get(&peer) {
+            Some(session) if expected_id.is_none_or(|id| session.id == id) => guard.remove(&peer),
+            _ => None,
+        }
+    };
+    let Some(session) = stopped else {
+        return false;
+    };
+    let generation = session.id;
+    let _ = session.stop.send(StopRequest {
+        graceful: false,
+        done: None,
+    });
+    let network_name = network
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Err(err) = events.try_send(MeshEvent::Disconnected {
+        peer,
+        network: network_name,
+        generation,
+    }) {
+        tracing::warn!(
+            peer = %hex(&peer.0),
+            ?err,
+            "mesh event lane full or closed; disconnect notification dropped"
+        );
+    }
+    dial_notify.notify_one();
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_pointer_command(
     target: PeerId,
@@ -1454,7 +1667,11 @@ async fn handle_pointer_command(
     fallback_v4: &mut Option<UdpSocket>,
     fallback_v6: &mut Option<UdpSocket>,
     local: PeerId,
+    dial_notify: &Notify,
+    events: &mpsc::Sender<MeshEvent>,
+    network: &Arc<Mutex<String>>,
 ) {
+    let mesh_events = events;
     // Coalesce contiguous queued pointer batches without crossing a
     // non-pointer command, preserving total order.
     while let Ok(next) = command_rx.try_recv() {
@@ -1512,14 +1729,31 @@ async fn handle_pointer_command(
             .filter(|session| session.id == session_id)
             .map(|session| session.control.clone());
         if let Some(control) = current {
-            let _ = control
-                .send(MeshMessage::Input {
-                    source: hex(&local.0),
-                    epoch: batch.epoch,
-                    seq: batch.seq,
-                    events: batch.events,
-                })
-                .await;
+            match control.try_send(MeshMessage::Input {
+                source: hex(&local.0),
+                epoch: batch.epoch,
+                seq: batch.seq,
+                events: batch.events,
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!(
+                        peer = %hex(&target.0),
+                        "mesh control queue full; disconnecting stalled peer"
+                    );
+                    disconnect_peer_session(
+                        sessions,
+                        target,
+                        Some(session_id),
+                        dial_notify,
+                        mesh_events,
+                        network,
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::debug!("mesh control queue closed");
+                }
+            }
         }
     }
 }
@@ -1559,12 +1793,13 @@ async fn run_command_loop(
                     .get(&target)
                     .map(|session| {
                         (
+                            session.id,
                             session.writer.clone(),
                             session.control.clone(),
                             session.bulk.clone(),
                         )
                     });
-                if let Some((writer, control, bulk)) = session {
+                if let Some((session_id, writer, control, bulk)) = session {
                     if matches!(message, MeshMessage::Clipboard { .. }) {
                         if bulk
                             .try_send((clipboard_tag.unwrap_or(0), message))
@@ -1573,8 +1808,25 @@ async fn run_command_loop(
                             tracing::debug!("mesh clipboard queue full; dropping message");
                         }
                     } else if reliable_message(&message) {
-                        if control.send(message).await.is_err() {
-                            tracing::debug!("mesh control queue closed");
+                        match control.try_send(message) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                tracing::warn!(
+                                    peer = %hex(&target.0),
+                                    "mesh control queue full; disconnecting stalled peer"
+                                );
+                                disconnect_peer_session(
+                                    &sessions,
+                                    target,
+                                    Some(session_id),
+                                    &dial_notify,
+                                    &events,
+                                    &network,
+                                );
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                tracing::debug!("mesh control queue closed");
+                            }
                         }
                     } else if writer.try_send(message).is_err() {
                         tracing::debug!("mesh send queue full; dropping message");
@@ -1588,9 +1840,11 @@ async fn run_command_loop(
                 let sessions_snapshot: Vec<_> = sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .values()
-                    .map(|session| {
+                    .iter()
+                    .map(|(peer, session)| {
                         (
+                            *peer,
+                            session.id,
                             session.writer.clone(),
                             session.control.clone(),
                             session.bulk.clone(),
@@ -1599,7 +1853,7 @@ async fn run_command_loop(
                     .collect();
                 let reliable = reliable_message(&message);
                 let clipboard = matches!(message, MeshMessage::Clipboard { .. });
-                for (writer, control, bulk) in sessions_snapshot {
+                for (peer, session_id, writer, control, bulk) in sessions_snapshot {
                     if clipboard {
                         if bulk
                             .try_send((clipboard_tag.unwrap_or(0), message.clone()))
@@ -1608,8 +1862,25 @@ async fn run_command_loop(
                             tracing::debug!("mesh clipboard queue full; dropping message");
                         }
                     } else if reliable {
-                        if control.send(message.clone()).await.is_err() {
-                            tracing::debug!("mesh control queue closed");
+                        match control.try_send(message.clone()) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                tracing::warn!(
+                                    peer = %hex(&peer.0),
+                                    "mesh control queue full; disconnecting stalled peer"
+                                );
+                                disconnect_peer_session(
+                                    &sessions,
+                                    peer,
+                                    Some(session_id),
+                                    &dial_notify,
+                                    &events,
+                                    &network,
+                                );
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                tracing::debug!("mesh control queue closed");
+                            }
                         }
                     } else if writer.try_send(message.clone()).is_err() {
                         tracing::debug!("mesh broadcast queue full; dropping message");
@@ -1627,6 +1898,9 @@ async fn run_command_loop(
                     &mut fallback_v4,
                     &mut fallback_v6,
                     local,
+                    &dial_notify,
+                    &events,
+                    &network,
                 )
                 .await;
             }
@@ -1681,18 +1955,7 @@ async fn run_command_loop(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
-                let dropped: Vec<_> = sessions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .drain()
-                    .map(|(_, session)| session.stop)
-                    .collect();
-                for stop in dropped {
-                    let _ = stop.send(StopRequest {
-                        graceful: true,
-                        done: None,
-                    });
-                }
+                disconnect_all_sessions(&sessions, &events, &network);
                 dial_notify.notify_one();
             }
             Command::Reconnect => {
@@ -1700,18 +1963,7 @@ async fn run_command_loop(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
-                let dropped: Vec<_> = sessions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .drain()
-                    .map(|(_, session)| session.stop)
-                    .collect();
-                for stop in dropped {
-                    let _ = stop.send(StopRequest {
-                        graceful: true,
-                        done: None,
-                    });
-                }
+                disconnect_all_sessions(&sessions, &events, &network);
                 dial_notify.notify_one();
             }
             Command::Disconnect(target) => {
@@ -2986,10 +3238,10 @@ mod session_tests {
 
         let local_error = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some(MeshEvent::HandshakeFailed { error, .. }) = local_rx.recv().await {
-                    if error.code == PeerErrorCode::NetworkMismatch {
-                        break error;
-                    }
+                if let Some(MeshEvent::HandshakeFailed { error, .. }) = local_rx.recv().await
+                    && error.code == PeerErrorCode::NetworkMismatch
+                {
+                    break error;
                 }
             }
         })
@@ -2997,10 +3249,10 @@ mod session_tests {
         .expect("local network mismatch event");
         let remote_error = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some(MeshEvent::HandshakeFailed { error, .. }) = remote_rx.recv().await {
-                    if error.code == PeerErrorCode::NetworkMismatch {
-                        break error;
-                    }
+                if let Some(MeshEvent::HandshakeFailed { error, .. }) = remote_rx.recv().await
+                    && error.code == PeerErrorCode::NetworkMismatch
+                {
+                    break error;
                 }
             }
         })
@@ -3558,5 +3810,290 @@ mod session_tests {
             Duration::from_secs(2),
             "failure ladder must restart after inbound success"
         );
+    }
+
+    fn control_message(epoch: u64) -> MeshMessage {
+        MeshMessage::NetworkMemberPresence {
+            network: "net".to_owned(),
+            epoch,
+            peer: hex(&[0x77; 16]),
+            away: false,
+        }
+    }
+
+    fn test_session(
+        id: u64,
+        control_capacity: usize,
+    ) -> (
+        Session,
+        mpsc::Receiver<MeshMessage>,
+        oneshot::Receiver<StopRequest>,
+    ) {
+        let (writer, _writer_rx) = mpsc::channel(1);
+        let (control, control_rx) = mpsc::channel(control_capacity);
+        let (bulk, _bulk_rx) = mpsc::channel(1);
+        let (stop, stop_rx) = oneshot::channel();
+        (
+            Session {
+                id,
+                outgoing: true,
+                writer,
+                control,
+                bulk,
+                udp_addr: None,
+                udp_keys: None,
+                udp_replay: udp::ReplayWindow::default(),
+                stop,
+            },
+            control_rx,
+            stop_rx,
+        )
+    }
+
+    struct CommandLoopFixture {
+        commands: mpsc::Sender<Command>,
+        events: mpsc::Receiver<MeshEvent>,
+        dial_notify: Arc<Notify>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn start_command_loop(sessions: Sessions) -> CommandLoopFixture {
+        let (commands, command_rx) = mpsc::channel(16);
+        let (events_tx, events) = mpsc::channel(16);
+        let network = Arc::new(Mutex::new("net".to_owned()));
+        let clipboard_epoch = Arc::new(AtomicU64::new(0));
+        let handshake_backoff = Arc::new(Mutex::new(HandshakeBackoff::default()));
+        let dial_notify = Arc::new(Notify::new());
+        let task = tokio::spawn(run_command_loop(
+            command_rx,
+            sessions.clone(),
+            events_tx,
+            network,
+            clipboard_epoch,
+            handshake_backoff,
+            None,
+            dial_notify.clone(),
+            PeerId([0x01; 16]),
+        ));
+        CommandLoopFixture {
+            commands,
+            events,
+            dial_notify,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn full_control_lane_disconnects_only_stalled_peer_and_reconnects_it() {
+        let stalled = PeerId([0x21; 16]);
+        let healthy = PeerId([0x22; 16]);
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        let (stalled_session, mut stalled_rx, mut stalled_stop) = test_session(1, 1);
+        let stalled_control = stalled_session.control.clone();
+        let (healthy_session, mut healthy_rx, _healthy_stop) = test_session(1, 1);
+        {
+            let mut guard = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(stalled, stalled_session);
+            guard.insert(healthy, healthy_session);
+        }
+        stalled_control
+            .try_send(control_message(9))
+            .expect("fill stalled peer control lane");
+        let mut fixture = start_command_loop(sessions.clone()).await;
+        let healthy_message = control_message(2);
+        fixture
+            .commands
+            .send(Command::Send(stalled, control_message(1), None))
+            .await
+            .expect("queue stalled send");
+        fixture
+            .commands
+            .send(Command::Send(healthy, healthy_message.clone(), None))
+            .await
+            .expect("queue healthy send");
+
+        let delivered = tokio::time::timeout(Duration::from_secs(1), healthy_rx.recv())
+            .await
+            .expect("healthy peer delivery blocked behind stalled peer")
+            .expect("healthy control lane closed");
+        assert_eq!(delivered, healthy_message);
+        let disconnected = tokio::time::timeout(Duration::from_secs(1), fixture.events.recv())
+            .await
+            .expect("disconnect event timeout")
+            .expect("mesh event lane closed");
+        assert!(matches!(
+            disconnected,
+            MeshEvent::Disconnected { peer, generation, .. }
+                if peer == stalled && generation == 1
+        ));
+        tokio::time::timeout(Duration::from_secs(1), fixture.dial_notify.notified())
+            .await
+            .expect("stalled peer disconnect did not wake dialer");
+        let request = tokio::time::timeout(Duration::from_secs(1), &mut stalled_stop)
+            .await
+            .expect("stalled peer stop request timeout")
+            .expect("stalled peer stop sender dropped");
+        assert!(!request.graceful);
+        assert!(request.done.is_none());
+        assert!(matches!(stalled_rx.try_recv(), Ok(message) if message == control_message(9)));
+        {
+            let guard = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!guard.contains_key(&stalled));
+            assert!(guard.contains_key(&healthy));
+        }
+
+        // Reconnecting only the stalled peer installs a fresh session that can
+        // immediately use the healthy command loop again.
+        let (replacement, mut replacement_rx, _replacement_stop) = test_session(2, 1);
+        sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(stalled, replacement);
+        let replacement_message = control_message(3);
+        fixture
+            .commands
+            .send(Command::Send(stalled, replacement_message.clone(), None))
+            .await
+            .expect("queue replacement send");
+        let delivered = tokio::time::timeout(Duration::from_secs(1), replacement_rx.recv())
+            .await
+            .expect("replacement peer delivery timeout")
+            .expect("replacement control lane closed");
+        assert_eq!(delivered, replacement_message);
+        assert!(
+            sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&healthy)
+        );
+        fixture.task.abort();
+        let _ = fixture.task.await;
+    }
+
+    #[tokio::test]
+    async fn broadcast_skips_full_control_peer_without_blocking_healthy_peers() {
+        let stalled = PeerId([0x31; 16]);
+        let healthy = PeerId([0x32; 16]);
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        let (stalled_session, _stalled_rx, mut stalled_stop) = test_session(1, 1);
+        let stalled_control = stalled_session.control.clone();
+        let (healthy_session, mut healthy_rx, _healthy_stop) = test_session(1, 1);
+        {
+            let mut guard = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(stalled, stalled_session);
+            guard.insert(healthy, healthy_session);
+        }
+        stalled_control
+            .try_send(control_message(9))
+            .expect("fill stalled peer control lane");
+        let mut fixture = start_command_loop(sessions.clone()).await;
+        let broadcast = control_message(4);
+        fixture
+            .commands
+            .send(Command::Broadcast(broadcast.clone(), None))
+            .await
+            .expect("queue broadcast");
+        let delivered = tokio::time::timeout(Duration::from_secs(1), healthy_rx.recv())
+            .await
+            .expect("broadcast blocked behind stalled peer")
+            .expect("healthy control lane closed");
+        assert_eq!(delivered, broadcast);
+        let disconnected = tokio::time::timeout(Duration::from_secs(1), fixture.events.recv())
+            .await
+            .expect("broadcast disconnect event timeout")
+            .expect("mesh event lane closed");
+        assert!(matches!(
+            disconnected,
+            MeshEvent::Disconnected { peer, .. } if peer == stalled
+        ));
+        let request = tokio::time::timeout(Duration::from_secs(1), &mut stalled_stop)
+            .await
+            .expect("stalled peer stop request timeout")
+            .expect("stalled peer stop sender dropped");
+        assert!(!request.graceful);
+        {
+            let guard = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(!guard.contains_key(&stalled));
+            assert!(guard.contains_key(&healthy));
+        }
+        fixture.task.abort();
+        let _ = fixture.task.await;
+    }
+
+    #[tokio::test]
+    async fn pointer_fallback_full_control_lane_isolates_stalled_peer() {
+        let local = PeerId([0x41; 16]);
+        let stalled = PeerId([0x42; 16]);
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        let (stalled_session, _stalled_rx, mut stalled_stop) = test_session(1, 1);
+        let stalled_control = stalled_session.control.clone();
+        sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(stalled, stalled_session);
+        stalled_control
+            .try_send(control_message(9))
+            .expect("fill stalled peer control lane");
+        let (_commands_tx, mut command_rx) = mpsc::channel(1);
+        let mut pending_commands = VecDeque::new();
+        let mut fallback_v4 = None;
+        let mut fallback_v6 = None;
+        let dial_notify = Notify::new();
+        let (events_tx, mut events_rx) = mpsc::channel(4);
+        let network = Arc::new(Mutex::new("net".to_owned()));
+        handle_pointer_command(
+            stalled,
+            InputBatch {
+                epoch: 1,
+                seq: 1,
+                events: vec![limina_proto::InputEvent {
+                    kind: 2,
+                    code: 0,
+                    value: 1,
+                }],
+            },
+            &mut command_rx,
+            &mut pending_commands,
+            &sessions,
+            None,
+            &mut fallback_v4,
+            &mut fallback_v6,
+            local,
+            &dial_notify,
+            &events_tx,
+            &network,
+        )
+        .await;
+        let request = tokio::time::timeout(Duration::from_secs(1), &mut stalled_stop)
+            .await
+            .expect("pointer fallback stop request timeout")
+            .expect("pointer fallback stop sender dropped");
+        assert!(!request.graceful);
+        assert!(
+            !sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&stalled)
+        );
+        let disconnected = tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+            .await
+            .expect("pointer fallback disconnect event timeout")
+            .expect("mesh event lane closed");
+        assert!(matches!(
+            disconnected,
+            MeshEvent::Disconnected { peer, generation, .. }
+                if peer == stalled && generation == 1
+        ));
+        tokio::time::timeout(Duration::from_secs(1), dial_notify.notified())
+            .await
+            .expect("pointer fallback did not wake dialer");
     }
 }
