@@ -1,17 +1,22 @@
 {
   "version": 1,
-  "comment": "Only-down size budget checked by `python3 tools/arch_report.py --check`. Production lines exclude standalone #[cfg(test)] mod blocks; metric syntax and lexical heuristics are documented at the top of tools/arch_report.py. 2026-12-20 re-baseline at 90ec02c to make the existing gate runnable in CI: measured production_lines=1299, struct_fields=45, impl_methods=122, allow_too_many_arguments=24, allow_dead_code=9. The previous limits (1267/44/101/18/3) were last updated in deaf205, before runtime changes in 442e13b and b84dd1c. Gate logic is unchanged; future changes must lower or explicitly justify a raise.",
+  "comment": "Only-down ratchet checked by `python3 tools/arch_report.py --check`. Production lines exclude inline modules gated by a test-only cfg predicate (including `cfg(all(test, ...))` and nested all/any forms); inner file-level `#![allow(...)]` attributes count. Measured 2026-12-20 on fix/adversarial-audit-remediation (base ed0b95e) after the audit: production_lines runtime.rs=1299, struct_fields Runtime=45, impl_methods Runtime=122, helper_loop=3, runtime dir (18 files) production lines=13188, function_lines_max=590 (`run_inner`), lock_expects=35, unbounded_channels=6. The longest-function metric dropped from 707 to 590 by splitting apply_network_snapshot/session::start; extracted snapshot helpers carry seven explicit too_many_arguments annotations, so that count is 31. Future changes must lower or explicitly justify a raise.",
   "baseline": {
-    "commit": "90ec02c",
+    "commit": "ed0b95e",
     "measured": "2026-12-20",
-    "previous_limit_commit": "deaf205"
+    "scope": "working tree on fix/adversarial-audit-remediation",
+    "previous_limit_commit": "90ec02c"
   },
   "metrics": {
     "production_lines:crates/limina-node/src/runtime.rs": 1299,
     "struct_fields:Runtime": 45,
     "impl_methods:Runtime": 122,
     "function_lines:helper_loop": 3,
-    "allow_too_many_arguments": 24,
-    "allow_dead_code": 9
+    "allow_too_many_arguments": 31,
+    "allow_dead_code": 9,
+    "function_lines_max": 590,
+    "runtime_production_lines": 13188,
+    "lock_expects": 35,
+    "unbounded_channels": 6
   }
 }

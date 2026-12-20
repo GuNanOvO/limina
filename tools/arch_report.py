@@ -9,19 +9,28 @@ Heuristics are lexical, deterministic, and not AST-accurate. Comments and
 string/char literals are blanked before scanning; brace matching then drives
 the numbers, which are trend indicators rather than exact metrics.
 
-- Production lines: physical lines minus standalone ``#[cfg(test)] mod`` blocks
-  (attribute through closing brace; adjacent blocks sharing only whitespace are
-  merged). Test-only field attributes and test code elsewhere still count;
-  ``#[cfg(all(test, ...))]`` is not detected.
+- Production lines: physical lines minus inline modules gated by a test-only
+  ``cfg`` predicate (``#[cfg(test)]``, ``#[cfg(all(test, ...))]``, and nested
+  ``all``/``any`` combinations of those). The attribute through the closing
+  brace is excluded; adjacent blocks sharing only whitespace are merged.
+  Test-only field attributes and test-only items that are not inline modules
+  still count; ``#[cfg(any(test, feature = "..."))]`` is production because the
+  feature can enable it outside tests.
 - Function span: ``fn`` line through the body's closing brace; body-less
   declarations are skipped and nested items are counted separately.
 - Struct fields: braced-body fields including inline attributes and multiple
   fields per line; tuple structs count elements; unit structs zero.
 - Impl methods: ``fn`` tokens at the top brace depth of an ``impl`` body;
   inherent impl blocks with the same type are summed.
-- Allows: comma-separated tokens count per matching lint; inner
-  ``#![allow(...)]`` and text in strings/comments are ignored. Build scripts
-  are outside scope. Block comments are matched with nesting.
+- Allows: comma-separated tokens count per matching lint in both outer
+  ``#[allow(...)]`` and inner ``#![allow(...)]`` attributes; text in
+  strings/comments is ignored. Build scripts are outside scope. Block comments
+  are matched with nesting.
+- Ratchets: ``function_lines_max`` is the longest production function span;
+  ``runtime_production_lines`` sums production lines under
+  ``crates/limina-node/src/runtime/`` (all ``*.rs``); ``lock_expects`` and
+  ``unbounded_channels`` count literal ``.lock().expect(`` and
+  ``unbounded_channel`` occurrences outside excluded test modules.
 - Ambiguous selectors fail ``--check``; macros are scanned as ordinary text.
 
 Exit codes: 0 success, 1 budget exceeded, 2 invalid/missing/ambiguous input.
@@ -44,6 +53,8 @@ REQUIRED_METRICS = (
     "production_lines:crates/limina-node/src/runtime.rs", "struct_fields:Runtime",
     "impl_methods:Runtime", "function_lines:helper_loop",
     "allow_too_many_arguments", "allow_dead_code",
+    "function_lines_max", "runtime_production_lines", "lock_expects",
+    "unbounded_channels",
 )
 File = namedtuple("File", "path lines")
 Function = namedtuple("Function", "name path line lines")
@@ -52,7 +63,8 @@ Impl = namedtuple("Impl", "name path line methods inherent")
 
 TOKEN = re.compile(r'//[^\n]*|/\*|b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"'
                    r"|'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]+\}|.)|[^\\'\n])'", re.S)
-CFG_TEST = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+CFG_ATTRIBUTE = re.compile(r"#\s*\[\s*cfg\s*\(")
+ATTR_OPEN = re.compile(r"#\s*\[")
 MODULE = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_]\w*\s*\{")
 FUNCTION = re.compile(r"(?<![\w$])fn\s+(?:r#)?([A-Za-z_]\w*)")
 STRUCT = re.compile(r"(?<![\w$])struct\s+(?:r#)?([A-Za-z_]\w*)")
@@ -60,6 +72,9 @@ IMPL = re.compile(r"(?<![\w$])impl\b")
 ATTR_START = re.compile(r"#\s*\[[^\]]*\]")
 FIELD_COUNT = re.compile(r"(?:^|,)\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:r#)?[A-Za-z_]\w*\s*:", re.M)
 ALLOW = re.compile(r"(?<![A-Za-z0-9_])allow\s*\(")
+RUNTIME_PREFIX = "crates/limina-node/src/runtime/"
+LOCK_EXPECT = ".lock().expect("
+UNBOUNDED_CHANNEL = "unbounded_channel"
 
 class ReportError(Exception):
     """Invalid tree, selector, or budget."""
@@ -100,20 +115,57 @@ def strip_attributes(body):
     return ATTR_START.sub(lambda match: "".join(
         "\n" if char == "\n" else " " for char in match.group()), body)
 
+def skip_space(text, index):
+    while index < len(text) and text[index].isspace(): index += 1
+    return index
+
+def split_top_level(text):
+    parts, depth, start = [], 0, 0
+    for index, char in enumerate(text):
+        if char == "(": depth += 1
+        elif char == ")" and depth > 0: depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return parts
+
+def cfg_implies_test(expression):
+    """True when the cfg predicate holds only while ``cfg(test)`` holds."""
+    text = expression.strip()
+    match = re.match(r"([A-Za-z_]\w*)\s*", text)
+    if match is None: return False
+    name, index = match.group(1), match.end()
+    if index < len(text) and text[index] == "(":
+        close = find_close(text, index, "(", ")")
+        if close < 0 or text[close + 1:].strip(): return False
+        arguments = [part for part in split_top_level(text[index + 1:close]) if part.strip()]
+        # all() is test-only if any conjunct is; any() only if every alternative
+        # is test-only, so `any(test, feature = ...)` remains production code.
+        if name == "all": return any(cfg_implies_test(part) for part in arguments)
+        if name == "any":
+            return bool(arguments) and all(cfg_implies_test(part) for part in arguments)
+        return False
+    return name == "test" and not text[index:].strip()
+
 def test_ranges(masked):
     found = []
-    for match in CFG_TEST.finditer(masked):
-        index = match.end()
-        while True:
-            while index < len(masked) and masked[index].isspace(): index += 1
-            if not masked.startswith("#[", index): break
-            close = find_close(masked, index + 1, "[", "]")
+    for match in CFG_ATTRIBUTE.finditer(masked):
+        opening = match.end() - 1
+        close = find_close(masked, opening, "(", ")")
+        if close < 0: continue
+        bracket = skip_space(masked, close + 1)
+        if bracket >= len(masked) or masked[bracket] != "]": continue
+        if not cfg_implies_test(masked[opening + 1:close]): continue
+        index = skip_space(masked, bracket + 1)
+        while (attribute := ATTR_OPEN.match(masked, index)) is not None:
+            close = find_close(masked, attribute.end() - 1, "[", "]")
             if close < 0: break
-            index = close + 1
+            index = skip_space(masked, close + 1)
         module = MODULE.match(masked, index)
         if module is None: continue
         close = find_close(masked, module.end() - 1, "{", "}")
-        if close < 0: raise ReportError("unterminated #[cfg(test)] module")
+        if close < 0: raise ReportError("unterminated test-only cfg module")
         found.append((match.start(), close))
     merged = []
     for start, end in sorted(found):
@@ -242,10 +294,7 @@ def allow_counts(masked):
     for match in ALLOW.finditer(masked):
         opening = match.end() - 1
         close = find_close(masked, opening, "(", ")")
-        marker = masked.rfind("#", 0, match.start())
-        index = marker + 1 if marker >= 0 else 0
-        while index < match.start() and masked[index].isspace(): index += 1
-        if close < 0 or (index < match.start() and masked[index] == "!"): continue
+        if close < 0: continue
         depth, start, tokens = 0, opening + 1, []
         for index in range(opening + 1, close):
             if masked[index] == "(": depth += 1
@@ -259,11 +308,18 @@ def allow_counts(masked):
         dead += "dead_code" in names
     return too_many, dead
 
+def production_count(masked, needle, in_tests):
+    count, index = 0, masked.find(needle)
+    while index >= 0:
+        if not in_tests(index): count += 1
+        index = masked.find(needle, index + len(needle))
+    return count
+
 def analyze(root):
     paths = sorted(path for path in (Path(root) / "crates").glob("*/src/**/*.rs") if path.is_file())
     if not paths: raise ReportError("no Rust sources found under crates/*/src")
     files, functions, structs, impls = [], [], [], []
-    too_many = dead = 0
+    too_many = dead = lock_expects = unbounded_channels = 0
     for path in paths:
         relative = path.relative_to(root).as_posix()
         try:
@@ -285,12 +341,17 @@ def analyze(root):
         impls += impl_stats(masked, relative, line_of, in_tests)
         file_too_many, file_dead = allow_counts(masked)
         too_many, dead = too_many + file_too_many, dead + file_dead
-    metrics, ambiguous = build_metrics(files, functions, structs, impls, too_many, dead)
+        lock_expects += production_count(masked, LOCK_EXPECT, in_tests)
+        unbounded_channels += production_count(masked, UNBOUNDED_CHANNEL, in_tests)
+    metrics, ambiguous = build_metrics(files, functions, structs, impls, too_many, dead,
+                                        lock_expects, unbounded_channels)
     return {"files": files, "functions": functions, "structs": structs, "impls": impls,
             "too_many_arguments": too_many, "dead_code": dead,
+            "lock_expects": lock_expects, "unbounded_channels": unbounded_channels,
             "metrics": metrics, "ambiguous": ambiguous}
 
-def build_metrics(files, functions, structs, impls, too_many, dead):
+def build_metrics(files, functions, structs, impls, too_many, dead,
+                  lock_expects, unbounded_channels):
     metrics = {"production_lines:" + item.path: item.lines for item in files}
     ambiguous = {}
 
@@ -313,6 +374,11 @@ def build_metrics(files, functions, structs, impls, too_many, dead):
     for name, group in inherent.items():
         metrics[f"impl_methods:{name}"] = sum(item.methods for item in group)
     metrics["allow_too_many_arguments"], metrics["allow_dead_code"] = too_many, dead
+    metrics["function_lines_max"] = max((item.lines for item in functions), default=0)
+    metrics["runtime_production_lines"] = sum(
+        item.lines for item in files if item.path.startswith(RUNTIME_PREFIX))
+    metrics["lock_expects"] = lock_expects
+    metrics["unbounded_channels"] = unbounded_channels
     return metrics, ambiguous
 
 def load_budget(path):
@@ -361,7 +427,7 @@ def payload(data):
 
     return {
         "scope": "crates/*/src/**/*.rs",
-        "heuristics": "lexical; production lines exclude standalone #[cfg(test)] mod blocks",
+        "heuristics": "lexical; production lines exclude inline modules gated by a test-only cfg predicate",
         "counts": {"files": len(data["files"]), "functions": len(data["functions"]),
                    "structs": len(data["structs"]), "impls": len(data["impls"])},
         "top_files": [{"path": item.path, "production_lines": item.lines} for item in
@@ -371,6 +437,10 @@ def payload(data):
         "top_impls": rows(data["impls"], lambda item: (-item.methods, item.name, item.path), 10),
         "allow_attributes": {"too_many_arguments": data["too_many_arguments"],
                              "dead_code": data["dead_code"]},
+        "ratchet": {"function_lines_max": data["metrics"]["function_lines_max"],
+                    "runtime_production_lines": data["metrics"]["runtime_production_lines"],
+                    "lock_expects": data["lock_expects"],
+                    "unbounded_channels": data["unbounded_channels"]},
     }
 
 def print_report(data):
@@ -389,8 +459,13 @@ def print_report(data):
     lines += ["", "Impls by method count:"]
     lines += [f"  {item['methods']:>5}  {item['name']}  ({item['path']})"
               for item in report["top_impls"]]
+    ratchet = report["ratchet"]
     lines += ["", f"Allow attributes: too_many_arguments={data['too_many_arguments']} "
-                  f"dead_code={data['dead_code']}"]
+                  f"dead_code={data['dead_code']}",
+              f"Ratchet metrics: function_lines_max={ratchet['function_lines_max']} "
+              f"runtime_production_lines={ratchet['runtime_production_lines']} "
+              f"lock_expects={ratchet['lock_expects']} "
+              f"unbounded_channels={ratchet['unbounded_channels']}"]
     print("\n".join(lines))
 
 def shown(path):

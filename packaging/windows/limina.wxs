@@ -99,8 +99,9 @@
       <ComponentRef Id="RuntimeFolder" />
     </Feature>
 
-    <!-- Both shortcuts are optional (Level 2): select them in the MSI UI or
-         pass ADDLOCAL=FeatureStartMenu,FeatureDesktop. -->
+    <!-- The Start Menu shortcut is installed by default (Level 1); the
+         desktop shortcut is optional (Level 2) and can be selected in the MSI
+         UI or with ADDLOCAL=FeatureDesktop. -->
     <Feature Id="FeatureStartMenu"
              Title="Start Menu shortcut"
              Description="Adds Limina to the Start Menu."

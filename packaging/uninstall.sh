@@ -161,9 +161,15 @@ fi
 
 remove_user_kwin
 
-# Exact source-install paths only. /etc/limina and /var/lib/limina are
-# deliberately absent from this list so the default uninstall preserves them.
+# Exact source-install paths only (current and pre-FHS locations). /etc/limina
+# and /var/lib/limina are deliberately absent from this list so the default
+# uninstall preserves them.
 for file in \
+    /usr/bin/liminad \
+    /usr/bin/limina \
+    /usr/bin/limina-bridge \
+    /usr/bin/limina-agent \
+    /usr/libexec/limina-helper \
     /usr/local/bin/liminad \
     /usr/local/bin/limina \
     /usr/local/bin/limina-bridge \

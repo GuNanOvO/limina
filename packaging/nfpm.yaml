@@ -15,19 +15,19 @@ version_schema: semver
 release: 1
 section: net
 priority: optional
-maintainer: Limina <limina@localhost>
+maintainer: GuNanOvO <63027311+GuNanOvO@users.noreply.github.com>
 vendor: Limina
 homepage: https://github.com/GuNanOvO/limina
 license: MIT OR Apache-2.0
 description: |
-  Symmetric software KVM mesh for Linux desktops.
-  Limina forwards physical keyboard and pointer input between equal Linux
-  nodes over mutual TLS. A node captures its input only after a target
-  accepts a per-target lease; capture-off targets still accept input and
-  return it through their entry edge. Focus is a display projection; pairing
-  is explicit and roles were removed. The session bridge selects its KWin
-  D-Bus, X11 pointer-polling, or wlroots layer-shell backend at runtime for
-  the running desktop session.
+  Symmetric software KVM for Linux desktops.
+  Limina shares one physical keyboard and pointer between equal Linux nodes
+  over mutual TLS. A node captures input only after a target accepts a
+  per-target lease; capture-off targets still accept input and return it
+  through their entry edge. Pairing is explicit and every node runs the same
+  configuration. The session bridge selects its KWin D-Bus, X11
+  pointer-polling, or wlroots layer-shell backend at runtime for the running
+  desktop session, and the package bundles the GNOME Wayland Shell extension.
   This package requires systemd and sudo. Dialog tools and CJK fonts are
   optional; a minimal/headless installation is supported.
 
@@ -47,23 +47,23 @@ suggests:
 
 contents:
   - src: target/release/limina-node
-    dst: /usr/local/bin/liminad
+    dst: /usr/bin/liminad
     file_info:
       mode: 0755
   - src: target/release/limina
-    dst: /usr/local/bin/limina
+    dst: /usr/bin/limina
     file_info:
       mode: 0755
   - src: target/release/limina-agent
-    dst: /usr/local/bin/limina-agent
+    dst: /usr/bin/limina-agent
     file_info:
       mode: 0755
   - src: target/release/limina-bridge
-    dst: /usr/local/bin/limina-bridge
+    dst: /usr/bin/limina-bridge
     file_info:
       mode: 0755
   - src: target/release/limina-helper
-    dst: /usr/local/libexec/limina-helper
+    dst: /usr/libexec/limina-helper
     file_info:
       mode: 0755
 
@@ -71,12 +71,6 @@ contents:
     dst: /usr/bin/limina-setup
     file_info:
       mode: 0755
-  - src: /usr/bin/limina-setup
-    dst: /usr/local/bin/limina-setup
-    type: symlink
-  - src: /usr/bin/limina-setup
-    dst: /usr/local/sbin/limina-setup
-    type: symlink
   - src: packaging/limina-askpass.sh
     dst: /usr/lib/limina/limina-askpass
     file_info:
@@ -90,15 +84,15 @@ contents:
       mode: 0755
 
   - src: packaging/systemd/limina-system.service
-    dst: /etc/systemd/system/limina-system.service
+    dst: /usr/lib/systemd/system/limina-system.service
     file_info:
       mode: 0644
   - src: packaging/systemd/limina-helper.service
-    dst: /etc/systemd/system/limina-helper.service
+    dst: /usr/lib/systemd/system/limina-helper.service
     file_info:
       mode: 0644
   - src: packaging/systemd/limina-helper.socket
-    dst: /etc/systemd/system/limina-helper.socket
+    dst: /usr/lib/systemd/system/limina-helper.socket
     file_info:
       mode: 0644
   - src: packaging/systemd/limina-agent.service
@@ -115,11 +109,11 @@ contents:
       mode: 0644
 
   - src: packaging/udev/70-limina.rules
-    dst: /etc/udev/rules.d/70-limina.rules
+    dst: /usr/lib/udev/rules.d/70-limina.rules
     file_info:
       mode: 0644
   - src: packaging/tmpfiles/limina.conf
-    dst: /etc/tmpfiles.d/limina.conf
+    dst: /usr/lib/tmpfiles.d/limina.conf
     file_info:
       mode: 0644
   - src: packaging/sysusers/limina.conf
@@ -127,7 +121,7 @@ contents:
     file_info:
       mode: 0644
   - src: packaging/modules-load/limina.conf
-    dst: /etc/modules-load.d/limina.conf
+    dst: /usr/lib/modules-load.d/limina.conf
     file_info:
       mode: 0644
 
@@ -160,7 +154,7 @@ contents:
     file_info:
       mode: 0644
   - src: crates/limina-agent/assets/LICENSE.txt
-    dst: /usr/share/doc/limina/crates/limina-agent/assets/LICENSE.txt
+    dst: /usr/share/doc/limina/fonts-LICENSE.txt
     file_info:
       mode: 0644
   - src: SECURITY.md

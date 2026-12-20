@@ -53,7 +53,7 @@ def analyze_source(source, extra_files=None):
         target.parent.mkdir(parents=True)
         target.write_text(source, encoding="utf-8")
         for name, text in (extra_files or {}).items():
-            path = root / "crates" / "demo" / "src" / name
+            path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
         return arch_report.analyze(root)
@@ -106,7 +106,7 @@ class StructureTests(unittest.TestCase):
 
     def test_combined_allow_lists_and_inner_attribute(self):
         self.assertEqual(self.data["too_many_arguments"], 2)
-        self.assertEqual(self.data["dead_code"], 3)
+        self.assertEqual(self.data["dead_code"], 4)
 
     def test_comments_and_strings_are_ignored(self):
         names = {item.name for item in self.data["functions"]}
@@ -158,6 +158,85 @@ class TestModuleTests(unittest.TestCase):
         self.assertEqual(data["files"][0].lines, 5)
 
 
+class CombinedCfgModuleTests(unittest.TestCase):
+    def test_combined_cfg_test_modules_are_excluded(self):
+        source = (
+            "fn production() {}\n"
+            "#[cfg(all(test, unix))]\n"
+            "mod tests {\n"
+            "    struct Hidden { value: u8 }\n"
+            "    fn helper() {}\n"
+            "}\n"
+            "fn after() {}\n"
+            "#[cfg(any(all(test, unix), all(test, windows)))]\n"
+            "mod platform_tests {\n"
+            "    fn nested_helper() {}\n"
+            "}\n"
+            "#[cfg(all(test, feature = \"test-support\"))]\n"
+            "mod feature_tests {\n"
+            "    fn feature_helper() {}\n"
+            "}\n"
+        )
+        data = analyze_source(source)
+        self.assertEqual({item.name for item in data["functions"]}, {"production", "after"})
+        self.assertEqual(data["structs"], [])
+        self.assertEqual(data["files"][0].lines, 2)
+
+    def test_nested_combined_cfg_module_is_excluded(self):
+        source = (
+            "mod outer {\n"
+            "    #[cfg(all(test, windows))]\n"
+            "    mod tests {\n"
+            "        fn hidden() {}\n"
+            "    }\n"
+            "    fn visible() {}\n"
+            "}\n"
+        )
+        data = analyze_source(source)
+        self.assertEqual({item.name for item in data["functions"]}, {"visible"})
+        self.assertEqual(data["files"][0].lines, 3)
+
+    def test_non_test_only_cfg_modules_stay_production(self):
+        source = (
+            "#[cfg(any(test, feature = \"test-support\"))]\n"
+            "mod support {\n"
+            "    fn visible() {}\n"
+            "}\n"
+            "#[cfg(not(test))]\n"
+            "mod production_only {\n"
+            "    fn always() {}\n"
+            "}\n"
+        )
+        data = analyze_source(source)
+        self.assertEqual({item.name for item in data["functions"]}, {"visible", "always"})
+        self.assertEqual(data["files"][0].lines, 8)
+
+
+class AllowTests(unittest.TestCase):
+    def test_file_level_inner_allow_is_counted(self):
+        source = (
+            "#![allow(dead_code, clippy::too_many_arguments)]\n"
+            "#![allow(\n"
+            "    dead_code,\n"
+            ")]\n"
+            "fn f() {}\n"
+        )
+        data = analyze_source(source)
+        self.assertEqual((data["too_many_arguments"], data["dead_code"]), (1, 2))
+
+    def test_allow_text_in_strings_and_comments_is_ignored(self):
+        source = (
+            "#![allow(dead_code)]\n"
+            "const INNER: &str = \"#![allow(dead_code, clippy::too_many_arguments)]\";\n"
+            "const OUTER: &str = \"#[allow(dead_code, clippy::too_many_arguments)]\";\n"
+            "// #![allow(dead_code, clippy::too_many_arguments)]\n"
+            "/* #![allow(clippy::too_many_arguments)] */\n"
+            "fn f() {}\n"
+        )
+        data = analyze_source(source)
+        self.assertEqual((data["too_many_arguments"], data["dead_code"]), (0, 1))
+
+
 class MetricTests(unittest.TestCase):
     def test_duplicate_names_are_ambiguous_not_guessed(self):
         data = analyze_source("fn dup() {}\nmod nested {\n    fn dup() {}\n}\n")
@@ -173,6 +252,68 @@ class MetricTests(unittest.TestCase):
             with self.assertRaises(arch_report.ReportError) as raised:
                 arch_report.load_budget(write_budget(temporary, incomplete))
             self.assertIn("allow_dead_code", str(raised.exception))
+
+    def test_new_ratchet_metrics_are_required(self):
+        for metric in ("function_lines_max", "runtime_production_lines",
+                       "lock_expects", "unbounded_channels"):
+            with self.subTest(metric=metric), \
+                    tempfile.TemporaryDirectory() as temporary:
+                budget = required_budget(1)
+                del budget[metric]
+                with self.assertRaises(arch_report.ReportError) as raised:
+                    arch_report.load_budget(write_budget(temporary, budget))
+                self.assertIn(metric, str(raised.exception))
+
+    def test_longest_function_ignores_test_modules(self):
+        source = (
+            "fn short() {}\n"
+            "fn long() {\n"
+            "    let _ = 1;\n"
+            "    let _ = 2;\n"
+            "}\n"
+            "#[cfg(all(test, unix))]\n"
+            "mod tests {\n"
+            "    fn huge() {\n"
+            + "        let _ = 1;\n" * 8
+            + "    }\n"
+            "}\n"
+        )
+        data = analyze_source(source)
+        self.assertEqual(data["metrics"]["function_lines_max"], 4)
+
+    def test_runtime_production_lines_aggregate(self):
+        data = analyze_source("fn base() {}\n", extra_files={
+            "crates/limina-node/src/runtime/one.rs": "fn one() {}\n",
+            "crates/limina-node/src/runtime/nested/two.rs":
+                "#[cfg(all(test, unix))]\n"
+                "mod tests {\n"
+                "    fn hidden() {}\n"
+                "}\n"
+                "fn two() {}\n",
+            "crates/limina-node/src/runtime.rs": "fn outside() {}\n",
+        })
+        self.assertEqual(data["metrics"]["runtime_production_lines"], 2)
+
+    def test_lock_expect_and_unbounded_channel_counts(self):
+        source = (
+            "fn production() {\n"
+            "    let _ = state.lock().expect(\"state\");\n"
+            "    let _ = channel::unbounded_channel();\n"
+            "    let text = \".lock().expect( unbounded_channel\";\n"
+            "    // .lock().expect( unbounded_channel\n"
+            "    /* .lock().expect( unbounded_channel */\n"
+            "}\n"
+            "#[cfg(all(test, unix))]\n"
+            "mod tests {\n"
+            "    fn setup() {\n"
+            "        state.lock().expect(\"test\");\n"
+            "        let _ = channel::unbounded_channel();\n"
+            "    }\n"
+            "}\n"
+        )
+        data = analyze_source(source)
+        self.assertEqual(data["metrics"]["lock_expects"], 1)
+        self.assertEqual(data["metrics"]["unbounded_channels"], 1)
 
     def test_check_exit_codes(self):
         budget = required_budget(10)
@@ -215,7 +356,7 @@ class MainTests(unittest.TestCase):
             payload = json.loads(output.getvalue())
         self.assertEqual(code, 0, payload)
         self.assertTrue(payload["passed"])
-        self.assertEqual(len(payload["results"]), 6)
+        self.assertEqual(len(payload["results"]), len(arch_report.REQUIRED_METRICS))
         self.assertEqual(payload["errors"], [])
         self.assertTrue(payload["budget"].endswith("budget.json"))
 

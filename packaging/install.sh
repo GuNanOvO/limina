@@ -4,6 +4,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Cargo must run as the desktop user that owns this checkout. Running the
+# build as root would leave root-owned target/ files and may use a different
+# toolchain than the user's; installation is the only privileged step.
+if [ "$(id -u)" -eq 0 ]; then
+    echo "Run this installer as the desktop user, without sudo: ./packaging/install.sh" >&2
+    echo "The cargo build runs as you; the script uses sudo only to install system files." >&2
+    exit 1
+fi
+
 if [ -e /run/ostree-booted ] || grep -qE '^ID=(steamos|nixos|silverblue|kinoite|bazzite)$' /etc/os-release 2>/dev/null; then
     echo "This is an immutable/read-only Linux layout; the source installer is not supported." >&2
     echo "For ostree use the packaged RPM through the one-line installer; for NixOS/SteamOS use a mutable host." >&2
@@ -11,17 +20,23 @@ if [ -e /run/ostree-booted ] || grep -qE '^ID=(steamos|nixos|silverblue|kinoite|
     exit 1
 fi
 
-TARGET_USER="${SUDO_USER:-$USER}"
-if [ "$TARGET_USER" = "root" ]; then
-    echo "Run this installer through sudo from the desktop user, not as root directly." >&2
+# The root check above means this is the unprivileged invoking user, which is
+# also the account the built binaries and user units belong to.
+TARGET_USER="$(id -un)"
+TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6 || true)"
+if [ -z "$TARGET_HOME" ] || [ "$TARGET_HOME" = / ]; then
+    echo "error: cannot resolve a home directory for $TARGET_USER" >&2
     exit 1
 fi
-TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 TARGET_UID="$(id -u "$TARGET_USER")"
 TARGET_GID="$(id -g "$TARGET_USER")"
 
 CARGO="${CARGO:-$(command -v cargo 2>/dev/null || true)}"
-CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
+CARGO="${CARGO:-${HOME:-/nonexistent}/.cargo/bin/cargo}"
+if ! command -v "$CARGO" >/dev/null 2>&1; then
+    echo "error: cargo not found; install Rust (https://rustup.rs) or set CARGO=/path/to/cargo" >&2
+    exit 1
+fi
 
 # Always relink the bridge alone. eframe/winit enable wayland-sys' system
 # client feature, so building it in the same cargo invocation as limina-agent
@@ -33,13 +48,17 @@ if grep -q 'wayland-sys feature "client"' \
     echo "error: limina-bridge selected the system libwayland backend" >&2
     exit 1
 fi
-if [ ! -x target/release/limina-node ] || [ ! -x target/release/limina ] \
-    || [ ! -x target/release/limina-helper ]; then
-    "$CARGO" build --release -p limina-node -p limina-cli -p limina-helper
-fi
-if [ ! -x target/release/limina-agent ]; then
-    "$CARGO" build --release -p limina-agent
-fi
+# Always rebuild the remaining binaries. Skipping on an existing target file
+# can install a stale or partially built tree after a source change.
+"$CARGO" build --release -p limina-node -p limina-cli -p limina-helper
+"$CARGO" build --release -p limina-agent
+
+for binary in limina-node limina limina-helper limina-agent limina-bridge; do
+    if [ ! -x "target/release/$binary" ]; then
+        echo "error: cargo build did not produce target/release/$binary" >&2
+        exit 1
+    fi
+done
 
 sudo systemd-sysusers /usr/lib/sysusers.d/limina.conf >/dev/null 2>&1 || true
 sudo groupadd --system limina-helper 2>/dev/null || true
@@ -53,14 +72,20 @@ if ! id limina-helper >/dev/null 2>&1; then
         --no-create-home --shell /usr/sbin/nologin limina-helper
 fi
 
-sudo install -Dm755 target/release/limina-node /usr/local/bin/liminad
-sudo install -Dm755 target/release/limina /usr/local/bin/limina
-sudo install -Dm755 target/release/limina-bridge /usr/local/bin/limina-bridge
-sudo install -Dm755 target/release/limina-agent /usr/local/bin/limina-agent
-sudo install -Dm755 target/release/limina-helper /usr/local/libexec/limina-helper
+sudo install -Dm755 target/release/limina-node /usr/bin/liminad
+sudo install -Dm755 target/release/limina /usr/bin/limina
+sudo install -Dm755 target/release/limina-bridge /usr/bin/limina-bridge
+sudo install -Dm755 target/release/limina-agent /usr/bin/limina-agent
+sudo install -Dm755 target/release/limina-helper /usr/libexec/limina-helper
 sudo install -Dm755 packaging/limina-setup.sh /usr/bin/limina-setup
-sudo ln -sf ../../bin/limina-setup /usr/local/bin/limina-setup
-sudo ln -sf ../../bin/limina-setup /usr/local/sbin/limina-setup
+# Only remove the legacy locations after the new binaries are in place; a
+# failed install must not strand the machine without either copy.
+# Remove the pre-FHS source-install locations so only one copy of each
+# binary exists and the systemd units resolve to the installed paths.
+sudo rm -f /usr/local/bin/liminad /usr/local/bin/limina \
+    /usr/local/bin/limina-bridge /usr/local/bin/limina-agent \
+    /usr/local/libexec/limina-helper /usr/local/bin/limina-setup \
+    /usr/local/sbin/limina-setup
 
 sudo install -Dm644 packaging/udev/70-limina.rules /etc/udev/rules.d/70-limina.rules
 sudo install -Dm644 packaging/modules-load/limina.conf /etc/modules-load.d/limina.conf
@@ -80,7 +105,7 @@ sudo install -Dm644 README.zh-CN.md /usr/local/share/doc/limina/README.zh-CN.md
 sudo install -Dm644 LICENSE-MIT /usr/local/share/doc/limina/LICENSE-MIT
 sudo install -Dm644 LICENSE-APACHE /usr/local/share/doc/limina/LICENSE-APACHE
 sudo install -Dm644 crates/limina-agent/assets/LICENSE.txt \
-    /usr/local/share/doc/limina/crates/limina-agent/assets/LICENSE.txt
+    /usr/local/share/doc/limina/fonts-LICENSE.txt
 sudo install -Dm644 SECURITY.md /usr/local/share/doc/limina/SECURITY.md
 sudo install -Dm644 CONTRIBUTING.md /usr/local/share/doc/limina/CONTRIBUTING.md
 sudo install -Dm644 docs/PLATFORMS.md /usr/local/share/doc/limina/docs/PLATFORMS.md
