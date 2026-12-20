@@ -25,6 +25,34 @@ This tree contains the system integration for the current build.
   or the daemon/helper's control channels. The user-level `limina-agent` and
   `limina-bridge` units continue to use direct `systemctl --user`.
 
+## Security audit log
+
+`liminad --audit-log /var/lib/limina/audit.jsonl` enables an optional JSONL
+security audit log (schema `limina.audit.v1`). It records control command
+names/outcomes and pairing outcomes (success, confirmation mismatch, malformed
+frames), never input events, clipboard contents, pairing codes, addresses, or
+user-entered text. On Unix the file is created `0600` under the `0700
+limina:limina` `/var/lib/limina` directory and rotates to `audit.jsonl.1` at
+4 MiB. On Windows it inherits the service config directory ACL. It is
+disabled by default; append the flag to `LIMINAD_ARGS` in
+`/etc/limina/limina.env` to enable it. A failed preflight write refuses the
+security-relevant control or inbound pairing operation instead of proceeding
+unaudited; post-operation write failures are logged and the started record is
+retained.
+
+## Immutable distributions
+
+`get-limina.sh` detects ostree-based systems (`/run/ostree-booted`,
+Silverblue, Kinoite, Bazzite), SteamOS, and NixOS. On ostree systems it installs
+the RPM through `rpm-ostree` and asks for a reboot instead of writing into
+`/usr`. SteamOS and NixOS are reported as unsupported package targets: use a
+mutable host/VM for the RPM, or a future native NixOS module. The source-tree
+`install.sh` refuses immutable layouts for the same reason. See the installer
+dry-run (`sh packaging/get-limina.sh --dry-run`) for the detected family and
+asset. Detection, RPM layering, and refusal paths are covered by
+`packaging/test-get-limina.sh`; actual ostree/SteamOS/NixOS boot and
+`rpm-ostree` deployment remain real-device validation.
+
 ## Transport
 
 The control, keyboard, focus, topology, and warp path uses mutual TLS over

@@ -21,6 +21,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 [target.'cfg(unix)'.dependencies]
 x11rb.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 sd-notify.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

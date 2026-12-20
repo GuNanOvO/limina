@@ -48,8 +48,14 @@ privilege, and fail-closed session boundaries:
   user, while `limina-helper` runs as `limina-helper` with no network
   capability and owns `evdev`/`uinput` through udev. On Linux, the helper
   socket and control socket enforce executable and UID checks, and the helper
-  additionally verifies its systemd unit/cgroup. The node does not run as root
-  during normal operation.
+  additionally verifies its systemd unit/cgroup. The helper installs a
+  seccomp filter before creating its runtime: post-exploitation syscalls such
+  as `ptrace`, `bpf`, `perf_event_open`, `unshare`/`setns`, mount/module
+  operations, and `io_uring` are denied, and every `ioctl` request is checked
+  against an explicit evdev/uinput allowlist. The systemd unit additionally
+  applies the `@system-service` syscall allowlist and `RestrictNamespaces=yes`;
+  a filter installation failure is fatal. The node
+  does not run as root during normal operation.
 - **Windows privilege split** uses a Session 0 `LocalSystem` service for
   networking/state/control and a per-session helper for input; the tray agent
   stays at ordinary user integrity. Named pipes enforce restricted DACLs,
@@ -62,7 +68,15 @@ privilege, and fail-closed session boundaries:
   mode, `limina admin-windows on`, `limina remote-sas on`, and the documented
   Windows policy settings; it does not require `limina remote-unlock on`.
 - **No keystroke logging** — logs, diagnostics, and persisted configuration do
-  not record typed key contents or clipboard payloads.
+  not record typed key contents or clipboard payloads. An optional
+  `liminad --audit-log <absolute path>` JSONL log records only control command
+  names/outcomes and pairing success/mismatch/malformed outcomes; it excludes
+  input events, clipboard content, pairing codes, addresses, and free-form
+  errors. On Unix it is created `0600` under a parent directory that is not
+  group/world writable and rotates at 4 MiB; on Windows it must live inside the
+  service config directory and inherits its restricted ACL. It is
+  disabled by default; when enabled, a failed preflight write refuses the
+  security-relevant control/pairing operation rather than proceeding unaudited.
 - **Clipboard gating** — clipboard transfer requires an active network, an
   allowed session, and no lock-down or sleep state. Sensitive
   password-manager offers are dropped before reading; transfer size and path

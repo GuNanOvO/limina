@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::audit::AuditLog;
 use crate::consts::SESSION_PORT;
 use crate::events::Event;
 use crate::status_view::refresh_network_status;
@@ -196,6 +197,7 @@ pub(crate) struct PairingService {
     pub(crate) connect_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     pub(crate) cooldown_until: Arc<Mutex<Option<Instant>>>,
     pub(crate) code_ttl: Duration,
+    pub(crate) audit: Option<Arc<AuditLog>>,
 }
 
 fn unix_ms_now() -> u64 {
@@ -897,6 +899,7 @@ impl PairingService {
         let cooldown_until = self.cooldown_until.clone();
         let task_slot = self.task.clone();
         let code_display = code.to_string();
+        let audit = self.audit.clone();
         let code = Arc::new(code);
         let session_id = session_id.clone();
         let local_metadata = Arc::new(local_metadata);
@@ -974,6 +977,7 @@ impl PairingService {
                                 let permits = permits.clone();
                                 let attempt_gate = attempt_gate.clone();
                                 let gate_closed_until = gate_closed_until.clone();
+                                let audit = audit.clone();
                                 connections.spawn(async move {
                                     let _pending_slot = pending_slot;
                                     let Ok(_permit) = tokio::time::timeout_at(
@@ -997,6 +1001,12 @@ impl PairingService {
                                     else {
                                         return;
                                     };
+                                    if let Some(audit) = audit.as_ref()
+                                        && let Err(err) = audit.pairing_start("inbound")
+                                    {
+                                        tracing::error!(%err, "security audit unavailable; closing pairing connection");
+                                        return;
+                                    }
                                     if let Some(until) = gate_closed_until
                                         .lock()
                                         .ok()
@@ -1105,6 +1115,16 @@ impl PairingService {
                                         Ok(Err(err)) => {
                                             if let Some(install_err) = install_error {
                                                 tracing::warn!(target: "limina_node::pairing", %install_err, "pairing metadata or network rejected");
+                                                if let Some(audit) = audit.as_ref()
+                                                    && let Err(err) = audit.pairing(
+                                                        "inbound",
+                                                        "rejected",
+                                                        None,
+                                                        Some("metadata_rejected"),
+                                                    )
+                                                {
+                                                    tracing::warn!(%err, "pairing audit write failed");
+                                                }
                                                 ConnectionOutcome::Ignored
                                             } else if is_malformed_pairing_error(&err) {
                                                 tracing::warn!(target: "limina_node::pairing", %err, "malformed pairing frame counted toward throttle");
@@ -1116,6 +1136,32 @@ impl PairingService {
                                         }
                                         Err(_) => ConnectionOutcome::Ignored,
                                     };
+                                    if let Some(audit) = audit.as_ref() {
+                                        let (result, peer, reason) = match &outcome {
+                                            ConnectionOutcome::Success(installed) => (
+                                                "success",
+                                                Some(installed.peer_id),
+                                                None,
+                                            ),
+                                            ConnectionOutcome::Mismatch => (
+                                                "rejected",
+                                                None,
+                                                Some("confirm_mismatch"),
+                                            ),
+                                            ConnectionOutcome::Malformed => (
+                                                "rejected",
+                                                None,
+                                                Some("malformed"),
+                                            ),
+                                            ConnectionOutcome::Ignored => ("ignored", None, None),
+                                        };
+                                        if result != "ignored"
+                                            && let Err(err) =
+                                                audit.pairing("inbound", result, peer, reason)
+                                        {
+                                            tracing::warn!(%err, "pairing audit write failed");
+                                        }
+                                    }
                                     let (ack_tx, ack_rx) = oneshot::channel();
                                     if outcome_tx.send((outcome, ack_tx)).is_ok() {
                                         let _ = ack_rx.await;
@@ -1691,6 +1737,7 @@ mod lifecycle_tests {
             connect_cancel: Arc::new(Mutex::new(None)),
             cooldown_until: Arc::new(Mutex::new(None)),
             code_ttl: PAIRING_CODE_TTL,
+            audit: None,
         }
     }
 

@@ -8,6 +8,7 @@
 // every other target keeps the daemon unsafe-free.
 #![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
+mod audit;
 mod cli;
 mod consts;
 mod control;

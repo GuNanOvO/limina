@@ -35,18 +35,21 @@ case " $ID_VALUE $LIKE_VALUE " in
     *debian*|*ubuntu*|*linuxmint*|*pop*) family=apt ;;
     *fedora*|*rhel*|*centos*|*nobara*) family=dnf ;;
     *arch*|*manjaro*|*endeavouros*) family=pacman ;;
-    *nixos*) family=immutable ;;
+    *nixos*) family=nixos ;;
+    *silverblue*|*kinoite*|*bazzite*) family=ostree ;;
+    *steamos*) family=steamos ;;
 esac
 if [ -z "${LIMINA_TEST_ID:-}" ]; then
     if [ -e /run/ostree-booted ]; then
-        family=immutable
+        family=ostree
     fi
     case "$VARIANT_VALUE" in
-        silverblue|kinoite) family=immutable ;;
+        silverblue|kinoite|bazzite) family=ostree ;;
     esac
 fi
 case "$ID_VALUE" in
-    steamos|bazzite) family=immutable ;;
+    silverblue|kinoite|bazzite) family=ostree ;;
+    steamos) family=steamos ;;
 esac
 
 case "$(uname -m)" in
@@ -73,6 +76,7 @@ case "$family" in
     apt) ASSET="limina_${VERSION}_${DEB_ARCH}.deb" ;;
     dnf) ASSET="limina-${VERSION}-1.${RPM_ARCH}.rpm" ;;
     pacman) ASSET="limina-${VERSION}-1-${ARCH_ARCH}.pkg.tar.zst" ;;
+    ostree) ASSET="limina-${VERSION}-1.${RPM_ARCH}.rpm" ;;
 esac
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -80,15 +84,25 @@ if [ "$DRY_RUN" = 1 ]; then
     exit 0
 fi
 
-if [ "$family" = "immutable" ]; then
-    cat >&2 <<'IMMUTABLE'
-This system uses an immutable or read-only /usr layout (ostree/NixOS/SteamOS).
-Do not force-install packages into /usr. Use your platform's supported layering
-or container path, or install Limina on a mutable Linux host. See:
+case "$family" in
+    nixos)
+        cat >&2 <<'NIXOS'
+NixOS does not consume RPM/DEB packages and has no supported Limina package path yet.
+Use a mutable Linux host/VM for now; a native NixOS module is future work. See:
   https://github.com/GuNanOvO/limina/blob/main/packaging/README.md
-IMMUTABLE
-    exit 0
-fi
+NIXOS
+        exit 2
+        ;;
+    steamos)
+        cat >&2 <<'STEAMOS'
+SteamOS uses an immutable A/B image and does not support package layering.
+Install Limina on a mutable Linux host/VM, or use a containerized workflow.
+Do not disable the read-only root to force-install Limina. See:
+  https://github.com/GuNanOvO/limina/blob/main/packaging/README.md
+STEAMOS
+        exit 2
+        ;;
+esac
 
 if [ "$family" = "none" ]; then
     printf 'get-limina: unsupported distribution: %s %s\n' "$ID_VALUE" "$LIKE_VALUE" >&2
@@ -151,6 +165,15 @@ case "$family" in
         ;;
     pacman)
         run_as_root pacman -U --noconfirm "$TMPDIR_INSTALL/$ASSET"
+        ;;
+    ostree)
+        if ! command -v rpm-ostree >/dev/null 2>&1; then
+            printf 'get-limina: rpm-ostree is required for this immutable system.\n' >&2
+            exit 1
+        fi
+        run_as_root rpm-ostree install --idempotent "$TMPDIR_INSTALL/$ASSET"
+        printf 'Limina was layered into the next deployment. Reboot, then run: sudo limina setup\n'
+        exit 0
         ;;
 esac
 

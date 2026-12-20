@@ -4,6 +4,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+if [ -e /run/ostree-booted ] || grep -qE '^ID=(steamos|nixos|silverblue|kinoite|bazzite)$' /etc/os-release 2>/dev/null; then
+    echo "This is an immutable/read-only Linux layout; the source installer is not supported." >&2
+    echo "For ostree use the packaged RPM through the one-line installer; for NixOS/SteamOS use a mutable host." >&2
+    echo "See packaging/README.md (Immutable distributions)." >&2
+    exit 1
+fi
+
 TARGET_USER="${SUDO_USER:-$USER}"
 if [ "$TARGET_USER" = "root" ]; then
     echo "Run this installer through sudo from the desktop user, not as root directly." >&2
@@ -34,6 +41,7 @@ if [ ! -x target/release/limina-agent ]; then
     "$CARGO" build --release -p limina-agent
 fi
 
+sudo systemd-sysusers /usr/lib/sysusers.d/limina.conf >/dev/null 2>&1 || true
 sudo groupadd --system limina-helper 2>/dev/null || true
 sudo groupadd --system limina 2>/dev/null || true
 if ! id limina >/dev/null 2>&1; then
@@ -62,6 +70,7 @@ sudo install -Dm644 packaging/systemd/limina-system.service /etc/systemd/system/
 sudo install -Dm644 packaging/polkit/50-limina-helper.rules \
     /usr/share/polkit-1/rules.d/50-limina-helper.rules
 sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
+sudo install -Dm644 packaging/sysusers/limina.conf /usr/lib/sysusers.d/limina.conf
 sudo install -Dm644 packaging/desktop/limina-agent.desktop /usr/share/applications/limina-agent.desktop
 sudo install -Dm644 assets/branding/limina-logo.svg /usr/share/icons/hicolor/scalable/apps/limina.svg
 sudo install -Dm755 packaging/limina-askpass.sh /usr/lib/limina/limina-askpass
@@ -90,9 +99,11 @@ sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input --action=change
 sudo udevadm trigger --name-match=/dev/uinput --action=change || true
 
-sudo install -d -m700 -o limina -g limina /var/lib/limina
-sudo install -d -m755 -o limina -g limina /run/limina
-sudo install -d -m755 -o limina-helper -g limina-helper /run/limina-helper
+sudo install -d -m700 /var/lib/limina
+sudo install -d -m755 /run/limina
+sudo install -d -m755 /run/limina-helper
+sudo chown -R limina:limina /var/lib/limina /run/limina
+sudo chown limina-helper:limina-helper /run/limina-helper
 
 sudo install -d -m755 /etc/limina
 if [ ! -f /etc/limina/limina.env ]; then

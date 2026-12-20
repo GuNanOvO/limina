@@ -66,6 +66,10 @@ pub(crate) struct Args {
     /// Enable clipboard sharing with other paired devices. Off by default.
     #[arg(long)]
     pub(crate) clipboard: bool,
+    /// Optional JSONL security audit log. Disabled by default; records
+    /// control/pairing outcomes only, never input or clipboard contents.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) audit_log: Option<PathBuf>,
     /// Run under the Windows Service Control Manager.
     #[cfg(target_os = "windows")]
     #[arg(long)]

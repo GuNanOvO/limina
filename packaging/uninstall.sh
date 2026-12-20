@@ -183,6 +183,7 @@ for file in \
     /etc/modules-load.d/limina.conf \
     /usr/share/polkit-1/rules.d/50-limina-helper.rules \
     /etc/tmpfiles.d/limina.conf \
+    /usr/lib/sysusers.d/limina.conf \
     /usr/share/applications/limina-agent.desktop \
     /usr/share/icons/hicolor/scalable/apps/limina.svg; do
     rm -f -- "$file"

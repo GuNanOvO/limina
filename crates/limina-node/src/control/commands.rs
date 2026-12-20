@@ -16,6 +16,7 @@ use limina_layout::Layout;
 use limina_proto::{ClipboardMessage, OutputAnnounce};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::audit::{self, AuditLog};
 use crate::events::Event;
 use crate::pairing::PairingService;
 
@@ -27,6 +28,7 @@ pub(super) struct CommandContext {
     pub(super) events: mpsc::Sender<Event>,
     pub(super) peer: PeerIdentity,
     pub(super) service_mode: bool,
+    pub(super) audit: Option<Arc<AuditLog>>,
 }
 
 /// How the transport loop finishes a command.
@@ -43,6 +45,30 @@ pub(super) enum Outcome {
 
 /// Dispatch one decoded command to its domain handler.
 pub(super) async fn execute(command: Command, context: &CommandContext) -> Outcome {
+    let kind = audit::command_kind(&command);
+    if let Some(operation) = kind
+        && let Some(log) = context.audit.as_ref()
+        && let Err(err) = log.control_start(operation)
+    {
+        tracing::error!(%err, operation, "security audit unavailable; refusing command");
+        return Outcome::Close(Reply::error("security audit unavailable"));
+    }
+    let outcome = execute_inner(command, context).await;
+    if let Some(operation) = kind
+        && let Some(log) = context.audit.as_ref()
+    {
+        let (result, code) = match &outcome {
+            Outcome::Reply(reply) | Outcome::Close(reply) => (audit::outcome_of(reply), reply.code),
+            Outcome::ClipboardSubscription | Outcome::StatusSubscription => ("accepted", None),
+        };
+        if let Err(err) = log.control_command(operation, result, code) {
+            tracing::warn!(%err, "control audit write failed");
+        }
+    }
+    outcome
+}
+
+async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
     match command {
         // Protocol greeting and status streams.
         Command::Hello {
@@ -552,6 +578,7 @@ mod tests {
             clipboard_gate_rx,
             test.context.peer.clone(),
             false,
+            test.context.audit.clone(),
         ));
         let feed = tokio::spawn(status.clone().run());
         RunningControl {
@@ -604,6 +631,7 @@ mod tests {
             connect_cancel: Arc::new(Mutex::new(None)),
             cooldown_until: Arc::new(Mutex::new(None)),
             code_ttl: Duration::from_secs(120),
+            audit: None,
         });
         let context = CommandContext {
             status,
@@ -612,6 +640,7 @@ mod tests {
             events,
             peer: PeerIdentity::default(),
             service_mode: false,
+            audit: None,
         };
         TestControl {
             context,

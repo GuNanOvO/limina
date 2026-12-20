@@ -22,6 +22,18 @@ pub(crate) enum ControlReject {
     },
 }
 
+impl ControlReject {
+    pub(crate) fn audit_kind(&self) -> &'static str {
+        match self {
+            #[cfg(unix)]
+            Self::Uid { .. } => "uid",
+            Self::PidUnavailable { .. } => "pid_unavailable",
+            Self::ExeUnavailable { .. } => "exe_unavailable",
+            Self::ExeNotAllowed { .. } => "exe_not_allowed",
+        }
+    }
+}
+
 impl fmt::Display for ControlReject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
