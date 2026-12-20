@@ -122,6 +122,7 @@ fn address_port(address: &str) -> Option<u16> {
         })
 }
 
+#[derive(Clone)]
 pub struct PeerStore {
     path: PathBuf,
     peers: Vec<PeerRecord>,
@@ -469,6 +470,7 @@ struct NetworksFile {
 
 /// Durable set of networks. At most one is active. Closed networks remain as
 /// tombstones so a stale invitation or snapshot cannot resurrect them.
+#[derive(Clone)]
 pub struct NetworkStore {
     path: PathBuf,
     active: Option<String>,

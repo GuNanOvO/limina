@@ -57,11 +57,20 @@ where
     let state = Arc::clone(state);
     let store = Arc::clone(store);
     match tokio::task::spawn_blocking(move || {
-        let mut state = lock_recover(&state);
-        let mut store = lock_recover(&store);
-        let _config_lock = limina_config::lock_config_state(store.path())
-            .map_err(|err| persist_failure(format!("config state lock failed: {err}")))?;
-        mutate(&mut state, &mut store)
+        let state_before = lock_recover(&state).clone();
+        let store_before = lock_recover(&store).clone();
+        let result = (|| {
+            let mut state = lock_recover(&state);
+            let mut store = lock_recover(&store);
+            let _config_lock = limina_config::lock_config_state(store.path())
+                .map_err(|err| persist_failure(format!("config state lock failed: {err}")))?;
+            mutate(&mut state, &mut store)
+        })();
+        if result.is_err() {
+            *lock_recover(&state) = state_before;
+            *lock_recover(&store) = store_before;
+        }
+        result
     })
     .await
     {

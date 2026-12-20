@@ -3,7 +3,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use limina_proto::{InputBatch, PeerId};
 use tokio::sync::{Notify, mpsc};
@@ -65,32 +64,26 @@ impl MeshHandle {
     pub async fn send(&self, target: PeerId, message: MeshMessage) {
         let clipboard_epoch = matches!(message, MeshMessage::Clipboard { .. })
             .then(|| self.clipboard_epoch.load(Ordering::SeqCst));
-        match tokio::time::timeout(
-            Duration::from_millis(500),
-            self.commands
-                .send(Command::Send(target, message, clipboard_epoch)),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => tracing::debug!("mesh command channel closed"),
-            Err(_) => tracing::warn!("mesh command queue remained full; dropping message"),
+        let command = Command::Send(target, message, clipboard_epoch);
+        match self.commands.try_send(command) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(command)) => self.defer_control(command),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!("mesh command channel closed");
+            }
         }
     }
 
     pub async fn broadcast(&self, message: MeshMessage) {
         let clipboard_epoch = matches!(message, MeshMessage::Clipboard { .. })
             .then(|| self.clipboard_epoch.load(Ordering::SeqCst));
-        match tokio::time::timeout(
-            Duration::from_millis(500),
-            self.commands
-                .send(Command::Broadcast(message, clipboard_epoch)),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => tracing::debug!("mesh command channel closed"),
-            Err(_) => tracing::warn!("mesh command queue remained full; dropping broadcast"),
+        let command = Command::Broadcast(message, clipboard_epoch);
+        match self.commands.try_send(command) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(command)) => self.defer_control(command),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!("mesh command channel closed");
+            }
         }
     }
 
@@ -142,52 +135,53 @@ impl MeshHandle {
         self.enqueue_control(Command::Disconnect(target));
     }
 
-    /// Queue a control command without blocking the sync caller. Overflow is
-    /// held in one ordered queue drained by one forwarder, so teardown and
-    /// rotation commands cannot be reordered by independent retry tasks.
+    /// Hold one overflow command in a single ordered queue. Reliable mesh
+    /// callers must not block the runtime loop or silently drop their message.
+    fn defer_control(&self, command: Command) {
+        let label = command.label();
+        let mut queue = self
+            .deferred
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.len() >= DEFERRED_COMMAND_LIMIT {
+            tracing::error!(
+                command = label,
+                "mesh deferred command queue full; dropping control command"
+            );
+            return;
+        }
+        queue.push_back(command);
+        drop(queue);
+        self.deferred.notify.notify_one();
+        if !self.deferred.running.swap(true, Ordering::SeqCst) {
+            let commands = self.commands.clone();
+            let deferred = Arc::clone(&self.deferred);
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    tracing::warn!(
+                        command = label,
+                        "mesh command queue full; draining deferred commands in order"
+                    );
+                    handle.spawn(async move {
+                        drain_deferred_commands(commands, deferred).await;
+                    });
+                }
+                Err(_) => {
+                    self.deferred.running.store(false, Ordering::SeqCst);
+                    tracing::error!(
+                        command = label,
+                        "mesh command queue full outside a runtime; dropping control command"
+                    );
+                }
+            }
+        }
+    }
+
     fn enqueue_control(&self, command: Command) {
         match self.commands.try_send(command) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(command)) => {
-                let label = command.label();
-                let mut queue = self
-                    .deferred
-                    .queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if queue.len() >= DEFERRED_COMMAND_LIMIT {
-                    tracing::error!(
-                        command = label,
-                        "mesh deferred command queue full; dropping control command"
-                    );
-                    return;
-                }
-                queue.push_back(command);
-                drop(queue);
-                self.deferred.notify.notify_one();
-                if !self.deferred.running.swap(true, Ordering::SeqCst) {
-                    let commands = self.commands.clone();
-                    let deferred = Arc::clone(&self.deferred);
-                    match tokio::runtime::Handle::try_current() {
-                        Ok(handle) => {
-                            tracing::warn!(
-                                command = label,
-                                "mesh command queue full; draining deferred commands in order"
-                            );
-                            handle.spawn(async move {
-                                drain_deferred_commands(commands, deferred).await;
-                            });
-                        }
-                        Err(_) => {
-                            self.deferred.running.store(false, Ordering::SeqCst);
-                            tracing::error!(
-                                command = label,
-                                "mesh command queue full outside a runtime; dropping control command"
-                            );
-                        }
-                    }
-                }
-            }
+            Err(mpsc::error::TrySendError::Full(command)) => self.defer_control(command),
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 tracing::debug!("mesh command channel closed");
             }

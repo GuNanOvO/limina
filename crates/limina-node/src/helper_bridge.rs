@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::io;
 #[cfg(any(windows, test))]
 use std::path::Path;
@@ -115,25 +117,89 @@ pub(crate) enum HelperCommand {
 /// a normal focus transition burst.
 pub(crate) const CRITICAL_QUEUE: usize = 256;
 
-#[derive(Clone)]
+#[derive(Default)]
+pub(crate) struct CriticalRetry {
+    queue: std::sync::Mutex<VecDeque<HelperCommand>>,
+    notify: tokio::sync::Notify,
+    running: AtomicBool,
+}
+
+const CRITICAL_RETRY_LIMIT: usize = 256;
+
 pub(crate) struct HelperHandle {
     pub(crate) apply: mpsc::Sender<HelperCommand>,
     pub(crate) critical: mpsc::Sender<HelperCommand>,
     pub(crate) warp: mpsc::Sender<HelperCommand>,
+    pub(crate) critical_retry: Arc<CriticalRetry>,
 }
 
 impl HelperHandle {
-    /// Sync critical send for callers that cannot await. A full lane means the
-    /// helper loop is stalled; fail closed and report the command was not
-    /// queued instead of blocking the runtime or growing memory.
+    fn defer_critical(&self, command: HelperCommand) -> bool {
+        let mut queue = self
+            .critical_retry
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.len() >= CRITICAL_RETRY_LIMIT {
+            tracing::error!("helper critical retry queue full; dropping command");
+            return false;
+        }
+        queue.push_back(command);
+        drop(queue);
+        self.critical_retry.notify.notify_one();
+        if !self.critical_retry.running.swap(true, Ordering::SeqCst) {
+            let sender = self.critical.clone();
+            let retry = Arc::clone(&self.critical_retry);
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    handle.spawn(async move { drain_critical_retries(sender, retry).await });
+                    return true;
+                }
+                Err(_) => {
+                    self.critical_retry.running.store(false, Ordering::SeqCst);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Sync critical send for callers that cannot await. A full lane is
+    /// queued for one ordered forwarder instead of blocking or dropping an
+    /// emergency release/capture command.
     pub(crate) fn try_critical(&self, command: HelperCommand) -> bool {
         match self.critical.try_send(command) {
             Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                tracing::warn!("helper critical queue full; dropping command");
-                false
-            }
+            Err(mpsc::error::TrySendError::Full(command)) => self.defer_critical(command),
             Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+}
+
+async fn drain_critical_retries(sender: mpsc::Sender<HelperCommand>, retry: Arc<CriticalRetry>) {
+    loop {
+        let notified = retry.notify.notified();
+        tokio::pin!(notified);
+        loop {
+            let command = {
+                let mut queue = retry
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                queue.pop_front()
+            };
+            let Some(command) = command else { break };
+            if sender.send(command).await.is_err() {
+                retry.running.store(false, Ordering::SeqCst);
+                return;
+            }
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = sender.closed() => {
+                retry.running.store(false, Ordering::SeqCst);
+                return;
+            }
         }
     }
 }
@@ -1193,21 +1259,7 @@ pub(crate) async fn release_local_immediate(helper: &Option<HelperHandle>) {
 }
 
 async fn send_critical(helper: &HelperHandle, command: HelperCommand) -> bool {
-    // The runtime loop must not wait indefinitely for a wedged helper. Try
-    // the bounded lane first; only a genuinely full lane waits briefly.
-    let command = match helper.critical.try_send(command) {
-        Ok(()) => return true,
-        Err(tokio::sync::mpsc::error::TrySendError::Full(command)) => command,
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
-    };
-    match tokio::time::timeout(Duration::from_millis(500), helper.critical.send(command)).await {
-        Ok(Ok(())) => true,
-        Ok(Err(_)) => false,
-        Err(_) => {
-            tracing::warn!("helper critical queue remained full; command dropped");
-            false
-        }
-    }
+    helper.try_critical(command)
 }
 
 pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) -> bool {
@@ -1686,6 +1738,7 @@ mod capture_release_tests {
                 apply,
                 critical,
                 warp,
+                critical_retry: std::sync::Arc::new(super::CriticalRetry::default()),
             }),
             critical_rx,
         )
@@ -1700,6 +1753,7 @@ mod capture_release_tests {
             apply,
             critical,
             warp,
+            critical_retry: std::sync::Arc::new(super::CriticalRetry::default()),
         };
         assert!(helper.try_critical(HelperCommand::GrabLocal));
         assert!(
@@ -2039,6 +2093,7 @@ mod helper_loop_ordering_tests {
             apply: fixture.commands.clone(),
             critical: fixture.critical.clone(),
             warp: fixture.warps.clone(),
+            critical_retry: std::sync::Arc::new(super::CriticalRetry::default()),
         });
         let mut queued = 0u32;
         loop {
@@ -3338,6 +3393,7 @@ mod input_backlog_tests {
     use super::{InputQueueState, queue_input_event};
     use limina_proto::InputEvent;
     use std::collections::VecDeque;
+
     use tokio::sync::mpsc;
 
     fn event(kind: u16, code: u16, value: i32) -> InputEvent {

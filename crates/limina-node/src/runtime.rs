@@ -1740,6 +1740,7 @@ mod runtime_event_tests {
                 apply,
                 critical,
                 warp,
+                critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
             },
             apply: apply_rx,
             critical: critical_rx,
@@ -4540,6 +4541,33 @@ mod runtime_event_tests {
         assert!(
             state.topology().is_some(),
             "a failed leave must restore the in-memory active topology"
+        );
+    }
+
+    #[tokio::test]
+    async fn network_leave_peer_store_failure_rolls_back_both_stores() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let home = create_active_network(runtime, "home");
+        let (peer, cert) = valid_snapshot_identity(0xe4);
+        add_snapshot_peer(runtime, &home, peer, cert, "peer-e");
+        let peers = node._dir.path().join("peers.toml");
+        let _ = std::fs::remove_file(&peers);
+        std::fs::create_dir(&peers).expect("block peers path");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_network_leave(home.clone(), reply_tx).await;
+        let reply = reply_rx.await.expect("leave reply");
+        assert!(!reply.ok, "peer-store failure must not report success");
+        assert_eq!(reply.code, Some(ReplyCode::PeerStoreFailed));
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        assert_eq!(state.active(), Some(home.as_str()));
+        assert!(
+            state.topology().is_some(),
+            "peer-store failure must not clear the active topology"
         );
     }
 
@@ -11965,6 +11993,7 @@ mod runtime_event_tests {
                 apply,
                 critical,
                 warp,
+                critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
             },
             seen_rx,
         )

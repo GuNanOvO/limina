@@ -1928,6 +1928,7 @@ mod lock_tests {
             apply,
             critical,
             warp,
+            critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
         });
         let sent = Arc::new(AtomicBool::new(false));
         let sent_flag = Arc::clone(&sent);
@@ -1979,6 +1980,7 @@ mod lock_tests {
             apply,
             critical,
             warp,
+            critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
         });
         let receiver = tokio::spawn(async move {
             let command = apply_rx.recv().await.expect("ReleaseAllAck queued");

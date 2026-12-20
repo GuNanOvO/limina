@@ -469,6 +469,7 @@ pub(super) async fn run_inner(
             apply: helper_tx,
             critical: helper_critical_tx,
             warp: helper_warp_tx,
+            critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
         })
     } else {
         #[cfg(windows)]
@@ -522,6 +523,7 @@ pub(super) async fn run_inner(
                     apply: helper_tx,
                     critical: helper_critical_tx,
                     warp: helper_warp_tx,
+                    critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
                 })
             } else {
                 None

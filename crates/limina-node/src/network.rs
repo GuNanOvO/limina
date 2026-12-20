@@ -7,6 +7,7 @@ use limina_config::{NetworkRecord, NetworkStore};
 use limina_layout::Topology;
 use limina_proto::{NodePresence, PeerId, Side, TopologyAnnounce};
 
+#[derive(Clone)]
 pub struct NetworkState {
     store: NetworkStore,
     local: PeerId,
@@ -708,6 +709,8 @@ impl NetworkState {
     /// helper). Keeping this separate avoids nested file locks on the async
     /// runtime and makes persistence failures visible.
     pub fn set_local_name_locked(&mut self, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let previous_name = self.local_name.clone();
+        let previous_topology = self.topology.clone();
         self.local_name = name.to_owned();
         let local = self.local;
         let changed = {
@@ -722,8 +725,10 @@ impl NetworkState {
                 _ => false,
             }
         };
-        if changed {
-            self.persist_topology()?;
+        if changed && let Err(err) = self.persist_topology() {
+            self.local_name = previous_name;
+            self.topology = previous_topology;
+            return Err(err);
         }
         Ok(())
     }
