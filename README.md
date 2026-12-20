@@ -67,6 +67,23 @@ still be operated and can hand input back through the edge it entered.
   networks, topology, status, diagnostics, settings, and shortcuts; `limina`
   exposes status, discovery, pairing, topology, leases, and diagnostics.
 
+## Interface
+
+<p align="center">
+  <img src="docs/screenshots/status-en.png" alt="Status view showing a paused sharing session with two connected devices" width="620">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/layout-en.png" alt="Network topology view showing two connected devices with side-by-side screens and the screen-edge calibration button" width="680">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/calibration-en.png" alt="Full-screen screen-edge calibration overlay with range lines and save, restore, and cancel controls" width="680">
+</p>
+
+The screenshots show the English desktop UI captured on Linux/X11 with two
+dry-run nodes on a loopback network.
+
 ## Install
 
 ### Linux
@@ -136,6 +153,21 @@ the binaries; signed releases use the default signature check. Portable and
 script installs default to clipboard sharing off. See
 [`packaging/windows/README.md`](packaging/windows/README.md) for
 WiX/manifest details.
+
+### Verify release downloads
+
+Official releases include `SHA256SUMS.txt`, `SHA256SUMS`, and GitHub
+build-provenance attestations for every uploaded asset. Verify the checksum and
+provenance before installing:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS.txt
+gh attestation verify limina_0.4.0_amd64.deb --repo GuNanOvO/limina
+```
+
+See [`docs/RELEASE-VERIFICATION.md`](docs/RELEASE-VERIFICATION.md) for the
+asset list and verification commands for Linux packages, Windows ZIP/MSI
+files, and `get-limina.sh`.
 
 ## Quick start
 
@@ -287,6 +319,8 @@ returns input locally. The `limina-agent` window and tray use `egui` through a
   and hardware-verification boundaries
 - [`docs/NETWORKS.md`](docs/NETWORKS.md) — networks, pairing flow, leases,
   topology algorithm, persistence, and compatibility limits
+- [`docs/RELEASE-VERIFICATION.md`](docs/RELEASE-VERIFICATION.md) — checksum and
+  GitHub build-provenance verification for release artifacts
 - [`packaging/README.md`](packaging/README.md) — Linux packaging, systemd/udev,
   setup, upgrade, and uninstall behavior
 - [`packaging/windows/README.md`](packaging/windows/README.md) — Windows ZIP/MSI
@@ -319,7 +353,7 @@ checks. The Windows workflows build the Windows-capable crates with the MSVC
 toolchain, validate bilingual PE resources, build the unsigned MSI, and run
 the PowerShell/WiX checks. The Linux CI runs formatting, Clippy,
 unit/integration tests, installer checks, dependency audit/policy checks, and
-optional CycloneDX SBOM generation.
+CycloneDX SBOM generation.
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contribution workflow.
 
 The uinput smoke test is ignored by default because `/dev/uinput` is normally

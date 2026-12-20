@@ -97,7 +97,9 @@ gh attestation verify limina_0.4.0_amd64.deb --repo GuNanOvO/limina
 
 `gh attestation verify` uses the GitHub CLI and checks the build provenance
 attestation against this repository; it does not require a commercial code
-signing certificate.
+signing certificate. See [`../docs/RELEASE-VERIFICATION.md`](../docs/RELEASE-VERIFICATION.md)
+for the full asset list and commands covering Windows ZIP/MSI files and the
+one-line installer.
 
 ## Install
 

@@ -1,16 +1,16 @@
 {
   "version": 1,
   "comment": "Only-down architecture budget checked by `python3 tools/arch_report.py --check`. Production lines exclude test-only cfg modules and count inner file-level `#![allow(...)]` attributes. Future changes must lower or explicitly justify a raise.",
+  "justification": "Reliability hardening adds bounded-queue recovery, pairing cancellation commit gating, and persistence rollback paths in limina-node; all other ratchet metrics stay flat or decrease.",
   "metrics": {
-    "production_lines:crates/limina-node/src/runtime.rs": 1299,
+    "production_lines:crates/limina-node/src/runtime.rs": 1294,
     "struct_fields:Runtime": 45,
     "impl_methods:Runtime": 122,
-    "function_lines:helper_loop": 3,
-    "allow_too_many_arguments": 31,
+    "allow_too_many_arguments": 30,
     "allow_dead_code": 9,
-    "function_lines_max": 592,
-    "runtime_production_lines": 13211,
-    "lock_expects": 35,
-    "unbounded_channels": 6
+    "function_lines_max": 493,
+    "runtime_production_lines": 13429,
+    "lock_expects": 0,
+    "unbounded_channels": 1
   }
 }

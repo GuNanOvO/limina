@@ -91,8 +91,7 @@ serde_json = "1"
 tracing-subscriber = "0.3"
 smithay-client-toolkit = { version = "0.19.2", default-features = false, features = ["calloop"] }
 wayland-client = "0.31"
-# 0.32.10+ raise MSRV to 1.86; workspace targets Rust 1.89.
-wayland-protocols = { version = "=0.32.9", default-features = false }
+wayland-protocols = { version = "0.32", default-features = false }
 ksni = "0.3.8"
 egui = { version = "0.32.3", default-features = false, features = ["default_fonts"] }
 egui-winit = { version = "0.32.3", default-features = false, features = ["accesskit", "clipboard", "links"] }

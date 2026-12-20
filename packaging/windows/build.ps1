@@ -93,7 +93,7 @@ try {
 
     $docFiles = @(
         "README.zh-CN.md", "SECURITY.md", "CONTRIBUTING.md",
-        "docs/NETWORKS.md", "docs/PLATFORMS.md",
+        "docs/NETWORKS.md", "docs/PLATFORMS.md", "docs/RELEASE-VERIFICATION.md",
         "packaging/README.md", "packaging/windows/README.md",
         "packaging/nfpm.yaml"
     )

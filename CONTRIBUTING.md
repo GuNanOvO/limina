@@ -45,7 +45,7 @@ cargo audit
 cargo deny check
 ```
 
-The optional CycloneDX SBOM job uses `cargo-cyclonedx`:
+The required CycloneDX SBOM job uses `cargo-cyclonedx`:
 
 ```sh
 cargo cyclonedx --format json --spec-version 1.5 --target all \
