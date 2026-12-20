@@ -5,10 +5,12 @@ use crate::model::{Action, Model, View, close_action};
 use crate::settings::CloseBehavior;
 
 use super::AgentApp;
+use super::icons::{self, Glyph};
 use super::theme::{
-    BODY_SIZE, LABEL_SIZE, SECONDARY_SIZE, VERSION, accent, accent_dark, accent_soft, canvas,
-    card_bg, card_frame, display_family, divider, ellipsize_galley, focus_ring, ink, muted_tone,
-    on_accent, paint_focus_ring, semibold_family, topbar,
+    BODY_SIZE, CORNER_RADIUS, LABEL_SIZE, RECT_RADIUS, SECONDARY_SIZE, VERSION, accent,
+    accent_dark, accent_soft, border as border_tone, canvas, card_bg, card_frame, display_family,
+    divider, ellipsize_galley, focus_ring, hover_bg, ink, muted_tone, on_accent, paint_focus_ring,
+    semibold_family, topbar,
 };
 
 impl AgentApp {
@@ -22,8 +24,8 @@ impl AgentApp {
         }
         egui::Frame::new()
             .fill(card_bg())
-            .stroke(egui::Stroke::new(1.5_f32, accent()))
-            .corner_radius(0)
+            .stroke(egui::Stroke::new(1.0_f32, accent()))
+            .corner_radius(CORNER_RADIUS)
             .inner_margin(egui::Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -67,7 +69,15 @@ impl AgentApp {
         let has_minimize = !native_wayland;
         let button = 36.0;
         let controls_width = button * if has_minimize { 2.0 } else { 1.0 };
-        let brand_left = rect.left() + 2.0;
+        let brand_left = rect.left() + 10.0;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 4.0, rect.center().y - 7.0),
+                egui::vec2(2.0, 14.0),
+            ),
+            1.0,
+            accent(),
+        );
         ui.painter().galley(
             egui::pos2(brand_left, rect.center().y - brand_galley.size().y / 2.0),
             brand_galley.clone(),
@@ -148,20 +158,20 @@ impl AgentApp {
             });
         }
         if close.hovered() || close.has_focus() {
-            ui.painter().rect_filled(close_rect, 0.0, accent());
+            ui.painter().rect_filled(close_rect, RECT_RADIUS, accent());
         }
         if minimize
             .as_ref()
             .is_some_and(|response| response.hovered() || response.has_focus())
         {
-            ui.painter().rect_filled(min_rect, 0.0, ink());
+            ui.painter().rect_filled(min_rect, RECT_RADIUS, hover_bg());
         }
         paint_focus_ring(ui, &close);
         if let Some(minimize) = minimize.as_ref() {
             paint_focus_ring(ui, minimize);
         }
         let stroke = if close.hovered() || close.has_focus() {
-            egui::Stroke::new(1.5_f32, canvas())
+            egui::Stroke::new(1.5_f32, on_accent())
         } else {
             egui::Stroke::new(1.5_f32, ink())
         };
@@ -187,9 +197,9 @@ impl AgentApp {
                 egui::Stroke::new(
                     1.5_f32,
                     if minimize.hovered() || minimize.has_focus() {
-                        canvas()
-                    } else {
                         ink()
+                    } else {
+                        muted_tone()
                     },
                 ),
             );
@@ -255,34 +265,40 @@ impl AgentApp {
         min_width: f32,
         enabled: bool,
     ) -> egui::Response {
+        let raw = text.into();
+        let (icon, label) = icons::split_label(&raw);
+        let label = label.to_owned();
+        let button_text = button_label(
+            icon,
+            &label,
+            if enabled { on_accent() } else { muted_tone() },
+        );
         let response = ui
             .scope(|ui| {
                 let mut visuals = ui.visuals().clone();
                 visuals.widgets.inactive.bg_fill = accent();
                 visuals.widgets.inactive.weak_bg_fill = accent();
-                visuals.widgets.inactive.bg_stroke = egui::Stroke::new(2.0_f32, accent());
-                visuals.widgets.inactive.fg_stroke = egui::Stroke::new(2.0_f32, on_accent());
-                visuals.widgets.hovered.bg_fill = ink();
-                visuals.widgets.hovered.weak_bg_fill = ink();
-                visuals.widgets.hovered.bg_stroke = egui::Stroke::new(2.0_f32, ink());
-                visuals.widgets.hovered.fg_stroke = egui::Stroke::new(2.0_f32, canvas());
+                visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, accent());
+                visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, on_accent());
+                visuals.widgets.hovered.bg_fill = accent_dark();
+                visuals.widgets.hovered.weak_bg_fill = accent_dark();
+                visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent_dark());
+                visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, on_accent());
                 visuals.widgets.active.bg_fill = accent_dark();
                 visuals.widgets.active.weak_bg_fill = accent_dark();
-                visuals.widgets.active.bg_stroke = egui::Stroke::new(3.0_f32, focus_ring());
-                visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0_f32, canvas());
+                visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, focus_ring());
+                visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, on_accent());
                 ui.style_mut().visuals = visuals;
                 ui.add_enabled(
                     enabled,
-                    egui::Button::new(
-                        egui::RichText::new(text)
-                            .family(semibold_family())
-                            .size(BODY_SIZE),
-                    )
-                    .corner_radius(0)
-                    .min_size(egui::vec2(min_width, 40.0)),
+                    egui::Button::new(button_text)
+                        .corner_radius(CORNER_RADIUS)
+                        .min_size(egui::vec2(min_width, 40.0)),
                 )
             })
             .inner;
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &label));
         paint_focus_ring(ui, &response);
         response
     }
@@ -301,16 +317,18 @@ impl AgentApp {
         min_width: f32,
         enabled: bool,
     ) -> egui::Response {
+        let raw = text.into();
+        let (icon, label) = icons::split_label(&raw);
+        let label = label.to_owned();
+        let button_text = button_label(icon, &label, if enabled { ink() } else { muted_tone() });
         let response = ui.add_enabled(
             enabled,
-            egui::Button::new(
-                egui::RichText::new(text)
-                    .family(semibold_family())
-                    .size(BODY_SIZE),
-            )
-            .corner_radius(0)
-            .min_size(egui::vec2(min_width, 40.0)),
+            egui::Button::new(button_text)
+                .corner_radius(CORNER_RADIUS)
+                .min_size(egui::vec2(min_width, 40.0)),
         );
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &label));
         paint_focus_ring(ui, &response);
         response
     }
@@ -325,19 +343,19 @@ impl AgentApp {
             .scope(|ui| {
                 let mut visuals = ui.visuals().clone();
                 visuals.selection.bg_fill = accent_soft();
-                visuals.selection.stroke = egui::Stroke::new(2.0_f32, ink());
+                visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent());
                 visuals.widgets.inactive.bg_fill = card_bg();
                 visuals.widgets.inactive.weak_bg_fill = card_bg();
-                visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.5_f32, ink());
-                visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5_f32, ink());
-                visuals.widgets.hovered.bg_fill = accent_soft();
-                visuals.widgets.hovered.weak_bg_fill = accent_soft();
-                visuals.widgets.hovered.bg_stroke = egui::Stroke::new(2.0_f32, accent());
-                visuals.widgets.hovered.fg_stroke = egui::Stroke::new(2.0_f32, ink());
+                visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border_tone());
+                visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, ink());
+                visuals.widgets.hovered.bg_fill = hover_bg();
+                visuals.widgets.hovered.weak_bg_fill = hover_bg();
+                visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent());
+                visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, ink());
                 visuals.widgets.active.bg_fill = accent_soft();
                 visuals.widgets.active.weak_bg_fill = accent_soft();
-                visuals.widgets.active.bg_stroke = egui::Stroke::new(3.0_f32, focus_ring());
-                visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0_f32, ink());
+                visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, focus_ring());
+                visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, ink());
                 ui.style_mut().visuals = visuals;
                 let button_padding = ui.spacing().button_padding;
                 ui.style_mut().spacing.button_padding =
@@ -348,10 +366,10 @@ impl AgentApp {
                         .size(BODY_SIZE),
                 )
                 .selected(selected)
-                .corner_radius(0)
+                .corner_radius(CORNER_RADIUS)
                 .min_size(egui::vec2(ui.available_width(), 40.0));
                 let button = if selected {
-                    button.stroke(egui::Stroke::new(3.0_f32, accent()))
+                    button.stroke(egui::Stroke::new(1.0_f32, accent()))
                 } else {
                     button
                 };
@@ -359,12 +377,20 @@ impl AgentApp {
             })
             .inner;
         if selected {
-            ui.painter().text(
-                egui::pos2(response.rect.left() + 8.0, response.rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "✓",
-                egui::FontId::proportional(BODY_SIZE),
+            icons::paint(
+                ui.painter(),
+                egui::pos2(response.rect.left() + 12.0, response.rect.center().y),
+                Glyph::Check,
+                icons::SMALL,
                 accent_dark(),
+            );
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    response.rect.left_top(),
+                    egui::pos2(response.rect.left() + 2.0, response.rect.bottom()),
+                ),
+                RECT_RADIUS,
+                accent(),
             );
         }
         paint_focus_ring(ui, &response);
@@ -408,7 +434,7 @@ impl AgentApp {
         let response = ui.add(
             egui::Button::new(text)
                 .frame_when_inactive(false)
-                .corner_radius(0)
+                .corner_radius(CORNER_RADIUS)
                 .min_size(min_size),
         );
         ui.style_mut().visuals = previous_visuals;
@@ -421,6 +447,10 @@ impl AgentApp {
     }
 
     pub(crate) fn ghost_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+        let raw = text.into();
+        let (icon, label) = icons::split_label(&raw);
+        let label = label.to_owned();
+        let button_text = button_label(icon, &label, muted_tone());
         let response = ui
             .scope(|ui| {
                 let mut visuals = ui.visuals().clone();
@@ -429,16 +459,13 @@ impl AgentApp {
                 visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, accent_dark());
                 ui.style_mut().visuals = visuals;
                 ui.add(
-                    egui::Button::new(
-                        egui::RichText::new(text)
-                            .family(semibold_family())
-                            .size(BODY_SIZE),
-                    )
-                    .frame(false)
-                    .min_size(egui::vec2(0.0, 40.0)),
+                    egui::Button::new(button_text)
+                        .frame(false)
+                        .min_size(egui::vec2(0.0, 40.0)),
                 )
             })
             .inner;
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
         paint_focus_ring(ui, &response);
         response
     }
@@ -467,14 +494,17 @@ impl AgentApp {
         } else {
             card_bg()
         };
-        let stroke_color = if *checked || hovered { accent() } else { ink() };
-        let stroke_width: f32 = if *checked || hovered { 2.5 } else { 1.5 };
+        let stroke_color = if *checked || hovered {
+            accent()
+        } else {
+            border_tone()
+        };
         let painter = ui.painter();
-        painter.rect_filled(box_rect, 0.0, fill);
+        painter.rect_filled(box_rect, RECT_RADIUS, fill);
         painter.rect_stroke(
             box_rect,
-            0.0,
-            egui::Stroke::new(stroke_width, stroke_color),
+            RECT_RADIUS,
+            egui::Stroke::new(1.0_f32, stroke_color),
             egui::StrokeKind::Inside,
         );
         if *checked {
@@ -485,7 +515,7 @@ impl AgentApp {
             ];
             painter.add(egui::Shape::line(
                 points,
-                egui::Stroke::new(2.5_f32, on_accent()),
+                egui::Stroke::new(2.0_f32, on_accent()),
             ));
         }
         painter.galley(
@@ -496,8 +526,8 @@ impl AgentApp {
         if response.has_focus() {
             ui.painter().rect_stroke(
                 box_rect.expand(2.0),
-                0.0,
-                egui::Stroke::new(2.5_f32, focus_ring()),
+                RECT_RADIUS,
+                egui::Stroke::new(2.0_f32, focus_ring()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -509,28 +539,24 @@ impl AgentApp {
     }
 
     pub(crate) fn choice(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
-        let display = if selected {
-            format!("✓ {text}")
-        } else {
-            text.to_owned()
-        };
+        let display = text.to_owned();
         let response = ui
             .scope(|ui| {
                 let mut visuals = ui.visuals().clone();
                 visuals.selection.bg_fill = accent_soft();
-                visuals.selection.stroke = egui::Stroke::new(2.0_f32, ink());
+                visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent());
                 visuals.widgets.inactive.bg_fill = card_bg();
                 visuals.widgets.inactive.weak_bg_fill = card_bg();
-                visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.5_f32, ink());
-                visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5_f32, ink());
-                visuals.widgets.hovered.bg_fill = accent_soft();
-                visuals.widgets.hovered.weak_bg_fill = accent_soft();
-                visuals.widgets.hovered.bg_stroke = egui::Stroke::new(2.0_f32, accent());
-                visuals.widgets.hovered.fg_stroke = egui::Stroke::new(2.0_f32, ink());
+                visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border_tone());
+                visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, ink());
+                visuals.widgets.hovered.bg_fill = hover_bg();
+                visuals.widgets.hovered.weak_bg_fill = hover_bg();
+                visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent());
+                visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, ink());
                 visuals.widgets.active.bg_fill = accent_soft();
                 visuals.widgets.active.weak_bg_fill = accent_soft();
-                visuals.widgets.active.bg_stroke = egui::Stroke::new(3.0_f32, focus_ring());
-                visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0_f32, ink());
+                visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, focus_ring());
+                visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, ink());
                 ui.style_mut().visuals = visuals;
                 let button = egui::Button::new(
                     egui::RichText::new(display)
@@ -538,10 +564,10 @@ impl AgentApp {
                         .size(BODY_SIZE),
                 )
                 .selected(selected)
-                .corner_radius(0)
+                .corner_radius(CORNER_RADIUS)
                 .min_size(egui::vec2(56.0, 34.0));
                 let button = if selected {
-                    button.stroke(egui::Stroke::new(3.0_f32, accent()))
+                    button.stroke(egui::Stroke::new(1.0_f32, accent()))
                 } else {
                     button
                 };
@@ -555,7 +581,11 @@ impl AgentApp {
     pub(crate) fn status_row(ui: &mut egui::Ui, label_text: &str, value: &str, accent: bool) {
         let width = ui.available_width().max(1.0);
         let label_font = egui::FontId::new(LABEL_SIZE, semibold_family());
-        let value_font = egui::FontId::new(BODY_SIZE, semibold_family());
+        let value_font = if numeric_value(value) {
+            egui::FontId::new(BODY_SIZE, egui::FontFamily::Monospace)
+        } else {
+            egui::FontId::new(BODY_SIZE, semibold_family())
+        };
         let value_color = if accent { accent_dark() } else { ink() };
         let gap = 12.0;
         let label_natural =
@@ -630,6 +660,7 @@ impl AgentApp {
 
     pub(crate) fn nav_tab(
         ui: &mut egui::Ui,
+        icon: Glyph,
         text: &str,
         active: bool,
         width: f32,
@@ -640,20 +671,20 @@ impl AgentApp {
             egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, text)
         });
         let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, topbar());
         if active {
-            painter.rect_filled(rect, 0.0, accent_soft());
+            painter.rect_filled(rect, RECT_RADIUS, accent_soft());
         } else if response.hovered() {
-            painter.rect_filled(rect, 0.0, canvas());
+            painter.rect_filled(rect, RECT_RADIUS, hover_bg());
         }
         let color = if active || response.hovered() || response.has_focus() {
             ink()
         } else {
             muted_tone()
         };
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            text,
+        let icon_color = if active { accent() } else { color };
+        let text_galley = ui.painter().layout_no_wrap(
+            text.to_owned(),
             egui::FontId::new(
                 BODY_SIZE,
                 if active {
@@ -664,13 +695,31 @@ impl AgentApp {
             ),
             color,
         );
+        let gap = 4.0;
+        let content = icons::SIZE + gap + text_galley.size().x;
+        let content_left = rect.center().x - content / 2.0;
+        icons::paint(
+            painter,
+            egui::pos2(content_left + icons::SIZE / 2.0, rect.center().y),
+            icon,
+            icons::SIZE,
+            icon_color,
+        );
+        painter.galley(
+            egui::pos2(
+                content_left + icons::SIZE + gap,
+                rect.center().y - text_galley.size().y / 2.0,
+            ),
+            text_galley,
+            color,
+        );
         if active {
             painter.rect_filled(
                 egui::Rect::from_min_max(
-                    egui::pos2(rect.left(), rect.bottom() - 3.0),
-                    rect.right_bottom(),
+                    egui::pos2(rect.left() + 8.0, rect.bottom() - 2.0),
+                    egui::pos2(rect.right() - 8.0, rect.bottom()),
                 ),
-                0.0,
+                1.0,
                 accent(),
             );
         }
@@ -684,7 +733,7 @@ impl AgentApp {
             egui::FontId::new(BODY_SIZE, semibold_family()),
             ink(),
         );
-        (galley.size().x.ceil() + 16.0).max(52.0)
+        (galley.size().x.ceil() + icons::SIZE + 3.0 + 10.0).max(48.0)
     }
 
     pub(crate) fn nav_bar(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
@@ -695,6 +744,7 @@ impl AgentApp {
             let status_text = t(Key::NavStatus);
             let status = Self::nav_tab(
                 ui,
+                Glyph::Status,
                 status_text,
                 model.view == View::Status,
                 Self::nav_tab_width(ui, status_text),
@@ -705,6 +755,7 @@ impl AgentApp {
             let layout_text = t(Key::NavLayout);
             let layout = Self::nav_tab(
                 ui,
+                Glyph::Layout,
                 layout_text,
                 model.view == View::Layout,
                 Self::nav_tab_width(ui, layout_text),
@@ -715,6 +766,7 @@ impl AgentApp {
             let networks_text = t(Key::NavNetworks);
             let networks = Self::nav_tab(
                 ui,
+                Glyph::Networks,
                 networks_text,
                 model.view == View::Networks,
                 Self::nav_tab_width(ui, networks_text),
@@ -725,6 +777,7 @@ impl AgentApp {
             let settings_text = t(Key::NavSettings);
             let settings_tab = Self::nav_tab(
                 ui,
+                Glyph::Settings,
                 settings_text,
                 model.view == View::Settings,
                 Self::nav_tab_width(ui, settings_text),
@@ -735,6 +788,7 @@ impl AgentApp {
             let about_text = t(Key::NavAbout);
             let about = Self::nav_tab(
                 ui,
+                Glyph::About,
                 about_text,
                 model.view == View::About,
                 Self::nav_tab_width(ui, about_text),
@@ -781,30 +835,56 @@ fn borderless_visuals(mut visuals: egui::Visuals) -> egui::Visuals {
     visuals.button_frame = true;
     visuals.widgets.inactive.bg_fill = canvas();
     visuals.widgets.inactive.weak_bg_fill = canvas();
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, ink());
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border_tone());
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, ink());
-    visuals.widgets.hovered.bg_fill = ink();
-    visuals.widgets.hovered.weak_bg_fill = ink();
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, ink());
-    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, canvas());
-    visuals.widgets.active.bg_fill = accent_dark();
-    visuals.widgets.active.weak_bg_fill = accent_dark();
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(3.0_f32, focus_ring());
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, canvas());
-    visuals.widgets.open.bg_fill = ink();
-    visuals.widgets.open.weak_bg_fill = ink();
-    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.5_f32, ink());
-    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.5_f32, canvas());
+    visuals.widgets.hovered.bg_fill = hover_bg();
+    visuals.widgets.hovered.weak_bg_fill = hover_bg();
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent());
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, ink());
+    visuals.widgets.active.bg_fill = accent_soft();
+    visuals.widgets.active.weak_bg_fill = accent_soft();
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, focus_ring());
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, ink());
+    visuals.widgets.open.bg_fill = hover_bg();
+    visuals.widgets.open.weak_bg_fill = hover_bg();
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, border_tone());
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, ink());
     visuals
 }
 
 fn combo_visuals(mut visuals: egui::Visuals) -> egui::Visuals {
     visuals = borderless_visuals(visuals);
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(3.0_f32, focus_ring());
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0_f32, canvas());
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, focus_ring());
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, ink());
     visuals.selection.bg_fill = accent_soft();
-    visuals.selection.stroke = egui::Stroke::new(2.0_f32, ink());
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent());
     visuals
+}
+
+fn button_label(icon: Option<Glyph>, text: &str, color: egui::Color32) -> egui::WidgetText {
+    match icon {
+        Some(icon) => icons::labelled(
+            icon,
+            text,
+            BODY_SIZE,
+            egui::FontId::new(BODY_SIZE, semibold_family()),
+            color,
+        ),
+        None => egui::RichText::new(text)
+            .family(semibold_family())
+            .size(BODY_SIZE)
+            .color(color)
+            .into(),
+    }
+}
+
+/// Numeric facts (ports, versions, IDs, dimensions, rates) use tabular
+/// monospace so digits stay aligned across rows.
+fn numeric_value(value: &str) -> bool {
+    value.chars().any(|ch| ch.is_ascii_digit())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || " .:/-+%×°(),".contains(ch))
 }
 
 #[cfg(test)]
@@ -941,6 +1021,73 @@ mod tests {
                 });
             },
         );
+    }
+
+    #[test]
+    fn icon_action_labels_stay_inside_their_button() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut button_rect = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = AgentApp::primary_button(
+                        ui,
+                        icons::with_text(Glyph::Play, "启动 Limina"),
+                        160.0,
+                    );
+                    button_rect = Some(response.rect);
+                });
+            },
+        );
+        let button_rect = button_rect.expect("button rect");
+        let mut label = None;
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape
+                && text.galley.text().ends_with("启动 Limina")
+            {
+                label = Some((text.galley.clone(), text.visual_bounding_rect()));
+            }
+        }
+        let (label, label_rect) = label.expect("icon label");
+        assert!(label.text().starts_with(Glyph::Play.ch()));
+        assert!(
+            label_rect.width() <= button_rect.width(),
+            "label is clipped: {label_rect:?} vs button {button_rect:?}"
+        );
+        assert!(
+            button_rect.contains_rect(label_rect),
+            "label {label_rect:?} is outside its button {button_rect:?}"
+        );
+        let glyph = label
+            .rows
+            .iter()
+            .flat_map(|row| row.glyphs.iter())
+            .find(|glyph| glyph.chr == Glyph::Play.ch().chars().next().unwrap())
+            .expect("icon glyph");
+        assert!(
+            glyph.advance_width > 4.0 && glyph.uv_rect.size.x > 0.0,
+            "icon glyph has no visible outline: advance {} uv {:?}",
+            glyph.advance_width,
+            glyph.uv_rect
+        );
+    }
+
+    #[test]
+    fn numeric_facts_use_the_monospace_face() {
+        for value in ["1920×1080", "v0.4.0", "60 Hz", "12 ms", "0a1b2c3d"] {
+            assert!(numeric_value(value), "{value} should be numeric");
+        }
+        for value in ["Connected", "已连接", "Office"] {
+            assert!(!numeric_value(value), "{value} should stay proportional");
+        }
     }
 
     #[test]

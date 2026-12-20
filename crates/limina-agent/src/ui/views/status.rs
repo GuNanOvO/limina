@@ -10,6 +10,7 @@ use crate::model::{
 };
 
 use super::super::AgentApp;
+use super::super::icons::{self, Glyph};
 use super::super::theme::*;
 use super::layout::peer_hex;
 
@@ -423,10 +424,18 @@ pub(crate) fn device_name_control(
             if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 submit = true;
             }
-            if AgentApp::primary_button(ui, t(Key::CommonSave), 72.0).clicked() {
+            if AgentApp::primary_button(
+                ui,
+                icons::with_text(Glyph::Check, t(Key::CommonSave)),
+                72.0,
+            )
+            .clicked()
+            {
                 submit = true;
             }
-            if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
+            if AgentApp::ghost_button(ui, icons::with_text(Glyph::Close, t(Key::CommonCancel)))
+                .clicked()
+            {
                 cancel = true;
             }
         });
@@ -530,7 +539,8 @@ fn diagnostics_button_width(ui: &egui::Ui) -> f32 {
         egui::FontId::new(BODY_SIZE, semibold_family()),
         ink(),
     );
-    (galley.size().x + 2.0 * ui.spacing().button_padding.x).max(STATUS_DIAGNOSTICS_BUTTON_WIDTH)
+    (galley.size().x + icons::SIZE + 6.0 + 2.0 * ui.spacing().button_padding.x)
+        .max(STATUS_DIAGNOSTICS_BUTTON_WIDTH)
 }
 
 fn status_header_inline_fits(available_width: f32, title_width: f32, button_width: f32) -> bool {
@@ -543,7 +553,13 @@ fn diagnostics_button(
     actions: &UnboundedSender<Action>,
     button_width: f32,
 ) {
-    if AgentApp::secondary_button(ui, t(Key::StatusDiagnostics), button_width).clicked() {
+    if AgentApp::secondary_button(
+        ui,
+        icons::with_text(Glyph::Wrench, t(Key::StatusDiagnostics)),
+        button_width,
+    )
+    .clicked()
+    {
         model.diagnostics_open = true;
         model.node_log_tail = None;
         model.node_log_loading = true;
@@ -603,26 +619,48 @@ fn status_controls(
 ) {
     if primary_resume && has_network && model.server.status.capture != "on" {
         let width = ui.available_width();
-        if AgentApp::primary_button(ui, t(Key::StatusResumeCapture), width).clicked() {
+        if AgentApp::primary_button(
+            ui,
+            icons::with_text(Glyph::Play, t(Key::StatusResumeCapture)),
+            width,
+        )
+        .clicked()
+        {
             let _ = actions.send(Action::Resume);
         }
         ui.add_space(6.0);
     }
     ui.horizontal_wrapped(|ui| {
         if model.server.status.capture == "on" {
-            if AgentApp::secondary_button(ui, t(Key::StatusPause), 104.0).clicked() {
+            if AgentApp::secondary_button(
+                ui,
+                icons::with_text(Glyph::Pause, t(Key::StatusPause)),
+                104.0,
+            )
+            .clicked()
+            {
                 let _ = actions.send(Action::Suspend);
             }
         } else if has_network
             && !primary_resume
-            && AgentApp::secondary_button(ui, t(Key::StatusResumeCapture), 130.0).clicked()
+            && AgentApp::secondary_button(
+                ui,
+                icons::with_text(Glyph::Play, t(Key::StatusResumeCapture)),
+                130.0,
+            )
+            .clicked()
         {
             let _ = actions.send(Action::Resume);
         }
         if show_return_local && model.server.status.outbound.is_some() {
             let enabled = action_enabled(model, &Action::ReleaseTarget);
-            if AgentApp::secondary_button_enabled(ui, t(Key::CommonReturnLocal), 130.0, enabled)
-                .clicked()
+            if AgentApp::secondary_button_enabled(
+                ui,
+                icons::with_text(Glyph::ArrowRight, t(Key::CommonReturnLocal)),
+                130.0,
+                enabled,
+            )
+            .clicked()
             {
                 let _ = actions.send(Action::ReleaseTarget);
             }
@@ -632,7 +670,12 @@ fn status_controls(
         }
         if crate::model::service_online(model)
             && has_saved_networks(model)
-            && AgentApp::secondary_button(ui, t(Key::StatusSwitchNetwork), 120.0).clicked()
+            && AgentApp::secondary_button(
+                ui,
+                icons::with_text(Glyph::Networks, t(Key::StatusSwitchNetwork)),
+                120.0,
+            )
+            .clicked()
         {
             model.network_switcher_open = true;
         }
@@ -646,7 +689,13 @@ fn status_controls(
             let _ = actions.send(Action::SetEdgeSuppress(!suppressed));
         }
         let enabled = action_enabled(model, &Action::Reconnect);
-        if AgentApp::secondary_button_enabled(ui, t(Key::CommonReconnect), 112.0, enabled).clicked()
+        if AgentApp::secondary_button_enabled(
+            ui,
+            icons::with_text(Glyph::Refresh, t(Key::CommonReconnect)),
+            112.0,
+            enabled,
+        )
+        .clicked()
         {
             let _ = actions.send(Action::Reconnect);
         }
@@ -664,17 +713,19 @@ pub(crate) fn pending_indicator(ui: &mut egui::Ui) {
 fn layout_warning_banner(ui: &mut egui::Ui) {
     egui::Frame::new()
         .fill(card_bg())
-        .stroke(egui::Stroke::new(1.5_f32, accent()))
-        .shadow(card_shadow())
-        .corner_radius(0)
+        .stroke(egui::Stroke::new(1.0_f32, accent()))
+        .corner_radius(CORNER_RADIUS)
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(t(Key::StatusLayoutWarning))
-                    .size(BODY_SIZE)
-                    .color(ink()),
-            );
+            ui.horizontal(|ui| {
+                ui.label(icons::rich(Glyph::Warning, BODY_SIZE, accent()));
+                ui.label(
+                    egui::RichText::new(t(Key::StatusLayoutWarning))
+                        .size(BODY_SIZE)
+                        .color(ink()),
+                );
+            });
         });
 }
 
@@ -683,12 +734,18 @@ fn status_notice_banner(ui: &mut egui::Ui, text: &str, urgent: bool) {
     egui::Frame::new()
         .fill(card_bg())
         .stroke(egui::Stroke::new(1.0_f32, tone))
-        .shadow(card_shadow())
-        .corner_radius(0)
+        .corner_radius(CORNER_RADIUS)
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(egui::Label::new(egui::RichText::new(text).size(BODY_SIZE).color(ink())).wrap());
+            ui.horizontal(|ui| {
+                if urgent {
+                    ui.label(icons::rich(Glyph::Warning, BODY_SIZE, tone));
+                }
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).size(BODY_SIZE).color(ink())).wrap(),
+                );
+            });
         });
 }
 
@@ -761,18 +818,30 @@ fn offline_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
                 OfflinePrimaryAction::StartService => {
                     let label =
                         offline_primary_label_for(cfg!(windows), model.windows_service_installed);
-                    if AgentApp::primary_button_enabled(ui, t(label), 160.0, !model.busy).clicked()
+                    if AgentApp::primary_button_enabled(
+                        ui,
+                        icons::with_text(Glyph::Play, t(label)),
+                        160.0,
+                        !model.busy,
+                    )
+                    .clicked()
                     {
                         let _ = actions.send(Action::Initialize);
                     }
-                    if AgentApp::secondary_button(ui, t(Key::StatusRetry), 80.0).clicked() {
+                    if AgentApp::secondary_button(
+                        ui,
+                        icons::with_text(Glyph::Refresh, t(Key::StatusRetry)),
+                        80.0,
+                    )
+                    .clicked()
+                    {
                         let _ = actions.send(Action::Refresh);
                     }
                 }
                 OfflinePrimaryAction::StartPortableNode => {
                     if AgentApp::primary_button_enabled(
                         ui,
-                        t(Key::StatusStartPortable),
+                        icons::with_text(Glyph::Play, t(Key::StatusStartPortable)),
                         160.0,
                         !model.busy,
                     )
@@ -780,7 +849,13 @@ fn offline_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
                     {
                         let _ = actions.send(Action::StartPortableNode);
                     }
-                    if AgentApp::secondary_button(ui, t(Key::StatusRetry), 80.0).clicked() {
+                    if AgentApp::secondary_button(
+                        ui,
+                        icons::with_text(Glyph::Refresh, t(Key::StatusRetry)),
+                        80.0,
+                    )
+                    .clicked()
+                    {
                         let _ = actions.send(Action::Refresh);
                     }
                 }
@@ -811,17 +886,35 @@ fn welcome_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
         );
         ui.add_space(12.0);
         let width = ui.available_width();
-        if AgentApp::primary_button(ui, t(Key::StatusShowCode), width).clicked() {
+        if AgentApp::primary_button(
+            ui,
+            icons::with_text(Glyph::Monitor, t(Key::StatusShowCode)),
+            width,
+        )
+        .clicked()
+        {
             let _ = actions.send(Action::StartPairing);
         }
         ui.add_space(6.0);
-        if AgentApp::secondary_button(ui, t(Key::StatusConnectOther), width).clicked() {
+        if AgentApp::secondary_button(
+            ui,
+            icons::with_text(Glyph::Add, t(Key::StatusConnectOther)),
+            width,
+        )
+        .clicked()
+        {
             let _ = actions.send(Action::Discover);
         }
     });
     if crate::model::service_online(model) && has_saved_networks(model) {
         ui.add_space(10.0);
-        if AgentApp::secondary_button(ui, t(Key::StatusSwitchNetwork), 150.0).clicked() {
+        if AgentApp::secondary_button(
+            ui,
+            icons::with_text(Glyph::Networks, t(Key::StatusSwitchNetwork)),
+            150.0,
+        )
+        .clicked()
+        {
             model.network_switcher_open = true;
         }
     }
@@ -884,7 +977,13 @@ fn single_device_status_view(
         }
         ui.add_space(12.0);
         let width = ui.available_width();
-        if AgentApp::primary_button(ui, t(Key::CommonAddDevice), width).clicked() {
+        if AgentApp::primary_button(
+            ui,
+            icons::with_text(Glyph::Add, t(Key::CommonAddDevice)),
+            width,
+        )
+        .clicked()
+        {
             let _ = actions.send(Action::Pair);
         }
     });
@@ -1088,15 +1187,25 @@ impl AgentApp {
         eyebrow: &str,
         value: &str,
     ) {
-        let fill = if active { accent() } else { canvas() };
+        let fill = if active { accent_soft() } else { canvas() };
         let text = ink();
-        painter.rect_filled(rect, 0.0, fill);
+        painter.rect_filled(rect, RECT_RADIUS, fill);
         painter.rect_stroke(
             rect,
-            0.0,
-            egui::Stroke::new(1.5_f32, if active { accent() } else { ink() }),
+            RECT_RADIUS,
+            egui::Stroke::new(1.0_f32, if active { accent() } else { border() }),
             egui::StrokeKind::Inside,
         );
+        if active {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    rect.left_top(),
+                    egui::pos2(rect.left() + 2.0, rect.bottom()),
+                ),
+                1.0,
+                accent(),
+            );
+        }
         let inner = rect.shrink(6.0);
         let node_painter = painter.with_clip_rect(inner);
         let eyebrow_color = if active { ink() } else { muted_tone() };
@@ -1165,7 +1274,7 @@ mod tests {
     fn collect_text_centers(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
         match shape {
             egui::Shape::Text(text) => texts.push((
-                text.galley.text().to_owned(),
+                icons::strip_label(text.galley.text()).to_owned(),
                 text.pos + text.galley.size() / 2.0,
             )),
             egui::Shape::Vec(shapes) => {

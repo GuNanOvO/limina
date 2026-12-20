@@ -70,10 +70,12 @@ const VISUAL_NAMESPACE: &str = "limina-visual";
 /// Keep a single passive overlay buffer bounded so a malformed or huge output
 /// cannot force an unbounded shared-memory allocation.
 const VISUAL_MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
-const VISUAL_PINK_RED: u32 = limina_ipc::VISUAL_CUE_RED as u32;
-const VISUAL_PINK_GREEN: u32 = limina_ipc::VISUAL_CUE_GREEN as u32;
-const VISUAL_PINK_BLUE: u32 = limina_ipc::VISUAL_CUE_BLUE as u32;
-const VISUAL_CALIBRATION_CYAN: u32 = 80 << 16 | 210 << 8 | 255;
+const VISUAL_CUE_RED: u32 = limina_ipc::VISUAL_CUE_RED as u32;
+const VISUAL_CUE_GREEN: u32 = limina_ipc::VISUAL_CUE_GREEN as u32;
+const VISUAL_CUE_BLUE: u32 = limina_ipc::VISUAL_CUE_BLUE as u32;
+const VISUAL_CALIBRATION_CYAN: u32 = (limina_ipc::VISUAL_CUE_RED as u32) << 16
+    | (limina_ipc::VISUAL_CUE_GREEN as u32) << 8
+    | limina_ipc::VISUAL_CUE_BLUE as u32;
 const VISUAL_CALIBRATION_PROTECTED: u32 = 145 << 16 | 150 << 8 | 165;
 const VISUAL_SIDES: [CueSide; 4] = [CueSide::Left, CueSide::Right, CueSide::Top, CueSide::Bottom];
 
@@ -594,7 +596,7 @@ fn blend_premul_pixel(pixels: &mut [u8], width: i32, x: i32, y: i32, alpha: u8) 
         width,
         x,
         y,
-        (VISUAL_PINK_RED, VISUAL_PINK_GREEN, VISUAL_PINK_BLUE),
+        (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE),
         alpha,
     );
 }
@@ -641,7 +643,7 @@ fn fill_visual_rect(pixels: &mut [u8], width: i32, height: i32, rect: VisualRect
         width,
         height,
         rect,
-        (VISUAL_PINK_RED, VISUAL_PINK_GREEN, VISUAL_PINK_BLUE),
+        (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE),
         alpha,
     );
 }
@@ -2576,12 +2578,19 @@ mod tests {
         ])
     }
 
-    fn premultiplied_pink(pixel: u32) -> bool {
+    fn premultiplied_cue(pixel: u32) -> bool {
         let alpha = (pixel >> 24) & 0xff;
         let red = (pixel >> 16) & 0xff;
         let green = (pixel >> 8) & 0xff;
         let blue = pixel & 0xff;
-        alpha > 0 && red <= alpha && green <= alpha && blue <= alpha && red >= blue && blue >= green
+        alpha > 0
+            && [red, green, blue]
+                .into_iter()
+                .zip([34u32, 211, 238])
+                .all(|(channel, expected)| {
+                    let unpremultiplied = channel * 255 / alpha;
+                    unpremultiplied.abs_diff(expected) <= 3
+                })
     }
 
     #[test]
@@ -2699,6 +2708,18 @@ mod tests {
     }
 
     #[test]
+    fn calibration_uses_the_single_accent() {
+        assert_eq!(
+            (
+                VISUAL_CALIBRATION_CYAN >> 16,
+                (VISUAL_CALIBRATION_CYAN >> 8) & 0xff,
+                VISUAL_CALIBRATION_CYAN & 0xff,
+            ),
+            (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE)
+        );
+    }
+
+    #[test]
     fn edge_flash_draws_six_pixel_premultiplied_band_and_fades() {
         let width = 100;
         let height = 80;
@@ -2710,14 +2731,14 @@ mod tests {
 
         render_visual_cue(&mut pixels, width, height, &cue, 50);
         let early = pixel(&pixels, width, 0, 40);
-        assert!(premultiplied_pink(early));
-        assert!(premultiplied_pink(pixel(&pixels, width, 5, 0)));
+        assert!(premultiplied_cue(early));
+        assert!(premultiplied_cue(pixel(&pixels, width, 5, 0)));
         assert_eq!(pixel(&pixels, width, 6, 40), 0);
         assert_eq!(pixel(&pixels, width, 90, 40), 0);
 
         render_visual_cue(&mut pixels, width, height, &cue, 250);
         let late = pixel(&pixels, width, 0, 40);
-        assert!(premultiplied_pink(late));
+        assert!(premultiplied_cue(late));
         assert!(late >> 24 < early >> 24);
 
         render_visual_cue(&mut pixels, width, height, &cue, cue.duration_ms);
@@ -2733,12 +2754,12 @@ mod tests {
 
         render_visual_cue(&mut pixels, width, height, &cue, 150);
         for y in 0..height {
-            assert!(premultiplied_pink(pixel(&pixels, width, 119, y)));
+            assert!(premultiplied_cue(pixel(&pixels, width, 119, y)));
         }
         assert_eq!(pixel(&pixels, width, 10, 10), 0);
         let ring_pixels = (0..114)
             .flat_map(|x| (0..height).map(move |y| (x, y)))
-            .filter(|&(x, y)| premultiplied_pink(pixel(&pixels, width, x, y)))
+            .filter(|&(x, y)| premultiplied_cue(pixel(&pixels, width, x, y)))
             .count();
         assert!(ring_pixels > 0);
     }
@@ -2751,10 +2772,10 @@ mod tests {
         let cue = VisualCue::identify_screen(3, 0);
 
         render_visual_cue(&mut pixels, width, height, &cue, 100);
-        assert!(premultiplied_pink(pixel(&pixels, width, 0, 40)));
-        assert!(premultiplied_pink(pixel(&pixels, width, 99, 40)));
-        assert!(premultiplied_pink(pixel(&pixels, width, 40, 0)));
-        assert!(premultiplied_pink(pixel(&pixels, width, 40, 79)));
+        assert!(premultiplied_cue(pixel(&pixels, width, 0, 40)));
+        assert!(premultiplied_cue(pixel(&pixels, width, 99, 40)));
+        assert!(premultiplied_cue(pixel(&pixels, width, 40, 0)));
+        assert!(premultiplied_cue(pixel(&pixels, width, 40, 79)));
         assert_eq!(pixel(&pixels, width, 40, 40), 0);
     }
 

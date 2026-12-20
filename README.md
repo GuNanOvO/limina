@@ -335,10 +335,11 @@ metadata and package manifests use `MIT OR Apache-2.0`; the crate version is
 `0.4.0`.
 
 The bundled Inter font files in `crates/limina-agent/assets/` are distributed
-under the SIL Open Font License 1.1; see
+under the SIL Open Font License 1.1. The Phosphor icon font is embedded through
+`egui-phosphor` and distributed under the MIT license. Both notices are in
 [`crates/limina-agent/assets/LICENSE.txt`](crates/limina-agent/assets/LICENSE.txt).
 Linux packages, the Windows ZIP, and the Windows MSI include the project
-license texts and the Inter font license notice.
+license texts and the bundled-font license notices.
 
 ## Name
 

@@ -13,12 +13,12 @@ pub const VISUAL_RING_MS: u32 = 300;
 pub const VISUAL_EDGE_THICKNESS: i32 = 6;
 pub const VISUAL_RING_RADIUS: i32 = 28;
 pub const VISUAL_RING_STROKE: i32 = 4;
-/// Cue colour shared by every renderer. The Wayland layer-shell and X11
-/// overlays premultiply these channels; Windows writes them into a layered
-/// BGRA surface. GNOME Shell keeps the matching `#ff5c9e` CSS value.
-pub const VISUAL_CUE_RED: u8 = 255;
-pub const VISUAL_CUE_GREEN: u8 = 92;
-pub const VISUAL_CUE_BLUE: u8 = 158;
+/// Single accent cue colour shared by the desktop UI, Windows layered
+/// surface, Wayland layer-shell, X11 overlay, and GNOME Shell. Cyan stays
+/// legible on both light and dark screen content.
+pub const VISUAL_CUE_RED: u8 = 34;
+pub const VISUAL_CUE_GREEN: u8 = 211;
+pub const VISUAL_CUE_BLUE: u8 = 238;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -269,6 +269,14 @@ mod tests {
         assert!(identify.valid());
         assert_eq!(identify.kind, VisualCueKind::IdentifyScreen);
         assert!(VisualCue::edge_flash(4, 0, Side::Left).valid());
+    }
+
+    #[test]
+    fn cue_colour_is_the_single_high_recognition_accent() {
+        assert_eq!(
+            (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE),
+            (34, 211, 238)
+        );
     }
 
     #[test]

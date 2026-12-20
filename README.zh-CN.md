@@ -187,7 +187,7 @@ sudo -u <user> sg limina-helper -c 'cargo test -p limina-input -- --ignored'
 
 Limina 采用双重许可：你可以选择 [MIT License](LICENSE-MIT) 或 [Apache License, Version 2.0](LICENSE-APACHE)。workspace 元数据和包清单使用 `MIT OR Apache-2.0`；crate 版本为 `0.4.0`。
 
-`crates/limina-agent/assets/` 中的 Inter 字体文件按 SIL Open Font License 1.1 分发，详见 [`crates/limina-agent/assets/LICENSE.txt`](crates/limina-agent/assets/LICENSE.txt)。Linux 软件包、Windows ZIP 与 Windows MSI 均包含项目许可证文本及 Inter 字体许可声明。
+`crates/limina-agent/assets/` 中的 Inter 字体文件按 SIL Open Font License 1.1 分发；Phosphor 图标字体通过 `egui-phosphor` 内嵌，按 MIT 许可证分发。两者的许可声明均见 [`crates/limina-agent/assets/LICENSE.txt`](crates/limina-agent/assets/LICENSE.txt)。Linux 软件包、Windows ZIP 与 Windows MSI 均包含项目许可证文本及内嵌字体许可声明。
 
 ## 名称
 

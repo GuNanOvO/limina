@@ -9,6 +9,7 @@ use crate::model::{
 };
 
 use super::super::AgentApp;
+use super::super::icons::{self, Glyph};
 use super::super::theme::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +212,9 @@ fn draw_progress_bar(ui: &mut egui::Ui, progress: f32) {
 impl AgentApp {
     fn pairing_back(ui: &mut egui::Ui, actions: &UnboundedSender<Action>) {
         ui.horizontal(|ui| {
-            if Self::ghost_button(ui, t(Key::CommonBack)).clicked() {
+            if Self::ghost_button(ui, icons::with_text(Glyph::ArrowLeft, t(Key::CommonBack)))
+                .clicked()
+            {
                 let _ = actions.send(Action::PairingBack);
             }
         });
@@ -250,11 +253,23 @@ impl AgentApp {
         }
         ui.add_space(18.0);
         let width = ui.available_width();
-        if Self::primary_button(ui, t(Key::PairingShowCodeHere), width).clicked() {
+        if Self::primary_button(
+            ui,
+            icons::with_text(Glyph::Monitor, t(Key::PairingShowCodeHere)),
+            width,
+        )
+        .clicked()
+        {
             let _ = actions.send(Action::StartPairing);
         }
         ui.add_space(10.0);
-        if Self::secondary_button(ui, t(Key::PairingPairDevice), width).clicked() {
+        if Self::secondary_button(
+            ui,
+            icons::with_text(Glyph::Add, t(Key::PairingPairDevice)),
+            width,
+        )
+        .clicked()
+        {
             let _ = actions.send(Action::Discover);
         }
     }
@@ -286,7 +301,7 @@ impl AgentApp {
             expired_state = expired;
             if expired {
                 card_frame()
-                    .stroke(egui::Stroke::new(1.5_f32, error_tone()))
+                    .stroke(egui::Stroke::new(1.0_f32, error_tone()))
                     .inner_margin(egui::Margin::same(24))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -299,8 +314,7 @@ impl AgentApp {
             } else {
                 egui::Frame::new()
                     .fill(accent())
-                    .shadow(card_shadow())
-                    .corner_radius(0)
+                    .corner_radius(CORNER_RADIUS)
                     .inner_margin(egui::Margin::same(24))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -308,14 +322,14 @@ impl AgentApp {
                             egui::RichText::new(t(Key::PairingShowCode))
                                 .family(semibold_family())
                                 .size(BODY_SIZE)
-                                .color(ink()),
+                                .color(on_accent()),
                         );
                         ui.add_space(10.0);
                         ui.label(
                             egui::RichText::new(grouped_code(&pairing.code))
                                 .monospace()
                                 .size(40.0)
-                                .color(ink()),
+                                .color(on_accent()),
                         );
                         ui.add_space(10.0);
                         if let Some(progress) =
@@ -333,7 +347,7 @@ impl AgentApp {
                                     &[("seconds", &seconds.to_string())],
                                 ))
                                 .size(SECONDARY_SIZE)
-                                .color(ink()),
+                                .color(on_accent()),
                             );
                         }
                         ui.add_space(8.0);
@@ -342,7 +356,7 @@ impl AgentApp {
                             ui.label(
                                 egui::RichText::new(t(Key::PairingWaiting))
                                     .size(BODY_SIZE)
-                                    .color(ink()),
+                                    .color(on_accent()),
                             );
                         });
                     });
@@ -361,11 +375,21 @@ impl AgentApp {
         ui.horizontal_wrapped(|ui| {
             let width = if expired_state { 200.0 } else { 160.0 };
             let clicked = if expired_state {
-                Self::primary_button_enabled(ui, t(Key::PairingRegenerate), width, !model.busy)
-                    .clicked()
+                Self::primary_button_enabled(
+                    ui,
+                    icons::with_text(Glyph::Refresh, t(Key::PairingRegenerate)),
+                    width,
+                    !model.busy,
+                )
+                .clicked()
             } else {
-                Self::secondary_button_enabled(ui, t(Key::PairingRegenerate), width, !model.busy)
-                    .clicked()
+                Self::secondary_button_enabled(
+                    ui,
+                    icons::with_text(Glyph::Refresh, t(Key::PairingRegenerate)),
+                    width,
+                    !model.busy,
+                )
+                .clicked()
             };
             if clicked {
                 let _ = actions.send(Action::StartPairing);
@@ -376,7 +400,12 @@ impl AgentApp {
         });
         if !model.busy {
             ui.add_space(14.0);
-            if Self::ghost_button(ui, t(Key::PairingEnterCodeLink)).clicked() {
+            if Self::ghost_button(
+                ui,
+                icons::with_text(Glyph::ArrowRight, t(Key::PairingEnterCodeLink)),
+            )
+            .clicked()
+            {
                 let _ = actions.send(Action::Discover);
             }
         }
@@ -455,7 +484,7 @@ impl AgentApp {
         egui::Frame::new()
             .fill(canvas())
             .stroke(egui::Stroke::new(1.0_f32, border()))
-            .corner_radius(0)
+            .corner_radius(CORNER_RADIUS)
             .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 let response = ui.add(
@@ -482,7 +511,14 @@ impl AgentApp {
             PairingStage::None => model.busy.then_some(Key::PairingStageConnecting),
         };
         ui.horizontal_wrapped(|ui| {
-            if Self::primary_button_enabled(ui, t(Key::PairingConnect), 120.0, ready).clicked() {
+            if Self::primary_button_enabled(
+                ui,
+                icons::with_text(Glyph::ArrowRight, t(Key::PairingConnect)),
+                120.0,
+                ready,
+            )
+            .clicked()
+            {
                 model.address = normalized_address.clone();
                 model.pairing_auto_address = None;
                 let _ = actions.send(Action::Submit {
@@ -491,7 +527,13 @@ impl AgentApp {
                 });
             }
             if model.busy {
-                if Self::secondary_button(ui, t(Key::CommonCancel), 100.0).clicked() {
+                if Self::secondary_button(
+                    ui,
+                    icons::with_text(Glyph::Close, t(Key::CommonCancel)),
+                    100.0,
+                )
+                .clicked()
+                {
                     let _ = actions.send(Action::PairingBack);
                 }
                 ui.spinner();
@@ -515,7 +557,7 @@ impl AgentApp {
                 egui::Frame::new()
                     .fill(canvas())
                     .stroke(egui::Stroke::new(1.0_f32, border()))
-                    .corner_radius(0)
+                    .corner_radius(CORNER_RADIUS)
                     .inner_margin(egui::Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         let response = ui.add(
@@ -533,7 +575,12 @@ impl AgentApp {
             });
         if !model.busy {
             ui.add_space(12.0);
-            if Self::ghost_button(ui, t(Key::PairingShowCodeHere)).clicked() {
+            if Self::ghost_button(
+                ui,
+                icons::with_text(Glyph::Monitor, t(Key::PairingShowCodeHere)),
+            )
+            .clicked()
+            {
                 let _ = actions.send(Action::StartPairing);
             }
         }
@@ -550,7 +597,9 @@ mod tests {
 
     fn collect_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
         match shape {
-            egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+            egui::Shape::Text(text) => {
+                texts.push(icons::strip_label(text.galley.text()).to_owned());
+            }
             egui::Shape::Vec(shapes) => {
                 for shape in shapes {
                     collect_texts(shape, texts);
@@ -596,7 +645,7 @@ mod tests {
     fn collect_text_centers(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
         match shape {
             egui::Shape::Text(text) => texts.push((
-                text.galley.text().to_owned(),
+                icons::strip_label(text.galley.text()).to_owned(),
                 text.pos + text.galley.size() / 2.0,
             )),
             egui::Shape::Vec(shapes) => {
@@ -907,7 +956,7 @@ mod tests {
         }
         let check = texts
             .iter()
-            .find(|(text, _)| text == "✓")
+            .find(|(text, _)| text == Glyph::Check.ch())
             .expect("selected device checkmark missing");
         let device = texts
             .iter()

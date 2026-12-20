@@ -9,6 +9,7 @@ use crate::model::{Action, Model, ReceiverSettings};
 use crate::settings::Settings;
 
 use super::super::AgentApp;
+use super::super::icons::{self, Glyph};
 use super::super::theme::*;
 
 impl AgentApp {
@@ -45,13 +46,19 @@ impl AgentApp {
         ui.add_space(14.0);
         receiver::security_section(ui, model, actions, online);
         ui.add_space(14.0);
-        egui::CollapsingHeader::new(semibold(t(Key::SettingsGroupAdvanced), LABEL_SIZE))
-            .default_open(false)
-            .show(ui, |ui| {
-                receiver::conflict_and_watchdog_section(ui, model, actions, online);
-                ui.add_space(14.0);
-                receiver::advanced_boundary_section(ui, model, actions, online);
-            });
+        egui::CollapsingHeader::new(icons::labelled(
+            Glyph::Settings,
+            t(Key::SettingsGroupAdvanced),
+            LABEL_SIZE,
+            egui::FontId::new(LABEL_SIZE, semibold_family()),
+            muted_tone(),
+        ))
+        .default_open(false)
+        .show(ui, |ui| {
+            receiver::conflict_and_watchdog_section(ui, model, actions, online);
+            ui.add_space(14.0);
+            receiver::advanced_boundary_section(ui, model, actions, online);
+        });
         if model.server.status.capture != "on" {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {

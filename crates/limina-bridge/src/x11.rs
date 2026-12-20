@@ -32,9 +32,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const SCREEN_POLL: Duration = Duration::from_millis(250);
 const STATUS_POLL: Duration = Duration::from_millis(50);
 const REPORT_RETRY: Duration = Duration::from_millis(1000);
-/// Opaque pink used by the passive visual-cue overlay.
+/// Opaque accent cyan used by the passive visual-cue overlay.
 const VISUAL_CUE_RGB: (u8, u8, u8) = (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE);
-const VISUAL_CALIBRATION_RGB: (u8, u8, u8) = (80, 210, 255);
+const VISUAL_CALIBRATION_RGB: (u8, u8, u8) = (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE);
 const VISUAL_CALIBRATION_PROTECTED_RGB: (u8, u8, u8) = (145, 150, 165);
 const VISUAL_CUE_MAX_ALPHA: u8 = 255;
 const RING_SEGMENTS: usize = 48;
@@ -1642,8 +1642,8 @@ mod tests {
             blue_mask: 0x0000_00ff,
         };
         assert_eq!(argb_pixel(visual, 0), 0x0000_0000);
-        assert_eq!(argb_pixel(visual, 0x80), 0x8080_2e4f);
-        assert_eq!(argb_pixel(visual, 0xff), 0xffff_5c9e);
+        assert_eq!(argb_pixel(visual, 0x80), 0x8011_6a77);
+        assert_eq!(argb_pixel(visual, 0xff), 0xff22_d3ee);
 
         assert!(rgb_masks_supported(0x00ff_0000, 0x0000_ff00, 0x0000_00ff));
         assert!(!rgb_masks_supported(0x3ff0_0000, 0x000f_fc00, 0x0000_03ff));

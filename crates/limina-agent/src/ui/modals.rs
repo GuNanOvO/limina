@@ -10,10 +10,12 @@ use super::views::status::{
 };
 
 use super::AgentApp;
+use super::icons;
 use super::theme::{
-    BODY_SIZE, SECONDARY_SIZE, VERSION, body, border, canvas, card_bg, display, error_tone,
-    focus_ring, label, modal_content_width, modal_frame, paint_focus_ring, request_initial_focus,
-    reset_initial_focus, secondary, semibold, semibold_family, set_modal_focus_trap, shadow_tone,
+    BODY_SIZE, CORNER_RADIUS, SECONDARY_SIZE, VERSION, body, border, canvas, card_bg, display,
+    error_tone, focus_ring, label, modal_content_width, modal_frame, paint_focus_ring,
+    request_initial_focus, reset_initial_focus, scrim, secondary, semibold, semibold_family,
+    set_modal_focus_trap,
 };
 
 pub(crate) fn danger_button(
@@ -21,16 +23,33 @@ pub(crate) fn danger_button(
     text: impl Into<String>,
     min_width: f32,
 ) -> egui::Response {
+    let raw = text.into();
+    let (icon, label) = icons::split_label(&raw);
+    let label = label.to_owned();
+    let button_text = match icon {
+        Some(icon) => icons::labelled(
+            icon,
+            &label,
+            BODY_SIZE,
+            egui::FontId::new(BODY_SIZE, semibold_family()),
+            error_tone(),
+        ),
+        None => egui::RichText::new(&label)
+            .family(semibold_family())
+            .size(BODY_SIZE)
+            .color(error_tone())
+            .into(),
+    };
     let response = ui
         .scope(|ui| {
             let mut visuals = ui.visuals().clone();
             visuals.widgets.inactive.bg_fill = card_bg();
             visuals.widgets.inactive.weak_bg_fill = canvas();
-            visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.5_f32, error_tone());
-            visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5_f32, error_tone());
+            visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, error_tone());
+            visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, error_tone());
             visuals.widgets.hovered.bg_fill = error_tone();
             visuals.widgets.hovered.weak_bg_fill = error_tone();
-            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, error_tone());
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, error_tone());
             visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, canvas());
             visuals.widgets.active.bg_fill = error_tone();
             visuals.widgets.active.weak_bg_fill = error_tone();
@@ -38,16 +57,15 @@ pub(crate) fn danger_button(
             visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, canvas());
             ui.style_mut().visuals = visuals;
             ui.add(
-                egui::Button::new(
-                    egui::RichText::new(text)
-                        .family(semibold_family())
-                        .size(BODY_SIZE),
-                )
-                .corner_radius(0)
-                .min_size(egui::vec2(min_width, 40.0)),
+                egui::Button::new(button_text)
+                    .corner_radius(CORNER_RADIUS)
+                    .min_size(egui::vec2(min_width, 40.0)),
             )
         })
         .inner;
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label)
+    });
     paint_focus_ring(ui, &response);
     response
 }
@@ -68,7 +86,7 @@ impl AgentApp {
         let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let modal = egui::Modal::new(egui::Id::new("close-limina-modal"))
             .frame(modal_frame())
-            .backdrop_color(shadow_tone())
+            .backdrop_color(scrim())
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.label(display(t(Key::DialogCloseTitle), 24.0));
@@ -147,7 +165,7 @@ impl AgentApp {
         let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let modal = egui::Modal::new(egui::Id::new("quit-limina-confirm"))
             .frame(modal_frame())
-            .backdrop_color(shadow_tone())
+            .backdrop_color(scrim())
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.label(display(t(Key::DialogQuitActiveTitle), 24.0));
@@ -302,7 +320,7 @@ pub(crate) fn diagnostics_dialog(
     let mut last_focus = None;
     let modal = egui::Modal::new(egui::Id::new("limina-diagnostics-modal"))
         .frame(modal_frame())
-        .backdrop_color(shadow_tone())
+        .backdrop_color(scrim())
         .show(ctx, |ui| {
             ui.set_width(width);
             let body_height = (ctx.screen_rect().height() - 96.0).max(220.0);
@@ -470,7 +488,7 @@ pub(crate) fn network_switcher_modal(
     let mut last_focus = None;
     let modal = egui::Modal::new(egui::Id::new("network-switcher-modal"))
         .frame(modal_frame())
-        .backdrop_color(shadow_tone())
+        .backdrop_color(scrim())
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.label(display(t(Key::NetworksSelectorTitle), 24.0));
@@ -633,7 +651,7 @@ pub(crate) fn network_confirm_dialog(
     let mut last_focus = None;
     let modal = egui::Modal::new(egui::Id::new("network-confirm-modal"))
         .frame(modal_frame())
-        .backdrop_color(shadow_tone())
+        .backdrop_color(scrim())
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.label(display(t(title), 24.0));
