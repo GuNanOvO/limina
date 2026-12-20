@@ -14,7 +14,7 @@ pub(crate) const SECONDARY_SIZE: f32 = 12.0;
 pub(crate) const BODY_SIZE: f32 = 14.0;
 pub(crate) const DEVICE_NAME_SIZE: f32 = 16.0;
 pub(crate) const CONTENT_MAX_WIDTH: f32 = 880.0;
-/// Plan A: a 2 px micro-bevel reads as machined, not playful.
+/// Design token: a 2 px micro-bevel reads as machined, not playful.
 pub(crate) const CORNER_RADIUS: u8 = 2;
 pub(crate) const RECT_RADIUS: f32 = 2.0;
 pub(crate) const HAIRLINE: f32 = 1.0;
