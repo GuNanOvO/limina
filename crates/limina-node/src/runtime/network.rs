@@ -847,6 +847,7 @@ impl Runtime {
             tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, "ignoring topology that disagrees with known membership; awaiting snapshot");
             return;
         }
+        let topology_revision = topology.revision;
         let topology_for_store = topology.clone();
         let network_for_persist = network.clone();
         let local_presence = if self.network.network_presence == NetworkPresence::Away {
@@ -888,6 +889,7 @@ impl Runtime {
             }
         };
         if applied {
+            self.note_topology_revision(topology_revision);
             refresh_network_status(
                 &self.shared_status,
                 &self.network.network_state,
@@ -3401,9 +3403,19 @@ impl Runtime {
                 v1,
                 active,
             } => {
-                self.on_global_draft(
-                    peer, network, session, seq, owner, seam, u0, u1, v0, v1, active,
-                )
+                self.on_global_draft(calibration::GlobalDraft {
+                    peer,
+                    network,
+                    session,
+                    seq,
+                    owner,
+                    seam,
+                    u0,
+                    u1,
+                    v0,
+                    v1,
+                    active,
+                })
                 .await
             }
             MeshMessage::CalibrationPointer {
@@ -3422,7 +3434,7 @@ impl Runtime {
                 .await
             }
             MeshMessage::CalibrationClose {
-                network: _,
+                network,
                 session,
                 by,
                 action,
@@ -3431,7 +3443,7 @@ impl Runtime {
                 error,
             } => {
                 if peer == by {
-                    self.on_global_close(peer, session, action, phase, revision, error)
+                    self.on_global_close(peer, network, session, action, phase, revision, error)
                         .await
                 }
             }

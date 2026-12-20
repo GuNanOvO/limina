@@ -204,6 +204,62 @@ pub(crate) fn dot_grid() -> egui::Color32 {
 pub(crate) fn hover_bg() -> egui::Color32 {
     tokens().hover
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CalibrationColors {
+    pub(crate) background: egui::Color32,
+    pub(crate) protected: egui::Color32,
+    pub(crate) band: egui::Color32,
+    pub(crate) start: egui::Color32,
+    pub(crate) start_hover: egui::Color32,
+    pub(crate) end: egui::Color32,
+    pub(crate) end_hover: egui::Color32,
+    pub(crate) ray_core: egui::Color32,
+    pub(crate) ray_halo: egui::Color32,
+    pub(crate) grid: egui::Color32,
+    pub(crate) label_bg: egui::Color32,
+    pub(crate) label_text: egui::Color32,
+    pub(crate) selected_fill: egui::Color32,
+}
+
+impl CalibrationColors {
+    pub(crate) const LIGHT: Self = Self {
+        background: egui::Color32::from_rgb(228, 232, 238),
+        protected: egui::Color32::from_rgb(202, 208, 218),
+        band: egui::Color32::from_rgb(103, 205, 188),
+        start: egui::Color32::from_rgb(3, 105, 161),
+        start_hover: egui::Color32::from_rgb(7, 89, 133),
+        end: egui::Color32::from_rgb(180, 83, 9),
+        end_hover: egui::Color32::from_rgb(146, 64, 14),
+        ray_core: egui::Color32::from_rgb(190, 24, 93),
+        ray_halo: egui::Color32::from_rgb(10, 10, 14),
+        grid: egui::Color32::from_black_alpha(24),
+        label_bg: egui::Color32::from_rgb(255, 255, 255),
+        label_text: egui::Color32::from_rgb(17, 17, 17),
+        selected_fill: egui::Color32::from_rgb(255, 255, 255),
+    };
+    pub(crate) const DARK: Self = Self {
+        background: egui::Color32::from_rgb(26, 28, 33),
+        protected: egui::Color32::from_rgb(52, 56, 64),
+        band: egui::Color32::from_rgb(50, 137, 126),
+        start: egui::Color32::from_rgb(56, 189, 248),
+        start_hover: egui::Color32::from_rgb(125, 211, 252),
+        end: egui::Color32::from_rgb(251, 191, 36),
+        end_hover: egui::Color32::from_rgb(253, 224, 71),
+        ray_core: egui::Color32::from_rgb(255, 92, 158),
+        ray_halo: egui::Color32::from_rgb(6, 6, 8),
+        grid: egui::Color32::from_rgba_premultiplied(255, 255, 255, 22),
+        label_bg: egui::Color32::from_rgb(36, 34, 39),
+        label_text: egui::Color32::from_rgb(245, 242, 244),
+        selected_fill: egui::Color32::from_rgb(52, 56, 66),
+    };
+}
+
+pub(crate) fn calibration_colors() -> CalibrationColors {
+    match active_theme() {
+        ResolvedTheme::Light => CalibrationColors::LIGHT,
+        ResolvedTheme::Dark => CalibrationColors::DARK,
+    }
+}
 pub(crate) fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(card_bg())
@@ -936,6 +992,39 @@ mod tests {
                 contrast_ratio(tokens.focus_ring, tokens.error_soft) >= 3.0,
                 "focus ring on danger hover is {:.2}:1",
                 contrast_ratio(tokens.focus_ring, tokens.error_soft)
+            );
+        }
+    }
+
+    #[test]
+    fn calibration_semantic_colors_are_distinct_and_high_contrast() {
+        for colors in [CalibrationColors::LIGHT, CalibrationColors::DARK] {
+            assert_ne!(colors.start, colors.end);
+            assert_ne!(colors.start, colors.ray_core);
+            assert_ne!(colors.end, colors.ray_core);
+            assert_ne!(colors.start, colors.band);
+            assert_ne!(colors.end, colors.band);
+            for foreground in [
+                colors.start,
+                colors.start_hover,
+                colors.end,
+                colors.end_hover,
+                colors.ray_core,
+            ] {
+                assert!(
+                    contrast_ratio(foreground, colors.background) >= 3.0,
+                    "calibration foreground {foreground:?} on background is {:.2}:1",
+                    contrast_ratio(foreground, colors.background)
+                );
+                assert!(
+                    contrast_ratio(foreground, colors.protected) >= 3.0,
+                    "calibration foreground {foreground:?} on protected band is {:.2}:1",
+                    contrast_ratio(foreground, colors.protected)
+                );
+            }
+            assert!(
+                contrast_ratio(colors.ray_core, colors.ray_halo) >= 3.0,
+                "ray core must remain distinct from its halo"
             );
         }
     }

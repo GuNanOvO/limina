@@ -147,38 +147,6 @@ pub(crate) enum CalibrationDrag {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RemoteCalibration {
-    pub(crate) output: u16,
-    pub(crate) side: limina_proto::Side,
-    pub(crate) start: u16,
-    pub(crate) end: u16,
-    pub(crate) peer_start: u16,
-    pub(crate) peer_end: u16,
-    pub(crate) cursor: Option<u16>,
-    pub(crate) sequence: u64,
-    pub(crate) key: limina_layout::SeamKey,
-    pub(crate) geometry: limina_proto::GeometryFingerprint,
-    pub(crate) session: u64,
-    pub(crate) local: limina_proto::PeerId,
-    pub(crate) local_extent: f32,
-    pub(crate) remote_extent: f32,
-    pub(crate) drag: Option<CalibrationDrag>,
-    pub(crate) drag_last: Option<f32>,
-    pub(crate) grabbed: Option<CalibrationDrag>,
-    pub(crate) grab_origin: Option<[u16; 2]>,
-    pub(crate) gesture_sent: bool,
-    pub(crate) last_send: Instant,
-    pub(crate) local_cursor: Option<f32>,
-    pub(crate) local_owns_cursor: bool,
-    pub(crate) last_sent_cursor: Option<u16>,
-    pub(crate) pending_preview: bool,
-    pub(crate) last_pointer: Option<(u16, u16)>,
-    /// Last status snapshot that carried this seam's cue. Passive overlays
-    /// disappear if the source stops refreshing the seam.
-    pub(crate) last_seen: Instant,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OverlayRestore {
     pub(crate) size: Option<[f32; 2]>,
     pub(crate) position: Option<[f32; 2]>,
@@ -186,72 +154,68 @@ pub(crate) struct OverlayRestore {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CalibrationSeamDraft {
-    pub(crate) values: [f32; 4],
+    /// Local endpoint range in normalized 0..=1 units along the local edge.
+    pub(crate) start: f32,
+    pub(crate) end: f32,
     pub(crate) initialized_key: Option<limina_proto::GeometryFingerprint>,
     pub(crate) drag: Option<CalibrationDrag>,
     pub(crate) drag_last: Option<f32>,
     pub(crate) grabbed: Option<CalibrationDrag>,
     pub(crate) grab_origin: Option<[f32; 2]>,
-    pub(crate) last_ranges: Option<[u16; 4]>,
-    pub(crate) last_cursor: Option<u16>,
+    pub(crate) grab_press_along: Option<f32>,
+    pub(crate) just_grabbed: bool,
+    /// Next local-side revision to submit.
+    pub(crate) local_edit_seq: u64,
+    /// Revision the UI is waiting to see reflected in the daemon table.
+    pub(crate) pending_local_edit_seq: u64,
+    pub(crate) pending_since: Option<Instant>,
     pub(crate) pending_preview: bool,
     pub(crate) last_send: Instant,
-    pub(crate) local_cursor: Option<f32>,
-    pub(crate) local_owns_cursor: bool,
-    pub(crate) last_sent_cursor: Option<u16>,
-    pub(crate) last_pointer: Option<(u16, u16)>,
+    pub(crate) last_sent_range: Option<(u16, u16)>,
 }
 
 impl Default for CalibrationSeamDraft {
     fn default() -> Self {
         Self {
-            values: [0.0; 4],
+            start: 0.0,
+            end: 1.0,
             initialized_key: None,
             drag: None,
             drag_last: None,
             grabbed: None,
             grab_origin: None,
-            last_ranges: None,
-            last_cursor: None,
+            grab_press_along: None,
+            just_grabbed: false,
+            local_edit_seq: 0,
+            pending_local_edit_seq: 0,
+            pending_since: None,
             pending_preview: false,
             last_send: Instant::now() - Duration::from_secs(1),
-            local_cursor: None,
-            local_owns_cursor: false,
-            last_sent_cursor: None,
-            last_pointer: None,
+            last_sent_range: None,
         }
     }
 }
 
 impl CalibrationSeamDraft {
-    /// Drop interaction and preview bookkeeping while keeping the anchor
-    /// values that were just loaded.
-    pub(crate) fn reset_interaction(&mut self) {
-        self.drag = None;
-        self.drag_last = None;
-        self.grabbed = None;
-        self.grab_origin = None;
-        self.last_ranges = None;
-        self.last_cursor = None;
-        self.pending_preview = false;
-        self.last_send = Instant::now() - Duration::from_secs(1);
-        self.local_cursor = None;
-        self.local_owns_cursor = false;
-        self.last_sent_cursor = None;
-        self.last_pointer = None;
+    pub(crate) fn has_pending_local_edit(&self, now: Instant) -> bool {
+        self.pending_local_edit_seq != 0
+            && self
+                .pending_since
+                .is_none_or(|since| now.duration_since(since) < Duration::from_secs(2))
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CalibrationUi {
-    pub(crate) open: bool,
-    /// Source drafts keyed by seam. Every overlay output draws only the seams
-    /// that touch it, and each seam keeps its own latest preview.
+    /// Local editing state keyed by seam, initialized from the authoritative
+    /// session table and saved topology calibrations.
     pub(crate) drafts: std::collections::HashMap<limina_layout::SeamKey, CalibrationSeamDraft>,
     pub(crate) session: u64,
-    pub(crate) last: Instant,
-    pub(crate) last_send: Instant,
+    pub(crate) opened_locally: bool,
     pub(crate) gesture_sent: bool,
+    pub(crate) cancel_sent_for: u64,
+    pub(crate) cancel_sent_at: Option<Instant>,
+    pub(crate) open_requested_at: Option<Instant>,
     /// Wayland cannot position independent top-level surfaces, so it keeps
     /// one fullscreen main-window overlay. These fields hold that fallback's
     /// viewport restoration state; Windows/X11 use dedicated per-output
@@ -260,62 +224,79 @@ pub(crate) struct CalibrationUi {
     pub(crate) fallback_target: Option<(u16, i32, i32, u16, u16)>,
     pub(crate) fallback_restore: Option<OverlayRestore>,
     pub(crate) fallback_restore_attempts: u8,
-    /// Passive drafts from the source editor, one per adjacent seam. The
-    /// daemon refreshes one seam cue at a time, so the target keeps every seam
-    /// it has seen and lets each local output show its own seams.
-    pub(crate) remotes: std::collections::HashMap<limina_layout::SeamKey, RemoteCalibration>,
-    /// Sequence of the status cue whose full seam snapshot was last applied.
-    pub(crate) last_cue_sequence: u64,
-    pub(crate) last_cue_seen: Instant,
-    pub(crate) remote_ignore_until: Option<Instant>,
     next_session: u64,
 }
 
 impl Default for CalibrationUi {
     fn default() -> Self {
         Self {
-            open: false,
             drafts: std::collections::HashMap::new(),
             session: 0,
-            last: Instant::now(),
-            last_send: Instant::now(),
+            opened_locally: false,
             gesture_sent: false,
+            cancel_sent_for: 0,
+            cancel_sent_at: None,
+            open_requested_at: None,
             fallback_applied: false,
             fallback_target: None,
             fallback_restore: None,
             fallback_restore_attempts: 0,
-            remotes: std::collections::HashMap::new(),
-            last_cue_sequence: 0,
-            last_cue_seen: Instant::now(),
-            remote_ignore_until: None,
             next_session: session_nonce(),
         }
     }
 }
 
 fn session_nonce() -> u64 {
-    std::time::SystemTime::now()
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let time = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as u64 | 1)
-        .unwrap_or(1)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(1);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    time.hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    hasher.finish() | 1
 }
 
 impl CalibrationUi {
-    pub(crate) fn begin(&mut self) {
-        self.session = self.next_session;
+    pub(crate) fn cancel_in_flight(&self, session_id: u64) -> bool {
+        self.cancel_sent_for == session_id
+            && self
+                .cancel_sent_at
+                .is_some_and(|sent| sent.elapsed() < Duration::from_secs(2))
+    }
+}
+
+impl Model {
+    pub(crate) fn calibration_active(&self) -> bool {
+        self.server
+            .status
+            .calibration_session
+            .as_ref()
+            .is_some_and(|session| !self.calibration.cancel_in_flight(session.session_id))
+    }
+}
+
+impl CalibrationUi {
+    /// Reserve a new session id for a locally opened calibration session.
+    pub(crate) fn begin(&mut self) -> u64 {
+        if self.next_session == 0 {
+            self.next_session = 1;
+        }
+        let session = self.next_session;
         self.next_session = self.next_session.wrapping_add(1);
-        self.open = true;
-        self.last = Instant::now();
-        self.last_send = Instant::now() - Duration::from_secs(1);
+        self.session = session;
+        self.opened_locally = true;
         self.gesture_sent = false;
+        self.cancel_sent_for = 0;
+        self.cancel_sent_at = None;
+        self.open_requested_at = Some(Instant::now());
         self.fallback_applied = false;
         self.fallback_target = None;
         self.fallback_restore = None;
         self.fallback_restore_attempts = 0;
-        self.remotes.clear();
-        self.last_cue_sequence = 0;
-        self.last_cue_seen = Instant::now();
         self.drafts.clear();
+        session
     }
 
     pub(crate) fn draft_mut(&mut self, key: &limina_layout::SeamKey) -> &mut CalibrationSeamDraft {
@@ -326,38 +307,40 @@ impl CalibrationUi {
         self.drafts.get(key)
     }
 
-    /// True while any source handle is held or dragged. The passive target
-    /// manages its own gesture flag with the source session id.
+    /// True while any local handle is held or dragged.
     pub(crate) fn any_gesture(&self) -> bool {
         self.drafts
             .values()
             .any(|draft| draft.drag.is_some() || draft.grabbed.is_some())
     }
 
-    pub(crate) fn any_previewed(&self) -> bool {
-        self.drafts
-            .values()
-            .any(|draft| draft.last_ranges.is_some())
-    }
-
-    pub(crate) fn remotes_active(&self) -> bool {
-        !self.remotes.is_empty()
-    }
-
-    /// End the live draft. Sends the cleanup exactly once.
-    pub(crate) fn finish(&mut self, actions: &tokio::sync::mpsc::UnboundedSender<Action>) {
-        if self.session != 0 {
-            let _ = actions.send(Action::CalibrationEnd {
-                session: self.session,
-            });
-            self.session = 0;
-        }
-        self.open = false;
+    pub(crate) fn reset_for_closed_session(&mut self) {
+        self.session = 0;
+        self.opened_locally = false;
         self.drafts.clear();
         self.gesture_sent = false;
-        self.remotes.clear();
-        self.last_cue_sequence = 0;
-        self.remote_ignore_until = Some(Instant::now() + Duration::from_secs(1));
+        self.cancel_sent_for = 0;
+        self.cancel_sent_at = None;
+        self.open_requested_at = None;
+    }
+
+    /// Adopt a session opened by any peer, clearing stale interaction state
+    /// when the session identity changes.
+    pub(crate) fn adopt_session(&mut self, session: u64) {
+        self.open_requested_at = None;
+        if self.session == session {
+            return;
+        }
+        self.drafts.clear();
+        self.session = session;
+        self.opened_locally = false;
+        self.gesture_sent = false;
+        self.cancel_sent_for = 0;
+        self.cancel_sent_at = None;
+        self.fallback_applied = false;
+        self.fallback_target = None;
+        self.fallback_restore = None;
+        self.fallback_restore_attempts = 0;
     }
 }
 
@@ -1383,19 +1366,21 @@ pub enum Action {
         peer: String,
         output: u16,
     },
-    CalibrationPreview {
+    CalibrationOpen {
+        session: u64,
+    },
+    CalibrationDraft {
         session: u64,
         seam: limina_layout::SeamKey,
-        u0: u16,
-        u1: u16,
-        v0: u16,
-        v1: u16,
-        cursor: Option<u16>,
-        x_norm: Option<u16>,
-        y_norm: Option<u16>,
+        start: u16,
+        end: u16,
+        revision: u64,
     },
-    CalibrationEnd {
+    CalibrationPointer {
         session: u64,
+        output: u16,
+        x_norm: u16,
+        y_norm: u16,
     },
     CalibrationGesture {
         session: u64,
@@ -1871,9 +1856,10 @@ pub fn action_clears_notice(action: &Action) -> bool {
             | Action::StatusUpdate { .. }
             | Action::StatusSubscriptionError(_)
             | Action::PendingControlDone
-            | Action::CalibrationPreview { .. }
+            | Action::CalibrationOpen { .. }
+            | Action::CalibrationDraft { .. }
+            | Action::CalibrationPointer { .. }
             | Action::CalibrationGesture { .. }
-            | Action::CalibrationEnd { .. }
             | Action::RelayCalibration { .. }
     )
 }

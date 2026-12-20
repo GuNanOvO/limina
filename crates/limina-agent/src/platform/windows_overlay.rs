@@ -154,12 +154,7 @@ fn worker(receiver: Receiver<OverlayCommand>) {
                 }
                 Ok(OverlayCommand::Cue(cue)) => {
                     if cue.valid() && sequences.accept(cue.sequence) {
-                        if cue.kind == VisualCueKind::Calibration {
-                            queued.clear();
-                            overlay.apply(&cue);
-                        } else {
-                            queued.push_back(cue);
-                        }
+                        queued.push_back(cue);
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -190,20 +185,6 @@ struct Overlay {
 }
 
 impl Overlay {
-    fn apply(&mut self, cue: &VisualCue) -> bool {
-        if let Some(active) = self.active.as_mut()
-            && active.cue.kind == VisualCueKind::Calibration
-            && cue.kind == VisualCueKind::Calibration
-            && active.cue.output == cue.output
-        {
-            active.cue = cue.clone();
-            active.duration_ms = cue_duration_ms(cue);
-            active.started = Instant::now();
-            return true;
-        }
-        self.start(cue)
-    }
-
     fn start(&mut self, cue: &VisualCue) -> bool {
         self.hide();
         let Some(rect) = target_monitor_rect(cue.output) else {
@@ -691,9 +672,6 @@ fn draw_cue(
     duration_ms: u32,
 ) {
     canvas.clear();
-    if cue.kind == VisualCueKind::Calibration {
-        return;
-    }
     let envelope = cue_alpha(elapsed_ms, duration_ms);
     if envelope.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return;
@@ -711,7 +689,6 @@ fn draw_cue(
                 draw_edge(canvas, rect, side, edge_alpha);
             }
         }
-        VisualCueKind::Calibration => {}
         VisualCueKind::Enter => {
             if let Some(side) = cue.side {
                 draw_edge(canvas, rect, side, edge_alpha);
@@ -780,29 +757,6 @@ mod tests {
         assert!(filter.accept(2));
         assert!(!filter.accept(2));
         assert!(filter.accept(3));
-    }
-
-    #[test]
-    fn calibration_cues_are_left_to_the_interactive_overlay() {
-        let cue = VisualCue::calibration(
-            6,
-            0,
-            Side::Left,
-            limina_ipc::VisualCalibration {
-                session: 0,
-                start: 200,
-                end: 800,
-                cursor: Some(500),
-                peer_start: None,
-                peer_end: None,
-            },
-        );
-        let (rect, data) = render(&cue, 0);
-        assert!(
-            data.iter().all(|byte| *byte == 0),
-            "calibration is drawn by the interactive agent overlay, not the passive cue"
-        );
-        assert!(rect.width > 0 && rect.height > 0);
     }
 
     #[test]

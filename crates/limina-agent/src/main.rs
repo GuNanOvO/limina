@@ -31,10 +31,11 @@ use glutin::surface::{SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use raw_window_handle::{HasDisplayHandle as _, HasWindowHandle as _, RawDisplayHandle};
 use tokio::sync::mpsc;
 
+use crate::i18n::{Key, t};
 use crate::model::{Action, Model, View};
 use crate::settings::Settings;
 use crate::ui::AgentApp;
-use crate::ui::views::layout::{self, CalibrationOutputOverlay};
+use crate::ui::views::calibration_overlay::{self, CalibrationOutputOverlay};
 
 #[derive(Debug, Parser)]
 #[command(name = "limina-agent", version = env!("LIMINA_VERSION_DISPLAY"), about = "Limina tray and pairing UI")]
@@ -139,20 +140,38 @@ struct MonitorRect {
 }
 
 impl MonitorRect {
-    fn from_monitor(monitor: &winit::monitor::MonitorHandle) -> Self {
-        let scale = monitor.scale_factor();
-        let position = monitor.position().to_logical::<f64>(scale);
-        let size = monitor.size().to_logical::<f64>(scale);
-        Self {
-            logical_x: position.x,
-            logical_y: position.y,
-            logical_width: size.width,
-            logical_height: size.height,
-            physical_x: monitor.position().x,
-            physical_y: monitor.position().y,
-            physical_width: monitor.size().width,
-            physical_height: monitor.size().height,
-        }
+    fn from_monitors(monitors: &[winit::monitor::MonitorHandle]) -> Vec<Self> {
+        let physical: Vec<limina_proto::monitor::PhysicalMonitor> = monitors
+            .iter()
+            .map(|monitor| {
+                let scale = (monitor.scale_factor() * 1000.0)
+                    .round()
+                    .clamp(1.0, f64::from(u16::MAX)) as u16;
+                let position = monitor.position();
+                let size = monitor.size();
+                limina_proto::monitor::PhysicalMonitor {
+                    x: position.x,
+                    y: position.y,
+                    width: i32::try_from(size.width).unwrap_or(i32::MAX),
+                    height: i32::try_from(size.height).unwrap_or(i32::MAX),
+                    scale_milli: scale,
+                }
+            })
+            .collect();
+        limina_proto::monitor::logical_monitors(&physical)
+            .into_iter()
+            .zip(monitors)
+            .map(|(logical, monitor)| Self {
+                logical_x: f64::from(logical.x),
+                logical_y: f64::from(logical.y),
+                logical_width: f64::from(logical.width),
+                logical_height: f64::from(logical.height),
+                physical_x: monitor.position().x,
+                physical_y: monitor.position().y,
+                physical_width: monitor.size().width,
+                physical_height: monitor.size().height,
+            })
+            .collect()
     }
 }
 
@@ -243,7 +262,7 @@ impl OverlayWindow {
         let spec = self.spec.clone();
         let terminal = std::cell::Cell::new(false);
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            terminal.set(layout::calibration_output_ui(
+            terminal.set(calibration_overlay::calibration_output_ui(
                 ctx,
                 model,
                 actions,
@@ -562,7 +581,7 @@ impl WinitApp {
     fn calibration_active(&self) -> bool {
         self.model
             .lock()
-            .map(|model| model.calibration.open || model.calibration.remotes_active())
+            .map(|model| model.calibration_active())
             .unwrap_or(false)
     }
 
@@ -638,10 +657,8 @@ impl WinitApp {
                 }
             }
         }
-        let monitors: Vec<MonitorRect> = event_loop
-            .available_monitors()
-            .map(|monitor| MonitorRect::from_monitor(&monitor))
-            .collect();
+        let handles: Vec<_> = event_loop.available_monitors().collect();
+        let monitors = MonitorRect::from_monitors(&handles);
         for spec in specs {
             if let Some(overlay) = self
                 .overlays
@@ -669,7 +686,11 @@ impl WinitApp {
     ) -> Result<OverlayWindow, String> {
         let gl = self.gl.as_ref().ok_or("OpenGL state is not initialized")?;
         let builder = egui::ViewportBuilder::default()
-            .with_title(format!("Limina · Screen {}", spec.output.id + 1))
+            .with_title(format!(
+                "Limina · {} {}",
+                t(Key::LayoutCalibrationScreen),
+                spec.output.id + 1
+            ))
             .with_inner_size([
                 f32::from(spec.output.width.max(1)),
                 f32::from(spec.output.height.max(1)),
@@ -785,11 +806,10 @@ impl WinitApp {
             Err(_) => return,
         };
         let mut model = before.clone();
-        layout::sync_remote_calibration(&mut model, &self.actions);
-        layout::calibration_overlay_tick(&mut model, &self.actions);
-        let specs = layout::calibration_outputs(&model);
+        calibration_overlay::sync_calibration_session(&mut model);
+        calibration_overlay::calibration_overlay_tick(&mut model, &self.actions);
+        let specs = calibration_overlay::calibration_outputs(&model);
         if specs.is_empty() {
-            layout::cancel_calibration(&mut model, &self.actions);
             self.commit_overlay_model(&before, &model);
             self.teardown_overlays();
             self.reveal_main_window();
@@ -802,14 +822,14 @@ impl WinitApp {
                 expected = specs.len(),
                 "could not create every calibration overlay window"
             );
-            layout::cancel_calibration(&mut model, &self.actions);
+            calibration_overlay::cancel_calibration(&mut model, &self.actions);
             self.commit_overlay_model(&before, &model);
             self.reveal_main_window();
             return;
         }
         self.hide_main_window();
         let Some(gl) = self.gl.as_ref() else {
-            layout::cancel_calibration(&mut model, &self.actions);
+            calibration_overlay::cancel_calibration(&mut model, &self.actions);
             self.commit_overlay_model(&before, &model);
             self.teardown_overlays();
             self.reveal_main_window();
@@ -831,17 +851,13 @@ impl WinitApp {
             }
         }
         if terminal {
-            layout::cancel_calibration(&mut model, &actions);
+            calibration_overlay::cancel_calibration(&mut model, &actions);
         }
-        let active = model.calibration.open || model.calibration.remotes_active();
+        let active = model.calibration_active();
         self.commit_overlay_model(&before, &model);
         if terminal || !active {
             self.teardown_overlays();
             self.reveal_main_window();
-        } else {
-            // Keep the daemon cue alive while handles are idle; active seams
-            // schedule their own 33 ms pending-preview frames.
-            self.schedule_repaint(Instant::now() + Duration::from_millis(250));
         }
     }
 
@@ -1041,7 +1057,14 @@ impl WinitApp {
     }
 
     fn draw(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.native_wayland && (self.calibration_active() || !self.overlays.is_empty()) {
+        let overlay_surfaces = self
+            .model
+            .lock()
+            .map(|model| calibration_overlay::has_overlay_outputs(&model))
+            .unwrap_or(false);
+        if !self.native_wayland
+            && (!self.overlays.is_empty() || (self.calibration_active() && overlay_surfaces))
+        {
             self.draw_calibration_overlays(event_loop);
             return;
         }
@@ -1117,7 +1140,7 @@ impl WinitApp {
                 && self
                     .model
                     .lock()
-                    .map(|model| model.calibration.open || model.calibration.remotes_active())
+                    .map(|model| model.calibration_active())
                     .unwrap_or(false);
             #[cfg(windows)]
             if overlay_active != self.overlay_transparent {
@@ -1194,7 +1217,7 @@ impl WinitApp {
         let overlay_active = self
             .model
             .lock()
-            .map(|model| model.calibration.open || model.calibration.remotes_active())
+            .map(|model| model.calibration_active())
             .unwrap_or(false);
         let edge = if overlay_active || window.is_maximized() || window.fullscreen().is_some() {
             None
@@ -1230,7 +1253,7 @@ impl WinitApp {
         let overlay_active = self
             .model
             .lock()
-            .map(|model| model.calibration.open || model.calibration.remotes_active())
+            .map(|model| model.calibration_active())
             .unwrap_or(false);
         let Some(edge) = self.resize_edge else {
             return false;

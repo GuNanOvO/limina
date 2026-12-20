@@ -1,7 +1,8 @@
 use super::*;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::sync::Notify;
 
 enum ControlJob {
     Pending {
@@ -28,18 +29,7 @@ enum ControlJob {
         peer: String,
         output: u16,
     },
-    CalibrationPreview {
-        session: u64,
-        seam: limina_layout::SeamKey,
-        u0: u16,
-        u1: u16,
-        v0: u16,
-        v1: u16,
-        cursor: Option<u16>,
-        x_norm: Option<u16>,
-        y_norm: Option<u16>,
-    },
-    CalibrationEnd {
+    CalibrationOpen {
         session: u64,
     },
     CalibrationGesture {
@@ -56,6 +46,130 @@ enum ControlJob {
         generation: u64,
         auto_resume: bool,
     },
+}
+
+#[derive(Debug, Clone)]
+struct PendingCalibrationDraft {
+    session: u64,
+    start: u16,
+    end: u16,
+    revision: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCalibrationPointer {
+    session: u64,
+    output: u16,
+    x_norm: u16,
+    y_norm: u16,
+}
+
+#[derive(Debug, Default)]
+struct CalibrationOutbox {
+    session: u64,
+    drafts: HashMap<limina_layout::SeamKey, PendingCalibrationDraft>,
+    pointer: Option<PendingCalibrationPointer>,
+}
+
+impl CalibrationOutbox {
+    fn set_session(&mut self, session: u64) {
+        if self.session != session {
+            self.session = session;
+            self.drafts.clear();
+            self.pointer = None;
+        }
+    }
+
+    fn push_draft(
+        &mut self,
+        session: u64,
+        seam: limina_layout::SeamKey,
+        start: u16,
+        end: u16,
+        revision: u64,
+    ) {
+        self.set_session(session);
+        self.drafts.insert(
+            seam,
+            PendingCalibrationDraft {
+                session,
+                start,
+                end,
+                revision,
+            },
+        );
+    }
+
+    fn push_pointer(&mut self, session: u64, output: u16, x_norm: u16, y_norm: u16) {
+        self.set_session(session);
+        self.pointer = Some(PendingCalibrationPointer {
+            session,
+            output,
+            x_norm,
+            y_norm,
+        });
+    }
+
+    fn clear_session(&mut self, session: u64) {
+        if self.session == session {
+            self.session = 0;
+            self.drafts.clear();
+            self.pointer = None;
+        }
+    }
+}
+
+async fn flush_calibration_outbox(
+    socket: &Path,
+    client: &mut Option<limina_ipc::ControlClient>,
+    outbox: &Arc<Mutex<CalibrationOutbox>>,
+) {
+    let (drafts, pointer) = {
+        let Ok(mut outbox) = outbox.lock() else {
+            return;
+        };
+        outbox.session = 0;
+        (std::mem::take(&mut outbox.drafts), outbox.pointer.take())
+    };
+    let mut drafts: Vec<(limina_layout::SeamKey, PendingCalibrationDraft)> =
+        drafts.into_iter().collect();
+    drafts.sort_by_key(|(seam, _)| {
+        (
+            seam.first.peer.0,
+            seam.first.output,
+            seam.first.side as u8,
+            seam.second.peer.0,
+            seam.second.output,
+            seam.second.side as u8,
+        )
+    });
+    for (seam, draft) in drafts {
+        let _ = calibration_command(
+            socket,
+            client,
+            &Command::CalibrationDraft {
+                session: draft.session,
+                seam,
+                start: draft.start,
+                end: draft.end,
+                revision: draft.revision,
+            },
+        )
+        .await;
+    }
+    if let Some(pointer) = pointer {
+        let _ = calibration_command(
+            socket,
+            client,
+            &Command::CalibrationPointer {
+                session: pointer.session,
+                output: pointer.output,
+                x_norm: pointer.x_norm,
+                y_norm: pointer.y_norm,
+            },
+        )
+        .await;
+    }
 }
 
 #[cfg(not(test))]
@@ -197,24 +311,14 @@ fn apply_status_update(
     let visual_cue = status
         .visual_cue
         .as_ref()
-        .filter(|cue| status.visual_cues || cue.kind == limina_ipc::VisualCueKind::Calibration)
+        .filter(|_| status.visual_cues)
         .cloned();
+    let incoming_calibration = status.calibration_session.is_some();
     let retry_resume = model
         .lock()
         .map(|mut model| {
             apply_server_status(&mut model, *status, backend);
-            let incoming_remote_calibration = model
-                .server
-                .status
-                .visual_cue
-                .as_ref()
-                .is_some_and(|cue| cue.kind == limina_ipc::VisualCueKind::Calibration)
-                && !model.calibration.open
-                && model
-                    .calibration
-                    .remote_ignore_until
-                    .is_none_or(|until| std::time::Instant::now() >= until);
-            if incoming_remote_calibration && !model.visible {
+            if incoming_calibration && !model.visible {
                 model.visible = true;
             }
             model.auto_resume_pending
@@ -265,16 +369,50 @@ async fn enqueue_auto_resume(
     }
 }
 
-async fn run_control_task(
+struct ControlTaskDeps {
     socket: PathBuf,
     model: Arc<Mutex<Model>>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
     actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
     resume_generation: Arc<AtomicU64>,
     auto_resume_busy: Arc<AtomicBool>,
+    calibration_outbox: Arc<Mutex<CalibrationOutbox>>,
+    calibration_wake: Arc<Notify>,
+}
+
+async fn run_control_task(
+    deps: ControlTaskDeps,
     mut jobs: tokio::sync::mpsc::Receiver<ControlJob>,
 ) {
-    while let Some(job) = jobs.recv().await {
+    let ControlTaskDeps {
+        socket,
+        model,
+        repaint,
+        actions_tx,
+        resume_generation,
+        auto_resume_busy,
+        calibration_outbox,
+        calibration_wake,
+    } = deps;
+    let mut calibration_client = None;
+    loop {
+        let job = tokio::select! {
+            biased;
+            maybe_job = jobs.recv() => match maybe_job {
+                Some(job) => job,
+                None => break,
+            },
+            _ = calibration_wake.notified() => {
+                flush_calibration_outbox(&socket, &mut calibration_client, &calibration_outbox).await;
+                continue;
+            }
+        };
+        if matches!(
+            &job,
+            ControlJob::CalibrationAction { action, .. } if action == "save"
+        ) {
+            flush_calibration_outbox(&socket, &mut calibration_client, &calibration_outbox).await;
+        }
         match job {
             ControlJob::Pending { pending, command } => {
                 let result = control(&socket, &command).await;
@@ -440,35 +578,13 @@ async fn run_control_task(
                     }
                 }
             }
-            ControlJob::CalibrationPreview {
-                session,
-                seam,
-                u0,
-                u1,
-                v0,
-                v1,
-                cursor,
-                x_norm,
-                y_norm,
-            } => {
-                let _ = control(
+            ControlJob::CalibrationOpen { session } => {
+                let _ = calibration_command(
                     &socket,
-                    &Command::CalibrationPreview {
-                        session,
-                        seam,
-                        u0,
-                        u1,
-                        v0,
-                        v1,
-                        cursor,
-                        x_norm,
-                        y_norm,
-                    },
+                    &mut calibration_client,
+                    &Command::CalibrationOpen { session },
                 )
                 .await;
-            }
-            ControlJob::CalibrationEnd { session } => {
-                let _ = control(&socket, &Command::CalibrationEnd { session }).await;
             }
             ControlJob::CalibrationGesture { session, dragging } => {
                 let _ = control(&socket, &Command::CalibrationGesture { session, dragging }).await;
@@ -583,6 +699,8 @@ struct Worker {
     control_tx: tokio::sync::mpsc::Sender<ControlJob>,
     control_task: tokio::task::JoinHandle<()>,
     status_task: tokio::task::JoinHandle<()>,
+    calibration_outbox: Arc<Mutex<CalibrationOutbox>>,
+    calibration_wake: Arc<Notify>,
 }
 
 impl Worker {
@@ -597,13 +715,19 @@ impl Worker {
         let resume_generation = Arc::new(AtomicU64::new(0));
         let auto_resume_busy = Arc::new(AtomicBool::new(false));
         let (control_tx, control_rx) = tokio::sync::mpsc::channel::<ControlJob>(CONTROL_JOB_QUEUE);
+        let calibration_outbox = Arc::new(Mutex::new(CalibrationOutbox::default()));
+        let calibration_wake = Arc::new(Notify::new());
         let control_task = tokio::spawn(run_control_task(
-            socket.clone(),
-            Arc::clone(&model),
-            Arc::clone(&repaint),
-            actions_tx.clone(),
-            Arc::clone(&resume_generation),
-            Arc::clone(&auto_resume_busy),
+            ControlTaskDeps {
+                socket: socket.clone(),
+                model: Arc::clone(&model),
+                repaint: Arc::clone(&repaint),
+                actions_tx: actions_tx.clone(),
+                resume_generation: Arc::clone(&resume_generation),
+                auto_resume_busy: Arc::clone(&auto_resume_busy),
+                calibration_outbox: Arc::clone(&calibration_outbox),
+                calibration_wake: Arc::clone(&calibration_wake),
+            },
             control_rx,
         ));
         let status_task = spawn_status_subscription(socket.clone(), actions_tx.clone());
@@ -626,6 +750,8 @@ impl Worker {
             control_tx,
             control_task,
             status_task,
+            calibration_outbox,
+            calibration_wake,
         }
     }
 
@@ -731,8 +857,9 @@ impl Worker {
             | Action::NetworkRemoveMember { .. }
             | Action::UpdateSettings(_)
             | Action::PendingControlDone) => self.handle_control(action).await,
-            action @ (Action::CalibrationPreview { .. }
-            | Action::CalibrationEnd { .. }
+            action @ (Action::CalibrationOpen { .. }
+            | Action::CalibrationDraft { .. }
+            | Action::CalibrationPointer { .. }
             | Action::CalibrationGesture { .. }
             | Action::RelayCalibration { .. }
             | Action::SetEdgeSuppress(_)) => self.handle_calibration(action).await,
@@ -1487,37 +1614,37 @@ impl Worker {
 
     async fn handle_calibration(&mut self, action: Action) {
         match action {
-            Action::CalibrationPreview {
+            Action::CalibrationOpen { session } => {
+                if let Ok(mut outbox) = self.calibration_outbox.lock() {
+                    outbox.set_session(session);
+                }
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::CalibrationOpen { session })
+                    .await;
+            }
+            Action::CalibrationDraft {
                 session,
                 seam,
-                u0,
-                u1,
-                v0,
-                v1,
-                cursor,
+                start,
+                end,
+                revision,
+            } => {
+                if let Ok(mut outbox) = self.calibration_outbox.lock() {
+                    outbox.push_draft(session, seam, start, end, revision);
+                }
+                self.calibration_wake.notify_one();
+            }
+            Action::CalibrationPointer {
+                session,
+                output,
                 x_norm,
                 y_norm,
             } => {
-                let _ = self
-                    .control_tx
-                    .send(ControlJob::CalibrationPreview {
-                        session,
-                        seam,
-                        u0,
-                        u1,
-                        v0,
-                        v1,
-                        cursor,
-                        x_norm,
-                        y_norm,
-                    })
-                    .await;
-            }
-            Action::CalibrationEnd { session } => {
-                let _ = self
-                    .control_tx
-                    .send(ControlJob::CalibrationEnd { session })
-                    .await;
+                if let Ok(mut outbox) = self.calibration_outbox.lock() {
+                    outbox.push_pointer(session, output, x_norm, y_norm);
+                }
+                self.calibration_wake.notify_one();
             }
             Action::CalibrationGesture { session, dragging } => {
                 let _ = self
@@ -1526,6 +1653,11 @@ impl Worker {
                     .await;
             }
             Action::RelayCalibration { session, action } => {
+                if action != "save"
+                    && let Ok(mut outbox) = self.calibration_outbox.lock()
+                {
+                    outbox.clear_session(session);
+                }
                 let _ = self
                     .control_tx
                     .send(ControlJob::CalibrationAction { session, action })
@@ -1770,6 +1902,40 @@ mod tests {
         let tail = log_tail(&text, 3);
         assert_eq!(tail, "line 197\nline 198\nline 199");
         assert_eq!(log_tail("only", 3), "only");
+    }
+
+    #[test]
+    fn calibration_outbox_coalesces_drafts_and_pointer_latest_wins() {
+        let local = limina_proto::PeerId([1; 16]);
+        let remote = limina_proto::PeerId([2; 16]);
+        let key = limina_layout::SeamKey::new(
+            limina_layout::SeamEnd {
+                peer: local,
+                output: 0,
+                side: limina_proto::Side::Right,
+            },
+            limina_layout::SeamEnd {
+                peer: remote,
+                output: 0,
+                side: limina_proto::Side::Left,
+            },
+        );
+        let mut outbox = CalibrationOutbox::default();
+        outbox.push_draft(9, key.clone(), 100, 900, 1);
+        outbox.push_draft(9, key.clone(), 200, 800, 2);
+        outbox.push_pointer(9, 0, 100, 200);
+        outbox.push_pointer(9, 0, 300, 400);
+        assert_eq!(outbox.drafts.len(), 1);
+        let draft = outbox.drafts.get(&key).expect("latest draft");
+        assert_eq!((draft.start, draft.end, draft.revision), (200, 800, 2));
+        let pointer = outbox.pointer.as_ref().expect("latest pointer");
+        assert_eq!((pointer.x_norm, pointer.y_norm), (300, 400));
+        // A new session id discards queued frames from the previous one.
+        outbox.push_draft(10, key.clone(), 0, 1000, 1);
+        assert_eq!(outbox.session, 10);
+        assert!(outbox.pointer.is_none());
+        assert_eq!(outbox.drafts.len(), 1);
+        assert_eq!(outbox.drafts.get(&key).unwrap().start, 0);
     }
 
     #[test]

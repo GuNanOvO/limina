@@ -104,11 +104,7 @@ impl AgentApp {
     pub(crate) fn calibration_overlay_active(&self) -> bool {
         self.model
             .lock()
-            .map(|model| {
-                model.calibration.open
-                    || model.calibration.remotes_active()
-                    || model.calibration.fallback_applied
-            })
+            .map(|model| model.calibration_active() || model.calibration.fallback_applied)
             .unwrap_or(false)
     }
 
@@ -676,7 +672,7 @@ impl AgentApp {
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if let Ok(mut real) = model_arc.lock() {
-                real.calibration.finish(&self.actions);
+                views::calibration_overlay::cancel_calibration(&mut real, &self.actions);
             }
             #[cfg(windows)]
             {
@@ -710,7 +706,7 @@ impl AgentApp {
             };
             if guard.close_request {
                 guard.close_request = false;
-                guard.calibration.finish(&self.actions);
+                views::calibration_overlay::cancel_calibration(&mut guard, &self.actions);
                 self.close_prompt = true;
             }
             if guard.quit_confirm {
@@ -727,8 +723,8 @@ impl AgentApp {
             guard.clone()
         };
         let before = model.clone();
-        views::layout::sync_remote_calibration(&mut model, &self.actions);
-        if model.calibration.remotes_active() && !model.visible {
+        views::calibration_overlay::sync_calibration_session(&mut model);
+        if model.calibration_active() && !model.visible {
             model.visible = true;
             self.was_visible = true;
             if let Ok(mut real) = model_arc.lock() {
@@ -745,10 +741,11 @@ impl AgentApp {
             self.close_shortcuts_modal(ctx, &mut model);
         }
         if model.view != View::Layout
-            && model.calibration.open
+            && model.calibration.opened_locally
+            && model.calibration_active()
             && let Ok(mut real) = model_arc.lock()
         {
-            real.calibration.finish(&self.actions);
+            views::calibration_overlay::cancel_calibration(&mut real, &self.actions);
             model.calibration = real.calibration.clone();
         }
         if model.visible != self.was_visible {
@@ -770,16 +767,20 @@ impl AgentApp {
         }
         if !model.visible {
             if let Ok(mut real) = model_arc.lock() {
-                real.calibration.finish(&self.actions);
+                views::calibration_overlay::cancel_calibration(&mut real, &self.actions);
             }
             return;
         }
-        if model.calibration.open || model.calibration.remotes_active() {
+        if model.calibration_active() && views::calibration_overlay::has_overlay_outputs(&model) {
             if self.native_wayland {
                 // Wayland cannot position independent overlay surfaces, so it
                 // keeps the single fullscreen main-window fallback. Windows
                 // and X11 render dedicated per-output windows from the shell.
-                views::layout::fallback_calibration_overlay(ctx, &mut model, &self.actions);
+                views::calibration_overlay::fallback_calibration_overlay(
+                    ctx,
+                    &mut model,
+                    &self.actions,
+                );
             }
             if let Ok(mut real) = model_arc.lock() {
                 merge_ui_changes(&mut real, &before, &model);
@@ -787,7 +788,7 @@ impl AgentApp {
             return;
         }
         if model.calibration.fallback_applied {
-            views::layout::restore_fallback_overlay(ctx, &mut model);
+            views::calibration_overlay::restore_fallback_overlay(ctx, &mut model);
         }
         self.sync_toasts(ctx, &mut model);
 
@@ -1020,7 +1021,7 @@ mod tests {
         let mut real = before.clone();
         // A concurrent calibration field differs from the snapshot, which
         // used to make the generic calibration merge skip the viewport fields.
-        real.calibration.open = true;
+        real.calibration.session = 1;
         merge_ui_changes(&mut real, &before, &after);
         assert!(real.calibration.fallback_applied);
         assert_eq!(
@@ -1114,19 +1115,26 @@ mod tests {
     }
 
     #[test]
-    fn leaving_layout_finishes_the_calibration_session() {
+    fn leaving_layout_cancels_the_calibration_session() {
+        let session = 77_u64;
         let model = Arc::new(Mutex::new(Model {
             visible: true,
             view: View::Layout,
             ..Default::default()
         }));
-        let session = {
+        {
             let mut guard = model
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.calibration.begin();
-            guard.calibration.session
-        };
+            guard.server.status.local_peer_id = "01".repeat(16);
+            guard.server.status.calibration_session = Some(limina_ipc::CalibrationSessionView {
+                session_id: session,
+                opened_by: "01".repeat(16),
+                network: "network".to_owned(),
+                drafts: Vec::new(),
+                pointer: None,
+            });
+        }
         let (actions, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut app = AgentApp::new(
             Arc::clone(&model),
@@ -1153,9 +1161,9 @@ mod tests {
             model
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .calibration
-                .open
+                .calibration_active()
         );
+        let _ = receiver.try_recv();
 
         model
             .lock()
@@ -1166,22 +1174,85 @@ mod tests {
         });
         let mut ended = None;
         while let Ok(action) = receiver.try_recv() {
-            if let Action::CalibrationEnd { session } = action {
-                ended = Some(session);
+            if let Action::RelayCalibration {
+                session: ended_session,
+                action,
+            } = action
+                && action == "cancel"
+            {
+                ended = Some(ended_session);
             }
         }
         assert_eq!(
             ended,
             Some(session),
-            "leaving Layout must end the shared calibration session"
+            "leaving Layout must request cancellation of the shared calibration session"
         );
-        assert!(
-            !model
+        let guard = model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(guard.calibration.cancel_sent_for, session);
+    }
+
+    #[test]
+    fn remote_calibration_session_is_not_cancelled_from_another_view() {
+        let session = 88_u64;
+        let local = "01".repeat(16);
+        let model = Arc::new(Mutex::new(Model {
+            visible: true,
+            view: View::Status,
+            ..Default::default()
+        }));
+        {
+            let mut guard = model
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .calibration
-                .open
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.server.status.local_peer_id = local;
+            guard.server.status.calibration_session = Some(limina_ipc::CalibrationSessionView {
+                session_id: session,
+                opened_by: "02".repeat(16),
+                network: "network".to_owned(),
+                drafts: Vec::new(),
+                pointer: None,
+            });
+        }
+        let (actions, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = AgentApp::new(
+            Arc::clone(&model),
+            actions,
+            std::path::PathBuf::from("limina-test.log"),
+            true,
+            false,
         );
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut settings = Settings::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(540.0, 560.0),
+            )),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.update_with_focus(ctx, &mut settings, 0, true, false);
+        });
+        let mut cancelled = false;
+        while let Ok(action) = receiver.try_recv() {
+            if matches!(
+                action,
+                Action::RelayCalibration { session: ended, action } if ended == session && action == "cancel"
+            ) {
+                cancelled = true;
+            }
+        }
+        assert!(!cancelled, "a peer on another view must keep the session");
+        let guard = model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!guard.calibration.opened_locally);
+        assert!(guard.calibration_active());
     }
 
     #[test]

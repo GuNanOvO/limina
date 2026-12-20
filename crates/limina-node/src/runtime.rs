@@ -12646,13 +12646,10 @@ mod runtime_event_tests {
         assert!(reported > 0);
         dispatch::on_outputs_tick(runtime).await;
         let after_tick = runtime.network.outputs_revision;
-        assert!(
-            after_tick > reported,
-            "tick revision {after_tick} must strictly exceed reported {reported}"
+        assert_eq!(
+            after_tick, reported,
+            "an unchanged periodic tick must not broadcast or bump the outputs revision"
         );
-        // A peer accepts revisions by `>= known`; verify the next tick value
-        // would replace the previous one rather than being rejected.
-        assert!(after_tick >= reported);
         dispatch::on_control_event(
             runtime,
             Event::OutputsReported {
@@ -12667,7 +12664,10 @@ mod runtime_event_tests {
             .get(&runtime.local)
             .expect("peer outputs")
             .0;
-        assert!(after_second_report > after_tick);
+        assert!(
+            after_second_report > after_tick,
+            "a fresh report still advances the revision monotonically"
+        );
     }
 
     #[tokio::test]
@@ -13895,6 +13895,7 @@ mod runtime_event_tests {
         runtime
             .on_global_close(
                 intruder,
+                network.clone(),
                 session,
                 limina_mesh::CalibrationCloseAction::Cancel,
                 limina_mesh::CalibrationClosePhase::Cancelled,
@@ -13910,6 +13911,7 @@ mod runtime_event_tests {
         runtime
             .on_global_close(
                 opener,
+                network,
                 session,
                 limina_mesh::CalibrationCloseAction::Cancel,
                 limina_mesh::CalibrationClosePhase::Cancelled,
@@ -13931,10 +13933,13 @@ mod runtime_event_tests {
             boot: 1,
             counter: 9,
         };
-        runtime.on_global_open(opener, network, session).await;
+        runtime
+            .on_global_open(opener, network.clone(), session)
+            .await;
         runtime
             .on_global_close(
                 opener,
+                network,
                 session,
                 limina_mesh::CalibrationCloseAction::Save,
                 limina_mesh::CalibrationClosePhase::Failed,
@@ -13973,6 +13978,38 @@ mod runtime_event_tests {
         runtime.on_global_open(first, network.clone(), low).await;
         runtime.on_global_open(second, network, high).await;
         assert_eq!(runtime.calibration.session_opened_by(), Some(second));
+    }
+
+    #[tokio::test]
+    async fn invalid_open_with_huge_boot_does_not_close_the_active_session() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let network = create_active_network(runtime, "cal-open-close-race");
+        let opener = PeerId([0x61; 16]);
+        let valid = limina_mesh::CalibrationSessionId {
+            opened_by: opener,
+            boot: 10,
+            counter: 5,
+        };
+        runtime.on_global_open(opener, network.clone(), valid).await;
+        assert_eq!(runtime.calibration.session_opened_by(), Some(opener));
+        let invalid = limina_mesh::CalibrationSessionId {
+            opened_by: opener,
+            boot: u64::MAX,
+            counter: 0,
+        };
+        runtime.on_global_open(opener, network, invalid).await;
+        assert_eq!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .calibration_session
+                .as_ref()
+                .map(|session| session.session_id),
+            Some(5),
+            "an invalid replacement open must leave the current session intact"
+        );
     }
     #[tokio::test]
     async fn non_opener_draft_is_canonicalized_and_published() {
@@ -14014,18 +14051,127 @@ mod runtime_event_tests {
             },
         );
         runtime
-            .on_global_draft(
-                remote, network, session, 0, remote, seam, 100, 900, 100, 900, true,
-            )
+            .on_global_draft(calibration::GlobalDraft {
+                peer: remote,
+                network,
+                session,
+                seq: 1,
+                owner: remote,
+                seam: seam.clone(),
+                u0: 100,
+                u1: 900,
+                v0: 100,
+                v1: 900,
+                active: true,
+            })
             .await;
-        let cue = runtime
+        let session_view = runtime
             .shared_status
             .lock()
             .expect("status")
-            .visual_cue
+            .calibration_session
             .clone()
-            .expect("calibration cue");
-        assert_eq!(cue.kind, limina_ipc::VisualCueKind::Calibration);
+            .expect("calibration session");
+        assert_eq!(session_view.session_id, 11);
+        let draft = session_view
+            .drafts
+            .iter()
+            .find(|draft| draft.seam_key == seam)
+            .expect("seeded seam draft");
+        let expected = if seam.first.peer == remote {
+            (100, 900, 0, 1000)
+        } else {
+            (0, 1000, 100, 900)
+        };
+        assert_eq!((draft.u0, draft.u1, draft.v0, draft.v1), expected);
+    }
+
+    #[tokio::test]
+    async fn sub_pixel_minimum_draft_span_is_rejected_without_mutation() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let network = create_active_network(runtime, "cal-min-span");
+        let local = runtime.local;
+        let remote = PeerId([0x45; 16]);
+        let mut topology = limina_layout::Topology::empty(local, "test-node");
+        topology.upsert_node(remote, "peer").expect("remote");
+        let announce = topology
+            .set_edge(local, local, limina_proto::Side::Right, remote)
+            .expect("edge");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network")
+            .replace_topology(announce)
+            .expect("topology");
+        runtime.network.peer_outputs.insert(
+            remote,
+            (
+                1,
+                vec![limina_proto::OutputAnnounce {
+                    id: 0,
+                    x: 1000,
+                    y: 0,
+                    width: 1000,
+                    height: 768,
+                    scale_milli: 1000,
+                    seat: "seat0".to_owned(),
+                }],
+            ),
+        );
+        let session = limina_mesh::CalibrationSessionId {
+            opened_by: local,
+            boot: 1,
+            counter: 15,
+        };
+        runtime
+            .on_global_open(local, network.clone(), session)
+            .await;
+        let seam = limina_layout::SeamKey::new(
+            limina_layout::SeamEnd {
+                peer: local,
+                output: 0,
+                side: limina_proto::Side::Right,
+            },
+            limina_layout::SeamEnd {
+                peer: remote,
+                output: 0,
+                side: limina_proto::Side::Left,
+            },
+        );
+        runtime
+            .on_global_draft(calibration::GlobalDraft {
+                peer: remote,
+                network,
+                session,
+                seq: 1,
+                owner: remote,
+                seam: seam.clone(),
+                u0: 0,
+                u1: 104,
+                v0: 0,
+                v1: 104,
+                active: true,
+            })
+            .await;
+        let session_view = runtime
+            .shared_status
+            .lock()
+            .expect("status")
+            .calibration_session
+            .clone()
+            .expect("calibration session");
+        let draft = session_view
+            .drafts
+            .iter()
+            .find(|draft| draft.seam_key == seam)
+            .expect("seeded seam draft");
+        assert_eq!(
+            (draft.u0, draft.u1, draft.v0, draft.v1),
+            (0, 1000, 0, 1000),
+            "a range below the 80 px minimum must not enter the session table"
+        );
     }
 
     #[tokio::test]
@@ -14076,7 +14222,9 @@ mod runtime_event_tests {
                 .shared_status
                 .lock()
                 .expect("status")
-                .calibration_pointer
+                .calibration_session
+                .as_ref()
+                .and_then(|session| session.pointer.as_ref())
                 .is_some()
         );
         runtime
@@ -14087,12 +14235,81 @@ mod runtime_event_tests {
                 .shared_status
                 .lock()
                 .expect("status")
-                .calibration_pointer
+                .calibration_session
                 .as_ref()
+                .and_then(|session| session.pointer.as_ref())
                 .map(|pointer| pointer.seq),
             Some(2),
-            "a non-opener cannot spoof another owner"
+            "a peer cannot spoof another owner's pointer"
         );
+    }
+
+    #[tokio::test]
+    async fn non_opener_applies_only_newer_global_pointer_orders() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let network = create_active_network(runtime, "cal-pointer-order");
+        let opener = PeerId([0x62; 16]);
+        let session = limina_mesh::CalibrationSessionId {
+            opened_by: opener,
+            boot: 1,
+            counter: 21,
+        };
+        runtime
+            .on_global_open(opener, network.clone(), session)
+            .await;
+        runtime.network.peer_outputs.insert(
+            opener,
+            (
+                1,
+                vec![limina_proto::OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                    seat: "seat0".to_owned(),
+                }],
+            ),
+        );
+        runtime
+            .on_global_pointer(
+                opener,
+                network.clone(),
+                session,
+                opener,
+                7,
+                0,
+                400,
+                600,
+                true,
+            )
+            .await;
+        assert_eq!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .calibration_session
+                .as_ref()
+                .and_then(|session| session.pointer.as_ref())
+                .map(|pointer| pointer.seq),
+            Some(7)
+        );
+        runtime
+            .on_global_pointer(opener, network, session, opener, 6, 0, 900, 900, true)
+            .await;
+        let pointer = runtime
+            .shared_status
+            .lock()
+            .expect("status")
+            .calibration_session
+            .as_ref()
+            .and_then(|session| session.pointer.clone())
+            .expect("pointer");
+        assert_eq!(pointer.seq, 7);
+        assert_eq!((pointer.x_norm, pointer.y_norm), (400, 600));
     }
     #[tokio::test]
     async fn per_peer_pointer_scale_overrides_only_its_source() {

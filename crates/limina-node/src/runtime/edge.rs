@@ -742,8 +742,7 @@ impl Runtime {
             let _ = reply.send(Reply::coded(code, message));
             return;
         }
-        self.on_calibration_cursor(output, side, along, position)
-            .await;
+        let _ = position;
         if let Some(rejection) = suppression_rejection(
             self.edge_state.suppress.active(),
             self.edge_state.edge_suppressed_until,
