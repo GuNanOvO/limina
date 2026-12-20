@@ -228,8 +228,10 @@ fn apply_status_update(
     retry_resume
 }
 
-fn enqueue_auto_resume(
-    control_tx: &tokio::sync::mpsc::UnboundedSender<ControlJob>,
+const CONTROL_JOB_QUEUE: usize = 256;
+
+async fn enqueue_auto_resume(
+    control_tx: &tokio::sync::mpsc::Sender<ControlJob>,
     model: &Arc<Mutex<Model>>,
     resume_generation: &Arc<AtomicU64>,
     auto_resume_busy: &Arc<AtomicBool>,
@@ -256,6 +258,7 @@ fn enqueue_auto_resume(
             generation: resume_generation.load(Ordering::SeqCst),
             auto_resume: true,
         })
+        .await
         .is_err()
     {
         auto_resume_busy.store(false, Ordering::SeqCst);
@@ -269,7 +272,7 @@ async fn run_control_task(
     actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
     resume_generation: Arc<AtomicU64>,
     auto_resume_busy: Arc<AtomicBool>,
-    mut jobs: tokio::sync::mpsc::UnboundedReceiver<ControlJob>,
+    mut jobs: tokio::sync::mpsc::Receiver<ControlJob>,
 ) {
     while let Some(job) = jobs.recv().await {
         match job {
@@ -577,7 +580,7 @@ struct Worker {
     queued_actions: VecDeque<Action>,
     resume_generation: Arc<AtomicU64>,
     auto_resume_busy: Arc<AtomicBool>,
-    control_tx: tokio::sync::mpsc::UnboundedSender<ControlJob>,
+    control_tx: tokio::sync::mpsc::Sender<ControlJob>,
     control_task: tokio::task::JoinHandle<()>,
     status_task: tokio::task::JoinHandle<()>,
 }
@@ -593,7 +596,7 @@ impl Worker {
     ) -> Self {
         let resume_generation = Arc::new(AtomicU64::new(0));
         let auto_resume_busy = Arc::new(AtomicBool::new(false));
-        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<ControlJob>();
+        let (control_tx, control_rx) = tokio::sync::mpsc::channel::<ControlJob>(CONTROL_JOB_QUEUE);
         let control_task = tokio::spawn(run_control_task(
             socket.clone(),
             Arc::clone(&model),
@@ -663,10 +666,10 @@ impl Worker {
             } else {
                 self.actions.recv().await?
             };
-            if action_clears_notice(&action) {
-                if let Ok(mut model) = self.model.lock() {
-                    begin_action(&mut model);
-                }
+            if action_clears_notice(&action)
+                && let Ok(mut model) = self.model.lock()
+            {
+                begin_action(&mut model);
             }
             let duplicate = self
                 .model
@@ -698,7 +701,7 @@ impl Worker {
             | Action::ReleaseTarget
             | Action::Suspend
             | Action::AutoResume
-            | Action::Resume) => self.handle_link(action),
+            | Action::Resume) => self.handle_link(action).await,
             action @ (Action::Initialize
             | Action::Initialized(_)
             | Action::StartPortableNode
@@ -727,12 +730,12 @@ impl Worker {
             | Action::NetworkRename(_)
             | Action::NetworkRemoveMember { .. }
             | Action::UpdateSettings(_)
-            | Action::PendingControlDone) => self.handle_control(action),
+            | Action::PendingControlDone) => self.handle_control(action).await,
             action @ (Action::CalibrationPreview { .. }
             | Action::CalibrationEnd { .. }
             | Action::CalibrationGesture { .. }
             | Action::RelayCalibration { .. }
-            | Action::SetEdgeSuppress(_)) => self.handle_calibration(action),
+            | Action::SetEdgeSuppress(_)) => self.handle_calibration(action).await,
             action @ (Action::LoadNodeLog
             | Action::LoadLocalLog(_)
             | Action::LocalLogLoaded { .. }) => self.handle_logs(action).await,
@@ -740,7 +743,7 @@ impl Worker {
                 self.handle_update(action)
             }
             action @ (Action::StatusUpdate { .. } | Action::StatusSubscriptionError(_)) => {
-                self.handle_status(action)
+                self.handle_status(action).await
             }
         }
         None
@@ -908,45 +911,57 @@ impl Worker {
         }
         wake(&self.repaint, true);
         refresh(&self.socket, &self.model).await;
-        if settings {
-            if let Ok(mut model) = self.model.lock() {
-                if !model.server.status.local_peer_id.is_empty() {
-                    let before = model.draft.receiver.clone();
-                    model.draft.receiver = ReceiverSettings::from_status(&model.server.status);
-                    if model.draft.receiver != before {
-                        model.draft.touch_receiver();
-                    }
-                }
+        if settings
+            && let Ok(mut model) = self.model.lock()
+            && !model.server.status.local_peer_id.is_empty()
+        {
+            let before = model.draft.receiver.clone();
+            model.draft.receiver = ReceiverSettings::from_status(&model.server.status);
+            if model.draft.receiver != before {
+                model.draft.touch_receiver();
             }
         }
     }
 
-    fn handle_link(&mut self, action: Action) {
+    async fn handle_link(&mut self, action: Action) {
         match action {
-            Action::Away => self.queue_pending(Action::Away, PendingAction::Away, Command::Away),
-            Action::ResumeNetwork => self.queue_pending(
-                Action::ResumeNetwork,
-                PendingAction::ResumeNetwork,
-                Command::ResumeNetwork,
-            ),
-            Action::Reconnect => self.queue_pending(
-                Action::Reconnect,
-                PendingAction::Reconnect,
-                Command::Reconnect,
-            ),
+            Action::Away => {
+                self.queue_pending(Action::Away, PendingAction::Away, Command::Away)
+                    .await
+            }
+            Action::ResumeNetwork => {
+                self.queue_pending(
+                    Action::ResumeNetwork,
+                    PendingAction::ResumeNetwork,
+                    Command::ResumeNetwork,
+                )
+                .await
+            }
+            Action::Reconnect => {
+                self.queue_pending(
+                    Action::Reconnect,
+                    PendingAction::Reconnect,
+                    Command::Reconnect,
+                )
+                .await
+            }
             Action::Operate(target) => {
                 let pending = PendingAction::Operate(target.clone());
                 self.queue_pending(
                     Action::Operate(target.clone()),
                     pending,
                     Command::Operate { target },
-                );
+                )
+                .await;
             }
-            Action::ReleaseTarget => self.queue_pending(
-                Action::ReleaseTarget,
-                PendingAction::ReleaseTarget,
-                Command::ReleaseTarget,
-            ),
+            Action::ReleaseTarget => {
+                self.queue_pending(
+                    Action::ReleaseTarget,
+                    PendingAction::ReleaseTarget,
+                    Command::ReleaseTarget,
+                )
+                .await
+            }
             Action::Suspend => {
                 let generation = self
                     .resume_generation
@@ -955,11 +970,14 @@ impl Worker {
                 if let Ok(mut model) = self.model.lock() {
                     model.auto_resume_pending = false;
                 }
-                let _ = self.control_tx.send(ControlJob::Capture {
-                    enabled: false,
-                    generation,
-                    auto_resume: false,
-                });
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::Capture {
+                        enabled: false,
+                        generation,
+                        auto_resume: false,
+                    })
+                    .await;
             }
             Action::AutoResume => {
                 if let Ok(mut model) = self.model.lock() {
@@ -970,7 +988,8 @@ impl Worker {
                     &self.model,
                     &self.resume_generation,
                     &self.auto_resume_busy,
-                );
+                )
+                .await;
             }
             Action::Resume => {
                 let generation = self
@@ -980,11 +999,14 @@ impl Worker {
                 if let Ok(mut model) = self.model.lock() {
                     model.auto_resume_pending = false;
                 }
-                let _ = self.control_tx.send(ControlJob::Capture {
-                    enabled: true,
-                    generation,
-                    auto_resume: false,
-                });
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::Capture {
+                        enabled: true,
+                        generation,
+                        auto_resume: false,
+                    })
+                    .await;
             }
             _ => {}
         }
@@ -1106,11 +1128,9 @@ impl Worker {
                         cancel_pair_quiet(&self.socket, &self.model).await;
                     }
                 }
-                if canceled_start {
-                    if let Ok(mut model) = self.model.lock() {
-                        model.busy = false;
-                        model.pairing_start_pending = false;
-                    }
+                if canceled_start && let Ok(mut model) = self.model.lock() {
+                    model.busy = false;
+                    model.pairing_start_pending = false;
                 }
                 let mode = if had_pairing {
                     PairingMode::ShowCode
@@ -1358,17 +1378,15 @@ impl Worker {
                             } else {
                                 let ok = reply.ok;
                                 apply_reply(&self.model, reply);
-                                if ok {
-                                    if let Ok(mut model) = self.model.lock() {
-                                        let return_view = model.pairing_return;
-                                        set_view(&mut model, return_view);
-                                        model.code.clear();
-                                        model.address.clear();
-                                        model.pairing_auto_address = None;
-                                        model.pairing_expired = false;
-                                        model.notice = Some(t(Key::NoticePairingJoined).to_owned());
-                                        reset_discovery(&mut model);
-                                    }
+                                if ok && let Ok(mut model) = self.model.lock() {
+                                    let return_view = model.pairing_return;
+                                    set_view(&mut model, return_view);
+                                    model.code.clear();
+                                    model.address.clear();
+                                    model.pairing_auto_address = None;
+                                    model.pairing_expired = false;
+                                    model.notice = Some(t(Key::NoticePairingJoined).to_owned());
+                                    reset_discovery(&mut model);
                                 }
                             }
                         }
@@ -1398,60 +1416,76 @@ impl Worker {
         }
     }
 
-    fn handle_control(&mut self, action: Action) {
+    async fn handle_control(&mut self, action: Action) {
         match action {
             Action::SetDeviceName(name) => {
-                let _ = self.control_tx.send(ControlJob::SetDeviceName(name));
+                let _ = self.control_tx.send(ControlJob::SetDeviceName(name)).await;
             }
             Action::IdentifyScreen { peer, output } => {
                 let _ = self
                     .control_tx
-                    .send(ControlJob::IdentifyScreen { peer, output });
+                    .send(ControlJob::IdentifyScreen { peer, output })
+                    .await;
             }
             Action::SetTopology {
                 topology,
                 expected_network_id,
                 expected_revision,
             } => {
-                let _ = self.control_tx.send(ControlJob::SetTopology {
-                    topology,
-                    expected_network_id,
-                    expected_revision,
-                });
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::SetTopology {
+                        topology,
+                        expected_network_id,
+                        expected_revision,
+                    })
+                    .await;
             }
             Action::NetworkCreate => {
-                let _ = self.control_tx.send(ControlJob::NetworkCreate);
+                let _ = self.control_tx.send(ControlJob::NetworkCreate).await;
             }
             Action::NetworkActivate(id) => {
-                let _ = self.control_tx.send(ControlJob::NetworkActivate(id));
+                let _ = self.control_tx.send(ControlJob::NetworkActivate(id)).await;
             }
             Action::NetworkLeave(network) => {
-                let _ = self.control_tx.send(ControlJob::NetworkLeave(network));
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::NetworkLeave(network))
+                    .await;
             }
             Action::NetworkClose(network) => {
-                let _ = self.control_tx.send(ControlJob::NetworkClose(network));
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::NetworkClose(network))
+                    .await;
             }
             Action::NetworkRename(name) => {
-                let _ = self.control_tx.send(ControlJob::NetworkRename(name));
+                let _ = self.control_tx.send(ControlJob::NetworkRename(name)).await;
             }
             Action::NetworkRemoveMember {
                 network_id,
                 peer_id,
             } => {
-                let _ = self.control_tx.send(ControlJob::NetworkRemoveMember {
-                    network_id,
-                    peer_id,
-                });
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::NetworkRemoveMember {
+                        network_id,
+                        peer_id,
+                    })
+                    .await;
             }
             Action::UpdateSettings(patch) => {
-                let _ = self.control_tx.send(ControlJob::UpdateSettings(patch));
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::UpdateSettings(patch))
+                    .await;
             }
             Action::PendingControlDone => {}
             _ => {}
         }
     }
 
-    fn handle_calibration(&mut self, action: Action) {
+    async fn handle_calibration(&mut self, action: Action) {
         match action {
             Action::CalibrationPreview {
                 session,
@@ -1464,35 +1498,44 @@ impl Worker {
                 x_norm,
                 y_norm,
             } => {
-                let _ = self.control_tx.send(ControlJob::CalibrationPreview {
-                    session,
-                    seam,
-                    u0,
-                    u1,
-                    v0,
-                    v1,
-                    cursor,
-                    x_norm,
-                    y_norm,
-                });
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::CalibrationPreview {
+                        session,
+                        seam,
+                        u0,
+                        u1,
+                        v0,
+                        v1,
+                        cursor,
+                        x_norm,
+                        y_norm,
+                    })
+                    .await;
             }
             Action::CalibrationEnd { session } => {
-                let _ = self.control_tx.send(ControlJob::CalibrationEnd { session });
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::CalibrationEnd { session })
+                    .await;
             }
             Action::CalibrationGesture { session, dragging } => {
                 let _ = self
                     .control_tx
-                    .send(ControlJob::CalibrationGesture { session, dragging });
+                    .send(ControlJob::CalibrationGesture { session, dragging })
+                    .await;
             }
             Action::RelayCalibration { session, action } => {
                 let _ = self
                     .control_tx
-                    .send(ControlJob::CalibrationAction { session, action });
+                    .send(ControlJob::CalibrationAction { session, action })
+                    .await;
             }
             Action::SetEdgeSuppress(suppressed) => {
                 let _ = self
                     .control_tx
-                    .send(ControlJob::SetEdgeSuppress(suppressed));
+                    .send(ControlJob::SetEdgeSuppress(suppressed))
+                    .await;
             }
             _ => {}
         }
@@ -1588,7 +1631,7 @@ impl Worker {
         }
     }
 
-    fn handle_status(&mut self, action: Action) {
+    async fn handle_status(&mut self, action: Action) {
         match action {
             Action::StatusUpdate { status, backend } => {
                 let retry_resume = apply_status_update(&self.model, status, backend);
@@ -1598,7 +1641,8 @@ impl Worker {
                         &self.model,
                         &self.resume_generation,
                         &self.auto_resume_busy,
-                    );
+                    )
+                    .await;
                 }
                 let scan = self.model.lock().ok().is_some_and(|mut model| {
                     let active = model.server.status.networks.iter().find(|network| {
@@ -1633,7 +1677,7 @@ impl Worker {
         }
     }
 
-    fn queue_pending(&mut self, action: Action, pending: PendingAction, command: Command) {
+    async fn queue_pending(&mut self, action: Action, pending: PendingAction, command: Command) {
         if self
             .model
             .lock()
@@ -1657,7 +1701,8 @@ impl Worker {
             wake(&self.repaint, false);
             let _ = self
                 .control_tx
-                .send(ControlJob::Pending { pending, command });
+                .send(ControlJob::Pending { pending, command })
+                .await;
         }
     }
 

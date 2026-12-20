@@ -120,21 +120,21 @@ impl AgentApp {
 
     fn sync_toasts(&mut self, ctx: &egui::Context, model: &mut Model) {
         let now = ctx.input(|input| input.time);
-        if let Some(notice) = model.server.status.edge_suppress_notice.clone() {
-            if self.last_edge_suppress_notice != Some(notice.sequence) {
-                self.last_edge_suppress_notice = Some(notice.sequence);
-                let key = if notice.enabled {
-                    Key::SettingsStatusEdgePause
-                } else {
-                    Key::SettingsStatusEdgeResume
-                };
-                let seconds = (f64::from(notice.remaining_ms) / 1000.0).max(0.5);
-                self.toasts.push(Toast {
-                    text: t(key).to_owned(),
-                    kind: ToastKind::Hint,
-                    expires_at: Some(now + seconds),
-                });
-            }
+        if let Some(notice) = model.server.status.edge_suppress_notice.clone()
+            && self.last_edge_suppress_notice != Some(notice.sequence)
+        {
+            self.last_edge_suppress_notice = Some(notice.sequence);
+            let key = if notice.enabled {
+                Key::SettingsStatusEdgePause
+            } else {
+                Key::SettingsStatusEdgeResume
+            };
+            let seconds = (f64::from(notice.remaining_ms) / 1000.0).max(0.5);
+            self.toasts.push(Toast {
+                text: t(key).to_owned(),
+                kind: ToastKind::Hint,
+                expires_at: Some(now + seconds),
+            });
         }
         match model.error.as_deref().map(str::trim) {
             Some(text) if !text.is_empty() => {
@@ -744,11 +744,12 @@ impl AgentApp {
         } else if self.shortcuts_modal_open && model.view != View::Settings {
             self.close_shortcuts_modal(ctx, &mut model);
         }
-        if model.view != View::Layout && model.calibration.open {
-            if let Ok(mut real) = model_arc.lock() {
-                real.calibration.finish(&self.actions);
-                model.calibration = real.calibration.clone();
-            }
+        if model.view != View::Layout
+            && model.calibration.open
+            && let Ok(mut real) = model_arc.lock()
+        {
+            real.calibration.finish(&self.actions);
+            model.calibration = real.calibration.clone();
         }
         if model.visible != self.was_visible {
             if model.visible {
@@ -1046,7 +1047,6 @@ mod tests {
                 }),
                 network_sync: None,
             },
-            dismissed_at: std::time::Instant::now(),
         });
         let mut real = before.clone();
         merge_ui_changes(&mut real, &before, &after);

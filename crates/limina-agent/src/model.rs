@@ -391,7 +391,6 @@ pub(crate) struct ConnectionIssueFingerprint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DismissedConnectionIssue {
     pub(crate) fingerprint: ConnectionIssueFingerprint,
-    pub(crate) dismissed_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -869,10 +868,10 @@ impl ReceiverSettings {
         if !(100..=1000).contains(&self.emergency_double_tap_ms) {
             return Some(t(Key::SettingsEmergencyDoubleTapRange).to_owned());
         }
-        if let Ok(suppress) = parse_shortcut(&self.edge_suppress_shortcut.chord()) {
-            if shortcuts_conflict(&shortcut, &suppress) {
-                return Some(t(Key::SettingsShortcutsErrorSuppressConflict).to_owned());
-            }
+        if let Ok(suppress) = parse_shortcut(&self.edge_suppress_shortcut.chord())
+            && shortcuts_conflict(&shortcut, &suppress)
+        {
+            return Some(t(Key::SettingsShortcutsErrorSuppressConflict).to_owned());
         }
         None
     }
@@ -896,10 +895,10 @@ impl ReceiverSettings {
             return Some(t(Key::SettingsShortcutsSingleKeyForbidden).to_owned());
         }
         let emergency_input = self.emergency_shortcut.chord();
-        if let Ok(emergency) = parse_shortcut(&emergency_input) {
-            if shortcuts_conflict(&shortcut, &emergency) {
-                return Some(t(Key::SettingsShortcutsErrorSuppressConflict).to_owned());
-            }
+        if let Ok(emergency) = parse_shortcut(&emergency_input)
+            && shortcuts_conflict(&shortcut, &emergency)
+        {
+            return Some(t(Key::SettingsShortcutsErrorSuppressConflict).to_owned());
         }
         if self.blocked_shortcuts.iter().any(|row| {
             let chord = row.chord();

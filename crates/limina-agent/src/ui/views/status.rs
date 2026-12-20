@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -758,11 +758,10 @@ fn capture_state_banners(ui: &mut egui::Ui, model: &Model) {
     }
 }
 
-/// How long a dismissed banner stays hidden. The error itself remains in
-/// `server.status` and diagnostics; expiry only lets the banner return when
-/// the same error is still current, so a persistent fault cannot be buried
-/// forever.
-const CONNECTION_ISSUE_DISMISSAL_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long a connection-issue banner stays visible after its error was
+/// recorded. The error itself remains in `server.status` and diagnostics; the
+/// banner only auto-hides once it is no longer recent.
+const CONNECTION_ISSUE_DISPLAY_TTL: Duration = Duration::from_secs(30 * 60);
 const CONNECTION_ISSUE_FRESH_REPAINT: Duration = Duration::from_secs(2);
 const CONNECTION_ISSUE_STALE_REPAINT: Duration = Duration::from_secs(30);
 
@@ -801,28 +800,8 @@ pub(crate) fn connection_issue_fingerprint(
     })
 }
 
-/// True when the banner should be drawn. A dismissal suppresses only the
-/// fingerprint it was recorded for, and only until its bounded interval
-/// expires.
-pub(crate) fn connection_issue_visible(
-    dismissed: Option<&DismissedConnectionIssue>,
-    fingerprint: &ConnectionIssueFingerprint,
-    now: Instant,
-) -> bool {
-    dismissed.is_none_or(|dismissed| {
-        dismissed.fingerprint != *fingerprint
-            || now.saturating_duration_since(dismissed.dismissed_at)
-                >= CONNECTION_ISSUE_DISMISSAL_TTL
-    })
-}
-
-/// Refresh cadence for the relative age in the banner: every couple of
-/// seconds while the error is fresh, then once every 30 seconds.
-pub(crate) fn connection_issue_repaint_interval(
-    status: &limina_ipc::Status,
-    now_ms: u64,
-) -> Duration {
-    let newest = status
+fn connection_issue_latest_timestamp_ms(status: &limina_ipc::Status) -> Option<u64> {
+    status
         .last_peer_error
         .as_ref()
         .map(|error| error.timestamp_ms)
@@ -833,23 +812,71 @@ pub(crate) fn connection_issue_repaint_interval(
                 .as_ref()
                 .map(|error| error.timestamp_ms),
         )
-        .max();
-    match newest {
-        Some(timestamp) if now_ms.saturating_sub(timestamp) < 60_000 => {
-            CONNECTION_ISSUE_FRESH_REPAINT
-        }
-        _ => CONNECTION_ISSUE_STALE_REPAINT,
-    }
+        .max()
+}
+
+fn connection_issue_fresh(timestamp_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(timestamp_ms) < CONNECTION_ISSUE_DISPLAY_TTL.as_millis() as u64
+}
+
+fn connection_issue_has_visible_error(status: &limina_ipc::Status, now_ms: u64) -> bool {
+    status
+        .last_peer_error
+        .as_ref()
+        .is_some_and(|error| connection_issue_fresh(error.timestamp_ms, now_ms))
+        || status
+            .network_sync_error
+            .as_ref()
+            .is_some_and(|error| connection_issue_fresh(error.timestamp_ms, now_ms))
+}
+
+/// True when the banner should be drawn. Expired errors are hidden, and a
+/// dismissal suppresses only the fingerprint it was recorded for for the
+/// lifetime of the process; a new fingerprint reopens the banner.
+pub(crate) fn connection_issue_visible(
+    dismissed: Option<&DismissedConnectionIssue>,
+    status: &limina_ipc::Status,
+    fingerprint: &ConnectionIssueFingerprint,
+    now_ms: u64,
+) -> bool {
+    connection_issue_has_visible_error(status, now_ms)
+        && dismissed.is_none_or(|dismissed| dismissed.fingerprint != *fingerprint)
+}
+
+/// Refresh cadence for the relative age in the banner: every couple of
+/// seconds while the error is fresh, then once every 30 seconds. The interval
+/// is capped so the banner repaints promptly when its display window expires.
+pub(crate) fn connection_issue_repaint_interval(
+    status: &limina_ipc::Status,
+    now_ms: u64,
+) -> Duration {
+    let Some(timestamp) = connection_issue_latest_timestamp_ms(status) else {
+        return CONNECTION_ISSUE_STALE_REPAINT;
+    };
+    let age_ms = now_ms.saturating_sub(timestamp);
+    let cadence = if age_ms < 60_000 {
+        CONNECTION_ISSUE_FRESH_REPAINT
+    } else {
+        CONNECTION_ISSUE_STALE_REPAINT
+    };
+    let ttl_ms = CONNECTION_ISSUE_DISPLAY_TTL.as_millis() as u64;
+    let remaining_ms = ttl_ms - age_ms.min(ttl_ms);
+    cadence.min(Duration::from_millis(remaining_ms))
 }
 
 fn connection_issue_banner(
     ui: &mut egui::Ui,
     status: &limina_ipc::Status,
     repaint_after: Duration,
+    now_ms: u64,
 ) -> bool {
     let names = DeviceDirectory::from_status(status);
     let mut lines = Vec::new();
-    if let Some(error) = status.last_peer_error.as_ref() {
+    if let Some(error) = status
+        .last_peer_error
+        .as_ref()
+        .filter(|error| connection_issue_fresh(error.timestamp_ms, now_ms))
+    {
         lines.push(i18n::format(
             Key::StatusConnectionIssueLine,
             &[
@@ -858,7 +885,11 @@ fn connection_issue_banner(
             ],
         ));
     }
-    if let Some(error) = status.network_sync_error.as_ref() {
+    if let Some(error) = status
+        .network_sync_error
+        .as_ref()
+        .filter(|error| connection_issue_fresh(error.timestamp_ms, now_ms))
+    {
         lines.push(i18n::format(
             Key::StatusConnectionIssueLine,
             &[
@@ -934,29 +965,18 @@ fn connection_issue_dismiss_button(ui: &mut egui::Ui, tone: egui::Color32) -> bo
 }
 
 fn connection_issue_banners(ui: &mut egui::Ui, model: &mut Model) {
-    let now = Instant::now();
+    let now_ms = now_unix_ms();
     let Some(fingerprint) = connection_issue_fingerprint(&model.server.status) else {
-        model.dismissed_connection_issue = None;
         return;
     };
     let dismissed = model.dismissed_connection_issue.as_ref();
-    if !connection_issue_visible(dismissed, &fingerprint, now) {
-        if let Some(dismissed) = dismissed {
-            let remaining = CONNECTION_ISSUE_DISMISSAL_TTL
-                .saturating_sub(now.saturating_duration_since(dismissed.dismissed_at));
-            if !remaining.is_zero() {
-                ui.ctx().request_repaint_after(remaining);
-            }
-        }
+    if !connection_issue_visible(dismissed, &model.server.status, &fingerprint, now_ms) {
         return;
     }
     model.dismissed_connection_issue = None;
-    let repaint_after = connection_issue_repaint_interval(&model.server.status, now_unix_ms());
-    if connection_issue_banner(ui, &model.server.status, repaint_after) {
-        model.dismissed_connection_issue = Some(DismissedConnectionIssue {
-            fingerprint,
-            dismissed_at: now,
-        });
+    let repaint_after = connection_issue_repaint_interval(&model.server.status, now_ms);
+    if connection_issue_banner(ui, &model.server.status, repaint_after, now_ms) {
+        model.dismissed_connection_issue = Some(DismissedConnectionIssue { fingerprint });
     }
     ui.add_space(10.0);
 }
@@ -2149,24 +2169,31 @@ mod tests {
     }
 
     #[test]
-    fn connection_issue_dismissal_expires_and_reopens_for_new_errors() {
+    fn connection_issue_dismissal_never_expires_and_reopens_for_new_errors() {
         let mut model = online_multi_model();
         model.server.status.last_peer_error = Some(version_error(1_700_000_000_000));
         let fingerprint = connection_issue_fingerprint(&model.server.status).expect("fingerprint");
-        let now = Instant::now();
+        let now_ms = 1_700_000_000_000;
         let dismissed = DismissedConnectionIssue {
             fingerprint: fingerprint.clone(),
-            dismissed_at: now,
         };
         assert!(!connection_issue_visible(
             Some(&dismissed),
+            &model.server.status,
             &fingerprint,
-            now + Duration::from_secs(1)
+            now_ms + 1_000
         ));
-        assert!(connection_issue_visible(
+        assert!(!connection_issue_visible(
             Some(&dismissed),
+            &model.server.status,
             &fingerprint,
-            now + CONNECTION_ISSUE_DISMISSAL_TTL
+            now_ms + CONNECTION_ISSUE_DISPLAY_TTL.as_millis() as u64
+        ));
+        assert!(!connection_issue_visible(
+            Some(&dismissed),
+            &model.server.status,
+            &fingerprint,
+            now_ms + 2 * 60 * 60 * 1_000
         ));
 
         model
@@ -2179,8 +2206,9 @@ mod tests {
         let newer = connection_issue_fingerprint(&model.server.status).expect("newer fingerprint");
         assert!(connection_issue_visible(
             Some(&dismissed),
+            &model.server.status,
             &newer,
-            now + Duration::from_secs(1)
+            now_ms + 1_000
         ));
 
         model.server.status.last_peer_error.as_mut().unwrap().code =
@@ -2189,10 +2217,23 @@ mod tests {
             connection_issue_fingerprint(&model.server.status).expect("changed code fingerprint");
         assert!(connection_issue_visible(
             Some(&dismissed),
+            &model.server.status,
             &different_code,
-            now + Duration::from_secs(1)
+            now_ms + 1_000
         ));
-        assert!(connection_issue_visible(None, &fingerprint, now));
+        model
+            .server
+            .status
+            .last_peer_error
+            .as_mut()
+            .unwrap()
+            .timestamp_ms = now_ms;
+        assert!(connection_issue_visible(
+            None,
+            &model.server.status,
+            &fingerprint,
+            now_ms
+        ));
     }
 
     #[test]
@@ -2228,6 +2269,121 @@ mod tests {
             connection_issue_repaint_interval(&limina_ipc::Status::default(), base + 100_000),
             Duration::from_secs(30)
         );
+    }
+
+    #[test]
+    fn connection_issue_repaint_interval_caps_at_expiry() {
+        let mut status = limina_ipc::Status::default();
+        let base = 1_700_000_000_000;
+        let ttl_ms = CONNECTION_ISSUE_DISPLAY_TTL.as_millis() as u64;
+        status.last_peer_error = Some(version_error(base));
+        assert_eq!(
+            connection_issue_repaint_interval(&status, base + ttl_ms - 5_000),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            connection_issue_repaint_interval(&status, base + ttl_ms - 1),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            connection_issue_repaint_interval(&status, base + ttl_ms),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn mixed_expired_and_fresh_errors_only_render_the_fresh_line() {
+        set_lang(Lang::En);
+        let mut model = online_multi_model();
+        let now_ms = now_unix_ms();
+        model.server.status.last_peer_error = Some(version_error(
+            now_ms.saturating_sub(CONNECTION_ISSUE_DISPLAY_TTL.as_millis() as u64),
+        ));
+        model.server.status.network_sync_error = Some(limina_ipc::NetworkSyncError {
+            code: "membership".to_owned(),
+            peer_id: None,
+            epoch: None,
+            detail: String::new(),
+            timestamp_ms: now_ms,
+        });
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1200.0));
+        let output = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        let text = status_text(&output);
+        assert!(!text.contains("Connection version mismatch"), "{text}");
+        assert!(
+            text.contains(sync_error_reason_label("membership")),
+            "the fresh sync error must remain visible: {text}"
+        );
+    }
+
+    #[test]
+    fn stale_connection_issue_auto_hides_without_clearing_status() {
+        set_lang(Lang::En);
+        let mut model = online_multi_model();
+        let now_ms = now_unix_ms();
+        model.server.status.last_peer_error = Some(version_error(
+            now_ms.saturating_sub(CONNECTION_ISSUE_DISPLAY_TTL.as_millis() as u64),
+        ));
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1200.0));
+        let output = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        assert!(!status_text(&output).contains("Connection version mismatch"));
+        assert!(
+            model.server.status.last_peer_error.is_some(),
+            "the diagnostic snapshot must survive auto-hide"
+        );
+
+        model.server.status.network_sync_error = Some(limina_ipc::NetworkSyncError {
+            code: "membership".to_owned(),
+            peer_id: None,
+            epoch: None,
+            detail: String::new(),
+            timestamp_ms: now_ms,
+        });
+        let output = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        assert!(
+            status_text(&output).contains(sync_error_reason_label("membership")),
+            "the newest error keeps the banner visible"
+        );
+    }
+
+    #[test]
+    fn dismissed_connection_issue_stays_hidden_after_status_clears() {
+        set_lang(Lang::En);
+        let mut model = online_multi_model();
+        model.server.status.last_peer_error = Some(version_error(now_unix_ms()));
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1200.0));
+        let _ = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        let dismiss = ctx
+            .read_response(egui::Id::new("connection-issue-dismiss"))
+            .expect("dismiss control");
+        click_status_control(&ctx, screen, &mut model, &actions, dismiss.rect.center());
+        let dismissed = model
+            .dismissed_connection_issue
+            .clone()
+            .expect("dismissal recorded");
+        let error = model.server.status.last_peer_error.clone();
+
+        model.server.status.last_peer_error = None;
+        let _ = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        assert_eq!(
+            model.dismissed_connection_issue.as_ref(),
+            Some(&dismissed),
+            "a transiently clear status must not drop the dismissal"
+        );
+
+        model.server.status.last_peer_error = error;
+        let output = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        assert!(!status_text(&output).contains("Connection version mismatch"));
+        assert_eq!(model.dismissed_connection_issue.as_ref(), Some(&dismissed));
     }
 
     #[test]

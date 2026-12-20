@@ -468,7 +468,7 @@ fn create_state_icon(rgba: &[u8]) -> Result<HICON, std::io::Error> {
         return Err(error);
     }
     let mut bgra = Vec::with_capacity(rgba.len());
-    for pixel in rgba.chunks_exact(4) {
+    for pixel in rgba.as_chunks::<4>().0 {
         bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
     }
     // SAFETY: the DIBSection provides a writable buffer of rgba.len() bytes

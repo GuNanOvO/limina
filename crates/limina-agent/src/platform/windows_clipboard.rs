@@ -285,7 +285,7 @@ fn png_pixels_to_rgba(
                 return Err("decoded PNG pixel buffer is malformed");
             }
             let mut rgba = Vec::with_capacity(expected);
-            for pixel in pixels.chunks_exact_mut(3) {
+            for pixel in pixels.as_chunks_mut::<3>().0 {
                 rgba.extend_from_slice(pixel);
                 rgba.push(255);
             }
@@ -296,7 +296,7 @@ fn png_pixels_to_rgba(
                 return Err("decoded PNG pixel buffer is malformed");
             }
             let mut rgba = Vec::with_capacity(expected);
-            for pixel in pixels.chunks_exact_mut(2) {
+            for pixel in pixels.as_chunks_mut::<2>().0 {
                 let gray = pixel[0];
                 rgba.extend_from_slice(&[gray, gray, gray, pixel[1]]);
             }
@@ -440,7 +440,7 @@ pub(crate) fn decode_dib_to_rgba(data: &[u8]) -> Result<DecodedImage, &'static s
     if bit_count == 32 && !any_alpha_nonzero {
         // BITMAPINFOHEADER BI_RGB reserves the fourth byte; an all-zero alpha
         // channel means the DIB is opaque rather than fully transparent.
-        for pixel in rgba.chunks_exact_mut(4) {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
     }
@@ -489,8 +489,10 @@ pub(crate) fn encode_dib_from_rgba(
         let destination_row = DIB_HEADER_MIN_BYTES + (height_usize - 1 - y) * row_bytes;
         let destination = &mut dib[destination_row..destination_row + row_bytes];
         for (source_pixel, destination_pixel) in source_row
-            .chunks_exact(4)
-            .zip(destination.chunks_exact_mut(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(destination.as_chunks_mut::<4>().0.iter_mut())
         {
             destination_pixel[0] = source_pixel[2];
             destination_pixel[1] = source_pixel[1];
@@ -661,10 +663,10 @@ impl ClipboardAssembler {
                 {
                     return None;
                 }
-                if self.pending.len() >= 8 {
-                    if let Some(oldest) = self.pending.keys().next().copied() {
-                        self.pending.remove(&oldest);
-                    }
+                if self.pending.len() >= 8
+                    && let Some(oldest) = self.pending.keys().next().copied()
+                {
+                    self.pending.remove(&oldest);
                 }
                 let transfer_id = offer.transfer_id;
                 self.pending.insert(
@@ -1822,10 +1824,10 @@ async fn subscribe_once(
             ));
         }
         let event: ClipboardEvent = serde_json::from_str(line.trim_end())?;
-        if let Some(payload) = assembler.observe(event.message) {
-            if remote_tx.send(payload).await.is_err() {
-                return Ok(());
-            }
+        if let Some(payload) = assembler.observe(event.message)
+            && remote_tx.send(payload).await.is_err()
+        {
+            return Ok(());
         }
     }
 }
@@ -2279,10 +2281,10 @@ mod tests {
                         return;
                     }
                     let now = std::time::Instant::now();
-                    if let (Some(window), Some(last)) = (self.dedupe_window, self.last_offer_at) {
-                        if now.saturating_duration_since(last) > window {
-                            self.dedupe.clear();
-                        }
+                    if let (Some(window), Some(last)) = (self.dedupe_window, self.last_offer_at)
+                        && now.saturating_duration_since(last) > window
+                    {
+                        self.dedupe.clear();
                     }
                     self.last_offer_at = Some(now);
                     if !self.dedupe.observe_at(&offer, now) {
