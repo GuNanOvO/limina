@@ -767,9 +767,9 @@ async fn pause_capture(state: &mut ClientState, release_keys: bool) -> Reply {
     if state.capture.is_none()
         && !state.prewarm_pending
         && state.prepared.is_none()
-        && !state
+        && state
             .no_input_until
-            .is_some_and(|until| Instant::now() < until)
+            .is_none_or(|until| Instant::now() >= until)
     {
         state.prewarm_pending = true;
         start_prewarm(&state.prewarm_tx);

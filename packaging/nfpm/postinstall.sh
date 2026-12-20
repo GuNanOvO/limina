@@ -215,9 +215,9 @@ if [ -n "$TARGET_USER" ]; then
     if [ -d "$KWIN_SRC" ] && ensure_user_dir "$KWIN_DIR" && ensure_user_dir "$KWIN_CONFIG"; then
         KWIN_SAFE=1
         if command -v sudo >/dev/null 2>&1; then
-            run_as_target cp -r "$KWIN_SRC/." "$KWIN_DIR/" || true
+            run_as_target cp -R "$KWIN_SRC/." "$KWIN_DIR/" || true
         else
-            cp -r "$KWIN_SRC/." "$KWIN_DIR/" || true
+            cp -R "$KWIN_SRC/." "$KWIN_DIR/" || true
         fi
         chown -R "$TARGET_USER:$TARGET_GROUP" "$KWIN_DIR"
     fi

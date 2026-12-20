@@ -4,6 +4,8 @@ on:
   push:
     branches: ["main"]
   pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
 
 permissions:
   contents: read
@@ -13,7 +15,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Classify change scope
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Decide whether heavy checks are required
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          git diff --name-only --no-renames FETCH_HEAD HEAD > "$RUNNER_TEMP/changed-files"
+          code=true
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            case "$file" in
+              *.md|docs/*|LICENSE*|.github/ISSUE_TEMPLATE/*)
+                code=false
+                ;;
+              *)
+                code=true
+                break
+                ;;
+            esac
+          done < "$RUNNER_TEMP/changed-files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   check:
+    name: Linux format, lint, tests, and tool checks
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -35,21 +78,35 @@ jobs:
             libudev-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
-            pkg-config
+            pkg-config \
+            shellcheck
+      - name: Install nextest
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.99
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Architecture budget
+        run: python3 tools/arch_report.py --check
+      - name: Tool unit tests
+        run: python3 -m unittest tools/test_arch_report.py tools/test_check_windows_resources.py
       - name: Installer checks
         run: |
+          find packaging -type f -name '*.sh' -print0 | xargs -0 shellcheck -x -S warning
           sh packaging/test-get-limina.sh
           sh packaging/test-uninstall-retention.sh
           python3 tools/check_packaging_security.py
       - name: Test
-        run: cargo test --workspace --all-targets
+        run: cargo nextest run --locked --workspace --all-targets
+      - name: Doc tests
+        run: cargo test --locked --workspace --doc
 
   security:
     name: Dependency audit and policy
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'schedule' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -57,10 +114,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Install cargo-audit and cargo-deny
-        run: |
-          cargo install --locked cargo-audit --version 0.23.0
-          cargo install --locked cargo-deny --version 0.22.3
+      - name: Install audit tools
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: |
+            cargo-audit@0.23.0
+            cargo-deny@0.22.3
       - name: Audit dependencies
         run: cargo audit
       - name: Check dependency and license policy
@@ -68,8 +127,9 @@ jobs:
 
   sbom:
     name: CycloneDX SBOM (optional)
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -77,7 +137,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install cargo-cyclonedx
-        run: cargo install --locked cargo-cyclonedx --version 0.5.10
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-cyclonedx@0.5.10
       - name: Generate SBOMs
         run: |
           cargo cyclonedx --format json --spec-version 1.5 --target all \
@@ -87,3 +149,67 @@ jobs:
           name: cyclonedx-sbom
           path: crates/*/limina-sbom.cdx.json
           if-no-files-found: error
+
+  msrv:
+    name: MSRV 1.89 check
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: msrv
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libudev-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config
+      - name: Check MSRV
+        run: cargo check --locked --workspace --all-targets
+
+  ci-gate:
+    name: ci-gate
+    needs: [changes, check, security, sbom, msrv]
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce required job results
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          SECURITY_RESULT: ${{ needs.security.result }}
+          SBOM_RESULT: ${{ needs.sbom.result }}
+          MSRV_RESULT: ${{ needs.msrv.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::change classification failed"
+            exit 1
+          fi
+          if [ "$CODE" != "true" ]; then
+            echo "documentation-only change; heavy jobs intentionally skipped"
+            exit 0
+          fi
+          for result in "$CHECK_RESULT" "$SECURITY_RESULT" "$SBOM_RESULT" "$MSRV_RESULT"; do
+            if [ "$result" != "success" ]; then
+              echo "::error::required job did not succeed: $result"
+              exit 1
+            fi
+          done
+          echo "required CI jobs passed"

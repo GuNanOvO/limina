@@ -1,0 +1,5 @@
+# Cargo.lock now requires Rust 1.89 (see Cargo.toml), but most of the codebase
+# still uses pre-1.88 nested-if style. Keep Clippy's lint MSRV at 1.85 so this
+# CI-hardening change does not force a broad, unrelated let-chain rewrite.
+# Build, test, and MSRV jobs still use the real 1.89 build MSRV.
+msrv = "1.85"

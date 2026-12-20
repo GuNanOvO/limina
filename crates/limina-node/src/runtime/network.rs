@@ -2137,26 +2137,23 @@ pub(super) async fn apply_network_snapshot(
                         != local_topology_raw
                 {
                     Ok(false)
+                } else if let Some(merged) = merged
+                    && state.replace_topology(merged).is_err()
+                {
+                    Err((
+                        "topology",
+                        "same-epoch merged topology could not be persisted",
+                    ))
                 } else {
-                    if let Some(merged) = merged
-                        && state.replace_topology(merged).is_err()
-                    {
-                        Err((
-                            "topology",
-                            "same-epoch merged topology could not be persisted",
-                        ))
-                    } else {
-                        let _ = state.raise_membership_epoch(new_epoch);
-                        for record in incoming_records.into_values() {
-                            let preserve_address =
-                                runtime.network.connected.contains(&record.peer_id);
-                            let _ = store.merge_snapshot_peer(record, preserve_address);
-                        }
-                        for peer_id in &removed_members {
-                            state.remember_removed_member(*peer_id);
-                        }
-                        Ok(true)
+                    let _ = state.raise_membership_epoch(new_epoch);
+                    for record in incoming_records.into_values() {
+                        let preserve_address = runtime.network.connected.contains(&record.peer_id);
+                        let _ = store.merge_snapshot_peer(record, preserve_address);
                     }
+                    for peer_id in &removed_members {
+                        state.remember_removed_member(*peer_id);
+                    }
+                    Ok(true)
                 }
             };
             match outcome {

@@ -166,7 +166,7 @@ impl Shortcut {
         if ctrl && alt && (has(111) || has(14)) {
             return Some("Ctrl+Alt+Delete/Backspace is reserved by the system");
         }
-        if ctrl && alt && (59..=68).any(has) || ctrl && alt && (has(87) || has(88)) {
+        if ctrl && alt && ((59..=68).any(has) || has(87) || has(88)) {
             return Some("Ctrl+Alt+F1..F12 is reserved by the system");
         }
         None

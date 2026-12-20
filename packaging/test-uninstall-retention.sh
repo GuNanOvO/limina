@@ -6,11 +6,11 @@
 # fresh temporary directory.
 set -eu
 
-ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 HOOK="$ROOT/packaging/nfpm/postremove.sh"
 
 TMP_BASE="$(mktemp -d "${TMPDIR:-/tmp}/limina-retention.XXXXXX")"
-TMP_ROOT="$(CDPATH= cd -- "$TMP_BASE" && pwd -P)"
+TMP_ROOT="$(CDPATH='' cd -- "$TMP_BASE" && pwd -P)"
 trap 'rm -rf "$TMP_BASE"' EXIT HUP INT TERM
 
 CURRENT_UID="$(id -u)"
@@ -43,9 +43,9 @@ assert_absent() {
 write_layout() {
     uid="${1:-$TARGET_UID}"
     home="${2:-$TARGET_USER_HOME}"
-    rm -rf "$TMP_ROOT/etc" "$TMP_ROOT/var" "$TMP_ROOT/home" \
-        "$TMP_ROOT/root" "$TMP_ROOT/real-state" "$TMP_ROOT/real-user-config" \
-        "$TMP_ROOT/real-home" "$TMP_ROOT/env-target"
+    rm -rf "${TMP_ROOT:?}/etc" "${TMP_ROOT:?}/var" "${TMP_ROOT:?}/home" \
+        "${TMP_ROOT:?}/root" "${TMP_ROOT:?}/real-state" "${TMP_ROOT:?}/real-user-config" \
+        "${TMP_ROOT:?}/real-home" "${TMP_ROOT:?}/env-target"
     mkdir -p "$TMP_ROOT/etc/limina" "$TMP_ROOT/var/lib/limina"
     mkdir -p "$TMP_ROOT$home/.config/limina"
     mkdir -p "$TMP_ROOT$home/.config/autostart" \

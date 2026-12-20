@@ -236,9 +236,9 @@ if [ -d /usr/share/limina/kwin/limina-edge ]; then
     KWIN_CONFIG="$TARGET_HOME/.config"
     if ensure_user_dir "$KWIN_DIR" && ensure_user_dir "$KWIN_CONFIG"; then
         if command -v sudo >/dev/null 2>&1; then
-            sudo -u "$TARGET_USER" cp -r /usr/share/limina/kwin/limina-edge/. "$KWIN_DIR/" || true
+            sudo -u "$TARGET_USER" cp -R /usr/share/limina/kwin/limina-edge/. "$KWIN_DIR/" || true
         else
-            cp -r /usr/share/limina/kwin/limina-edge/. "$KWIN_DIR/" || true
+            cp -R /usr/share/limina/kwin/limina-edge/. "$KWIN_DIR/" || true
         fi
         chown -R "$TARGET_USER:$TARGET_GROUP" "$KWIN_DIR"
         if command -v kwriteconfig6 >/dev/null 2>&1 && [ ! -L "$KWIN_CONFIG/kwinrc" ]; then

@@ -7182,12 +7182,9 @@ mod runtime_event_tests {
             panic!("source B input must be accepted");
         };
         assert_eq!(second.events, vec![rel_event(1, 2)]);
-        assert_eq!(
-            runtime
-                .on_input_message(peer_a, source_a.clone(), 11, 2, vec![rel_event(0, 3)])
-                .await,
-            ()
-        );
+        runtime
+            .on_input_message(peer_a, source_a.clone(), 11, 2, vec![rel_event(0, 3)])
+            .await;
         assert!(runtime.last_input_reject.is_some());
 
         runtime

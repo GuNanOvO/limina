@@ -28,8 +28,8 @@ CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
 # would make the bridge dlopen libwayland instead of using the pure Rust
 # backend. Cargo caches this when nothing changed.
 "$CARGO" build --release -p limina-bridge
-if "$CARGO" tree -p limina-bridge -e features -i wayland-sys 2>/dev/null \
-    | grep -q 'wayland-sys feature "client"'; then
+if grep -q 'wayland-sys feature "client"' \
+    < <("$CARGO" tree -p limina-bridge -e features -i wayland-sys 2>/dev/null); then
     echo "error: limina-bridge selected the system libwayland backend" >&2
     exit 1
 fi
@@ -141,7 +141,7 @@ rm -f "$TARGET_HOME/.config/systemd/user/limina.service" \
 sudo install -Dm644 packaging/systemd/limina-bridge.service /usr/lib/systemd/user/limina-bridge.service
 sudo install -Dm644 packaging/systemd/limina-agent.service /usr/lib/systemd/user/limina-agent.service
 install -d -o "$TARGET_USER" -g "$TARGET_GID" "$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
-cp -r assets/kwin/limina/. "$TARGET_HOME/.local/share/kwin/scripts/limina-edge/"
+cp -R assets/kwin/limina/. "$TARGET_HOME/.local/share/kwin/scripts/limina-edge/"
 chown -R "$TARGET_USER:$TARGET_GID" "$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
 
 if command -v kwriteconfig6 >/dev/null 2>&1; then
@@ -201,3 +201,4 @@ The helper is socket-activated:
   systemctl status limina-helper.socket
   systemctl status limina-helper
   systemctl status limina-system
+EOF

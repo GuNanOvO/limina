@@ -524,7 +524,7 @@ impl Topology {
                 for from_output in from_outputs {
                     for to_output in to_outputs {
                         for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
-                            if !output_gap(from_output, side, to_output).is_some_and(|gap| gap >= 0)
+                            if output_gap(from_output, side, to_output).is_none_or(|gap| gap < 0)
                                 || perpendicular_overlap(from_output, side, to_output).is_none()
                             {
                                 continue;
