@@ -5,6 +5,58 @@ use super::*;
 
 const WARP_PENDING_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Why an edge command is refused before any route is resolved. Keeping the
+/// policy separate from the stateful command path makes the latch and
+/// suppression boundaries directly testable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeCommandRejection {
+    CalibrationDrag,
+    CaptureSuspended,
+    Suppressed,
+    EntrySuppressed,
+}
+
+impl EdgeCommandRejection {
+    fn reply(self) -> (ReplyCode, &'static str) {
+        match self {
+            Self::CalibrationDrag => (ReplyCode::EdgeSuppressed, "calibration drag"),
+            Self::CaptureSuspended => (ReplyCode::CaptureSuspended, "capture is suspended"),
+            Self::Suppressed => (
+                ReplyCode::EdgeSuppressed,
+                "edge switching is temporarily paused",
+            ),
+            Self::EntrySuppressed => (ReplyCode::EntryEdgeSuppressed, "entry edge suppressed"),
+        }
+    }
+}
+
+fn pre_cursor_rejection(
+    calibration_dragging: bool,
+    presence: NetworkPresence,
+) -> Option<EdgeCommandRejection> {
+    if calibration_dragging {
+        Some(EdgeCommandRejection::CalibrationDrag)
+    } else if presence != NetworkPresence::Active {
+        Some(EdgeCommandRejection::CaptureSuspended)
+    } else {
+        None
+    }
+}
+
+fn suppression_rejection(
+    suppress_active: bool,
+    suppressed_until: Option<Instant>,
+    now: Instant,
+) -> Option<EdgeCommandRejection> {
+    if suppress_active {
+        Some(EdgeCommandRejection::Suppressed)
+    } else if suppressed_until.is_some_and(|until| now < until) {
+        Some(EdgeCommandRejection::EntrySuppressed)
+    } else {
+        None
+    }
+}
+
 pub(super) struct EdgeCoordinator {
     /// Transient edge-switching pause state (never persisted, never focus lock).
     pub(super) suppress: suppress::EdgeSuppress,
@@ -385,11 +437,7 @@ impl Runtime {
         let Some(helper) = self.helper.as_ref() else {
             return false;
         };
-        if helper
-            .critical
-            .send(HelperCommand::PushTrack(true))
-            .is_err()
-        {
+        if !helper.try_critical(HelperCommand::PushTrack(true)) {
             return false;
         }
         self.edge_state.push_tracking_armed = true;
@@ -402,7 +450,7 @@ impl Runtime {
         }
         self.edge_state.push_tracking_armed = false;
         if let Some(helper) = self.helper.as_ref() {
-            let _ = helper.critical.send(HelperCommand::PushTrack(false));
+            helper.try_critical(HelperCommand::PushTrack(false));
         }
     }
 
@@ -413,7 +461,7 @@ impl Runtime {
             return;
         }
         if let Some(helper) = self.helper.as_ref() {
-            let _ = helper.critical.send(HelperCommand::ApplyNow(InputBatch {
+            helper.try_critical(HelperCommand::ApplyNow(InputBatch {
                 epoch: 0,
                 seq: 0,
                 events: Vec::new(),
@@ -683,35 +731,22 @@ impl Runtime {
         push_ready: bool,
         helper_edge: bool,
     ) {
-        if self.calibration.dragging() {
-            let _ = reply.send(Reply::coded(ReplyCode::EdgeSuppressed, "calibration drag"));
-            return;
-        }
-        if self.network.network_presence != NetworkPresence::Active {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "capture is suspended",
-            ));
+        if let Some(rejection) =
+            pre_cursor_rejection(self.calibration.dragging(), self.network.network_presence)
+        {
+            let (code, message) = rejection.reply();
+            let _ = reply.send(Reply::coded(code, message));
             return;
         }
         self.on_calibration_cursor(output, side, along, position)
             .await;
-        if self.edge_state.suppress.active() {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EdgeSuppressed,
-                "edge switching is temporarily paused",
-            ));
-            return;
-        }
-        if self
-            .edge_state
-            .edge_suppressed_until
-            .is_some_and(|until| Instant::now() < until)
-        {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EntryEdgeSuppressed,
-                "entry edge suppressed",
-            ));
+        if let Some(rejection) = suppression_rejection(
+            self.edge_state.suppress.active(),
+            self.edge_state.edge_suppressed_until,
+            Instant::now(),
+        ) {
+            let (code, message) = rejection.reply();
+            let _ = reply.send(Reply::coded(code, message));
             return;
         }
         if self.corner_deadzone_hit(output, side, along) {
@@ -1067,6 +1102,212 @@ impl Runtime {
             epoch,
             side = side.as_str(),
             "edge claim pending"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_cursor_rejection_reports_calibration_and_suspended_capture() {
+        assert_eq!(
+            pre_cursor_rejection(true, NetworkPresence::Active),
+            Some(EdgeCommandRejection::CalibrationDrag)
+        );
+        assert_eq!(
+            pre_cursor_rejection(false, NetworkPresence::Left),
+            Some(EdgeCommandRejection::CaptureSuspended)
+        );
+        assert_eq!(pre_cursor_rejection(false, NetworkPresence::Active), None);
+        assert_eq!(
+            EdgeCommandRejection::CalibrationDrag.reply(),
+            (ReplyCode::EdgeSuppressed, "calibration drag")
+        );
+        assert_eq!(
+            EdgeCommandRejection::CaptureSuspended.reply(),
+            (ReplyCode::CaptureSuspended, "capture is suspended")
+        );
+    }
+
+    #[test]
+    fn suppression_rejection_holds_until_the_deadline() {
+        let now = Instant::now();
+        assert_eq!(
+            suppression_rejection(true, None, now),
+            Some(EdgeCommandRejection::Suppressed)
+        );
+        assert_eq!(
+            suppression_rejection(false, Some(now + Duration::from_millis(1)), now),
+            Some(EdgeCommandRejection::EntrySuppressed)
+        );
+        assert_eq!(
+            suppression_rejection(false, Some(now), now),
+            None,
+            "the deadline is a strict boundary"
+        );
+        assert_eq!(
+            suppression_rejection(false, Some(now - Duration::from_millis(1)), now),
+            None
+        );
+        assert_eq!(
+            EdgeCommandRejection::Suppressed.reply(),
+            (
+                ReplyCode::EdgeSuppressed,
+                "edge switching is temporarily paused"
+            )
+        );
+        assert_eq!(
+            EdgeCommandRejection::EntrySuppressed.reply(),
+            (ReplyCode::EntryEdgeSuppressed, "entry edge suppressed")
+        );
+    }
+
+    #[test]
+    fn entry_edge_latch_suppresses_until_armed_then_allows_handoff() {
+        let source = PeerId([0x11; 16]);
+        let neighbor = PeerId([0x22; 16]);
+        let mut edge = EdgeCoordinator::new(None);
+        assert_eq!(edge.entry_edge_for(source), (None, false));
+
+        edge.entry_edge = Some(Side::Left);
+        edge.entry_edge_source = Some(source);
+        edge.entry_edge_armed = false;
+        assert_eq!(edge.entry_edge_for(source), (Some(Side::Left), false));
+        assert_eq!(edge.entry_edge_for(neighbor), (None, false));
+        assert_eq!(
+            target_edge_decision(Some(Side::Left), false, Side::Left, source, neighbor),
+            EdgeDecision::Suppressed
+        );
+        assert_eq!(
+            target_edge_decision(Some(Side::Left), false, Side::Right, source, neighbor),
+            EdgeDecision::RequestHandoff
+        );
+
+        edge.entry_edge_armed = true;
+        assert_eq!(
+            target_edge_decision(Some(Side::Left), true, Side::Left, source, source),
+            EdgeDecision::ReturnToSource
+        );
+        assert_eq!(
+            target_edge_decision(Some(Side::Left), true, Side::Left, source, neighbor),
+            EdgeDecision::RequestHandoff
+        );
+    }
+
+    #[test]
+    fn per_source_entry_edges_override_and_clear_independently() {
+        let first = PeerId([0x31; 16]);
+        let second = PeerId([0x32; 16]);
+        let mut edge = EdgeCoordinator::new(None);
+        edge.entry_edge = Some(Side::Top);
+        edge.entry_edge_source = Some(first);
+        edge.entry_edge_armed = true;
+        edge.entry_edges.insert(second, (Side::Bottom, true));
+
+        assert_eq!(edge.entry_edge_for(first), (Some(Side::Top), true));
+        assert_eq!(edge.entry_edge_for(second), (Some(Side::Bottom), true));
+
+        edge.clear_entry_edge_for(second);
+        assert_eq!(edge.entry_edge_for(second), (None, false));
+        assert_eq!(edge.entry_edge_for(first), (Some(Side::Top), true));
+
+        edge.clear_entry_edge_for(first);
+        assert_eq!(edge.entry_edge_for(first), (None, false));
+    }
+
+    #[test]
+    fn inbound_lease_selection_prefers_pointer_then_entry_source() {
+        let local = PeerId([0x40; 16]);
+        let first = PeerId([0x41; 16]);
+        let second = PeerId([0x42; 16]);
+        let now = 1_000u64;
+        let mut leases =
+            LeaseBook::with_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        assert!(leases.accept_claim(local, first, 1, now, 5_000).is_ok());
+        assert!(leases.accept_claim(local, second, 1, now, 5_000).is_ok());
+
+        let mut edge = EdgeCoordinator::new(None);
+        assert_eq!(
+            edge.active_inbound_lease_for_edge(&leases, now)
+                .map(|lease| lease.source),
+            Some(first)
+        );
+        edge.entry_edge_source = Some(second);
+        assert_eq!(
+            edge.active_inbound_lease_for_edge(&leases, now)
+                .map(|lease| lease.source),
+            Some(second)
+        );
+        edge.last_remote_pointer_source = Some(first);
+        assert_eq!(
+            edge.active_inbound_lease_for_edge(&leases, now)
+                .map(|lease| lease.source),
+            Some(first)
+        );
+        assert!(
+            edge.active_inbound_lease_for_edge(&leases, now + 5_000)
+                .is_none(),
+            "expired leases must not be selected"
+        );
+    }
+
+    #[test]
+    fn reject_target_handoff_answers_held_reply_and_clears_latch() {
+        let source = PeerId([0x51; 16]);
+        let next = PeerId([0x52; 16]);
+        let mut edge = EdgeCoordinator::new(None);
+        edge.entry_edges.insert(source, (Side::Left, true));
+        edge.pending_handoff_source = Some(source);
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        assert!(
+            edge.handoff
+                .target
+                .begin(
+                    TargetHandoff {
+                        next,
+                        epoch: 4,
+                        handoff_id: 9,
+                        deadline_ms: 0,
+                    },
+                    reply_tx,
+                )
+                .is_ok()
+        );
+
+        assert!(edge.reject_target_handoff("test rejection"));
+        assert!(edge.pending_handoff_source.is_none());
+        assert!(!edge.entry_edges.contains_key(&source));
+        let reply = reply_rx.try_recv().expect("held reply");
+        assert_eq!(reply.code, Some(ReplyCode::EntryEdgeSuppressed));
+        assert!(reply.message.contains("test rejection"), "{reply:?}");
+
+        edge.entry_edge = Some(Side::Right);
+        edge.entry_edge_source = Some(source);
+        edge.entry_edge_armed = true;
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        assert!(
+            edge.handoff
+                .target
+                .begin(
+                    TargetHandoff {
+                        next,
+                        epoch: 5,
+                        handoff_id: 10,
+                        deadline_ms: 0,
+                    },
+                    reply_tx,
+                )
+                .is_ok()
+        );
+        assert!(edge.reject_target_handoff("second rejection"));
+        assert_eq!(edge.entry_edge, None);
+        assert!(!edge.entry_edge_armed);
+        assert_eq!(edge.entry_edge_source, None);
+        assert_eq!(
+            reply_rx.try_recv().expect("held reply").code,
+            Some(ReplyCode::EntryEdgeSuppressed)
         );
     }
 }

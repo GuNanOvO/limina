@@ -17,8 +17,17 @@ mod unix;
 #[cfg(windows)]
 mod windows_main;
 
+fn install_abort_on_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        std::process::abort();
+    }));
+}
+
 #[cfg(unix)]
 fn main() {
+    install_abort_on_panic_hook();
     if let Err(err) = unix::harden_process() {
         eprintln!("limina-helper: {err}");
         std::process::exit(1);
@@ -31,5 +40,6 @@ fn main() {
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    install_abort_on_panic_hook();
     windows_main::run()
 }

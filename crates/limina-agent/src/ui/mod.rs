@@ -471,6 +471,11 @@ pub(crate) fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) 
         &after.commute_hint_dismissed,
     );
     merge_changed(
+        &mut real.dismissed_connection_issue,
+        &before.dismissed_connection_issue,
+        &after.dismissed_connection_issue,
+    );
+    merge_changed(
         &mut real.draft.device_name_draft,
         &before.draft.device_name_draft,
         &after.draft.device_name_draft,
@@ -1027,6 +1032,28 @@ mod tests {
     }
 
     #[test]
+    fn merge_persists_connection_issue_dismissal() {
+        let before = Model::default();
+        let mut after = before.clone();
+        after.dismissed_connection_issue = Some(crate::model::DismissedConnectionIssue {
+            fingerprint: crate::model::ConnectionIssueFingerprint {
+                last_peer: Some(crate::model::PeerErrorIdentity {
+                    timestamp_ms: 1_700_000_000_000,
+                    code: limina_proto::PeerErrorCode::VersionMismatch,
+                    peer_id: None,
+                    peer_version: Some("0.3.0".to_owned()),
+                    local_version: "0.4.0".to_owned(),
+                }),
+                network_sync: None,
+            },
+            dismissed_at: std::time::Instant::now(),
+        });
+        let mut real = before.clone();
+        merge_ui_changes(&mut real, &before, &after);
+        assert!(real.dismissed_connection_issue.is_some());
+    }
+
+    #[test]
     fn merge_does_not_restore_ui_busy_over_worker_completion() {
         let before = Model::default();
         let mut after = before.clone();
@@ -1084,6 +1111,77 @@ mod tests {
             "cancel rollback should apply even when receiver_version changed"
         );
         assert!(real.draft.receiver.visual_cues);
+    }
+
+    #[test]
+    fn leaving_layout_finishes_the_calibration_session() {
+        let model = Arc::new(Mutex::new(Model {
+            visible: true,
+            view: View::Layout,
+            ..Default::default()
+        }));
+        let session = {
+            let mut guard = model
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.calibration.begin();
+            guard.calibration.session
+        };
+        let (actions, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = AgentApp::new(
+            Arc::clone(&model),
+            actions,
+            std::path::PathBuf::from("limina-test.log"),
+            true,
+            false,
+        );
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut settings = Settings::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(540.0, 560.0),
+            )),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |ctx| {
+            app.update_with_focus(ctx, &mut settings, 0, true, false);
+        });
+        assert!(
+            model
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .calibration
+                .open
+        );
+
+        model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .view = View::Status;
+        let _ = ctx.run(input, |ctx| {
+            app.update_with_focus(ctx, &mut settings, 0, true, false);
+        });
+        let mut ended = None;
+        while let Ok(action) = receiver.try_recv() {
+            if let Action::CalibrationEnd { session } = action {
+                ended = Some(session);
+            }
+        }
+        assert_eq!(
+            ended,
+            Some(session),
+            "leaving Layout must end the shared calibration session"
+        );
+        assert!(
+            !model
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .calibration
+                .open
+        );
     }
 
     #[test]

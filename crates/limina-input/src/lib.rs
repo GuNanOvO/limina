@@ -293,33 +293,8 @@ pub use linux::{
     PreparedCapture, classify, discover, from_wire, to_wire,
 };
 
-#[cfg(any(test, target_os = "windows", target_os = "macos"))]
-pub mod unsupported;
-
 #[cfg(any(test, target_os = "windows"))]
 pub mod windows;
-
-#[cfg(any(test, target_os = "macos"))]
-pub mod macos;
-
-#[cfg(test)]
-mod platform_tests {
-    use std::io;
-
-    use crate::InputBackend;
-
-    #[test]
-    fn macos_skeleton_reports_unsupported() {
-        let backend = crate::macos::MacosBackend;
-        assert_eq!(
-            backend
-                .discover()
-                .expect_err("skeleton must not discover")
-                .kind(),
-            io::ErrorKind::Unsupported
-        );
-    }
-}
 
 #[cfg(test)]
 mod pointer_button_tests {

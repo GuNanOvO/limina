@@ -4,6 +4,12 @@ set -eu
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 SCRIPT=$ROOT/get-limina.sh
+TMP_BASE=$(mktemp -d "${TMPDIR:-/tmp}/limina-get-test.XXXXXX")
+trap 'rm -rf "$TMP_BASE"' EXIT HUP INT TERM
+# The family dry-run cases exercise the published amd64 asset layout; the
+# aarch64/arm64 rejection below overrides this explicitly.
+LIMINA_TEST_MACHINE=x86_64
+export LIMINA_TEST_MACHINE
 
 sh -n "$SCRIPT"
 if command -v dash >/dev/null 2>&1; then
@@ -51,6 +57,41 @@ check_dry_run ostree LIMINA_TEST_ID=kinoite LIMINA_TEST_LIKE=none LIMINA_VERSION
 check_dry_run ostree LIMINA_TEST_ID=bazzite LIMINA_TEST_LIKE=none LIMINA_VERSION=0.4.0
 check_dry_run steamos LIMINA_TEST_ID=steamos LIMINA_TEST_LIKE=none LIMINA_VERSION=0.4.0
 check_dry_run nixos LIMINA_TEST_ID=nixos LIMINA_TEST_LIKE=none LIMINA_VERSION=0.4.0
+
+# os-release values may be single- or double-quoted; the parser must handle
+# both rather than only stripping double quotes.
+printf "ID='ubuntu'\nID_LIKE='debian'\n" >"$TMP_BASE/os-release-single"
+output=$(env LIMINA_TEST_OS_RELEASE="$TMP_BASE/os-release-single" LIMINA_VERSION=0.4.0 \
+    sh "$SCRIPT" --dry-run)
+case "$output" in
+    *family=apt*) ;;
+    *) printf 'single-quoted os-release failed: %s\n' "$output" >&2; exit 1 ;;
+esac
+printf 'ID="fedora"\nID_LIKE="fedora"\n' >"$TMP_BASE/os-release-double"
+output=$(env LIMINA_TEST_OS_RELEASE="$TMP_BASE/os-release-double" LIMINA_VERSION=0.4.0 \
+    sh "$SCRIPT" --dry-run)
+case "$output" in
+    *family=dnf*) ;;
+    *) printf 'double-quoted os-release failed: %s\n' "$output" >&2; exit 1 ;;
+esac
+
+# Release packages exist for amd64 only; arm64/aarch64 hosts must be rejected
+# instead of constructing a package name that is never published.
+for machine in aarch64 arm64; do
+    set +e
+    output=$(env LIMINA_TEST_MACHINE="$machine" LIMINA_TEST_ID=ubuntu \
+        LIMINA_TEST_LIKE=debian LIMINA_VERSION=0.4.0 sh "$SCRIPT" --dry-run 2>&1)
+    status=$?
+    set -e
+    if [ "$status" -ne 1 ]; then
+        printf '%s must be rejected with exit 1, got %s\n' "$machine" "$status" >&2
+        exit 1
+    fi
+    case "$output" in
+        *"amd64 (x86_64) only"*) ;;
+        *) printf '%s rejection message missing: %s\n' "$machine" "$output" >&2; exit 1 ;;
+    esac
+done
 
 for id in steamos nixos; do
     set +e

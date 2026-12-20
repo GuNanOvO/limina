@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use limina_ipc::Command;
 use limina_proto::{PeerId, Side};
 
 const HELP_GROUP_ORDER: [&str; 4] = [
@@ -190,12 +189,6 @@ pub(crate) enum CommandLine {
         #[arg(long)]
         json: bool,
     },
-    /// Show the current input connection.
-    #[command(hide = true)]
-    Lease {
-        #[command(subcommand)]
-        action: LeaseCommand,
-    },
     /// Show or set this device's name.
     #[command(next_help_heading = "SETTINGS")]
     Name {
@@ -354,16 +347,6 @@ pub(crate) enum CommandLine {
         #[arg(long)]
         json: bool,
     },
-    /// Report a synthetic outer-edge hint (normally sent by KWin).
-    #[command(hide = true)]
-    Edge {
-        /// Edge side to report.
-        #[arg(value_enum)]
-        side: SideArg,
-        /// Position along the edge, 0..=1000.
-        #[arg(default_value = "500")]
-        along: u16,
-    },
     /// Find Limina devices on the local network.
     #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
     Discover {
@@ -417,16 +400,6 @@ pub(crate) enum FocusCommand {
         json: bool,
     },
     /// Print input-control state.
-    Status {
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub(crate) enum LeaseCommand {
-    /// Print the current input connection.
     Status {
         /// Emit machine-readable JSON.
         #[arg(long)]
@@ -743,41 +716,7 @@ pub(crate) enum PairCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Connect to another device's pairing listener.
-    #[command(hide = true)]
-    Connect {
-        /// Pairing address (loopback or LAN).
-        #[arg(long)]
-        connect: String,
-        /// The 8-digit code shown by the other device.
-        #[arg(long, conflicts_with = "code_stdin")]
-        code: Option<String>,
-        /// Read the pairing code from stdin without echoing it.
-        #[arg(long)]
-        code_stdin: bool,
-        /// Name to store for the added device.
-        #[arg(long)]
-        name: Option<String>,
-        /// Network intent: `auto`, `join-active`, or `create-new`.
-        #[arg(long, value_enum)]
-        intent: Option<PairIntentArg>,
-        /// Active network id to join with `--intent join-active`.
-        #[arg(long, value_name = "NETWORK_ID")]
-        network_id: Option<String>,
-        /// New shared network name with `--intent create-new`.
-        #[arg(long, value_name = "NAME")]
-        network_name: Option<String>,
-        /// Require the paired device to have this 32-character hex peer id.
-        #[arg(long, value_name = "HEX_ID", value_parser = parse_expected_peer_id)]
-        expected_peer_id: Option<PeerId>,
-        /// Require the pairing session to match this public session token.
-        #[arg(long, value_name = "TOKEN")]
-        expected_session_id: Option<String>,
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Connect to another device with a pairing code (alias for connect).
+    /// Connect to another device with a pairing code.
     Join {
         /// Pairing address; omit it to find the device currently showing a code.
         #[arg(value_name = "ADDRESS", conflicts_with = "connect")]
@@ -944,7 +883,6 @@ impl CommandLine {
             Self::Pair {
                 action:
                     Some(PairCommand::Start { json, .. })
-                    | Some(PairCommand::Connect { json, .. })
                     | Some(PairCommand::Join { json, .. })
                     | Some(PairCommand::Cancel { json })
                     | Some(PairCommand::Status { json }),
@@ -959,9 +897,6 @@ impl CommandLine {
                     }
             }
             Self::Operate { json, .. } => *json,
-            Self::Lease {
-                action: LeaseCommand::Status { json },
-            } => *json,
             Self::Name { action } => match action {
                 NameCommand::Show { json } | NameCommand::Set { json, .. } => *json,
             },
@@ -1010,17 +945,6 @@ impl SideArg {
             Self::Right => Side::Right,
             Self::Top => Side::Top,
             Self::Bottom => Side::Bottom,
-        }
-    }
-
-    pub(crate) fn wire(self) -> Command {
-        Command::Edge {
-            output: 0,
-            side: self.proto().as_str().to_owned(),
-            x: 0,
-            y: 0,
-            width: 1000,
-            height: 1000,
         }
     }
 }
@@ -1331,12 +1255,6 @@ mod tests {
             }
         ));
         assert!(matches!(
-            parse_cli(&["limina", "lease", "status"]),
-            CommandLine::Lease {
-                action: LeaseCommand::Status { json: false }
-            }
-        ));
-        assert!(matches!(
             parse_cli(&["limina", "name", "show", "--json"]),
             CommandLine::Name {
                 action: NameCommand::Show { json: true }
@@ -1522,20 +1440,6 @@ mod tests {
                     json: true,
                     ..
                 }),
-                ..
-            }
-        ));
-        assert!(matches!(
-            parse_cli(&[
-                "limina",
-                "pair",
-                "connect",
-                "--connect",
-                "peer:7382",
-                "--json"
-            ]),
-            CommandLine::Pair {
-                action: Some(PairCommand::Connect { json: true, .. }),
                 ..
             }
         ));
@@ -1736,11 +1640,23 @@ mod tests {
         assert!(!pair_help.contains("--code"));
         assert!(!pair_help.contains("--name"));
 
-        assert!(Cli::try_parse_from(["limina", "edge", "left"]).is_ok());
+        assert!(Cli::try_parse_from(["limina", "edge", "left"]).is_err());
         assert!(Cli::try_parse_from(["limina", "layout"]).is_err());
         assert!(Cli::try_parse_from(["limina", "away"]).is_ok());
         assert!(Cli::try_parse_from(["limina", "resume-network"]).is_ok());
-        assert!(Cli::try_parse_from(["limina", "lease", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["limina", "lease", "status"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "limina",
+                "pair",
+                "connect",
+                "--connect",
+                "127.0.0.1:7382",
+                "--code",
+                "12345678"
+            ])
+            .is_err()
+        );
         assert!(
             Cli::try_parse_from([
                 "limina",

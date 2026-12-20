@@ -55,7 +55,7 @@ chmod 0700 /var/lib/limina
 chmod 0755 /run/limina /run/limina-helper
 
 if command -v systemd-tmpfiles >/dev/null 2>&1; then
-    systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf >/dev/null 2>&1 || true
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/limina.conf >/dev/null 2>&1 || true
 fi
 
 /sbin/modprobe uinput >/dev/null 2>&1 || true
@@ -182,6 +182,16 @@ if [ "$USER_BUS" = 1 ] && [ -n "$TARGET_UID" ] && command -v pkill >/dev/null 2>
     pkill -KILL -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 || true
     pkill -KILL -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
 fi
+
+# Older packages installed the system units under /etc, where they shadow the
+# vendor units and still point at the removed /usr/local binaries. Drop those
+# exact package files; a unit with any other ExecStart is left alone.
+for unit in limina-system.service limina-helper.service; do
+    legacy=/etc/systemd/system/$unit
+    if [ -f "$legacy" ] && [ ! -L "$legacy" ] && grep -q '^ExecStart=/usr/local/' "$legacy"; then
+        rm -f "$legacy"
+    fi
+done
 
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true

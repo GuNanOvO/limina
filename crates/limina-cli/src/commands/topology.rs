@@ -10,7 +10,7 @@ use limina_proto::{
 use crate::cli::{SideArg, TopologyCommand};
 use crate::support::{
     fail, fail_for, fetch_status_detailed, hex, json_or_fail, output_scale_label, parse_peer_id,
-    send_and_print, send_reply, short_id,
+    send_reply, short_id,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -690,17 +690,6 @@ fn short_peer(peer: PeerId) -> String {
     let mut id = hex(&peer.0);
     id.truncate(8);
     id
-}
-
-pub(crate) fn edge_command(socket: &Path, side: SideArg, along: u16) -> ExitCode {
-    let mut command = side.wire();
-    if let Command::Edge { x, y, .. } = &mut command {
-        match side {
-            SideArg::Left | SideArg::Right => *y = along.min(1000) as i32,
-            SideArg::Top | SideArg::Bottom => *x = along.min(1000) as i32,
-        }
-    }
-    send_and_print(socket, &command)
 }
 
 #[cfg(test)]

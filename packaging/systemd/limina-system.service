@@ -14,7 +14,7 @@ ExecStartPre=+/usr/bin/install -d -m 0755 -o limina -g limina /run/limina
 ExecStartPre=+/usr/bin/rm -f /run/limina/control.sock
 ExecStartPost=+/usr/bin/chmod 0755 /run/limina
 ExecStartPost=+/bin/sh -c 'i=0; while [ "$i" -lt 100 ]; do if [ -S /run/limina/control.sock ]; then /usr/bin/chown "${LIMINA_TARGET_UID:-1000}" /run/limina/control.sock; exit 0; fi; i=$((i+1)); /bin/sleep 0.05; done; exit 0'
-ExecStart=/usr/local/bin/liminad --control-socket /run/limina/control.sock --control-group limina --helper-socket /run/limina-helper/helper.sock --config-dir /var/lib/limina --runtime-dir /run/limina --target-uid ${LIMINA_TARGET_UID} --seat ${LIMINA_SEAT} $LIMINAD_ARGS
+ExecStart=/usr/bin/liminad --control-socket /run/limina/control.sock --control-group limina --helper-socket /run/limina-helper/helper.sock --config-dir /var/lib/limina --runtime-dir /run/limina --target-uid ${LIMINA_TARGET_UID} --seat ${LIMINA_SEAT} $LIMINAD_ARGS
 Restart=on-failure
 RestartSec=2
 StateDirectory=limina

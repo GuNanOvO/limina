@@ -9,6 +9,8 @@ use serde::Serialize;
 pub enum Platform {
     Linux,
     Windows,
+    /// Explicitly unsupported, but kept in the published capability matrix so
+    /// diagnostics and the desktop UI can state that macOS is out of scope.
     MacOs,
 }
 

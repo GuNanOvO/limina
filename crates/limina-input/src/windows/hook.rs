@@ -1554,9 +1554,6 @@ pub(super) fn run_hook_thread(
 /// Event capture from the process-wide low-level hooks and Raw Input.
 pub struct Backend;
 
-/// Historical name used by the pre-backend Windows skeleton.
-pub type WindowsBackend = Backend;
-
 impl InputBackend for Backend {
     type Capture = Capture;
     type Injector = Injector;

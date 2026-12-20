@@ -163,6 +163,8 @@ fn replace_named(template: &str, args: &[(&str, &str)]) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::Path;
 
     use super::*;
 
@@ -260,6 +262,52 @@ mod tests {
                 "empty Chinese text for {key:?}"
             );
         }
+    }
+
+    fn key_references() -> BTreeSet<String> {
+        fn walk(dir: &Path, out: &mut BTreeSet<String>) {
+            for entry in fs::read_dir(dir).expect("read src directory") {
+                let path = entry.expect("read src entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let text = fs::read_to_string(&path).expect("read source file");
+                    let mut rest = text.as_str();
+                    while let Some(offset) = rest.find("Key::") {
+                        rest = &rest[offset + "Key::".len()..];
+                        let end = rest
+                            .find(|character: char| {
+                                !character.is_ascii_alphanumeric() && character != '_'
+                            })
+                            .unwrap_or(rest.len());
+                        if end > 0 {
+                            out.insert(rest[..end].to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut references = BTreeSet::new();
+        walk(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut references,
+        );
+        references
+    }
+
+    #[test]
+    fn every_generated_key_is_referenced_by_source() {
+        let references = key_references();
+        let dead: Vec<String> = Key::ALL
+            .iter()
+            .map(|key| format!("{key:?}"))
+            .filter(|name| !references.contains(name))
+            .collect();
+        assert!(
+            dead.is_empty(),
+            "locale keys generated but never referenced with `Key::` in src: {dead:?}"
+        );
     }
 
     #[test]

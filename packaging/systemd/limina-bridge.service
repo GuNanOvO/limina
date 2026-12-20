@@ -6,7 +6,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/limina-bridge
+ExecStart=/usr/bin/limina-bridge
 Restart=on-failure
 RestartSec=2
 

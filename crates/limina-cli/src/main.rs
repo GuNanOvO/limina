@@ -11,10 +11,8 @@ use std::process::ExitCode;
 use clap::Parser;
 use limina_ipc::Command;
 
-use cli::{Cli, CommandLine, FocusCommand, LeaseCommand, ToggleAction};
-use commands::{
-    diag, discover, focus, lease, network, pair, reset, settings, setup, status, topology,
-};
+use cli::{Cli, CommandLine, FocusCommand, ToggleAction};
+use commands::{diag, discover, focus, network, pair, reset, settings, setup, status, topology};
 use support::{fail_for, resolve_socket, send_reply};
 
 #[tokio::main]
@@ -94,9 +92,6 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
                 }
             }
         }
-        CommandLine::Lease {
-            action: LeaseCommand::Status { json },
-        } => lease::lease_status(&socket, json),
         CommandLine::Name { action } => settings::name_command(&socket, action),
         CommandLine::Conflict { action } => settings::conflict_command(&socket, action),
         CommandLine::Emergency { action } => settings::emergency_command(&socket, action),
@@ -137,7 +132,6 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
             settings::suppress_shortcut_command(&socket, action)
         }
         CommandLine::Diag { json } => diag::diag_command(Some(&socket), json),
-        CommandLine::Edge { side, along } => topology::edge_command(&socket, side, along),
         CommandLine::Shutdown { .. }
         | CommandLine::Discover { .. }
         | CommandLine::Setup

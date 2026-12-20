@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 #[cfg(not(windows))]
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use super::AgentApp;
 
@@ -276,10 +276,27 @@ pub(crate) fn outline_inner_unfocused() -> egui::Color32 {
     tokens().outline_inner_unfocused
 }
 
+/// One face inside a font file. TTC collections expose several localized
+/// faces, so the face index is part of the font identity, not an afterthought.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CjkCandidate {
+    path: std::path::PathBuf,
+    index: u32,
+}
+
+impl CjkCandidate {
+    fn new(path: impl Into<std::path::PathBuf>, index: u32) -> Self {
+        Self {
+            path: path.into(),
+            index,
+        }
+    }
+}
+
 // Font files that carry the CJK glyphs the Chinese interface needs. The
 // first readable file is appended to every family so Latin text keeps using
 // Inter.
-fn cjk_candidates() -> Vec<std::path::PathBuf> {
+fn cjk_candidates() -> Vec<CjkCandidate> {
     #[cfg(windows)]
     {
         windows_cjk_candidates(
@@ -287,39 +304,58 @@ fn cjk_candidates() -> Vec<std::path::PathBuf> {
                 .map(std::path::PathBuf::from)
                 .as_deref(),
         )
+        .into_iter()
+        .map(|path| CjkCandidate::new(path, 0))
+        .collect()
     }
     #[cfg(not(windows))]
     {
-        static CANDIDATES: OnceLock<Vec<std::path::PathBuf>> = OnceLock::new();
-        CANDIDATES
-            .get_or_init(|| {
-                let mut candidates = Vec::new();
-                if let Some(path) = fontconfig_cjk_candidate() {
-                    candidates.push(path);
-                }
-                candidates.extend(
-                    [
-                        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-                        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-                        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-                    ]
-                    .into_iter()
-                    .map(std::path::PathBuf::from),
-                );
-                candidates
-            })
-            .clone()
+        static CANDIDATES: LazyLock<Vec<CjkCandidate>> = LazyLock::new(|| {
+            let mut candidates = Vec::new();
+            if let Some(candidate) = fontconfig_cjk_candidate() {
+                candidates.push(candidate);
+            }
+            candidates.extend(fallback_cjk_candidates());
+            candidates
+        });
+        CANDIDATES.clone()
     }
 }
 
+/// Noto Sans CJK is a TTC ordered JP, KR, SC, TC, HK (verified with
+/// `fc-scan`; `fc-match -f '%{file}\t%{index}'` reports index 2 for
+/// `lang=zh-cn`). Its Simplified Chinese face is index 2, while the
+/// WenQuanYi collections expose Simplified Chinese at index 0.
+#[cfg(any(not(windows), test))]
+fn fallback_cjk_candidates() -> Vec<CjkCandidate> {
+    const NOTO_SC_INDEX: u32 = 2;
+    [
+        (
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            NOTO_SC_INDEX,
+        ),
+        (
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            NOTO_SC_INDEX,
+        ),
+        (
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            NOTO_SC_INDEX,
+        ),
+        ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+        ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
+    ]
+    .into_iter()
+    .map(|(path, index)| CjkCandidate::new(path, index))
+    .collect()
+}
+
 #[cfg(not(windows))]
-fn fontconfig_cjk_candidate() -> Option<std::path::PathBuf> {
+fn fontconfig_cjk_candidate() -> Option<CjkCandidate> {
     let output = std::process::Command::new("fc-match")
         .args([
             "-f",
-            "%{file}\n",
+            "%{file}\t%{index}\n",
             "sans-serif:charset=4e2d:scalable=true:lang=zh-cn",
         ])
         .output()
@@ -328,12 +364,34 @@ fn fontconfig_cjk_candidate() -> Option<std::path::PathBuf> {
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let path = stdout.lines().next()?.trim();
-    if path.is_empty() {
+    parse_fontconfig_match(&stdout).filter(|candidate| candidate.path.is_file())
+}
+
+/// Parse the first complete `fc-match -f '%{file}\t%{index}'` line. A line
+/// without both fields is rejected instead of silently guessing face zero.
+#[cfg(any(not(windows), test))]
+fn parse_fontconfig_match(stdout: &str) -> Option<CjkCandidate> {
+    stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .find_map(|line| {
+            let (file, index) = line.split_once('\t')?;
+            let path = std::path::PathBuf::from(file.trim());
+            if path.as_os_str().is_empty() {
+                return None;
+            }
+            let index = index.trim().parse::<u32>().ok()?;
+            Some(CjkCandidate { path, index })
+        })
+}
+
+fn cjk_font_data(candidate: &CjkCandidate, bytes: Vec<u8>) -> Option<egui::FontData> {
+    if !is_sfnt_font(&bytes) {
         return None;
     }
-    let path = std::path::PathBuf::from(path);
-    path.is_file().then_some(path)
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = candidate.index;
+    Some(data)
 }
 
 fn is_sfnt_font(bytes: &[u8]) -> bool {
@@ -515,15 +573,12 @@ impl AgentApp {
                 "../../assets/Inter-Bold.ttf"
             ))),
         );
-        let cjk = cjk_candidates().into_iter().find_map(|path| {
-            let bytes = std::fs::read(path).ok()?;
-            is_sfnt_font(&bytes).then_some(bytes)
+        let cjk = cjk_candidates().into_iter().find_map(|candidate| {
+            let bytes = std::fs::read(&candidate.path).ok()?;
+            cjk_font_data(&candidate, bytes)
         });
-        if let Some(bytes) = cjk {
-            fonts.font_data.insert(
-                "cjk".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
+        if let Some(data) = cjk {
+            fonts.font_data.insert("cjk".to_owned(), Arc::new(data));
         }
         fonts.families.insert(
             egui::FontFamily::Name(std::sync::Arc::from("inter-semibold")),
@@ -742,6 +797,70 @@ mod tests {
         assert!(!is_sfnt_font(b"pcf"));
         assert!(!is_sfnt_font(b"%!PS"));
         assert!(!is_sfnt_font(b""));
+    }
+
+    #[test]
+    fn fontconfig_match_requires_file_and_face_index_fields() {
+        let parsed =
+            parse_fontconfig_match("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc\t2\n")
+                .expect("tab-separated fontconfig match");
+        assert_eq!(
+            parsed.path,
+            Path::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+        );
+        assert_eq!(parsed.index, 2);
+
+        let later_line =
+            parse_fontconfig_match("\nnot a match\nC:\\Windows\\Fonts\\msyh.ttc\t0\r\n")
+                .expect("later valid line");
+        assert_eq!(later_line.path, Path::new("C:\\Windows\\Fonts\\msyh.ttc"));
+        assert_eq!(later_line.index, 0);
+
+        assert!(
+            parse_fontconfig_match("/usr/share/fonts/just-a-path.ttc\n").is_none(),
+            "a missing face index must not silently default to zero"
+        );
+        assert!(parse_fontconfig_match("font.ttc\tnot-a-number\n").is_none());
+        assert!(parse_fontconfig_match("\n\n").is_none());
+    }
+
+    #[test]
+    fn cjk_font_data_uses_the_selected_ttc_face() {
+        let candidate = CjkCandidate::new("NotoSansCJK-Regular.ttc", 2);
+        let data =
+            cjk_font_data(&candidate, b"ttcf-rest-of-collection".to_vec()).expect("TTC font data");
+        assert_eq!(data.index, 2);
+        assert_eq!(data.font.as_ref(), b"ttcf-rest-of-collection");
+        assert!(cjk_font_data(&candidate, b"pcf-data".to_vec()).is_none());
+    }
+
+    #[test]
+    fn fallback_cjk_candidates_prefer_simplified_chinese_faces() {
+        let candidates = fallback_cjk_candidates();
+        let noto: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| {
+                candidate
+                    .path
+                    .to_string_lossy()
+                    .contains("NotoSansCJK-Regular.ttc")
+            })
+            .collect();
+        assert!(!noto.is_empty(), "Noto Sans CJK must remain a fallback");
+        for candidate in noto {
+            assert_eq!(
+                candidate.index, 2,
+                "Noto Sans CJK TTC index 2 is the Simplified Chinese face"
+            );
+        }
+        let wqy: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| candidate.path.to_string_lossy().contains("wqy-"))
+            .collect();
+        assert!(!wqy.is_empty(), "WenQuanYi must remain a fallback");
+        for candidate in wqy {
+            assert_eq!(candidate.index, 0);
+        }
     }
 
     fn relative_luminance(color: egui::Color32) -> f32 {

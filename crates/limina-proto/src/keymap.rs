@@ -884,26 +884,6 @@ pub struct Modifier {
     pub side: ModifierSide,
 }
 
-impl Modifier {
-    pub const fn pc_name(self) -> &'static str {
-        match self.role {
-            ModifierRole::Control => "Ctrl",
-            ModifierRole::Shift => "Shift",
-            ModifierRole::Alt => "Alt",
-            ModifierRole::Super => "Super",
-        }
-    }
-
-    pub const fn mac_name(self) -> &'static str {
-        match self.role {
-            ModifierRole::Control => "Control",
-            ModifierRole::Shift => "Shift",
-            ModifierRole::Alt => "Option",
-            ModifierRole::Super => "Command",
-        }
-    }
-}
-
 pub fn modifier(code: u16) -> Option<Modifier> {
     let (role, side) = match code {
         29 => (ModifierRole::Control, ModifierSide::Left),
@@ -917,38 +897,6 @@ pub fn modifier(code: u16) -> Option<Modifier> {
         _ => return None,
     };
     Some(Modifier { role, side })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MacModifier {
-    Control,
-    Shift,
-    Option,
-    Command,
-}
-
-/// Map a physical modifier role to the macOS key it represents.
-pub const fn mac_modifier(role: ModifierRole) -> MacModifier {
-    match role {
-        ModifierRole::Control => MacModifier::Control,
-        ModifierRole::Shift => MacModifier::Shift,
-        ModifierRole::Alt => MacModifier::Option,
-        ModifierRole::Super => MacModifier::Command,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModifierConvention {
-    Pc,
-    Mac,
-}
-
-/// Human-readable modifier name used by UI and configuration diagnostics.
-pub fn modifier_name(code: u16, convention: ModifierConvention) -> Option<&'static str> {
-    modifier(code).map(|modifier| match convention {
-        ModifierConvention::Pc => modifier.pc_name(),
-        ModifierConvention::Mac => modifier.mac_name(),
-    })
 }
 
 /// Resolve a human-readable key name to an `evdev` key code.
@@ -1428,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn modifier_habit_names_follow_pc_and_mac_conventions() {
+    fn modifier_identity_tracks_role_and_side() {
         assert_eq!(
             modifier(KEY_LEFTMETA),
             Some(Modifier {
@@ -1436,30 +1384,14 @@ mod tests {
                 side: ModifierSide::Left
             })
         );
-        assert_eq!(mac_modifier(ModifierRole::Super), MacModifier::Command);
-        assert_eq!(mac_modifier(ModifierRole::Alt), MacModifier::Option);
-        assert_eq!(mac_modifier(ModifierRole::Control), MacModifier::Control);
         assert_eq!(
-            modifier_name(KEY_LEFTMETA, ModifierConvention::Mac),
-            Some("Command")
+            modifier(KEY_RIGHTALT),
+            Some(Modifier {
+                role: ModifierRole::Alt,
+                side: ModifierSide::Right
+            })
         );
-        assert_eq!(
-            modifier_name(KEY_LEFTALT, ModifierConvention::Mac),
-            Some("Option")
-        );
-        assert_eq!(
-            modifier_name(KEY_RIGHTCTRL, ModifierConvention::Mac),
-            Some("Control")
-        );
-        assert_eq!(
-            modifier_name(KEY_LEFTSHIFT, ModifierConvention::Pc),
-            Some("Shift")
-        );
-        assert_eq!(
-            modifier_name(KEY_RIGHTMETA, ModifierConvention::Pc),
-            Some("Super")
-        );
-        assert_eq!(modifier_name(KEY_A, ModifierConvention::Pc), None);
+        assert_eq!(modifier(KEY_A), None);
     }
 
     #[test]

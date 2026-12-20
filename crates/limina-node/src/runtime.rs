@@ -1727,19 +1727,20 @@ mod runtime_event_tests {
     struct FakeHelper {
         handle: HelperHandle,
         apply: mpsc::Receiver<HelperCommand>,
-        critical: mpsc::UnboundedReceiver<HelperCommand>,
+        critical: mpsc::Receiver<HelperCommand>,
         warp: mpsc::Receiver<HelperCommand>,
     }
 
     fn fake_helper() -> FakeHelper {
         let (apply, apply_rx) = mpsc::channel(8);
-        let (critical, critical_rx) = mpsc::unbounded_channel();
+        let (critical, critical_rx) = mpsc::channel(crate::helper_bridge::CRITICAL_QUEUE);
         let (warp, warp_rx) = mpsc::channel(4);
         FakeHelper {
             handle: HelperHandle {
                 apply,
                 critical,
                 warp,
+                critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
             },
             apply: apply_rx,
             critical: critical_rx,
@@ -4519,6 +4520,66 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn network_leave_persistence_failure_is_reported() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let home = create_active_network(runtime, "home");
+        let path = node._dir.path().join("networks.toml");
+        std::fs::remove_file(&path).expect("remove networks file");
+        std::fs::create_dir(&path).expect("block networks path");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_network_leave(home.clone(), reply_tx).await;
+        let reply = reply_rx.await.expect("leave reply");
+        assert!(!reply.ok, "persistence failure must not report success");
+        assert_eq!(reply.code, Some(ReplyCode::PeerStoreFailed));
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        assert_eq!(state.active(), Some(home.as_str()));
+        assert!(
+            state.topology().is_some(),
+            "a failed leave must restore the in-memory active topology"
+        );
+    }
+
+    #[tokio::test]
+    async fn network_leave_peer_store_failure_rolls_back_both_stores() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let home = create_active_network(runtime, "home");
+        let (peer, cert) = valid_snapshot_identity(0xe4);
+        add_snapshot_peer(runtime, &home, peer, cert, "peer-e");
+        let networks = node._dir.path().join("networks.toml");
+        let peers = node._dir.path().join("peers.toml");
+        let _ = std::fs::remove_file(&peers);
+        std::fs::create_dir(&peers).expect("block peers path");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_network_leave(home.clone(), reply_tx).await;
+        let reply = reply_rx.await.expect("leave reply");
+        assert!(!reply.ok, "peer-store failure must not report success");
+        assert_eq!(reply.code, Some(ReplyCode::PeerStoreFailed));
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        assert_eq!(state.active(), Some(home.as_str()));
+        assert!(
+            state.topology().is_some(),
+            "peer-store failure must not clear the active topology"
+        );
+        drop(state);
+        let reloaded = limina_config::NetworkStore::load(&networks).expect("reload networks");
+        assert_eq!(
+            reloaded.active(),
+            Some(home.as_str()),
+            "failed leave must not become effective on disk after restart"
+        );
+    }
+
+    #[tokio::test]
     async fn newer_snapshot_removal_revokes_connected_member_state() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
@@ -4811,7 +4872,8 @@ mod runtime_event_tests {
             .network_state
             .lock()
             .expect("network state mutex")
-            .set_local_name(&local_name);
+            .set_local_name(&local_name)
+            .expect("persist local device name");
     }
 
     #[tokio::test]
@@ -11904,7 +11966,7 @@ mod runtime_event_tests {
 
     fn acking_helper() -> (HelperHandle, mpsc::UnboundedReceiver<&'static str>) {
         let (apply, _apply_rx) = mpsc::channel(8);
-        let (critical, mut critical_rx) = mpsc::unbounded_channel();
+        let (critical, mut critical_rx) = mpsc::channel(crate::helper_bridge::CRITICAL_QUEUE);
         let (warp, _warp_rx) = mpsc::channel(4);
         let (seen_tx, seen_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -11939,6 +12001,7 @@ mod runtime_event_tests {
                 apply,
                 critical,
                 warp,
+                critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
             },
             seen_rx,
         )

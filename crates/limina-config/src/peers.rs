@@ -122,6 +122,7 @@ fn address_port(address: &str) -> Option<u16> {
         })
 }
 
+#[derive(Clone)]
 pub struct PeerStore {
     path: PathBuf,
     peers: Vec<PeerRecord>,
@@ -351,6 +352,10 @@ impl PeerStore {
         lock_config_state(&self.path)
     }
 
+    pub fn persist(&self) -> Result<(), ConfigError> {
+        self.save()
+    }
+
     fn save(&self) -> Result<(), ConfigError> {
         let mut peers: Vec<&PeerRecord> = self.peers.iter().collect();
         peers.sort_by_key(|peer| peer.peer_id.0);
@@ -469,6 +474,7 @@ struct NetworksFile {
 
 /// Durable set of networks. At most one is active. Closed networks remain as
 /// tombstones so a stale invitation or snapshot cannot resurrect them.
+#[derive(Clone)]
 pub struct NetworkStore {
     path: PathBuf,
     active: Option<String>,
@@ -592,14 +598,18 @@ impl NetworkStore {
 
     pub fn remove(&mut self, id: &str) -> Result<bool, ConfigError> {
         let _lock = lock_config_state(&self.path)?;
+        let previous = self.networks.clone();
+        let previous_active = self.active.clone();
         let before = self.networks.len();
         self.networks.retain(|network| network.id != id);
         let removed = self.networks.len() != before;
         if self.active.as_deref() == Some(id) {
             self.active = None;
         }
-        if removed {
-            self.save()?;
+        if removed && let Err(err) = self.save() {
+            self.networks = previous;
+            self.active = previous_active;
+            return Err(err);
         }
         Ok(removed)
     }
@@ -651,6 +661,10 @@ impl NetworkStore {
             }
         }
         Ok(())
+    }
+
+    pub fn persist(&self) -> Result<(), ConfigError> {
+        self.save()
     }
 
     fn save(&self) -> Result<(), ConfigError> {

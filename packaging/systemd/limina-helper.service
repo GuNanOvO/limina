@@ -14,7 +14,7 @@ Type=notify
 # The helper only owns device fds and uinput; let SIGTERM run the cleanup
 # path, but do not let a wedged shutdown block upgrades.
 TimeoutStopSec=3s
-ExecStart=/usr/local/libexec/limina-helper --socket /run/limina-helper/helper.sock --require-exe /usr/local/bin/liminad --require-user limina --require-unit /system.slice/limina-system.service
+ExecStart=/usr/libexec/limina-helper --socket /run/limina-helper/helper.sock --require-exe /usr/bin/liminad --require-user limina --require-unit /system.slice/limina-system.service
 Restart=on-failure
 RestartSec=2
 User=limina-helper

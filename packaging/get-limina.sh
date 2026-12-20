@@ -20,8 +20,10 @@ done
 
 value_from_os_release() {
     key=$1
-    if [ -r /etc/os-release ]; then
-        sed -n "s/^${key}=//p" /etc/os-release | head -n 1 | tr -d '"'
+    os_release=${LIMINA_TEST_OS_RELEASE:-/etc/os-release}
+    if [ -r "$os_release" ]; then
+        sed -n "s/^${key}=//p" "$os_release" | head -n 1 \
+            | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//"
     fi
 }
 
@@ -52,10 +54,15 @@ case "$ID_VALUE" in
     steamos) family=steamos ;;
 esac
 
-case "$(uname -m)" in
+MACHINE=${LIMINA_TEST_MACHINE:-$(uname -m)}
+case "$MACHINE" in
     x86_64|amd64) DEB_ARCH=amd64; RPM_ARCH=x86_64; ARCH_ARCH=x86_64 ;;
-    aarch64|arm64) DEB_ARCH=arm64; RPM_ARCH=aarch64; ARCH_ARCH=aarch64 ;;
-    *) printf 'get-limina: unsupported architecture: %s\n' "$(uname -m)" >&2; exit 1 ;;
+    aarch64|arm64)
+        printf 'get-limina: release packages for %s are not published; assets are amd64 (x86_64) only.\n' "$MACHINE" >&2
+        printf 'Build a package from source on this host with packaging/nfpm/build.sh, or use an amd64 machine.\n' >&2
+        exit 1
+        ;;
+    *) printf 'get-limina: unsupported architecture: %s\n' "$MACHINE" >&2; exit 1 ;;
 esac
 
 if [ -z "$VERSION" ]; then

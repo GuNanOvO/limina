@@ -783,6 +783,29 @@ mod tests {
     }
 
     #[test]
+    fn calibration_cues_are_left_to_the_interactive_overlay() {
+        let cue = VisualCue::calibration(
+            6,
+            0,
+            Side::Left,
+            limina_ipc::VisualCalibration {
+                session: 0,
+                start: 200,
+                end: 800,
+                cursor: Some(500),
+                peer_start: None,
+                peer_end: None,
+            },
+        );
+        let (rect, data) = render(&cue, 0);
+        assert!(
+            data.iter().all(|byte| *byte == 0),
+            "calibration is drawn by the interactive agent overlay, not the passive cue"
+        );
+        assert!(rect.width > 0 && rect.height > 0);
+    }
+
+    #[test]
     fn edge_flash_draws_only_requested_side_in_accent_cyan() {
         let cue = VisualCue::edge_flash(1, 0, Side::Left);
         let (rect, data) = render(&cue, 100);

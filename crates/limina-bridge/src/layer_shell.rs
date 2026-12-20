@@ -2708,6 +2708,51 @@ mod tests {
     }
 
     #[test]
+    fn calibration_draws_protected_edge_band_and_laser() {
+        let width = 120;
+        let height = 90;
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let cue = VisualCue::calibration(
+            1,
+            0,
+            CueSide::Left,
+            limina_ipc::VisualCalibration {
+                session: 0,
+                start: 200,
+                end: 800,
+                cursor: Some(500),
+                peer_start: None,
+                peer_end: None,
+            },
+        );
+        draw_calibration(&mut pixels, width, height, &cue);
+        let band = pixel(&pixels, width, 2, 45);
+        assert!((band >> 24) > 0, "band must be visible");
+        let laser = pixel(&pixels, width, 10, 45);
+        assert!((laser >> 24) > 0, "laser must be visible");
+        assert_eq!(
+            pixel(&pixels, width, 60, 5),
+            0,
+            "calibration must not paint outside its band and laser"
+        );
+
+        let mut without_cursor = cue;
+        without_cursor
+            .calibration
+            .as_mut()
+            .expect("calibration payload")
+            .cursor = None;
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        draw_calibration(&mut pixels, width, height, &without_cursor);
+        assert!((pixel(&pixels, width, 2, 45) >> 24) > 0);
+        assert_eq!(
+            pixel(&pixels, width, 10, 20),
+            0,
+            "without a cursor no laser is painted"
+        );
+    }
+
+    #[test]
     fn calibration_uses_the_single_accent() {
         assert_eq!(
             (

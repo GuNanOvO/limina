@@ -86,7 +86,9 @@ fn system_control_socket_present() -> bool {
     // example the tray autostarts before the first-run setup). Prefer the
     // system path whenever the packaged unit is installed, otherwise a
     // graphical bootstrap would get stuck on the per-user development path.
+    // Packages install vendor units under /usr/lib; source installs use /etc.
     std::path::Path::new("/run/limina/control.sock").exists()
+        || std::path::Path::new("/usr/lib/systemd/system/limina-system.service").exists()
         || std::path::Path::new("/etc/systemd/system/limina-system.service").exists()
 }
 

@@ -4799,6 +4799,12 @@ mod tests {
         )
         .expect("link plan")
         .expect("link action");
+        assert_eq!(
+            topology.revision(),
+            link_base,
+            "planning an edit must not mutate the rendered topology"
+        );
+        assert!(topology.edges().is_empty());
         match link {
             Action::SetTopology {
                 topology,

@@ -104,8 +104,11 @@ signing certificate.
 From a tarball/source tree:
 
 ```bash
-sudo ./packaging/install.sh
+./packaging/install.sh
 ```
+
+The script builds as the invoking desktop user and asks for `sudo` only to
+install system files; run it as root and it exits with instructions.
 
 Or build the three native packages and a local APT repository from the single
 nfpm config (requires nfpm v2.49+ and a release build):
@@ -146,7 +149,7 @@ through `limina-setup --autostart on|off`; enabled units start at the next
 login, disabling does not interrupt the current session. The agent unit runs
 `ExecStopPost` to stop the bridge if the tray crashes or is killed.
 Both desktop entries have no `OnlyShowIn` restriction, so they also work on
-GNOME, wlroots, and plain X11 sessions. `/usr/local/bin/limina-setup` is the explicit privileged setup step:
+GNOME, wlroots, and plain X11 sessions. `/usr/bin/limina-setup` is the explicit privileged setup step:
 it writes the common node configuration, installs the KWin edge plugin for KDE
 Plasma, enables the bundled GNOME Shell extension on GNOME, and starts the
 system daemon/helper plus the user tray/bridge. The

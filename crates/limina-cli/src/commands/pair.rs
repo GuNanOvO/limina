@@ -34,37 +34,6 @@ pub(crate) async fn pair_command(socket: &Path, action: Option<PairCommand>) -> 
                 Err(err) => fail_for(json, err),
             }
         }
-        Some(PairCommand::Connect {
-            connect,
-            code,
-            code_stdin,
-            name,
-            intent,
-            network_id,
-            network_name,
-            expected_peer_id,
-            expected_session_id,
-            json,
-        }) => match default_pair_address(&connect)
-            .and_then(|connect| resolve_pair_code(code, code_stdin).map(|code| (connect, code)))
-            .and_then(|(connect, code)| {
-                build_pair_connect_request(
-                    connect,
-                    code,
-                    name,
-                    PairConnectOptions {
-                        intent,
-                        network_id,
-                        network_name,
-                        expected_peer_id,
-                        expected_session_id,
-                    },
-                    None,
-                )
-            }) {
-            Ok(command) => send_reply(socket, &command, json),
-            Err(err) => fail_for(json, err),
-        },
         Some(PairCommand::Join {
             address,
             join_code,
@@ -908,50 +877,6 @@ mod tests {
                 ..
             } if listen == "127.0.0.1:0"
         ));
-        let CommandLine::Pair {
-            action:
-                Some(PairCommand::Connect {
-                    connect,
-                    code,
-                    code_stdin,
-                    name,
-                    json: false,
-                    ..
-                }),
-            ..
-        } = parse_cli(&[
-            "limina",
-            "pair",
-            "connect",
-            "--connect",
-            "192.0.2.20:7382",
-            "--code",
-            "12345678",
-            "--name",
-            "laptop",
-        ])
-        else {
-            panic!("pair connect");
-        };
-        assert_eq!(connect, "192.0.2.20:7382");
-        assert_eq!(code.as_deref(), Some("12345678"));
-        assert!(!code_stdin);
-        assert_eq!(name.as_deref(), Some("laptop"));
-        assert!(matches!(
-            parse_cli(&[
-                "limina",
-                "pair",
-                "connect",
-                "--connect",
-                "192.0.2.20:7382",
-                "--code",
-                "12345678",
-            ]),
-            CommandLine::Pair {
-                action: Some(PairCommand::Connect { name: None, .. }),
-                ..
-            }
-        ));
         assert!(matches!(
             parse_cli(&["limina", "pair", "cancel"]),
             CommandLine::Pair {
@@ -1533,24 +1458,6 @@ mod tests {
         assert_eq!(network_id, None);
         assert_eq!(network_name.as_deref(), Some("Home"));
 
-        let CommandLine::Pair {
-            action: Some(PairCommand::Connect { intent, .. }),
-            ..
-        } = parse_cli(&[
-            "limina",
-            "pair",
-            "connect",
-            "--connect",
-            "192.0.2.20:7382",
-            "--code",
-            "12345678",
-            "--intent",
-            "auto",
-        ])
-        else {
-            panic!("pair connect intent flags");
-        };
-        assert_eq!(intent, Some(PairIntentArg::Auto));
         assert!(
             Cli::try_parse_from([
                 "limina",

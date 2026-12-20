@@ -1922,12 +1922,13 @@ mod lock_tests {
         use tokio::sync::oneshot;
 
         let (apply, mut apply_rx) = tokio::sync::mpsc::channel(4);
-        let (critical, _critical_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (critical, _critical_rx) = tokio::sync::mpsc::channel(8);
         let (warp, _warp_rx) = tokio::sync::mpsc::channel(1);
         let helper = Some(HelperHandle {
             apply,
             critical,
             warp,
+            critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
         });
         let sent = Arc::new(AtomicBool::new(false));
         let sent_flag = Arc::clone(&sent);
@@ -1973,12 +1974,13 @@ mod lock_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let (apply, mut apply_rx) = tokio::sync::mpsc::channel(4);
-        let (critical, _critical_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (critical, _critical_rx) = tokio::sync::mpsc::channel(8);
         let (warp, _warp_rx) = tokio::sync::mpsc::channel(1);
         let helper = Some(HelperHandle {
             apply,
             critical,
             warp,
+            critical_retry: Arc::new(crate::helper_bridge::CriticalRetry::default()),
         });
         let receiver = tokio::spawn(async move {
             let command = apply_rx.recv().await.expect("ReleaseAllAck queued");

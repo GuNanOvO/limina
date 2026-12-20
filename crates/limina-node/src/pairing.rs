@@ -2326,6 +2326,82 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn mutually_removed_peers_can_repair_same_network_and_converge_topology() {
+        let inviter_dir = tempfile::tempdir().expect("inviter tempdir");
+        let inviter = service(inviter_dir.path()).await;
+        let network_id = inviter
+            .networks
+            .lock()
+            .expect("network state mutex")
+            .create_active("Shared")
+            .expect("active network");
+
+        let joiner_dir = tempfile::tempdir().expect("joiner tempdir");
+        let joiner = service(joiner_dir.path()).await;
+        let target = PairingTarget::JoinActiveNetwork {
+            network_id: network_id.clone(),
+        };
+        let (address, code) = start_reply(&inviter, target.clone()).await;
+        let first = joiner
+            .connect_with_target(&address, &code, None, None, None, target.clone())
+            .await;
+        assert!(first.ok, "initial pairing failed: {first:?}");
+
+        // Simulate each side removing the other while they are not connected.
+        inviter
+            .networks
+            .lock()
+            .expect("network state mutex")
+            .remove_member(joiner.local)
+            .expect("remove joiner");
+        inviter
+            .store
+            .lock()
+            .expect("peer store")
+            .remove_in(&network_id, joiner.local)
+            .expect("remove joiner pin");
+        joiner
+            .networks
+            .lock()
+            .expect("network state mutex")
+            .remove_member(inviter.local)
+            .expect("remove inviter");
+        joiner
+            .store
+            .lock()
+            .expect("peer store")
+            .remove_in(&network_id, inviter.local)
+            .expect("remove inviter pin");
+
+        let (address, code) = start_reply(&inviter, target.clone()).await;
+        let repaired = joiner
+            .connect_with_target(&address, &code, None, None, None, target)
+            .await;
+        assert!(repaired.ok, "re-pairing failed: {repaired:?}");
+        for (service, peer) in [(&inviter, joiner.local), (&joiner, inviter.local)] {
+            let state = service.networks.lock().expect("network state mutex");
+            let nodes = state
+                .topology()
+                .expect("topology")
+                .nodes()
+                .iter()
+                .map(|node| node.peer)
+                .collect::<HashSet<_>>();
+            assert!(
+                nodes.contains(&peer),
+                "topology did not converge for {peer:?}"
+            );
+            assert!(
+                service
+                    .store
+                    .lock()
+                    .expect("peer store")
+                    .contains_in(&network_id, peer)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn different_networks_follow_explicit_intent_and_reject_conflicts() {
         let inviter_dir = tempfile::tempdir().expect("inviter tempdir");
         let inviter = service(inviter_dir.path()).await;

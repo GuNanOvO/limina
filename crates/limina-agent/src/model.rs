@@ -361,6 +361,39 @@ impl CalibrationUi {
     }
 }
 
+/// Stable identity of the connection-issue banner contents. A dismissal only
+/// suppresses the exact errors it was shown for: changing the timestamp or any
+/// diagnostic field makes the banner visible again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeerErrorIdentity {
+    pub(crate) timestamp_ms: u64,
+    pub(crate) code: limina_proto::PeerErrorCode,
+    pub(crate) peer_id: Option<String>,
+    pub(crate) peer_version: Option<String>,
+    pub(crate) local_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SyncErrorIdentity {
+    pub(crate) timestamp_ms: u64,
+    pub(crate) code: String,
+    pub(crate) peer_id: Option<String>,
+    pub(crate) epoch: Option<u64>,
+    pub(crate) detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConnectionIssueFingerprint {
+    pub(crate) last_peer: Option<PeerErrorIdentity>,
+    pub(crate) network_sync: Option<SyncErrorIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DismissedConnectionIssue {
+    pub(crate) fingerprint: ConnectionIssueFingerprint,
+    pub(crate) dismissed_at: Instant,
+}
+
 #[derive(Debug, Clone)]
 pub struct Model {
     pub server: ServerState,
@@ -415,6 +448,9 @@ pub struct Model {
     /// calibration overlay temporarily resizes the same native window.
     pub normal_window_size: [f32; 2],
     pub(crate) calibration: CalibrationUi,
+    /// Dismissed connection-issue banner. The error snapshots stay in
+    /// `server.status` for diagnostics; only the banner is suppressed.
+    pub(crate) dismissed_connection_issue: Option<DismissedConnectionIssue>,
 }
 
 pub(crate) fn pretty_key(name: &str) -> String {
@@ -1306,6 +1342,7 @@ impl Default for Model {
             topology_reset_revision: None,
             normal_window_size: [620.0, 760.0],
             calibration: CalibrationUi::default(),
+            dismissed_connection_issue: None,
         }
     }
 }
