@@ -13,7 +13,7 @@ use super::AgentApp;
 use super::icons;
 use super::theme::{
     BODY_SIZE, CORNER_RADIUS, SECONDARY_SIZE, VERSION, body, border, canvas, card_bg, display,
-    error_tone, focus_ring, label, modal_content_width, modal_frame, paint_focus_ring,
+    error_soft, error_tone, focus_ring, label, modal_content_width, modal_frame, paint_focus_ring,
     request_initial_focus, reset_initial_focus, scrim, secondary, semibold, semibold_family,
     set_modal_focus_trap,
 };
@@ -47,14 +47,14 @@ pub(crate) fn danger_button(
             visuals.widgets.inactive.weak_bg_fill = canvas();
             visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, error_tone());
             visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, error_tone());
-            visuals.widgets.hovered.bg_fill = error_tone();
-            visuals.widgets.hovered.weak_bg_fill = error_tone();
+            visuals.widgets.hovered.bg_fill = error_soft();
+            visuals.widgets.hovered.weak_bg_fill = error_soft();
             visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, error_tone());
-            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, canvas());
-            visuals.widgets.active.bg_fill = error_tone();
-            visuals.widgets.active.weak_bg_fill = error_tone();
-            visuals.widgets.active.bg_stroke = egui::Stroke::new(3.0_f32, focus_ring());
-            visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, canvas());
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, error_tone());
+            visuals.widgets.active.bg_fill = error_soft();
+            visuals.widgets.active.weak_bg_fill = error_soft();
+            visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, focus_ring());
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, error_tone());
             ui.style_mut().visuals = visuals;
             ui.add(
                 egui::Button::new(button_text)

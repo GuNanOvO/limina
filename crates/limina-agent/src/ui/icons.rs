@@ -112,10 +112,6 @@ pub(crate) fn font(size: f32) -> egui::FontId {
     egui::FontId::new(size, family())
 }
 
-pub(crate) fn rich(icon: Glyph, size: f32, color: egui::Color32) -> egui::RichText {
-    egui::RichText::new(icon.ch()).font(font(size)).color(color)
-}
-
 /// Split a leading icon glyph from a label. Buttons paint the icon with the
 /// dedicated icon family, so the readable text stays clean for layout and
 /// accessibility.
@@ -159,13 +155,24 @@ pub(crate) fn labelled(
     font: egui::FontId,
     color: egui::Color32,
 ) -> egui::WidgetText {
+    labelled_tone(icon, color, text, size, font, color)
+}
+
+pub(crate) fn labelled_tone(
+    icon: Glyph,
+    icon_color: egui::Color32,
+    text: &str,
+    size: f32,
+    font: egui::FontId,
+    text_color: egui::Color32,
+) -> egui::WidgetText {
     let mut job = egui::text::LayoutJob::default();
     job.append(
         icon.ch(),
         0.0,
         egui::TextFormat {
             font_id: self::font(size),
-            color,
+            color: icon_color,
             ..Default::default()
         },
     );
@@ -174,7 +181,7 @@ pub(crate) fn labelled(
         0.0,
         egui::TextFormat {
             font_id: font.clone(),
-            color,
+            color: text_color,
             ..Default::default()
         },
     );
@@ -183,7 +190,7 @@ pub(crate) fn labelled(
         0.0,
         egui::TextFormat {
             font_id: font,
-            color,
+            color: text_color,
             ..Default::default()
         },
     );

@@ -45,6 +45,7 @@ pub(crate) struct ThemeTokens {
     pub(crate) selection_bg: egui::Color32,
     pub(crate) on_accent: egui::Color32,
     pub(crate) error: egui::Color32,
+    pub(crate) error_soft: egui::Color32,
     pub(crate) success: egui::Color32,
     pub(crate) divider: egui::Color32,
     pub(crate) border: egui::Color32,
@@ -73,6 +74,7 @@ impl ThemeTokens {
         selection_bg: egui::Color32::from_rgb(251, 240, 242),
         on_accent: egui::Color32::from_rgb(17, 17, 17),
         error: egui::Color32::from_rgb(157, 38, 44),
+        error_soft: egui::Color32::from_rgb(250, 235, 235),
         success: egui::Color32::from_rgb(30, 107, 58),
         divider: egui::Color32::from_rgb(224, 227, 232),
         border: egui::Color32::from_black_alpha(20),
@@ -99,6 +101,7 @@ impl ThemeTokens {
         selection_bg: egui::Color32::from_rgb(58, 37, 43),
         on_accent: egui::Color32::from_rgb(26, 17, 20),
         error: egui::Color32::from_rgb(255, 154, 154),
+        error_soft: egui::Color32::from_rgb(59, 35, 38),
         success: egui::Color32::from_rgb(143, 217, 168),
         divider: egui::Color32::from_rgb(56, 53, 59),
         border: egui::Color32::from_rgba_premultiplied(26, 26, 26, 26),
@@ -179,6 +182,9 @@ pub(crate) fn on_accent() -> egui::Color32 {
 }
 pub(crate) fn error_tone() -> egui::Color32 {
     tokens().error
+}
+pub(crate) fn error_soft() -> egui::Color32 {
+    tokens().error_soft
 }
 pub(crate) fn success() -> egui::Color32 {
     tokens().success
@@ -920,6 +926,16 @@ mod tests {
                 contrast_ratio(tokens.ink, tokens.selection_bg) >= 4.5,
                 "selected text is {:.2}:1",
                 contrast_ratio(tokens.ink, tokens.selection_bg)
+            );
+            assert!(
+                contrast_ratio(tokens.error, tokens.error_soft) >= 4.5,
+                "danger text on danger hover is {:.2}:1",
+                contrast_ratio(tokens.error, tokens.error_soft)
+            );
+            assert!(
+                contrast_ratio(tokens.focus_ring, tokens.error_soft) >= 3.0,
+                "focus ring on danger hover is {:.2}:1",
+                contrast_ratio(tokens.focus_ring, tokens.error_soft)
             );
         }
     }

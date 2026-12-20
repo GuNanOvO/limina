@@ -709,6 +709,17 @@ pub(crate) fn pending_indicator(ui: &mut egui::Ui) {
     ui.label(secondary(t(Key::CommonWorking)));
 }
 
+fn banner_label(icon: Option<(Glyph, egui::Color32)>, text: &str) -> egui::WidgetText {
+    let font = egui::FontId::proportional(BODY_SIZE);
+    match icon {
+        Some((glyph, tone)) => icons::labelled_tone(glyph, tone, text, BODY_SIZE, font, ink()),
+        None => egui::RichText::new(text)
+            .size(BODY_SIZE)
+            .color(ink())
+            .into(),
+    }
+}
+
 fn layout_warning_banner(ui: &mut egui::Ui) {
     egui::Frame::new()
         .fill(card_bg())
@@ -717,14 +728,11 @@ fn layout_warning_banner(ui: &mut egui::Ui) {
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(icons::rich(Glyph::Warning, BODY_SIZE, accent()));
-                ui.label(
-                    egui::RichText::new(t(Key::StatusLayoutWarning))
-                        .size(BODY_SIZE)
-                        .color(ink()),
-                );
-            });
+            let content = banner_label(
+                Some((Glyph::Warning, accent())),
+                t(Key::StatusLayoutWarning),
+            );
+            ui.add(egui::Label::new(content).wrap());
         });
 }
 
@@ -737,14 +745,8 @@ fn status_notice_banner(ui: &mut egui::Ui, text: &str, urgent: bool) {
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                if urgent {
-                    ui.label(icons::rich(Glyph::Warning, BODY_SIZE, tone));
-                }
-                ui.add(
-                    egui::Label::new(egui::RichText::new(text).size(BODY_SIZE).color(ink())).wrap(),
-                );
-            });
+            let icon = urgent.then_some((Glyph::Warning, tone));
+            ui.add(egui::Label::new(banner_label(icon, text)).wrap());
         });
 }
 
@@ -883,14 +885,11 @@ fn connection_issue_notice_banner(ui: &mut egui::Ui, text: &str) -> bool {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
-                ui.label(icons::rich(Glyph::Warning, BODY_SIZE, tone));
                 let text_width = (ui.available_width() - 30.0).max(1.0);
                 ui.scope(|ui| {
                     ui.set_max_width(text_width);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(text).size(BODY_SIZE).color(ink()))
-                            .wrap(),
-                    );
+                    let content = banner_label(Some((Glyph::Warning, tone)), text);
+                    ui.add(egui::Label::new(content).wrap());
                 });
                 dismissed = connection_issue_dismiss_button(ui, tone);
             });
@@ -899,16 +898,22 @@ fn connection_issue_notice_banner(ui: &mut egui::Ui, text: &str) -> bool {
 }
 
 fn connection_issue_dismiss_button(ui: &mut egui::Ui, tone: egui::Color32) -> bool {
-    let size = egui::vec2(24.0, 24.0);
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let line_height = ui.fonts(|fonts| {
+        fonts
+            .row_height(&egui::FontId::proportional(BODY_SIZE))
+            .max(fonts.row_height(&icons::font(BODY_SIZE)))
+    });
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, line_height), egui::Sense::hover());
+    let hit_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 24.0));
     let response = ui.interact(
-        rect,
+        hit_rect,
         egui::Id::new("connection-issue-dismiss"),
         egui::Sense::click(),
     );
     let hovered = response.hovered() || response.has_focus();
     if hovered {
-        ui.painter().rect_filled(rect, RECT_RADIUS, accent_soft());
+        ui.painter()
+            .rect_filled(hit_rect, RECT_RADIUS, accent_soft());
     }
     icons::paint(
         ui.painter(),
