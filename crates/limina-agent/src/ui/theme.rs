@@ -592,7 +592,7 @@ fn fallback_cjk_candidates() -> Vec<CjkCandidate> {
     .collect()
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 fn fallback_cjk_bold_candidates() -> Vec<CjkCandidate> {
     const NOTO_SC_INDEX: u32 = 2;
     [
