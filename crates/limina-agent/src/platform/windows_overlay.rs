@@ -185,10 +185,6 @@ struct Overlay {
 }
 
 impl Overlay {
-    fn apply(&mut self, cue: &VisualCue) -> bool {
-        self.start(cue)
-    }
-
     fn start(&mut self, cue: &VisualCue) -> bool {
         self.hide();
         let Some(rect) = target_monitor_rect(cue.output) else {
