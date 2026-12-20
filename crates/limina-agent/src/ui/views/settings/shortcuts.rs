@@ -5,6 +5,7 @@ use crate::model::{
     Action, Model, ReceiverSettings, ShortcutCapture, ShortcutRow, View, pretty_key,
     shortcut_row_errors_with_emergency,
 };
+use crate::ui::icons;
 use crate::ui::theme::*;
 use crate::ui::{AgentApp, ShortcutSettingsTab};
 
@@ -1229,6 +1230,7 @@ fn emergency_modal_tab(ui: &mut egui::Ui, model: &mut Model) {
             egui::ComboBox::from_id_salt("shortcut-emergency-trigger-mode")
                 .selected_text(mode_label)
                 .width(150.0)
+                .icon(icons::combo_icon)
                 .show_ui(ui, |ui| {
                     AgentApp::style_combo(ui);
                     for (value, label) in [

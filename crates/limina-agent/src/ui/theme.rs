@@ -61,56 +61,56 @@ pub(crate) struct ThemeTokens {
 
 impl ThemeTokens {
     pub(crate) const LIGHT: Self = Self {
-        canvas: egui::Color32::from_rgb(247, 248, 249),
+        canvas: egui::Color32::from_rgb(250, 251, 253),
         topbar: egui::Color32::from_rgb(255, 255, 255),
         card: egui::Color32::from_rgb(255, 255, 255),
-        hover: egui::Color32::from_rgb(239, 243, 245),
-        ink: egui::Color32::from_rgb(17, 20, 23),
-        muted: egui::Color32::from_rgb(88, 98, 106),
-        accent: egui::Color32::from_rgb(11, 114, 133),
-        accent_dark: egui::Color32::from_rgb(21, 94, 117),
-        accent_soft: egui::Color32::from_rgb(232, 244, 247),
-        selection_bg: egui::Color32::from_rgb(201, 233, 239),
-        on_accent: egui::Color32::from_rgb(255, 255, 255),
-        error: egui::Color32::from_rgb(180, 35, 24),
-        success: egui::Color32::from_rgb(5, 118, 71),
-        divider: egui::Color32::from_rgb(228, 232, 235),
-        border: egui::Color32::from_rgb(211, 217, 222),
+        hover: egui::Color32::from_rgb(245, 238, 241),
+        ink: egui::Color32::from_rgb(17, 17, 17),
+        muted: egui::Color32::from_rgb(88, 82, 85),
+        accent: egui::Color32::from_rgb(199, 90, 107),
+        accent_dark: egui::Color32::from_rgb(158, 53, 71),
+        accent_soft: egui::Color32::from_rgb(251, 240, 242),
+        selection_bg: egui::Color32::from_rgb(251, 240, 242),
+        on_accent: egui::Color32::from_rgb(17, 17, 17),
+        error: egui::Color32::from_rgb(157, 38, 44),
+        success: egui::Color32::from_rgb(30, 107, 58),
+        divider: egui::Color32::from_rgb(224, 227, 232),
+        border: egui::Color32::from_black_alpha(20),
         dot_grid: egui::Color32::from_black_alpha(20),
         scrim: egui::Color32::from_black_alpha(128),
-        focus_ring: egui::Color32::from_rgb(11, 114, 133),
-        disabled_bg: egui::Color32::from_rgb(237, 240, 242),
-        disabled_text: egui::Color32::from_rgb(112, 122, 130),
-        outline_outer: egui::Color32::from_rgb(198, 207, 214),
+        focus_ring: egui::Color32::from_rgb(158, 53, 71),
+        disabled_bg: egui::Color32::from_rgb(229, 224, 226),
+        disabled_text: egui::Color32::from_rgb(122, 115, 118),
+        outline_outer: egui::Color32::from_rgb(205, 208, 214),
         outline_inner: egui::Color32::from_rgb(255, 255, 255),
-        outline_outer_unfocused: egui::Color32::from_rgb(223, 228, 232),
-        outline_inner_unfocused: egui::Color32::from_rgb(247, 248, 249),
+        outline_outer_unfocused: egui::Color32::from_rgb(225, 228, 233),
+        outline_inner_unfocused: egui::Color32::from_rgb(250, 251, 253),
     };
     pub(crate) const DARK: Self = Self {
-        canvas: egui::Color32::from_rgb(15, 18, 20),
-        topbar: egui::Color32::from_rgb(21, 25, 28),
-        card: egui::Color32::from_rgb(26, 31, 35),
-        hover: egui::Color32::from_rgb(36, 44, 49),
-        ink: egui::Color32::from_rgb(238, 242, 244),
-        muted: egui::Color32::from_rgb(167, 176, 182),
-        accent: egui::Color32::from_rgb(34, 211, 238),
-        accent_dark: egui::Color32::from_rgb(103, 232, 249),
-        accent_soft: egui::Color32::from_rgb(13, 44, 51),
-        selection_bg: egui::Color32::from_rgb(16, 74, 85),
-        on_accent: egui::Color32::from_rgb(4, 20, 22),
-        error: egui::Color32::from_rgb(253, 162, 155),
-        success: egui::Color32::from_rgb(108, 233, 166),
-        divider: egui::Color32::from_rgb(42, 48, 53),
-        border: egui::Color32::from_rgb(47, 55, 61),
+        canvas: egui::Color32::from_rgb(18, 18, 21),
+        topbar: egui::Color32::from_rgb(27, 26, 30),
+        card: egui::Color32::from_rgb(36, 34, 39),
+        hover: egui::Color32::from_rgb(47, 41, 44),
+        ink: egui::Color32::from_rgb(245, 242, 244),
+        muted: egui::Color32::from_rgb(190, 184, 187),
+        accent: egui::Color32::from_rgb(231, 144, 160),
+        accent_dark: egui::Color32::from_rgb(242, 169, 182),
+        accent_soft: egui::Color32::from_rgb(58, 37, 43),
+        selection_bg: egui::Color32::from_rgb(58, 37, 43),
+        on_accent: egui::Color32::from_rgb(26, 17, 20),
+        error: egui::Color32::from_rgb(255, 154, 154),
+        success: egui::Color32::from_rgb(143, 217, 168),
+        divider: egui::Color32::from_rgb(56, 53, 59),
+        border: egui::Color32::from_rgba_premultiplied(26, 26, 26, 26),
         dot_grid: egui::Color32::from_rgba_premultiplied(22, 22, 22, 22),
         scrim: egui::Color32::from_black_alpha(180),
-        focus_ring: egui::Color32::from_rgb(34, 211, 238),
-        disabled_bg: egui::Color32::from_rgb(36, 43, 48),
-        disabled_text: egui::Color32::from_rgb(139, 150, 157),
-        outline_outer: egui::Color32::from_rgb(52, 61, 67),
-        outline_inner: egui::Color32::from_rgb(75, 85, 92),
-        outline_outer_unfocused: egui::Color32::from_rgb(30, 37, 42),
-        outline_inner_unfocused: egui::Color32::from_rgb(40, 47, 52),
+        focus_ring: egui::Color32::from_rgb(231, 144, 160),
+        disabled_bg: egui::Color32::from_rgb(51, 45, 48),
+        disabled_text: egui::Color32::from_rgb(138, 131, 134),
+        outline_outer: egui::Color32::from_rgb(46, 44, 49),
+        outline_inner: egui::Color32::from_rgb(76, 72, 78),
+        outline_outer_unfocused: egui::Color32::from_rgb(26, 25, 29),
+        outline_inner_unfocused: egui::Color32::from_rgb(56, 53, 59),
     };
 }
 
@@ -925,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_a_tokens_use_micro_bevels_hairlines_and_a_single_accent() {
+    fn theme_tokens_use_micro_bevels_hairlines_and_a_single_accent() {
         assert_eq!(CORNER_RADIUS, 2);
         assert_eq!(RECT_RADIUS, 2.0);
         assert_eq!(HAIRLINE, 1.0);
@@ -933,7 +933,7 @@ mod tests {
             assert!(tokens.dot_grid.a() > 0);
             assert_ne!(tokens.dot_grid, tokens.canvas);
             assert_ne!(tokens.accent, tokens.accent_dark);
-            assert_eq!(tokens.accent.r(), tokens.focus_ring.r());
+            assert!(tokens.focus_ring == tokens.accent || tokens.focus_ring == tokens.accent_dark);
             assert!(tokens.border.a() > 0);
         }
         let visuals = AgentApp::visuals();
@@ -976,6 +976,8 @@ mod tests {
             Glyph::Wrench,
             Glyph::Trash,
             Glyph::SignOut,
+            Glyph::CaretDown,
+            Glyph::CaretUp,
         ];
         for glyph in variants {
             let ch = glyph.ch().chars().next().expect("glyph char");

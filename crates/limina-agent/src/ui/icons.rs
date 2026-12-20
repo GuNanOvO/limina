@@ -31,11 +31,13 @@ pub(crate) enum Glyph {
     Wrench,
     Trash,
     SignOut,
+    CaretDown,
+    CaretUp,
 }
 
 impl Glyph {
     pub(crate) fn from_ch(ch: char) -> Option<Self> {
-        const ALL: [Glyph; 21] = [
+        const ALL: [Glyph; 23] = [
             Glyph::Status,
             Glyph::Layout,
             Glyph::Networks,
@@ -57,6 +59,8 @@ impl Glyph {
             Glyph::Wrench,
             Glyph::Trash,
             Glyph::SignOut,
+            Glyph::CaretDown,
+            Glyph::CaretUp,
         ];
         ALL.into_iter().find(|glyph| glyph.ch().starts_with(ch))
     }
@@ -85,6 +89,8 @@ impl Glyph {
             Self::Wrench => p::WRENCH,
             Self::Trash => p::TRASH,
             Self::SignOut => p::SIGN_OUT,
+            Self::CaretDown => p::CARET_DOWN,
+            Self::CaretUp => p::CARET_UP,
         }
     }
 }
@@ -194,5 +200,24 @@ pub(crate) fn paint(
         icon.ch(),
         font(size),
         color,
+    );
+}
+pub(crate) fn combo_icon(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    visuals: &egui::style::WidgetVisuals,
+    is_open: bool,
+) {
+    let glyph = if is_open {
+        Glyph::CaretUp
+    } else {
+        Glyph::CaretDown
+    };
+    paint(
+        ui.painter(),
+        rect.center(),
+        glyph,
+        SMALL,
+        visuals.fg_stroke.color,
     );
 }

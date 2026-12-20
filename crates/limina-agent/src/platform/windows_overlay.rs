@@ -806,13 +806,13 @@ mod tests {
     }
 
     #[test]
-    fn edge_flash_draws_only_requested_side_in_accent_cyan() {
+    fn edge_flash_draws_only_requested_side_in_accent_rose() {
         let cue = VisualCue::edge_flash(1, 0, Side::Left);
         let (rect, data) = render(&cue, 100);
         let edge = pixel(&data, rect, rect.x, rect.y + rect.height / 2);
         assert!(edge[3] > 0);
-        // BGRA bytes: cyan is blue-dominant, then green, then red.
-        assert!(edge[0] > edge[1] && edge[1] > edge[2]);
+        // BGRA bytes: rose is red-dominant, then blue, then green.
+        assert!(edge[2] > edge[0] && edge[0] > edge[1]);
         assert!(edge[3] < 255);
         let inside_band = pixel(&data, rect, rect.x + VISUAL_EDGE_THICKNESS - 1, rect.y + 40);
         assert!(inside_band[3] > 0);

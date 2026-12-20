@@ -14,11 +14,11 @@ pub const VISUAL_EDGE_THICKNESS: i32 = 6;
 pub const VISUAL_RING_RADIUS: i32 = 28;
 pub const VISUAL_RING_STROKE: i32 = 4;
 /// Single accent cue colour shared by the desktop UI, Windows layered
-/// surface, Wayland layer-shell, X11 overlay, and GNOME Shell. Cyan stays
+/// surface, Wayland layer-shell, X11 overlay, and GNOME Shell. Rose stays
 /// legible on both light and dark screen content.
-pub const VISUAL_CUE_RED: u8 = 34;
-pub const VISUAL_CUE_GREEN: u8 = 211;
-pub const VISUAL_CUE_BLUE: u8 = 238;
+pub const VISUAL_CUE_RED: u8 = 255;
+pub const VISUAL_CUE_GREEN: u8 = 92;
+pub const VISUAL_CUE_BLUE: u8 = 158;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,7 +30,7 @@ pub enum VisualCueKind {
 }
 
 /// Persistent calibration overlay bounds, normalized 0..=1000 along the edge.
-/// The renderer draws the cyan range between `start` and `end`, a faint
+/// The renderer draws the accent range between `start` and `end`, a faint
 /// protected zone outside it, and a laser line at `cursor` when present.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisualCalibration {
@@ -275,7 +275,7 @@ mod tests {
     fn cue_colour_is_the_single_high_recognition_accent() {
         assert_eq!(
             (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE),
-            (34, 211, 238)
+            (255, 92, 158)
         );
     }
 

@@ -100,6 +100,7 @@ pub(super) fn conflict_and_watchdog_section(
                         egui::ComboBox::from_id_salt("conflict-mode")
                             .selected_text(mode_label)
                             .width(150.0)
+                            .icon(icons::combo_icon)
                             .show_ui(ui, |ui| {
                                 AgentApp::style_combo(ui);
                                 for (value, label) in [

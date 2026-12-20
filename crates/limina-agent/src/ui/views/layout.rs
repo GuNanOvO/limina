@@ -739,6 +739,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         egui::ComboBox::from_id_salt(("device-side", node.peer.0, side as u8))
                             .selected_text(current_label.clone())
                             .width(width)
+                            .icon(icons::combo_icon)
                             .show_ui(ui, |ui| {
                                 AgentApp::style_combo(ui);
                                 if ui

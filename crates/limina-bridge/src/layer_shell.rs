@@ -73,7 +73,7 @@ const VISUAL_MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 const VISUAL_CUE_RED: u32 = limina_ipc::VISUAL_CUE_RED as u32;
 const VISUAL_CUE_GREEN: u32 = limina_ipc::VISUAL_CUE_GREEN as u32;
 const VISUAL_CUE_BLUE: u32 = limina_ipc::VISUAL_CUE_BLUE as u32;
-const VISUAL_CALIBRATION_CYAN: u32 = (limina_ipc::VISUAL_CUE_RED as u32) << 16
+const VISUAL_CALIBRATION_ACCENT: u32 = (limina_ipc::VISUAL_CUE_RED as u32) << 16
     | (limina_ipc::VISUAL_CUE_GREEN as u32) << 8
     | limina_ipc::VISUAL_CUE_BLUE as u32;
 const VISUAL_CALIBRATION_PROTECTED: u32 = 145 << 16 | 150 << 8 | 165;
@@ -842,9 +842,9 @@ fn draw_calibration(pixels: &mut [u8], width: i32, height: i32, cue: &VisualCue)
             height,
             band,
             (
-                VISUAL_CALIBRATION_CYAN >> 16,
-                (VISUAL_CALIBRATION_CYAN >> 8) & 0xff,
-                VISUAL_CALIBRATION_CYAN & 0xff,
+                VISUAL_CALIBRATION_ACCENT >> 16,
+                (VISUAL_CALIBRATION_ACCENT >> 8) & 0xff,
+                VISUAL_CALIBRATION_ACCENT & 0xff,
             ),
             220,
         );
@@ -857,9 +857,9 @@ fn draw_calibration(pixels: &mut [u8], width: i32, height: i32, cue: &VisualCue)
                 height,
                 glow,
                 (
-                    VISUAL_CALIBRATION_CYAN >> 16,
-                    (VISUAL_CALIBRATION_CYAN >> 8) & 0xff,
-                    VISUAL_CALIBRATION_CYAN & 0xff,
+                    VISUAL_CALIBRATION_ACCENT >> 16,
+                    (VISUAL_CALIBRATION_ACCENT >> 8) & 0xff,
+                    VISUAL_CALIBRATION_ACCENT & 0xff,
                 ),
                 70,
             );
@@ -871,9 +871,9 @@ fn draw_calibration(pixels: &mut [u8], width: i32, height: i32, cue: &VisualCue)
                 height,
                 laser,
                 (
-                    VISUAL_CALIBRATION_CYAN >> 16,
-                    (VISUAL_CALIBRATION_CYAN >> 8) & 0xff,
-                    VISUAL_CALIBRATION_CYAN & 0xff,
+                    VISUAL_CALIBRATION_ACCENT >> 16,
+                    (VISUAL_CALIBRATION_ACCENT >> 8) & 0xff,
+                    VISUAL_CALIBRATION_ACCENT & 0xff,
                 ),
                 255,
             );
@@ -2586,7 +2586,7 @@ mod tests {
         alpha > 0
             && [red, green, blue]
                 .into_iter()
-                .zip([34u32, 211, 238])
+                .zip([255u32, 92, 158])
                 .all(|(channel, expected)| {
                     let unpremultiplied = channel * 255 / alpha;
                     unpremultiplied.abs_diff(expected) <= 3
@@ -2681,7 +2681,7 @@ mod tests {
     }
 
     #[test]
-    fn calibration_overlay_draws_cyan_band_and_laser() {
+    fn calibration_overlay_draws_accent_band_and_laser() {
         let width = 120;
         let height = 90;
         let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -2702,7 +2702,9 @@ mod tests {
         let band = pixel(&pixels, width, 2, 45);
         assert!((band >> 24) > 0);
         let blue = band & 0xff;
-        assert!(blue > ((band >> 16) & 0xff));
+        let green = (band >> 8) & 0xff;
+        let red = (band >> 16) & 0xff;
+        assert!(red > blue && blue > green);
         let laser = pixel(&pixels, width, 10, 45);
         assert!((laser >> 24) > 0);
     }
@@ -2756,9 +2758,9 @@ mod tests {
     fn calibration_uses_the_single_accent() {
         assert_eq!(
             (
-                VISUAL_CALIBRATION_CYAN >> 16,
-                (VISUAL_CALIBRATION_CYAN >> 8) & 0xff,
-                VISUAL_CALIBRATION_CYAN & 0xff,
+                VISUAL_CALIBRATION_ACCENT >> 16,
+                (VISUAL_CALIBRATION_ACCENT >> 8) & 0xff,
+                VISUAL_CALIBRATION_ACCENT & 0xff,
             ),
             (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE)
         );
