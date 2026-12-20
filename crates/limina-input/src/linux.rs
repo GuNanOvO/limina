@@ -473,7 +473,10 @@ async fn monitor_stream_finished(
     relative: bool,
 ) {
     {
-        let mut known = shared.known.lock().expect("monitor paths mutex");
+        let mut known = shared
+            .known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if known.get(path) == Some(&token) {
             known.remove(path);
         }
@@ -687,7 +690,10 @@ async fn monitor_rescan(shared: &MonitorShared, removed: &BTreeSet<PathBuf>, rec
         return;
     }
     if !removed.is_empty() {
-        let mut known = shared.known.lock().expect("monitor paths mutex");
+        let mut known = shared
+            .known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for path in removed {
             known.remove(path);
         }
@@ -697,7 +703,10 @@ async fn monitor_rescan(shared: &MonitorShared, removed: &BTreeSet<PathBuf>, rec
     };
     let discovered: BTreeSet<PathBuf> = devices.iter().map(|info| info.path.clone()).collect();
     if reconcile {
-        let mut known = shared.known.lock().expect("monitor paths mutex");
+        let mut known = shared
+            .known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         known.retain(|path, _| discovered.contains(path));
     }
     for info in devices {
@@ -849,7 +858,10 @@ impl LocalMonitor {
 
     pub fn stop(&mut self) {
         let handles: Vec<_> = {
-            let mut tasks = self.tasks.lock().expect("monitor tasks mutex");
+            let mut tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *tasks)
         };
         for task in handles {
@@ -923,7 +935,9 @@ fn register_control(
     path: PathBuf,
     token: u64,
 ) -> Option<tokio::sync::mpsc::UnboundedReceiver<CaptureCommand>> {
-    let mut controls = controls.lock().expect("capture controls mutex");
+    let mut controls = controls
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if paused.load(Ordering::Acquire) || controls.contains_key(&path) {
         return None;
     }
@@ -1004,6 +1018,97 @@ fn enqueue_capture_event(
     }
     pending.push_back(event);
     true
+}
+
+const RELATIVE_COALESCE_WINDOW: Duration = Duration::from_millis(3);
+
+#[derive(Debug, Default)]
+struct RelativeCoalescer {
+    dx: i32,
+    dy: i32,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl RelativeCoalescer {
+    fn push(&mut self, dx: i32, dy: i32, now: tokio::time::Instant) {
+        self.dx = self.dx.saturating_add(dx);
+        self.dy = self.dy.saturating_add(dy);
+        self.deadline.get_or_insert(now + RELATIVE_COALESCE_WINDOW);
+    }
+
+    fn take(&mut self) -> Option<(i32, i32)> {
+        if self.dx == 0 && self.dy == 0 {
+            self.deadline = None;
+            return None;
+        }
+        let motion = (self.dx, self.dy);
+        self.dx = 0;
+        self.dy = 0;
+        self.deadline = None;
+        Some(motion)
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline
+    }
+}
+
+fn is_relative_motion(event: &WireEvent) -> bool {
+    event.kind == EV_REL
+        && matches!(event.code, code if code == RelativeAxisCode::REL_X.0 || code == RelativeAxisCode::REL_Y.0)
+}
+
+fn flush_relative_motion(
+    coalescer: &mut RelativeCoalescer,
+    pending: &mut std::collections::VecDeque<WireEvent>,
+    frame_has_key: &mut bool,
+    delivered: &mut BTreeSet<u16>,
+    event_tx: &tokio::sync::mpsc::Sender<WireEvent>,
+) -> bool {
+    let Some((dx, dy)) = coalescer.take() else {
+        return true;
+    };
+    if dx != 0
+        && !enqueue_capture_event(
+            pending,
+            frame_has_key,
+            delivered,
+            event_tx,
+            WireEvent {
+                kind: EV_REL,
+                code: RelativeAxisCode::REL_X.0,
+                value: dx,
+            },
+        )
+    {
+        return false;
+    }
+    if dy != 0
+        && !enqueue_capture_event(
+            pending,
+            frame_has_key,
+            delivered,
+            event_tx,
+            WireEvent {
+                kind: EV_REL,
+                code: RelativeAxisCode::REL_Y.0,
+                value: dy,
+            },
+        )
+    {
+        return false;
+    }
+    enqueue_capture_event(
+        pending,
+        frame_has_key,
+        delivered,
+        event_tx,
+        WireEvent {
+            kind: EV_SYN,
+            code: SYN_REPORT,
+            value: 0,
+        },
+    )
 }
 
 fn clear_capture_buffer(
@@ -1135,13 +1240,19 @@ async fn send_releases_best_effort(
 
 fn cleanup_capture_reader(shared: &CaptureShared, path: &PathBuf, token: u64) {
     {
-        let mut known = shared.known.lock().expect("capture paths mutex");
+        let mut known = shared
+            .known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if known.get(path) == Some(&token) {
             known.remove(path);
         }
     }
     {
-        let mut controls = shared.controls.lock().expect("capture controls mutex");
+        let mut controls = shared
+            .controls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if controls
             .get(path)
             .is_some_and(|control| control.token == token)
@@ -1174,6 +1285,7 @@ fn spawn_capture_reader(
         let mut frame_has_key = false;
         let mut dropped = false;
         let mut paused = false;
+        let mut relative = RelativeCoalescer::default();
         'outer: loop {
             while let Some(event) = pending.pop_front() {
                 use tokio::sync::mpsc::error::TrySendError;
@@ -1190,6 +1302,15 @@ fn spawn_capture_reader(
                 tokio::select! {
                     biased;
                     command = control.recv() => {
+                        if !flush_relative_motion(
+                            &mut relative,
+                            &mut pending,
+                            &mut frame_has_key,
+                            &mut delivered_keys,
+                            &event_tx,
+                        ) {
+                            break 'outer;
+                        }
                         match command {
                             Some(CaptureCommand::Resume(ack)) => {
                                 let result = resume_stream(&mut stream).await;
@@ -1254,9 +1375,36 @@ fn spawn_capture_reader(
                 }
                 continue;
             }
+            let relative_deadline = relative.deadline();
             tokio::select! {
                 biased;
+                _ = async move {
+                    match relative_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if relative_deadline.is_some() => {
+                    if !flush_relative_motion(
+                        &mut relative,
+                        &mut pending,
+                        &mut frame_has_key,
+                        &mut delivered_keys,
+                        &event_tx,
+                    ) {
+                        break 'outer;
+                    }
+                    continue;
+                }
                 command = control.recv() => {
+                    if !flush_relative_motion(
+                        &mut relative,
+                        &mut pending,
+                        &mut frame_has_key,
+                        &mut delivered_keys,
+                        &event_tx,
+                    ) {
+                        break 'outer;
+                    }
                     match command {
                         Some(CaptureCommand::Pause(ack)) => {
                             clear_capture_buffer(&mut pending, &mut frame_has_key);
@@ -1289,7 +1437,39 @@ fn spawn_capture_reader(
                 event = stream.next_event() => {
                     let Ok(event) = event else { break 'outer };
                     let wire = to_wire(&event);
-                    match classify_capture_event(&wire, &mut dropped) {
+                    let action = classify_capture_event(&wire, &mut dropped);
+                    if matches!(action, CaptureInputAction::Forward)
+                        && is_relative_motion(&wire)
+                    {
+                        if wire.value != 0 {
+                            let (dx, dy) = if wire.code == RelativeAxisCode::REL_X.0 {
+                                (wire.value, 0)
+                            } else {
+                                (0, wire.value)
+                            };
+                            relative.push(dx, dy, tokio::time::Instant::now());
+                        }
+                        continue;
+                    }
+                    if matches!(action, CaptureInputAction::Forward)
+                        && wire.kind == EV_SYN
+                        && wire.code == SYN_REPORT
+                        && relative.deadline().is_some()
+                    {
+                        continue;
+                    }
+                    if relative.deadline().is_some()
+                        && !flush_relative_motion(
+                            &mut relative,
+                            &mut pending,
+                            &mut frame_has_key,
+                            &mut delivered_keys,
+                            &event_tx,
+                        )
+                    {
+                        break 'outer;
+                    }
+                    match action {
                         CaptureInputAction::Drop => continue,
                         CaptureInputAction::Reconcile => {
                             let reconciled = match stream.device().get_key_state() {
@@ -1337,6 +1517,13 @@ fn spawn_capture_reader(
                 }
             }
         }
+        let _ = flush_relative_motion(
+            &mut relative,
+            &mut pending,
+            &mut frame_has_key,
+            &mut delivered_keys,
+            &event_tx,
+        );
         // Any reader exit that was not an explicit Stop may strand keys that
         // were delivered before the device vanished; best-effort releases keep
         // the remote target from holding them down indefinitely.
@@ -1346,7 +1533,9 @@ fn spawn_capture_reader(
 }
 
 fn take_pending_capture_paths(pending: &StdMutex<BTreeSet<PathBuf>>) -> Vec<PathBuf> {
-    let mut pending = pending.lock().expect("capture pending mutex");
+    let mut pending = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     std::mem::take(&mut *pending).into_iter().collect()
 }
 
@@ -1505,7 +1694,10 @@ async fn rescan_capture(shared: &CaptureShared, removed: &BTreeSet<PathBuf>, rec
         Ok(Ok(devices)) => devices,
         _ => {
             if !pending_paths.is_empty() && !shared.paused.load(Ordering::Acquire) {
-                let mut pending = shared.pending.lock().expect("capture pending mutex");
+                let mut pending = shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 pending.extend(pending_paths);
             }
             return;
@@ -1521,7 +1713,10 @@ async fn rescan_capture(shared: &CaptureShared, removed: &BTreeSet<PathBuf>, rec
         .collect();
     if reconcile {
         let stale: Vec<PathBuf> = {
-            let known = shared.known.lock().expect("capture paths mutex");
+            let known = shared
+                .known
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             known
                 .keys()
                 .filter(|path| !discovered_paths.contains(*path))
@@ -1552,7 +1747,10 @@ async fn rescan_capture(shared: &CaptureShared, removed: &BTreeSet<PathBuf>, rec
         }
     }
     if shared.paused.load(Ordering::Acquire) {
-        let mut pending = shared.pending.lock().expect("capture pending mutex");
+        let mut pending = shared
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for path in candidates {
             if !shared
                 .known
@@ -1721,7 +1919,11 @@ impl Capture {
         for ack in acks {
             let _ = tokio::time::timeout(std::time::Duration::from_millis(250), ack).await;
         }
-        let mut controls = self.shared.controls.lock().expect("capture controls mutex");
+        let mut controls = self
+            .shared
+            .controls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         controls.retain(|path, control| alive.get(path) == Some(&control.token));
         Ok(())
     }
@@ -1773,7 +1975,11 @@ impl Capture {
             }
         }
         {
-            let mut controls = self.shared.controls.lock().expect("capture controls mutex");
+            let mut controls = self
+                .shared
+                .controls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             controls.retain(|path, control| alive.get(path) == Some(&control.token));
         }
         if succeeded == 0 {
@@ -1812,33 +2018,53 @@ impl Capture {
         self.events.take()
     }
 
-    pub fn stop(&mut self) {
-        self.is_paused = true;
+    fn signal_stop(&self) {
         self.shared.closed.store(true, Ordering::Release);
         self.shared.paused.store(true, Ordering::Release);
-        for control in self
+        let mut controls = self
             .shared
             .controls
             .lock()
-            .expect("capture controls mutex")
-            .values()
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for control in controls.values() {
             let _ = control.sender.send(CaptureCommand::Stop);
         }
-        let handles: Vec<_> = {
-            let mut tasks = self.shared.tasks.lock().expect("capture tasks mutex");
-            std::mem::take(&mut *tasks)
-        };
-        for task in handles {
-            task.abort();
-        }
+        controls.clear();
     }
 
-    /// Abort readers and give their futures one scheduler turn to drop the
-    /// device fds. A blocking hotplug rescan must not delay the actual grab.
+    fn abort_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut tasks = self
+            .shared
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let handles = std::mem::take(&mut *tasks);
+        for task in &handles {
+            task.abort();
+        }
+        handles
+    }
+
+    pub fn stop(&mut self) {
+        self.is_paused = true;
+        self.signal_stop();
+        drop(self.abort_tasks());
+    }
+
+    /// Abort readers and await their JoinHandles so every device fd is closed
+    /// before a later grab attempt. This avoids the old 2 ms timing guess.
     pub async fn stop_and_drain(&mut self) {
+        self.is_paused = true;
+        self.signal_stop();
+        for task in self.abort_tasks() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
         self.stop();
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
 }
 
@@ -2849,6 +3075,55 @@ mod tests {
     }
 
     #[test]
+    fn relative_coalescer_sums_axes_and_saturates() {
+        let now = tokio::time::Instant::now();
+        let mut coalescer = RelativeCoalescer::default();
+        coalescer.push(3, -2, now);
+        coalescer.push(i32::MAX, 4, now);
+        assert_eq!(coalescer.take(), Some((i32::MAX, 2)));
+        assert_eq!(coalescer.take(), None);
+        assert!(coalescer.deadline().is_none());
+    }
+
+    #[tokio::test]
+    async fn capture_stop_and_drain_awaits_aborted_tasks() {
+        let mut capture = Capture::test_paused_with_pending(PathBuf::from("/dev/input/event0"));
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let guard = SetOnDrop(Arc::clone(&dropped));
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        capture
+            .shared
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle);
+        capture.stop_and_drain().await;
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn capture_drop_recovers_from_poisoned_control_mutex() {
+        let capture = Capture::test_paused_with_pending(PathBuf::from("/dev/input/event0"));
+        let controls = Arc::clone(&capture.shared.controls);
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = controls.lock().expect("poison control mutex for test");
+            panic!("poison the capture mutex");
+        }));
+        assert!(poisoned.is_err());
+        assert!(controls.is_poisoned());
+        drop(capture);
+    }
+
+    #[test]
     fn buttons_are_distinguished_from_keys() {
         assert!(is_button(KeyCode::BTN_LEFT.0));
         assert!(is_button(KeyCode::BTN_SIDE.0));
@@ -2895,7 +3170,13 @@ mod tests {
         let path = PathBuf::from("/dev/input/event0");
         let _rx = register_control(&controls, &paused, path.clone(), 1)
             .expect("register initial control");
-        assert_eq!(controls.lock().expect("controls mutex").len(), 1);
+        assert_eq!(
+            controls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
         paused.store(true, Ordering::Release);
         let controls_for_thread = Arc::clone(&controls);
         let paused_for_thread = Arc::clone(&paused);
@@ -2909,7 +3190,13 @@ mod tests {
             !registered,
             "a hotplug device must not register during pause"
         );
-        assert_eq!(controls.lock().expect("controls mutex").len(), 1);
+        assert_eq!(
+            controls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -3290,12 +3577,21 @@ mod tests {
             tasks: Arc::new(StdMutex::new(Vec::new())),
         };
         let base = Instant::now();
-        *shared.last_relative_motion.lock().expect("relative") =
+        *shared
+            .last_relative_motion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(base + Duration::from_millis(10));
-        *shared.last_absolute_motion.lock().expect("absolute") =
+        *shared
+            .last_absolute_motion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(base + Duration::from_millis(20));
         assert_eq!(refresh_push_availability(&shared), Some(false));
-        *shared.last_relative_motion.lock().expect("relative") =
+        *shared
+            .last_relative_motion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(base + Duration::from_millis(30));
         assert_eq!(refresh_push_availability(&shared), Some(true));
         shared.relative_streams.store(0, Ordering::Release);
