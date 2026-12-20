@@ -53,6 +53,7 @@ impl AgentApp {
             egui::FontId::new(LABEL_SIZE, semibold_family()),
             muted_tone(),
         ))
+        .icon(icons::collapsing_icon)
         .default_open(false)
         .show(ui, |ui| {
             receiver::conflict_and_watchdog_section(ui, model, actions, online);

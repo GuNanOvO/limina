@@ -33,11 +33,12 @@ pub(crate) enum Glyph {
     SignOut,
     CaretDown,
     CaretUp,
+    CaretRight,
 }
 
 impl Glyph {
     pub(crate) fn from_ch(ch: char) -> Option<Self> {
-        const ALL: [Glyph; 23] = [
+        const ALL: [Glyph; 24] = [
             Glyph::Status,
             Glyph::Layout,
             Glyph::Networks,
@@ -61,6 +62,7 @@ impl Glyph {
             Glyph::SignOut,
             Glyph::CaretDown,
             Glyph::CaretUp,
+            Glyph::CaretRight,
         ];
         ALL.into_iter().find(|glyph| glyph.ch().starts_with(ch))
     }
@@ -91,6 +93,7 @@ impl Glyph {
             Self::SignOut => p::SIGN_OUT,
             Self::CaretDown => p::CARET_DOWN,
             Self::CaretUp => p::CARET_UP,
+            Self::CaretRight => p::CARET_RIGHT,
         }
     }
 }
@@ -202,6 +205,16 @@ pub(crate) fn paint(
         color,
     );
 }
+pub(crate) fn collapsing_icon(ui: &mut egui::Ui, openness: f32, response: &egui::Response) {
+    let glyph = if openness < 0.5 {
+        Glyph::CaretRight
+    } else {
+        Glyph::CaretDown
+    };
+    let color = ui.style().interact(response).fg_stroke.color;
+    paint(ui.painter(), response.rect.center(), glyph, SMALL, color);
+}
+
 pub(crate) fn combo_icon(
     ui: &egui::Ui,
     rect: egui::Rect,

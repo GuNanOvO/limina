@@ -569,6 +569,7 @@ fn capture_widget(
                 capture.row,
                 capture.slot,
             ))
+            .icon(icons::collapsing_icon)
             .default_open(false)
             .show(ui, |ui| {
                 let filter_response = ui.add(

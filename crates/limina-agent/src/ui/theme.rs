@@ -978,6 +978,7 @@ mod tests {
             Glyph::SignOut,
             Glyph::CaretDown,
             Glyph::CaretUp,
+            Glyph::CaretRight,
         ];
         for glyph in variants {
             let ch = glyph.ch().chars().next().expect("glyph char");
