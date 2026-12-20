@@ -621,10 +621,8 @@ fn snapshot_preheld_from(shared: &Shared, is_down: impl Fn(u16) -> bool) {
             set_preheld_code(&mut words, code);
             mapped = true;
         }
-        if !mapped {
-            if let Some((index, bit)) = unmapped_bit(vk) {
-                unmapped_words[index] |= bit;
-            }
+        if !mapped && let Some((index, bit)) = unmapped_bit(vk) {
+            unmapped_words[index] |= bit;
         }
     }
     for (slot, value) in shared.preheld.iter().zip(words) {
@@ -812,111 +810,103 @@ fn observes_mouse_monitor(limina_injected: bool, injected_flag: bool, paused: bo
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
-        if let Some(shared) = hook_shared() {
-            // SAFETY: for nCode >= 0 Windows passes a valid KBDLLHOOKSTRUCT.
-            let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            let limina_injected = is_limina_injected(info.dwExtraInfo);
-            let injected_flag = info.flags & LLKHF_INJECTED != 0;
-            let message = wparam as u32;
-            let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
-            if down || up {
-                let extended = info.flags & LLKHF_EXTENDED != 0;
-                let event = key_event(info.scanCode as u8, extended, info.vkCode as u16, down);
-                let paused = shared.paused.load(Ordering::Relaxed);
-                let paused_injected = paused && injected_flag && !limina_injected;
-                if !paused && !limina_injected {
-                    shared.keyboard_hook_events.fetch_add(1, Ordering::Relaxed);
+    if code >= 0
+        && let Some(shared) = hook_shared()
+    {
+        // SAFETY: for nCode >= 0 Windows passes a valid KBDLLHOOKSTRUCT.
+        let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let limina_injected = is_limina_injected(info.dwExtraInfo);
+        let injected_flag = info.flags & LLKHF_INJECTED != 0;
+        let message = wparam as u32;
+        let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
+        if down || up {
+            let extended = info.flags & LLKHF_EXTENDED != 0;
+            let event = key_event(info.scanCode as u8, extended, info.vkCode as u16, down);
+            let paused = shared.paused.load(Ordering::Relaxed);
+            let paused_injected = paused && injected_flag && !limina_injected;
+            if !paused && !limina_injected {
+                shared.keyboard_hook_events.fetch_add(1, Ordering::Relaxed);
+            }
+            // Windows handles Win+L in the shell and cannot be suppressed
+            // by WH_KEYBOARD_LL. Restore the system cursors in the hook
+            // callback before Windows switches to the lock screen; the
+            // normal security tick may only run after the desktop switch.
+            if !limina_injected
+                && !paused
+                && event.as_ref().is_some_and(|event| {
+                    event.code == 38 && event.value != 0 && {
+                        // SAFETY: GetAsyncKeyState is a read-only
+                        // query of the current keyboard state.
+                        unsafe {
+                            GetAsyncKeyState(0x5B) as u16 & 0x8000 != 0
+                                || GetAsyncKeyState(0x5C) as u16 & 0x8000 != 0
+                        }
+                    }
+                })
+            {
+                request_cursor_restore(shared);
+            }
+            if !limina_injected && !paused_injected && paused {
+                if let Some(event) = event.as_ref() {
+                    track_paused_event(shared, event.code, down);
+                } else {
+                    track_paused_unmapped(shared, info.vkCode as u16, down);
                 }
-                // Windows handles Win+L in the shell and cannot be suppressed
-                // by WH_KEYBOARD_LL. Restore the system cursors in the hook
-                // callback before Windows switches to the lock screen; the
-                // normal security tick may only run after the desktop switch.
-                if !limina_injected
-                    && !paused
-                    && event.as_ref().is_some_and(|event| {
-                        event.code == 38 && event.value != 0 && {
-                            // SAFETY: GetAsyncKeyState is a read-only
-                            // query of the current keyboard state.
-                            unsafe {
-                                GetAsyncKeyState(0x5B) as u16 & 0x8000 != 0
-                                    || GetAsyncKeyState(0x5C) as u16 & 0x8000 != 0
-                            }
-                        }
-                    })
-                {
-                    request_cursor_restore(shared);
+            }
+            if limina_injected {
+                // Remote-held releases stay ordinary injected passes. Clear a
+                // stale pre-held marker for the same code so a later physical
+                // press after this capture began is captured normally.
+                if !down && let Some(event) = event.as_ref() {
+                    clear_preheld_bit(&shared.preheld, event.code);
                 }
-                if !limina_injected && !paused_injected && paused {
-                    if let Some(event) = event.as_ref() {
-                        track_paused_event(shared, event.code, down);
-                    } else {
-                        track_paused_unmapped(shared, info.vkCode as u16, down);
-                    }
+            } else if paused_injected {
+                // Software-injected input (IME/TSF/third-party tools) must
+                // never trigger LocalOnly/LocalActivity while paused.
+            } else if event.as_ref().is_some_and(|event| {
+                preheld_event_passthrough(false, paused, down, &shared.preheld, event.code)
+            }) {
+                // The key was already held when capture began: let the OS
+                // finish the local press (including repeats and the first
+                // release) instead of swallowing or forwarding it.
+                if !down && let Some(event) = event.as_ref() {
+                    note_pressed(&shared.pressed, event.code, false);
                 }
-                if limina_injected {
-                    // Remote-held releases stay ordinary injected passes. Clear a
-                    // stale pre-held marker for the same code so a later physical
-                    // press after this capture began is captured normally.
-                    if !down {
-                        if let Some(event) = event.as_ref() {
-                            clear_preheld_bit(&shared.preheld, event.code);
-                        }
-                    }
-                } else if paused_injected {
-                    // Software-injected input (IME/TSF/third-party tools) must
-                    // never trigger LocalOnly/LocalActivity while paused.
-                } else if event.as_ref().is_some_and(|event| {
-                    preheld_event_passthrough(false, paused, down, &shared.preheld, event.code)
-                }) {
-                    // The key was already held when capture began: let the OS
-                    // finish the local press (including repeats and the first
-                    // release) instead of swallowing or forwarding it.
-                    if !down {
-                        if let Some(event) = event.as_ref() {
-                            note_pressed(&shared.pressed, event.code, false);
-                        }
-                    }
-                } else if is_synthetic_modifier(info.scanCode, info.vkCode as u16) {
-                    if !paused {
-                        return 1;
-                    }
-                } else if let Some(mut event) = event {
-                    if note_pressed(&shared.pressed, event.code, down) && down {
-                        event.value = 2;
-                    }
-                    match physical_key_destination(limina_injected, injected_flag, paused, true) {
-                        KeyDestination::LocalOnly => {
-                            enqueue_local(shared, WindowsMonitorEvent::Key(event));
-                        }
-                        KeyDestination::Capture => {
-                            enqueue(shared, event);
-                            finish_frame(shared);
-                            // Capturing consumes the local key. Returning non-zero
-                            // is the entire hot-path decision.
-                            return 1;
-                        }
-                        KeyDestination::PassThrough => {}
-                        KeyDestination::Consume => {}
-                    }
-                } else if !paused
-                    && unmapped_preheld_passthrough(
-                        down,
-                        &shared.unmapped_preheld,
-                        info.vkCode as u16,
-                    )
-                {
-                    // The local application saw this unmapped key-down before
-                    // capture became active; let its first release (and repeats)
-                    // finish locally instead of sticking the key.
-                } else if physical_key_destination(limina_injected, injected_flag, paused, false)
-                    == KeyDestination::Consume
-                {
-                    // Keep unmapped keys local while paused, but never let them
-                    // leak to the local desktop while capture owns input.
+            } else if is_synthetic_modifier(info.scanCode, info.vkCode as u16) {
+                if !paused {
                     return 1;
                 }
+            } else if let Some(mut event) = event {
+                if note_pressed(&shared.pressed, event.code, down) && down {
+                    event.value = 2;
+                }
+                match physical_key_destination(limina_injected, injected_flag, paused, true) {
+                    KeyDestination::LocalOnly => {
+                        enqueue_local(shared, WindowsMonitorEvent::Key(event));
+                    }
+                    KeyDestination::Capture => {
+                        enqueue(shared, event);
+                        finish_frame(shared);
+                        // Capturing consumes the local key. Returning non-zero
+                        // is the entire hot-path decision.
+                        return 1;
+                    }
+                    KeyDestination::PassThrough => {}
+                    KeyDestination::Consume => {}
+                }
+            } else if !paused
+                && unmapped_preheld_passthrough(down, &shared.unmapped_preheld, info.vkCode as u16)
+            {
+                // The local application saw this unmapped key-down before
+                // capture became active; let its first release (and repeats)
+                // finish locally instead of sticking the key.
+            } else if physical_key_destination(limina_injected, injected_flag, paused, false)
+                == KeyDestination::Consume
+            {
+                // Keep unmapped keys local while paused, but never let them
+                // leak to the local desktop while capture owns input.
+                return 1;
             }
         }
     }
@@ -925,95 +915,93 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
-        if let Some(shared) = hook_shared() {
-            // SAFETY: for nCode >= 0 Windows passes a valid MSLLHOOKSTRUCT.
-            let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-            let limina_injected = is_limina_injected(info.dwExtraInfo);
-            let injected_flag = info.flags & LLMHF_INJECTED != 0;
-            let message = wparam as u32;
-            let xbutton = ((info.mouseData >> 16) & 0xffff) as u16;
-            let button_event = if message == WM_MOUSEMOVE {
-                None
-            } else {
-                mouse_button_event(message, xbutton)
-            };
-            let paused = shared.paused.load(Ordering::Relaxed);
-            if !paused && !limina_injected {
-                shared.mouse_hook_events.fetch_add(1, Ordering::Relaxed);
-            }
-            let observes = observes_mouse_monitor(limina_injected, injected_flag, paused);
-            if observes
-                && !limina_injected
-                && let Some(event) = button_event
-            {
-                let previous = shared.buttons.load(Ordering::Acquire);
-                let next = update_pointer_buttons(previous, event.code, event.value != 0);
-                shared.buttons.store(next, Ordering::Release);
-                enqueue_local(
-                    shared,
-                    WindowsMonitorEvent::PointerButtons { buttons: next },
-                );
-            }
-            if !observes {
-                if limina_injected {
-                    // Remote-held button releases stay ordinary injected passes.
-                    // Clear a stale pre-held marker so later physical presses are
-                    // captured normally.
-                    if let Some(event) = button_event.as_ref() {
-                        if event.value == 0 {
-                            clear_preheld_bit(&shared.preheld, event.code);
-                        }
-                    }
+    if code >= 0
+        && let Some(shared) = hook_shared()
+    {
+        // SAFETY: for nCode >= 0 Windows passes a valid MSLLHOOKSTRUCT.
+        let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+        let limina_injected = is_limina_injected(info.dwExtraInfo);
+        let injected_flag = info.flags & LLMHF_INJECTED != 0;
+        let message = wparam as u32;
+        let xbutton = ((info.mouseData >> 16) & 0xffff) as u16;
+        let button_event = if message == WM_MOUSEMOVE {
+            None
+        } else {
+            mouse_button_event(message, xbutton)
+        };
+        let paused = shared.paused.load(Ordering::Relaxed);
+        if !paused && !limina_injected {
+            shared.mouse_hook_events.fetch_add(1, Ordering::Relaxed);
+        }
+        let observes = observes_mouse_monitor(limina_injected, injected_flag, paused);
+        if observes
+            && !limina_injected
+            && let Some(event) = button_event
+        {
+            let previous = shared.buttons.load(Ordering::Acquire);
+            let next = update_pointer_buttons(previous, event.code, event.value != 0);
+            shared.buttons.store(next, Ordering::Release);
+            enqueue_local(
+                shared,
+                WindowsMonitorEvent::PointerButtons { buttons: next },
+            );
+        }
+        if !observes {
+            if limina_injected {
+                // Remote-held button releases stay ordinary injected passes.
+                // Clear a stale pre-held marker so later physical presses are
+                // captured normally.
+                if let Some(event) = button_event.as_ref()
+                    && event.value == 0
+                {
+                    clear_preheld_bit(&shared.preheld, event.code);
                 }
-            } else {
-                if paused {
-                    if let Some(event) = button_event.as_ref() {
-                        track_paused_event(shared, event.code, event.value != 0);
-                    }
-                }
-                enqueue_local(shared, WindowsMonitorEvent::Pointer);
-                if !paused {
-                    if message != WM_MOUSEMOVE {
-                        if matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
-                            let delta = ((info.mouseData >> 16) & 0xffff) as u16 as i16 as i32;
-                            let horizontal = message == WM_MOUSEHWHEEL;
-                            let remainder = if horizontal {
-                                &shared.wheel_h
-                            } else {
-                                &shared.wheel_v
-                            };
-                            for event in wheel_events_accumulated(delta, horizontal, remainder)
-                                .into_iter()
-                                .flatten()
-                            {
-                                enqueue(shared, event);
-                            }
-                            finish_frame(shared);
-                            return 1;
-                        }
-                        if let Some(event) = button_event {
-                            let down = event.value != 0;
-                            if preheld_event_passthrough(
-                                false,
-                                false,
-                                down,
-                                &shared.preheld,
-                                event.code,
-                            ) {
-                                // A button held before capture passes its first
-                                // release (and any repeats) to the local desktop.
-                            } else {
-                                enqueue(shared, event);
-                                finish_frame(shared);
-                                return 1;
-                            }
+            }
+        } else {
+            if paused && let Some(event) = button_event.as_ref() {
+                track_paused_event(shared, event.code, event.value != 0);
+            }
+            enqueue_local(shared, WindowsMonitorEvent::Pointer);
+            if !paused {
+                if message != WM_MOUSEMOVE {
+                    if matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+                        let delta = ((info.mouseData >> 16) & 0xffff) as u16 as i16 as i32;
+                        let horizontal = message == WM_MOUSEHWHEEL;
+                        let remainder = if horizontal {
+                            &shared.wheel_h
                         } else {
+                            &shared.wheel_v
+                        };
+                        for event in wheel_events_accumulated(delta, horizontal, remainder)
+                            .into_iter()
+                            .flatten()
+                        {
+                            enqueue(shared, event);
+                        }
+                        finish_frame(shared);
+                        return 1;
+                    }
+                    if let Some(event) = button_event {
+                        let down = event.value != 0;
+                        if preheld_event_passthrough(
+                            false,
+                            false,
+                            down,
+                            &shared.preheld,
+                            event.code,
+                        ) {
+                            // A button held before capture passes its first
+                            // release (and any repeats) to the local desktop.
+                        } else {
+                            enqueue(shared, event);
+                            finish_frame(shared);
                             return 1;
                         }
                     } else {
                         return 1;
                     }
+                } else {
+                    return 1;
                 }
             }
         }
@@ -1062,10 +1050,10 @@ unsafe extern "system" fn raw_window_proc(
         // WM_SETTINGCHANGE also reports fonts, themes, and locale; only a
         // work-area change affects monitor geometry.
         WM_SETTINGCHANGE => {
-            if wparam == SPI_SETWORKAREA as WPARAM {
-                if let Some(shared) = hook_shared() {
-                    shared.display_changed.store(true, Ordering::Release);
-                }
+            if wparam == SPI_SETWORKAREA as WPARAM
+                && let Some(shared) = hook_shared()
+            {
+                shared.display_changed.store(true, Ordering::Release);
             }
             0
         }
