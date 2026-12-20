@@ -1,4 +1,5 @@
 mod canvas;
+pub(crate) mod icons;
 mod modals;
 mod theme;
 pub(crate) mod views;
@@ -13,7 +14,7 @@ use crate::i18n::{Key, t};
 use crate::model::{Action, Model, ReceiverSettings, View};
 use crate::settings::Settings;
 
-use theme::{BODY_SIZE, CONTENT_MAX_WIDTH, canvas, ink, semibold, shadow_tone};
+use theme::{BODY_SIZE, CONTENT_MAX_WIDTH, canvas, divider, ink, scrim, semibold};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShortcutSettingsTab {
@@ -54,7 +55,6 @@ pub struct AgentApp {
     last_notice: Option<String>,
     last_edge_suppress_notice: Option<u64>,
     last_view: View,
-    scroll_offset_y: f32,
 }
 
 pub(crate) fn canvas_clear_color() -> [f32; 4] {
@@ -94,7 +94,6 @@ impl AgentApp {
             last_notice: None,
             last_edge_suppress_notice: None,
             last_view,
-            scroll_offset_y: 0.0,
         }
     }
 
@@ -204,8 +203,7 @@ impl AgentApp {
                     egui::Frame::new()
                         .fill(fill)
                         .stroke(egui::Stroke::new(1.0_f32, stroke))
-                        .shadow(theme::popup_shadow())
-                        .corner_radius(0)
+                        .corner_radius(theme::CORNER_RADIUS)
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -276,48 +274,18 @@ impl AgentApp {
         }
     }
 
-    fn paint_scroll_shadow(ui: &egui::Ui, rect: egui::Rect) {
-        let painter = ui.painter();
-        let base = shadow_tone();
-        let height = 16.0;
-        let bands = 4;
-        for index in 0..bands {
-            let t = index as f32 / bands as f32;
-            let alpha = (base.a() as f32 * 0.55 * (1.0 - t)).round().max(1.0) as u8;
-            let color = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
-            let band = egui::Rect::from_min_size(
-                egui::pos2(rect.left(), rect.top() + t * height),
-                egui::vec2(rect.width(), height / bands as f32 + 0.5),
-            );
-            painter.rect_filled(band, 0.0, color);
-        }
-    }
-
-    fn paint_topbar_shadow(ctx: &egui::Context, rect: egui::Rect) {
-        let shadow = theme::topbar_shadow();
-        let base = shadow.color;
-        let height = 10.0;
-        let bands = 4;
-        let clip = egui::Rect::from_min_max(
-            egui::pos2(rect.left(), rect.bottom()),
-            egui::pos2(rect.right(), rect.bottom() + height),
+    fn paint_topbar_edge(ctx: &egui::Context, rect: egui::Rect) {
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("limina-topbar-edge"),
+        ));
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), rect.bottom() - 0.5),
+                egui::pos2(rect.right(), rect.bottom() - 0.5),
+            ],
+            egui::Stroke::new(1.0_f32, divider()),
         );
-        let painter = ctx
-            .layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::new("limina-topbar-shadow"),
-            ))
-            .with_clip_rect(clip);
-        for index in 0..bands {
-            let t = index as f32 / bands as f32;
-            let alpha = (base.a() as f32 * (1.0 - t)).round().max(1.0) as u8;
-            let color = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
-            let band = egui::Rect::from_min_size(
-                egui::pos2(rect.left(), rect.bottom() + t * height),
-                egui::vec2(rect.width(), height / bands as f32 + 0.5),
-            );
-            painter.rect_filled(band, 0.0, color);
-        }
     }
 
     fn paint_window_frame(ctx: &egui::Context, focused: bool) {
@@ -878,7 +846,6 @@ impl AgentApp {
                     });
                 });
         }
-        let mut scroll_offset = 0.0_f32;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(canvas()))
             .show(ctx, |ui| {
@@ -891,7 +858,7 @@ impl AgentApp {
                 let content_width =
                     (body_rect.width() - horizontal_pad * 2.0).clamp(200.0, CONTENT_MAX_WIDTH);
                 let left = ((body_rect.width() - content_width) / 2.0).max(horizontal_pad);
-                let scroll_output = egui::ScrollArea::vertical()
+                egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| {
@@ -935,13 +902,8 @@ impl AgentApp {
                             });
                         });
                     });
-                scroll_offset = scroll_output.state.offset.y;
-                if scroll_offset > 1.0 {
-                    Self::paint_scroll_shadow(ui, body_rect);
-                }
             });
-        Self::paint_topbar_shadow(ctx, topbar_rect);
-        self.scroll_offset_y = scroll_offset;
+        Self::paint_topbar_edge(ctx, topbar_rect);
         if model.diagnostics_open && !model.local_log_loaded && !model.local_log_loading {
             model.local_log_loading = true;
             let _ = self
@@ -968,7 +930,7 @@ impl AgentApp {
         if self.quitting {
             let width = (ctx.screen_rect().width() - 32.0).clamp(240.0, 300.0);
             egui::Modal::new(egui::Id::new("quitting-modal"))
-                .backdrop_color(shadow_tone())
+                .backdrop_color(scrim())
                 .frame(theme::modal_frame())
                 .show(ctx, |ui| {
                     ui.set_width(width);

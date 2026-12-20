@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-const PINK: [u8; 3] = [VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE];
+const CUE_RGB: [u8; 3] = [VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE];
 const EDGE_MAX_OPACITY: f32 = 0.95;
 const RING_MAX_OPACITY: f32 = 0.95;
 const MAX_CUE_DURATION_MS: u32 = 1000;
@@ -651,7 +651,7 @@ impl<'a> Canvas<'a> {
                 let dx = x as i64 - cx;
                 let distance_sq = dx * dx + dy * dy;
                 if distance_sq <= outer_sq && distance_sq >= inner_sq {
-                    self.write_local(x, y, PINK, alpha);
+                    self.write_local(x, y, CUE_RGB, alpha);
                 }
             }
         }
@@ -679,7 +679,7 @@ fn ring_center(rect: VisualRect, cue: &VisualCue) -> Option<(i32, i32)> {
 
 fn draw_edge(canvas: &mut Canvas<'_>, rect: VisualRect, side: Side, alpha: u8) {
     if let Some(band) = edge_flash_rect(rect, side, VISUAL_EDGE_THICKNESS) {
-        canvas.fill_rect(band, PINK, alpha);
+        canvas.fill_rect(band, CUE_RGB, alpha);
     }
 }
 
@@ -783,12 +783,13 @@ mod tests {
     }
 
     #[test]
-    fn edge_flash_draws_only_requested_side_in_soft_pink() {
+    fn edge_flash_draws_only_requested_side_in_accent_cyan() {
         let cue = VisualCue::edge_flash(1, 0, Side::Left);
         let (rect, data) = render(&cue, 100);
         let edge = pixel(&data, rect, rect.x, rect.y + rect.height / 2);
         assert!(edge[3] > 0);
-        assert!(edge[2] > edge[0] && edge[0] > edge[1]);
+        // BGRA bytes: cyan is blue-dominant, then green, then red.
+        assert!(edge[0] > edge[1] && edge[1] > edge[2]);
         assert!(edge[3] < 255);
         let inside_band = pixel(&data, rect, rect.x + VISUAL_EDGE_THICKNESS - 1, rect.y + 40);
         assert!(inside_band[3] > 0);

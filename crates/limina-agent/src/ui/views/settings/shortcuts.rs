@@ -10,7 +10,7 @@ use crate::ui::{AgentApp, ShortcutSettingsTab};
 
 fn shortcut_slot_button(ui: &mut egui::Ui, text: String, active: bool) -> egui::Response {
     let mut button = egui::Button::new(egui::RichText::new(text).size(SECONDARY_SIZE))
-        .corner_radius(0)
+        .corner_radius(CORNER_RADIUS)
         .min_size(egui::vec2(42.0, 30.0));
     if active {
         button = button
@@ -424,8 +424,8 @@ fn capture_widget(
     }
     egui::Frame::new()
         .fill(accent_soft())
-        .stroke(egui::Stroke::new(1.5_f32, accent()))
-        .corner_radius(0)
+        .stroke(egui::Stroke::new(1.0_f32, accent()))
+        .corner_radius(CORNER_RADIUS)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -544,8 +544,8 @@ fn capture_widget(
                     for name in &capture.captured {
                         egui::Frame::new()
                             .fill(card_bg())
-                            .stroke(egui::Stroke::new(1.5_f32, accent()))
-                            .corner_radius(0)
+                            .stroke(egui::Stroke::new(1.0_f32, accent()))
+                            .corner_radius(CORNER_RADIUS)
                             .inner_margin(egui::Margin::symmetric(7, 3))
                             .show(ui, |ui| {
                                 ui.label(semibold(pretty_key(name), BODY_SIZE));
@@ -973,7 +973,7 @@ pub(crate) fn shortcut_settings_modal(
     let mut first_focus = None;
     let mut last_focus = None;
     let modal = egui::Modal::new(egui::Id::new("shortcut-settings-modal"))
-        .backdrop_color(shadow_tone())
+        .backdrop_color(scrim())
         .frame(modal_frame().inner_margin(egui::Margin::symmetric(16, 14)))
         .show(ctx, |ui| {
             ui.set_width(width);
@@ -1314,7 +1314,7 @@ fn blocked_modal_tab(ui: &mut egui::Ui, model: &mut Model) {
         egui::Frame::new()
             .fill(canvas())
             .stroke(egui::Stroke::new(1.0_f32, muted_tone()))
-            .corner_radius(0)
+            .corner_radius(CORNER_RADIUS)
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {

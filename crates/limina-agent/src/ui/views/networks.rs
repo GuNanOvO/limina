@@ -4,6 +4,7 @@ use crate::i18n::{self, Key, t};
 use crate::model::{Action, ConfirmKind, Model};
 
 use super::super::AgentApp;
+use super::super::icons::{self, Glyph};
 use super::super::modals::danger_button;
 use super::super::theme::*;
 use super::layout::network_name_control;
@@ -16,7 +17,13 @@ pub(crate) fn networks_view(
     ui.add_space(16.0);
     ui.label(display(t(Key::NetworksTitle), 29.0));
     ui.add_space(12.0);
-    if AgentApp::primary_button_enabled(ui, t(Key::CommonNewNetwork), 150.0, !model.busy).clicked()
+    if AgentApp::primary_button_enabled(
+        ui,
+        icons::with_text(Glyph::Add, t(Key::CommonNewNetwork)),
+        150.0,
+        !model.busy,
+    )
+    .clicked()
     {
         let _ = actions.send(Action::NetworkCreate);
     }
@@ -73,7 +80,13 @@ pub(crate) fn networks_view(
                         let _ = actions.send(Action::NetworkActivate(network.id.clone()));
                     }
                 }
-                if danger_button(ui, t(Key::CommonLeaveNetwork), 130.0).clicked() {
+                if danger_button(
+                    ui,
+                    icons::with_text(Glyph::SignOut, t(Key::CommonLeaveNetwork)),
+                    130.0,
+                )
+                .clicked()
+                {
                     let name = i18n::display_network_name(&network.name).to_owned();
                     model.confirm = Some(
                         if is_active && crate::model::local_input_missing(&model.server.status) {

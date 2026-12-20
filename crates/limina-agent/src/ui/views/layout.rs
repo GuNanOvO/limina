@@ -16,6 +16,7 @@ use super::super::canvas::{
     CanvasEpoch, CanvasResetTarget, canvas_shapes, side_aligned_position,
     topology_canvas_with_reset,
 };
+use super::super::icons::{self, Glyph};
 use super::super::modals::danger_button;
 use super::super::theme::*;
 use super::status::{device_name_control, peer_error_label, pending_indicator};
@@ -157,37 +158,34 @@ fn copy_id_button(ui: &mut egui::Ui, id: &str) -> bool {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t(Key::CommonCopyId))
     });
     let hovered = response.hovered() || response.has_focus();
-    let border = if hovered { accent() } else { ink() };
+    let border = if hovered { accent() } else { border() };
     let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, if hovered { accent_soft() } else { card_bg() });
+    painter.rect_filled(
+        rect,
+        RECT_RADIUS,
+        if hovered { accent_soft() } else { card_bg() },
+    );
     painter.rect_stroke(
         rect,
-        0.0,
-        egui::Stroke::new(
-            if response.has_focus() {
-                2.5_f32
-            } else {
-                1.5_f32
-            },
-            border,
-        ),
+        RECT_RADIUS,
+        egui::Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
     if response.has_focus() {
         painter.rect_stroke(
             rect.expand(2.0),
-            0.0,
-            egui::Stroke::new(2.5_f32, focus_ring()),
+            RECT_RADIUS,
+            egui::Stroke::new(2.0_f32, focus_ring()),
             egui::StrokeKind::Inside,
         );
     }
-    let center = rect.center();
-    let back = egui::Rect::from_min_size(center + egui::vec2(-6.0, -6.0), egui::vec2(8.0, 8.0));
-    let front = egui::Rect::from_min_size(center + egui::vec2(-2.0, -2.0), egui::vec2(8.0, 8.0));
-    let icon = egui::Stroke::new(1.2_f32, if hovered { ink() } else { muted_tone() });
-    painter.rect_stroke(back, 1.0, icon, egui::StrokeKind::Inside);
-    painter.rect_filled(front, 1.0, card_bg());
-    painter.rect_stroke(front, 1.0, icon, egui::StrokeKind::Inside);
+    icons::paint(
+        painter,
+        rect.center(),
+        Glyph::Copy,
+        icons::SMALL,
+        if hovered { accent_dark() } else { muted_tone() },
+    );
     response.on_hover_text(t(Key::CommonCopyId)).clicked()
 }
 
@@ -346,10 +344,19 @@ pub(crate) fn network_name_control(
             {
                 submit = true;
             }
-            if !model.busy && AgentApp::primary_button(ui, t(Key::CommonSave), 72.0).clicked() {
+            if !model.busy
+                && AgentApp::primary_button(
+                    ui,
+                    icons::with_text(Glyph::Check, t(Key::CommonSave)),
+                    72.0,
+                )
+                .clicked()
+            {
                 submit = true;
             }
-            if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
+            if AgentApp::ghost_button(ui, icons::with_text(Glyph::Close, t(Key::CommonCancel)))
+                .clicked()
+            {
                 cancel = true;
             }
         });
@@ -460,7 +467,13 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 ui.add_space(4.0);
                 ui.label(body(t(Key::LayoutNoActiveNetworkDetail)));
                 ui.add_space(12.0);
-                if AgentApp::primary_button(ui, t(Key::NetworksTitle), 160.0).clicked() {
+                if AgentApp::primary_button(
+                    ui,
+                    icons::with_text(Glyph::ArrowRight, t(Key::NetworksTitle)),
+                    160.0,
+                )
+                .clicked()
+                {
                     let _ = actions.send(Action::ShowNetworks);
                 }
             });
@@ -493,7 +506,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         ui.horizontal_wrapped(|ui| {
             if AgentApp::secondary_button_enabled(
                 ui,
-                t(Key::CommonReconnect),
+                icons::with_text(Glyph::Refresh, t(Key::CommonReconnect)),
                 100.0,
                 reconnect_enabled,
             )
@@ -508,13 +521,24 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     });
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
-        if AgentApp::secondary_button(ui, t(Key::CommonAddDevice), 130.0).clicked() {
+        if AgentApp::secondary_button(
+            ui,
+            icons::with_text(Glyph::Add, t(Key::CommonAddDevice)),
+            130.0,
+        )
+        .clicked()
+        {
             let _ = actions.send(Action::Pair);
         }
         if model.server.status.presence == "away" {
             let enabled = action_enabled(model, &Action::ResumeNetwork);
-            if AgentApp::secondary_button_enabled(ui, t(Key::StatusResumeNetwork), 124.0, enabled)
-                .clicked()
+            if AgentApp::secondary_button_enabled(
+                ui,
+                icons::with_text(Glyph::Play, t(Key::StatusResumeNetwork)),
+                124.0,
+                enabled,
+            )
+            .clicked()
             {
                 let _ = actions.send(Action::ResumeNetwork);
             }
@@ -523,7 +547,13 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             }
         } else {
             let enabled = action_enabled(model, &Action::Away);
-            if AgentApp::secondary_button_enabled(ui, t(Key::StatusAway), 118.0, enabled).clicked()
+            if AgentApp::secondary_button_enabled(
+                ui,
+                icons::with_text(Glyph::Pause, t(Key::StatusAway)),
+                118.0,
+                enabled,
+            )
+            .clicked()
             {
                 if headless {
                     model.confirm = Some(ConfirmKind::HeadlessAway {
@@ -538,7 +568,13 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 pending_indicator(ui);
             }
         }
-        if danger_button(ui, t(Key::CommonLeaveNetwork), 130.0).clicked() {
+        if danger_button(
+            ui,
+            icons::with_text(Glyph::SignOut, t(Key::CommonLeaveNetwork)),
+            130.0,
+        )
+        .clicked()
+        {
             model.confirm = Some(if headless {
                 ConfirmKind::HeadlessLeave {
                     id: network.id.clone(),
@@ -551,7 +587,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 }
             });
         }
-        if danger_button(ui, t(Key::CommonCloseNetwork), 150.0).clicked() {
+        if danger_button(ui, t(Key::CommonCloseNetwork), 120.0).clicked() {
             model.confirm = Some(ConfirmKind::CloseNetwork {
                 id: network.id.clone(),
                 name: network_label.clone(),
@@ -801,7 +837,13 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 }
                 if !is_local {
                     ui.add_space(6.0);
-                    if danger_button(ui, t(Key::CommonRemoveFromNetwork), 150.0).clicked() {
+                    if danger_button(
+                        ui,
+                        icons::with_text(Glyph::Trash, t(Key::CommonRemoveFromNetwork)),
+                        150.0,
+                    )
+                    .clicked()
+                    {
                         remove_member = Some((
                             network.id.clone(),
                             network_label.clone(),
@@ -1035,8 +1077,13 @@ fn calibration_panel(
         context.peers,
     );
     if !calibration.open
-        && AgentApp::secondary_button_enabled(ui, t(Key::LayoutCalibrate), 170.0, !edges.is_empty())
-            .clicked()
+        && AgentApp::secondary_button_enabled(
+            ui,
+            icons::with_text(Glyph::Crosshair, t(Key::LayoutCalibrate)),
+            170.0,
+            !edges.is_empty(),
+        )
+        .clicked()
     {
         calibration.begin();
     }
@@ -1969,14 +2016,8 @@ fn draw_overlay(ui: &mut egui::Ui, rect: egui::Rect, side: limina_proto::Side, d
         let near_end = (cursor - draw.anchor_end).abs() * extent_px < OVERLAY_LASER_CLEARANCE;
         if !near_start && !near_end {
             let (a, b) = line_endpoints(rect, side, cursor);
-            painter.line_segment(
-                [a, b],
-                egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(28, 28, 32)),
-            );
-            painter.line_segment(
-                [a, b],
-                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(245, 242, 244)),
-            );
+            painter.line_segment([a, b], egui::Stroke::new(3.0_f32, on_accent()));
+            painter.line_segment([a, b], egui::Stroke::new(1.5_f32, accent()));
         }
     }
 
@@ -2002,17 +2043,10 @@ fn draw_overlay(ui: &mut egui::Ui, rect: egui::Rect, side: limina_proto::Side, d
 
     let end_active = draw.active == Some(CalibrationDrag::End);
     let end_hovered = draw.hovered == Some(CalibrationDrag::End);
-    let dark_mode = matches!(active_theme(), ResolvedTheme::Dark);
     let end_color = if end_active || end_hovered {
-        if dark_mode {
-            egui::Color32::from_rgb(162, 210, 236)
-        } else {
-            egui::Color32::from_rgb(56, 108, 142)
-        }
-    } else if dark_mode {
-        egui::Color32::from_rgb(126, 182, 216)
+        accent_dark()
     } else {
-        egui::Color32::from_rgb(76, 132, 168)
+        accent()
     };
     draw_anchor_line(
         painter,
@@ -2463,11 +2497,14 @@ fn draw_remote_pointer(ui: &egui::Ui, rect: egui::Rect, model: &Model, output: u
     if !rect.contains(egui::pos2(x, y)) {
         return;
     }
-    let stroke = egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(238, 158, 66));
+    let halo = egui::Stroke::new(3.0_f32, on_accent());
+    let stroke = egui::Stroke::new(1.5_f32, accent_dark());
     let painter = ui.painter();
     for [from, to] in crosshair_segments(rect, egui::pos2(x, y), OVERLAY_DEAD_ZONE_GAP) {
+        painter.line_segment([from, to], halo);
         painter.line_segment([from, to], stroke);
     }
+    painter.circle_stroke(egui::pos2(x, y), 4.0, halo);
     painter.circle_stroke(egui::pos2(x, y), 4.0, stroke);
 }
 
@@ -2858,8 +2895,12 @@ fn calibration_bar(
                                 .next()
                                 .map(|remote| remote.session),
                         };
-                        if AgentApp::primary_button(ui, t(Key::LayoutCalibrationSave), 76.0)
-                            .clicked()
+                        if AgentApp::primary_button(
+                            ui,
+                            icons::with_text(Glyph::Check, t(Key::LayoutCalibrationSave)),
+                            76.0,
+                        )
+                        .clicked()
                             && let Some(session) = session
                         {
                             flush_preview_frame(model, actions);
@@ -2868,8 +2909,12 @@ fn calibration_bar(
                                 action: "save".to_owned(),
                             });
                         }
-                        if AgentApp::secondary_button(ui, t(Key::LayoutCalibrationReset), 86.0)
-                            .clicked()
+                        if AgentApp::secondary_button(
+                            ui,
+                            icons::with_text(Glyph::Refresh, t(Key::LayoutCalibrationReset)),
+                            86.0,
+                        )
+                        .clicked()
                             && let Some(session) = session
                         {
                             let _ = actions.send(Action::RelayCalibration {
@@ -2877,7 +2922,12 @@ fn calibration_bar(
                                 action: "reset".to_owned(),
                             });
                         }
-                        if AgentApp::ghost_button(ui, t(Key::LayoutCalibrationCancel)).clicked() {
+                        if AgentApp::ghost_button(
+                            ui,
+                            icons::with_text(Glyph::Close, t(Key::LayoutCalibrationCancel)),
+                        )
+                        .clicked()
+                        {
                             match role {
                                 CalibrationOverlayRole::Source => {
                                     finish_source_session(model, actions);
@@ -3876,6 +3926,55 @@ mod tests {
     }
 
     #[test]
+    fn calibration_overlay_uses_only_the_accent_family() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                draw_overlay(
+                    ui,
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 240.0)),
+                    limina_proto::Side::Right,
+                    OverlayDraw {
+                        anchor_start: 0.3,
+                        anchor_end: 0.7,
+                        cross_start: 0.25,
+                        cross_end: 0.75,
+                        cursor: Some(0.5),
+                        active: None,
+                        hovered: None,
+                        labels: ["A", "B"],
+                    },
+                );
+            });
+        });
+        let mut colors = Vec::new();
+        fn collect(shape: &egui::Shape, colors: &mut Vec<egui::Color32>) {
+            match shape {
+                egui::Shape::Rect(rect) => colors.push(rect.fill),
+                egui::Shape::LineSegment { stroke, .. } => colors.push(stroke.color),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, colors);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut colors);
+        }
+        assert!(colors.contains(&accent()));
+        assert!(colors.contains(&on_accent()));
+        for legacy in [
+            egui::Color32::from_rgb(76, 132, 168),
+            egui::Color32::from_rgb(238, 158, 66),
+        ] {
+            assert!(!colors.contains(&legacy), "legacy overlay color remains");
+        }
+    }
+
+    #[test]
     fn calibration_finish_clears_state_and_sends_cleanup_once() {
         let mut state = CalibrationUi::default();
         state.begin();
@@ -3907,7 +4006,9 @@ mod tests {
 
     fn collect_shape_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
         match shape {
-            egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+            egui::Shape::Text(text) => {
+                texts.push(icons::strip_label(text.galley.text()).to_owned());
+            }
             egui::Shape::Vec(shapes) => {
                 for shape in shapes {
                     collect_shape_texts(shape, texts);
@@ -3920,7 +4021,7 @@ mod tests {
     fn collect_shape_text_centers(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
         match shape {
             egui::Shape::Text(text) => texts.push((
-                text.galley.text().to_owned(),
+                icons::strip_label(text.galley.text()).to_owned(),
                 text.pos + text.galley.size() / 2.0,
             )),
             egui::Shape::Vec(shapes) => {

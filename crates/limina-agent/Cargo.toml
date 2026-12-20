@@ -15,6 +15,7 @@ ahash = "0.8"
 egui.workspace = true
 egui-winit.workspace = true
 egui_glow.workspace = true
+egui-phosphor.workspace = true
 glow.workspace = true
 glutin.workspace = true
 glutin-winit.workspace = true

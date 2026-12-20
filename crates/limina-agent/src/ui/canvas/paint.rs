@@ -10,11 +10,36 @@ use super::super::views::layout::peer_hex;
 use super::geometry::{CanvasViewport, DeviceShape};
 use super::state::{CanvasDrag, CanvasPending, CanvasUndo};
 
+pub(super) const DOT_GRID_STEP: f32 = 20.0;
+
+/// Global-grid positions clipped to `rect`; anchored to the screen origin so
+/// the dots stay put while the canvas viewport pans.
+pub(super) fn dot_grid_positions(rect: egui::Rect) -> Vec<egui::Pos2> {
+    let mut points = Vec::new();
+    if !rect.is_positive() || !rect.is_finite() {
+        return points;
+    }
+    let step = DOT_GRID_STEP;
+    let mut x = (rect.left() / step).ceil() * step;
+    while x <= rect.right() {
+        let mut y = (rect.top() / step).ceil() * step;
+        while y <= rect.bottom() {
+            points.push(egui::pos2(x, y));
+            y += step;
+        }
+        x += step;
+    }
+    points
+}
+
 pub(super) fn paint_background(painter: &egui::Painter, rect: egui::Rect) {
-    painter.rect_filled(rect, 0.0, topbar());
+    painter.rect_filled(rect, RECT_RADIUS, topbar());
+    for point in dot_grid_positions(rect) {
+        painter.circle_filled(point, 1.0, dot_grid());
+    }
     painter.rect_stroke(
         rect,
-        0.0,
+        RECT_RADIUS,
         egui::Stroke::new(1.0_f32, border()),
         egui::StrokeKind::Inside,
     );
@@ -96,7 +121,7 @@ pub(super) fn paint_nodes(
         );
         if dragging {
             let shadow = card.translate(egui::vec2(4.0, 5.0));
-            painter.rect_filled(shadow.expand(2.0), 3.0, shadow_tone());
+            painter.rect_filled(shadow.expand(2.0), 3.0, scrim());
         }
         let bezel = if dimmed { muted_tone() } else { ink() };
         painter.rect_filled(card, 2.0, bezel);
@@ -401,5 +426,46 @@ pub(super) fn undo_button(
             let _ = actions.send(undo_action(previous, network, base_revision));
         }
         *pending = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_grid_is_anchored_and_clipped() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 5.0), egui::vec2(30.0, 20.0));
+        let points = dot_grid_positions(rect);
+        assert!(!points.is_empty());
+        assert!(points.iter().all(|point| rect.contains(*point)));
+        assert!(points.iter().all(|point| {
+            (point.x / DOT_GRID_STEP).fract().abs() < 1e-4
+                && (point.y / DOT_GRID_STEP).fract().abs() < 1e-4
+        }));
+        assert_eq!(points, dot_grid_positions(rect));
+        assert!(dot_grid_positions(egui::Rect::NOTHING).is_empty());
+
+        let ctx = egui::Context::default();
+        crate::ui::AgentApp::install_style(&ctx);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| paint_background(ui.painter(), rect));
+        });
+        let mut circles = 0;
+        fn count(shape: &egui::Shape, circles: &mut usize) {
+            match shape {
+                egui::Shape::Circle(circle) if circle.fill == dot_grid() => *circles += 1,
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        count(shape, circles);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            count(&clipped.shape, &mut circles);
+        }
+        assert_eq!(circles, points.len());
     }
 }

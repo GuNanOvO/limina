@@ -26,7 +26,7 @@ const LATCH_TIMEOUT_MS = 1500;
 const VISUAL_EDGE_THICKNESS = 6;
 const VISUAL_RING_RADIUS = 28;
 const VISUAL_RING_STROKE = 4;
-const VISUAL_CUE_COLOR = '#ff5c9e';
+const VISUAL_CUE_COLOR = '#22d3ee';
 const VISUAL_TICK_MS = 16;
 const VISUAL_SIDES = ['left', 'right', 'top', 'bottom'];
 
@@ -432,8 +432,8 @@ export default class LiminaEdgeBridgeExtension extends Extension {
                 style,
             });
             const protectedStyle = 'background-color: rgba(145, 150, 165, 0.28);';
-            const bandStyle = 'background-color: rgba(80, 210, 255, 0.86);';
-            const laserStyle = 'background-color: rgba(80, 210, 255, 0.95);';
+            const bandStyle = 'background-color: rgba(34, 211, 238, 0.86);';
+            const laserStyle = 'background-color: rgba(34, 211, 238, 0.95);';
             const before = make(protectedStyle);
             const after = make(protectedStyle);
             const band = make(bandStyle);

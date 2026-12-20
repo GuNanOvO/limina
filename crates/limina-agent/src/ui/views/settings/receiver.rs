@@ -4,6 +4,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::i18n::{Key, t};
 use crate::model::{Action, ControlBackend, Model, ReceiverSettings, pretty_key};
 use crate::ui::AgentApp;
+use crate::ui::icons::{self, Glyph};
 use crate::ui::theme::*;
 
 fn send_conflict_watchdog_patch(model: &Model, actions: &UnboundedSender<Action>) {
@@ -75,7 +76,14 @@ pub(super) fn conflict_and_watchdog_section(
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(label(t(Key::SettingsInputPolicy)));
+            icons::label(
+                ui,
+                Glyph::Crosshair,
+                t(Key::SettingsInputPolicy),
+                LABEL_SIZE,
+                egui::FontId::new(LABEL_SIZE, semibold_family()),
+                muted_tone(),
+            );
             ui.add_space(6.0);
             ui.add_enabled_ui(online, |ui| {
                 ui.add_space(6.0);
@@ -235,7 +243,14 @@ pub(super) fn security_section(
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(label(t(Key::SettingsGroupSecurity)));
+            icons::label(
+                ui,
+                Glyph::Lock,
+                t(Key::SettingsGroupSecurity),
+                LABEL_SIZE,
+                egui::FontId::new(LABEL_SIZE, semibold_family()),
+                muted_tone(),
+            );
             ui.add_space(6.0);
             ui.add_enabled_ui(online, |ui| {
                 let windows = cfg!(windows);
@@ -328,7 +343,14 @@ pub(super) fn sharing_shortcuts_section(
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(label(t(Key::SettingsGroupSharing)));
+            icons::label(
+                ui,
+                Glyph::Networks,
+                t(Key::SettingsGroupSharing),
+                LABEL_SIZE,
+                egui::FontId::new(LABEL_SIZE, semibold_family()),
+                muted_tone(),
+            );
             ui.add_space(6.0);
             ui.label(semibold(t(Key::SettingsEmergencyFocus), BODY_SIZE));
             let emergency = summary_chord(&model.draft.receiver.emergency_shortcut);
@@ -381,7 +403,14 @@ pub(super) fn advanced_boundary_section(
         .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(label(t(Key::SettingsAdvancedBoundary)));
+            icons::label(
+                ui,
+                Glyph::Settings,
+                t(Key::SettingsAdvancedBoundary),
+                LABEL_SIZE,
+                egui::FontId::new(LABEL_SIZE, semibold_family()),
+                muted_tone(),
+            );
             ui.add_space(6.0);
             ui.add_enabled_ui(online, |ui| {
                 ui.horizontal(|ui| {

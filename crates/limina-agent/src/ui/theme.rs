@@ -14,11 +14,16 @@ pub(crate) const SECONDARY_SIZE: f32 = 12.0;
 pub(crate) const BODY_SIZE: f32 = 14.0;
 pub(crate) const DEVICE_NAME_SIZE: f32 = 16.0;
 pub(crate) const CONTENT_MAX_WIDTH: f32 = 880.0;
+/// Plan A: a 2 px micro-bevel reads as machined, not playful.
+pub(crate) const CORNER_RADIUS: u8 = 2;
+pub(crate) const RECT_RADIUS: f32 = 2.0;
+pub(crate) const HAIRLINE: f32 = 1.0;
 
 const _: () = assert!(LABEL_SIZE >= 12.0);
 const _: () = assert!(SECONDARY_SIZE >= 11.5);
 const _: () = assert!(BODY_SIZE >= 13.5 && BODY_SIZE <= 14.0);
 const _: () = assert!(DEVICE_NAME_SIZE > BODY_SIZE);
+const _: () = assert!(CORNER_RADIUS == 2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolvedTheme {
@@ -31,17 +36,20 @@ pub(crate) struct ThemeTokens {
     pub(crate) canvas: egui::Color32,
     pub(crate) topbar: egui::Color32,
     pub(crate) card: egui::Color32,
+    pub(crate) hover: egui::Color32,
     pub(crate) ink: egui::Color32,
     pub(crate) muted: egui::Color32,
     pub(crate) accent: egui::Color32,
     pub(crate) accent_dark: egui::Color32,
     pub(crate) accent_soft: egui::Color32,
+    pub(crate) selection_bg: egui::Color32,
     pub(crate) on_accent: egui::Color32,
     pub(crate) error: egui::Color32,
     pub(crate) success: egui::Color32,
     pub(crate) divider: egui::Color32,
     pub(crate) border: egui::Color32,
-    pub(crate) shadow: egui::Color32,
+    pub(crate) dot_grid: egui::Color32,
+    pub(crate) scrim: egui::Color32,
     pub(crate) focus_ring: egui::Color32,
     pub(crate) disabled_bg: egui::Color32,
     pub(crate) disabled_text: egui::Color32,
@@ -53,50 +61,56 @@ pub(crate) struct ThemeTokens {
 
 impl ThemeTokens {
     pub(crate) const LIGHT: Self = Self {
-        canvas: egui::Color32::from_rgb(250, 251, 253),
+        canvas: egui::Color32::from_rgb(247, 248, 249),
         topbar: egui::Color32::from_rgb(255, 255, 255),
         card: egui::Color32::from_rgb(255, 255, 255),
-        ink: egui::Color32::from_rgb(17, 17, 17),
-        muted: egui::Color32::from_rgb(88, 82, 85),
-        accent: egui::Color32::from_rgb(199, 90, 107),
-        accent_dark: egui::Color32::from_rgb(158, 53, 71),
-        accent_soft: egui::Color32::from_rgb(251, 240, 242),
-        on_accent: egui::Color32::from_rgb(17, 17, 17),
-        error: egui::Color32::from_rgb(157, 38, 44),
-        success: egui::Color32::from_rgb(30, 107, 58),
-        divider: egui::Color32::from_rgb(224, 227, 232),
-        border: egui::Color32::from_black_alpha(20),
-        shadow: egui::Color32::from_black_alpha(48),
-        focus_ring: egui::Color32::from_rgb(158, 53, 71),
-        disabled_bg: egui::Color32::from_rgb(229, 224, 226),
-        disabled_text: egui::Color32::from_rgb(122, 115, 118),
-        outline_outer: egui::Color32::from_rgb(205, 208, 214),
+        hover: egui::Color32::from_rgb(239, 243, 245),
+        ink: egui::Color32::from_rgb(17, 20, 23),
+        muted: egui::Color32::from_rgb(88, 98, 106),
+        accent: egui::Color32::from_rgb(11, 114, 133),
+        accent_dark: egui::Color32::from_rgb(21, 94, 117),
+        accent_soft: egui::Color32::from_rgb(232, 244, 247),
+        selection_bg: egui::Color32::from_rgb(201, 233, 239),
+        on_accent: egui::Color32::from_rgb(255, 255, 255),
+        error: egui::Color32::from_rgb(180, 35, 24),
+        success: egui::Color32::from_rgb(5, 118, 71),
+        divider: egui::Color32::from_rgb(228, 232, 235),
+        border: egui::Color32::from_rgb(211, 217, 222),
+        dot_grid: egui::Color32::from_black_alpha(20),
+        scrim: egui::Color32::from_black_alpha(128),
+        focus_ring: egui::Color32::from_rgb(11, 114, 133),
+        disabled_bg: egui::Color32::from_rgb(237, 240, 242),
+        disabled_text: egui::Color32::from_rgb(112, 122, 130),
+        outline_outer: egui::Color32::from_rgb(198, 207, 214),
         outline_inner: egui::Color32::from_rgb(255, 255, 255),
-        outline_outer_unfocused: egui::Color32::from_rgb(225, 228, 233),
-        outline_inner_unfocused: egui::Color32::from_rgb(250, 251, 253),
+        outline_outer_unfocused: egui::Color32::from_rgb(223, 228, 232),
+        outline_inner_unfocused: egui::Color32::from_rgb(247, 248, 249),
     };
     pub(crate) const DARK: Self = Self {
-        canvas: egui::Color32::from_rgb(18, 18, 21),
-        topbar: egui::Color32::from_rgb(27, 26, 30),
-        card: egui::Color32::from_rgb(36, 34, 39),
-        ink: egui::Color32::from_rgb(245, 242, 244),
-        muted: egui::Color32::from_rgb(190, 184, 187),
-        accent: egui::Color32::from_rgb(231, 144, 160),
-        accent_dark: egui::Color32::from_rgb(242, 169, 182),
-        accent_soft: egui::Color32::from_rgb(58, 37, 43),
-        on_accent: egui::Color32::from_rgb(26, 17, 20),
-        error: egui::Color32::from_rgb(255, 154, 154),
-        success: egui::Color32::from_rgb(143, 217, 168),
-        divider: egui::Color32::from_rgb(56, 53, 59),
-        border: egui::Color32::from_rgba_premultiplied(26, 26, 26, 26),
-        shadow: egui::Color32::from_black_alpha(140),
-        focus_ring: egui::Color32::from_rgb(231, 144, 160),
-        disabled_bg: egui::Color32::from_rgb(51, 45, 48),
-        disabled_text: egui::Color32::from_rgb(138, 131, 134),
-        outline_outer: egui::Color32::from_rgb(46, 44, 49),
-        outline_inner: egui::Color32::from_rgb(76, 72, 78),
-        outline_outer_unfocused: egui::Color32::from_rgb(26, 25, 29),
-        outline_inner_unfocused: egui::Color32::from_rgb(56, 53, 59),
+        canvas: egui::Color32::from_rgb(15, 18, 20),
+        topbar: egui::Color32::from_rgb(21, 25, 28),
+        card: egui::Color32::from_rgb(26, 31, 35),
+        hover: egui::Color32::from_rgb(36, 44, 49),
+        ink: egui::Color32::from_rgb(238, 242, 244),
+        muted: egui::Color32::from_rgb(167, 176, 182),
+        accent: egui::Color32::from_rgb(34, 211, 238),
+        accent_dark: egui::Color32::from_rgb(103, 232, 249),
+        accent_soft: egui::Color32::from_rgb(13, 44, 51),
+        selection_bg: egui::Color32::from_rgb(16, 74, 85),
+        on_accent: egui::Color32::from_rgb(4, 20, 22),
+        error: egui::Color32::from_rgb(253, 162, 155),
+        success: egui::Color32::from_rgb(108, 233, 166),
+        divider: egui::Color32::from_rgb(42, 48, 53),
+        border: egui::Color32::from_rgb(47, 55, 61),
+        dot_grid: egui::Color32::from_rgba_premultiplied(22, 22, 22, 22),
+        scrim: egui::Color32::from_black_alpha(180),
+        focus_ring: egui::Color32::from_rgb(34, 211, 238),
+        disabled_bg: egui::Color32::from_rgb(36, 43, 48),
+        disabled_text: egui::Color32::from_rgb(139, 150, 157),
+        outline_outer: egui::Color32::from_rgb(52, 61, 67),
+        outline_inner: egui::Color32::from_rgb(75, 85, 92),
+        outline_outer_unfocused: egui::Color32::from_rgb(30, 37, 42),
+        outline_inner_unfocused: egui::Color32::from_rgb(40, 47, 52),
     };
 }
 
@@ -175,57 +189,26 @@ pub(crate) fn divider() -> egui::Color32 {
 pub(crate) fn border() -> egui::Color32 {
     tokens().border
 }
-pub(crate) fn shadow_tone() -> egui::Color32 {
-    tokens().shadow
+pub(crate) fn scrim() -> egui::Color32 {
+    tokens().scrim
 }
-fn is_dark() -> bool {
-    matches!(active_theme(), ResolvedTheme::Dark)
+pub(crate) fn dot_grid() -> egui::Color32 {
+    tokens().dot_grid
 }
-pub(crate) fn card_shadow() -> egui::Shadow {
-    egui::Shadow {
-        offset: [0, 2],
-        blur: 8,
-        spread: 0,
-        color: egui::Color32::from_black_alpha(if is_dark() { 96 } else { 18 }),
-    }
-}
-pub(crate) fn popup_shadow() -> egui::Shadow {
-    egui::Shadow {
-        offset: [0, 4],
-        blur: 14,
-        spread: 0,
-        color: egui::Color32::from_black_alpha(if is_dark() { 120 } else { 24 }),
-    }
-}
-pub(crate) fn modal_shadow() -> egui::Shadow {
-    egui::Shadow {
-        offset: [0, 6],
-        blur: 24,
-        spread: 0,
-        color: egui::Color32::from_black_alpha(if is_dark() { 140 } else { 30 }),
-    }
-}
-pub(crate) fn topbar_shadow() -> egui::Shadow {
-    egui::Shadow {
-        offset: [0, 2],
-        blur: 6,
-        spread: 0,
-        color: egui::Color32::from_black_alpha(if is_dark() { 90 } else { 14 }),
-    }
+pub(crate) fn hover_bg() -> egui::Color32 {
+    tokens().hover
 }
 pub(crate) fn card_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(card_bg())
-        .stroke(egui::Stroke::new(1.0_f32, border()))
-        .shadow(card_shadow())
-        .corner_radius(0)
+        .stroke(egui::Stroke::new(HAIRLINE, border()))
+        .corner_radius(CORNER_RADIUS)
 }
 pub(crate) fn modal_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(card_bg())
-        .stroke(egui::Stroke::new(1.0_f32, border()))
-        .shadow(modal_shadow())
-        .corner_radius(0)
+        .stroke(egui::Stroke::new(HAIRLINE, border()))
+        .corner_radius(CORNER_RADIUS)
         .inner_margin(egui::Margin::same(20))
 }
 /// Lay out one line of text and truncate with a real galley-measured ellipsis
@@ -429,8 +412,8 @@ pub(crate) fn paint_focus_ring(ui: &egui::Ui, response: &egui::Response) {
         let rect = response.rect.expand(2.0);
         ui.painter().rect_stroke(
             rect,
-            0.0,
-            egui::Stroke::new(2.5_f32, focus_ring()),
+            RECT_RADIUS,
+            egui::Stroke::new(2.0_f32, focus_ring()),
             egui::StrokeKind::Inside,
         );
     }
@@ -569,12 +552,30 @@ impl AgentApp {
         } else if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             family.insert(0, "inter".to_owned());
         }
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        fonts.families.insert(
+            egui::FontFamily::Name(std::sync::Arc::from("phosphor-icons")),
+            vec!["phosphor".to_owned()],
+        );
+        for name in ["inter-semibold", "inter-display"] {
+            if let Some(family) = fonts
+                .families
+                .get_mut(&egui::FontFamily::Name(std::sync::Arc::from(name)))
+            {
+                let cjk = family.iter().any(|font| font == "cjk");
+                family.retain(|font| font != "phosphor");
+                family.insert(1.min(family.len()), "phosphor".to_owned());
+                if cjk && !family.iter().any(|font| font == "cjk") {
+                    family.push("cjk".to_owned());
+                }
+            }
+        }
         ctx.set_fonts(fonts);
 
         ctx.set_visuals(Self::visuals());
         ctx.style_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(8.0, 10.0);
-            style.spacing.button_padding = egui::vec2(14.0, 10.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            style.spacing.button_padding = egui::vec2(12.0, 8.0);
             style.spacing.interact_size.y = 40.0;
             style.spacing.scroll = egui::style::ScrollStyle::solid();
             style.spacing.scroll.bar_width = 3.0;
@@ -636,16 +637,16 @@ impl AgentApp {
         visuals.faint_bg_color = tok.topbar;
         visuals.code_bg_color = tok.disabled_bg;
         visuals.weak_text_color = Some(tok.muted);
-        visuals.selection.bg_fill = tok.accent;
-        visuals.selection.stroke = egui::Stroke::new(2.5_f32, tok.focus_ring);
+        visuals.selection.bg_fill = tok.selection_bg;
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, tok.ink);
         visuals.hyperlink_color = tok.accent_dark;
         visuals.warn_fg_color = tok.accent_dark;
         visuals.error_fg_color = tok.error;
-        visuals.window_corner_radius = egui::CornerRadius::same(0);
-        visuals.menu_corner_radius = egui::CornerRadius::same(0);
-        visuals.window_shadow = modal_shadow();
-        visuals.popup_shadow = popup_shadow();
-        visuals.window_stroke = egui::Stroke::new(1.0_f32, tok.border);
+        visuals.window_corner_radius = egui::CornerRadius::same(CORNER_RADIUS);
+        visuals.menu_corner_radius = egui::CornerRadius::same(CORNER_RADIUS);
+        visuals.window_shadow = egui::Shadow::NONE;
+        visuals.popup_shadow = egui::Shadow::NONE;
+        visuals.window_stroke = egui::Stroke::new(HAIRLINE, tok.border);
         for widget in [
             &mut visuals.widgets.noninteractive,
             &mut visuals.widgets.inactive,
@@ -653,28 +654,28 @@ impl AgentApp {
             &mut visuals.widgets.active,
             &mut visuals.widgets.open,
         ] {
-            widget.corner_radius = egui::CornerRadius::same(0);
+            widget.corner_radius = egui::CornerRadius::same(CORNER_RADIUS);
         }
         visuals.widgets.noninteractive.bg_fill = tok.canvas;
         visuals.widgets.noninteractive.weak_bg_fill = tok.canvas;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, tok.border);
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, tok.ink);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(HAIRLINE, tok.border);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(HAIRLINE, tok.ink);
         visuals.widgets.inactive.bg_fill = tok.card;
         visuals.widgets.inactive.weak_bg_fill = tok.card;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.5_f32, tok.ink);
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5_f32, tok.ink);
-        visuals.widgets.hovered.bg_fill = tok.ink;
-        visuals.widgets.hovered.weak_bg_fill = tok.ink;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.8_f32, tok.ink);
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.8_f32, tok.canvas);
-        visuals.widgets.active.bg_fill = tok.accent_dark;
-        visuals.widgets.active.weak_bg_fill = tok.accent_dark;
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(3.0_f32, tok.focus_ring);
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0_f32, tok.canvas);
-        visuals.widgets.open.bg_fill = tok.ink;
-        visuals.widgets.open.weak_bg_fill = tok.ink;
-        visuals.widgets.open.bg_stroke = egui::Stroke::new(1.5_f32, tok.ink);
-        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.5_f32, tok.canvas);
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(HAIRLINE, tok.border);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(HAIRLINE, tok.ink);
+        visuals.widgets.hovered.bg_fill = tok.hover;
+        visuals.widgets.hovered.weak_bg_fill = tok.hover;
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(HAIRLINE, tok.accent);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(HAIRLINE, tok.ink);
+        visuals.widgets.active.bg_fill = tok.accent_soft;
+        visuals.widgets.active.weak_bg_fill = tok.accent_soft;
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, tok.focus_ring);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(HAIRLINE, tok.ink);
+        visuals.widgets.open.bg_fill = tok.hover;
+        visuals.widgets.open.weak_bg_fill = tok.hover;
+        visuals.widgets.open.bg_stroke = egui::Stroke::new(HAIRLINE, tok.border);
+        visuals.widgets.open.fg_stroke = egui::Stroke::new(HAIRLINE, tok.ink);
         visuals
     }
 }
@@ -795,6 +796,81 @@ mod tests {
                 contrast_ratio(tokens.focus_ring, tokens.accent_soft) >= 3.0,
                 "focus ring on selected surface is {:.2}:1",
                 contrast_ratio(tokens.focus_ring, tokens.accent_soft)
+            );
+            assert!(
+                contrast_ratio(tokens.ink, tokens.selection_bg) >= 4.5,
+                "selected text is {:.2}:1",
+                contrast_ratio(tokens.ink, tokens.selection_bg)
+            );
+        }
+    }
+
+    #[test]
+    fn plan_a_tokens_use_micro_bevels_hairlines_and_a_single_accent() {
+        assert_eq!(CORNER_RADIUS, 2);
+        assert_eq!(RECT_RADIUS, 2.0);
+        assert_eq!(HAIRLINE, 1.0);
+        for tokens in [ThemeTokens::LIGHT, ThemeTokens::DARK] {
+            assert!(tokens.dot_grid.a() > 0);
+            assert_ne!(tokens.dot_grid, tokens.canvas);
+            assert_ne!(tokens.accent, tokens.accent_dark);
+            assert_eq!(tokens.accent.r(), tokens.focus_ring.r());
+            assert!(tokens.border.a() > 0);
+        }
+        let visuals = AgentApp::visuals();
+        assert_eq!(visuals.selection.bg_fill, ThemeTokens::LIGHT.selection_bg);
+        assert_eq!(visuals.selection.stroke.color, ThemeTokens::LIGHT.ink);
+        assert_eq!(visuals.window_shadow, egui::Shadow::NONE);
+        assert_eq!(visuals.popup_shadow, egui::Shadow::NONE);
+        assert_eq!(visuals.window_corner_radius, egui::CornerRadius::same(2));
+    }
+
+    #[test]
+    fn every_semantic_icon_has_a_glyph_in_the_installed_fonts() {
+        use crate::ui::icons::Glyph;
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("icon font warmup");
+            });
+        });
+        let variants = [
+            Glyph::Status,
+            Glyph::Layout,
+            Glyph::Networks,
+            Glyph::Settings,
+            Glyph::About,
+            Glyph::Check,
+            Glyph::Close,
+            Glyph::Add,
+            Glyph::Refresh,
+            Glyph::ArrowLeft,
+            Glyph::ArrowRight,
+            Glyph::Copy,
+            Glyph::Warning,
+            Glyph::Play,
+            Glyph::Pause,
+            Glyph::Crosshair,
+            Glyph::Lock,
+            Glyph::Monitor,
+            Glyph::Wrench,
+            Glyph::Trash,
+            Glyph::SignOut,
+        ];
+        for glyph in variants {
+            let ch = glyph.ch().chars().next().expect("glyph char");
+            assert!(
+                ctx.fonts(
+                    |fonts| fonts.has_glyph(&crate::ui::icons::font(crate::ui::icons::SIZE), ch)
+                ),
+                "icon font is missing a glyph for {glyph:?}"
+            );
+            assert!(
+                ctx.fonts(
+                    |fonts| fonts.has_glyph(&egui::FontId::new(BODY_SIZE, semibold_family()), ch)
+                ),
+                "semibold text fallback is missing {glyph:?}"
             );
         }
     }

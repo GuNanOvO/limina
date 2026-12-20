@@ -4,6 +4,7 @@ use crate::i18n::{Key, Lang, set_lang, t};
 use crate::model::Action;
 use crate::settings::{CloseBehavior, Settings, ThemePreference};
 use crate::ui::AgentApp;
+use crate::ui::icons::{self, Glyph};
 use crate::ui::theme::*;
 
 pub(super) fn section(
@@ -16,7 +17,14 @@ pub(super) fn section(
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(label(t(Key::SettingsGroupGeneral)));
+            icons::label(
+                ui,
+                Glyph::Settings,
+                t(Key::SettingsGroupGeneral),
+                LABEL_SIZE,
+                egui::FontId::new(LABEL_SIZE, semibold_family()),
+                muted_tone(),
+            );
             ui.add_space(6.0);
             let mut autostart = settings.autostart;
             if AgentApp::checkbox(ui, &mut autostart, t(Key::SettingsAutostart)).changed() {
