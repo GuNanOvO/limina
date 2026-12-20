@@ -54,20 +54,6 @@ pub(crate) fn resolve_socket(socket: Option<PathBuf>) -> Result<PathBuf, String>
     }
 }
 
-pub(crate) fn send_and_print(socket: &Path, command: &Command) -> ExitCode {
-    match send(socket, command) {
-        Ok(reply) => {
-            print_reply(&reply);
-            if reply.ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        Err(err) => fail(err),
-    }
-}
-
 pub(crate) fn send_reply(socket: &Path, command: &Command, json: bool) -> ExitCode {
     match send(socket, command) {
         Ok(reply) => {

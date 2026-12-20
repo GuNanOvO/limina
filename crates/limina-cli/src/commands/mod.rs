@@ -1,7 +1,6 @@
 pub(crate) mod diag;
 pub(crate) mod discover;
 pub(crate) mod focus;
-pub(crate) mod lease;
 pub(crate) mod network;
 pub(crate) mod pair;
 pub(crate) mod reset;

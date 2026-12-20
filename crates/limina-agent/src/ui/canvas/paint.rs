@@ -309,6 +309,43 @@ pub(super) fn seam_edges(
     }
 }
 
+fn seam_segment(
+    from_pos: egui::Pos2,
+    from_shape: &DeviceShape,
+    to_pos: egui::Pos2,
+    to_shape: &DeviceShape,
+    side: limina_proto::Side,
+) -> Option<(egui::Pos2, egui::Pos2)> {
+    let (start, end) = match side {
+        limina_proto::Side::Right | limina_proto::Side::Left => {
+            let top = from_pos.y.max(to_pos.y);
+            let bottom =
+                (from_pos.y + from_shape.height as f32).min(to_pos.y + to_shape.height as f32);
+            let x = if side == limina_proto::Side::Right {
+                from_pos.x + from_shape.width as f32
+            } else {
+                from_pos.x
+            };
+            (egui::pos2(x, top), egui::pos2(x, bottom))
+        }
+        limina_proto::Side::Top | limina_proto::Side::Bottom => {
+            let left = from_pos.x.max(to_pos.x);
+            let right =
+                (from_pos.x + from_shape.width as f32).min(to_pos.x + to_shape.width as f32);
+            let y = if side == limina_proto::Side::Bottom {
+                from_pos.y + from_shape.height as f32
+            } else {
+                from_pos.y
+            };
+            (egui::pos2(left, y), egui::pos2(right, y))
+        }
+    };
+    if end.x <= start.x && end.y <= start.y {
+        return None;
+    }
+    Some((start, end))
+}
+
 pub(super) fn paint_seams(
     painter: &egui::Painter,
     seams: &[(
@@ -329,33 +366,10 @@ pub(super) fn paint_seams(
         ) else {
             continue;
         };
-        let (start, end) = match side {
-            limina_proto::Side::Right | limina_proto::Side::Left => {
-                let top = from_pos.y.max(to_pos.y);
-                let bottom =
-                    (from_pos.y + from_shape.height as f32).min(to_pos.y + to_shape.height as f32);
-                let x = if side == &limina_proto::Side::Right {
-                    from_pos.x + from_shape.width as f32
-                } else {
-                    from_pos.x
-                };
-                (egui::pos2(x, top), egui::pos2(x, bottom))
-            }
-            limina_proto::Side::Top | limina_proto::Side::Bottom => {
-                let left = from_pos.x.max(to_pos.x);
-                let right =
-                    (from_pos.x + from_shape.width as f32).min(to_pos.x + to_shape.width as f32);
-                let y = if side == &limina_proto::Side::Bottom {
-                    from_pos.y + from_shape.height as f32
-                } else {
-                    from_pos.y
-                };
-                (egui::pos2(left, y), egui::pos2(right, y))
-            }
-        };
-        if end.x <= start.x && end.y <= start.y {
+        let Some((start, end)) = seam_segment(*from_pos, from_shape, *to_pos, to_shape, *side)
+        else {
             continue;
-        }
+        };
         painter.line_segment(
             [viewport.screen(start), viewport.screen(end)],
             egui::Stroke::new(2.0_f32, accent()),
@@ -431,6 +445,10 @@ pub(super) fn undo_button(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    use super::super::geometry::canvas_viewport;
     use super::*;
 
     #[test]
@@ -467,5 +485,338 @@ mod tests {
             count(&clipped.shape, &mut circles);
         }
         assert_eq!(circles, points.len());
+    }
+
+    fn peer(value: u8) -> limina_proto::PeerId {
+        limina_proto::PeerId([value; 16])
+    }
+
+    fn shape(width: i32, height: i32) -> DeviceShape {
+        DeviceShape {
+            outputs: vec![(0, 0, width.max(0) as u16, height.max(0) as u16)],
+            ids: vec![0],
+            width,
+            height,
+        }
+    }
+
+    fn topology_with(peers: &[limina_proto::PeerId]) -> limina_layout::Topology {
+        let mut topology = limina_layout::Topology::empty(peers[0], "local");
+        for (index, peer) in peers.iter().enumerate().skip(1) {
+            topology
+                .upsert_node(*peer, format!("peer-{index}"))
+                .expect("node");
+        }
+        topology
+    }
+
+    fn viewport(
+        positions: &BTreeMap<[u8; 16], egui::Pos2>,
+        shapes: &BTreeMap<[u8; 16], DeviceShape>,
+    ) -> CanvasViewport {
+        canvas_viewport(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0)),
+            positions,
+            shapes,
+        )
+    }
+
+    #[test]
+    fn seam_segment_uses_outer_edge_and_shared_span() {
+        let from_pos = egui::pos2(10.0, 20.0);
+        let from_shape = shape(100, 80);
+        assert_eq!(
+            seam_segment(
+                from_pos,
+                &from_shape,
+                egui::pos2(110.0, 50.0),
+                &shape(60, 80),
+                limina_proto::Side::Right,
+            ),
+            Some((egui::pos2(110.0, 50.0), egui::pos2(110.0, 100.0)))
+        );
+        assert_eq!(
+            seam_segment(
+                from_pos,
+                &from_shape,
+                egui::pos2(110.0, 50.0),
+                &shape(60, 80),
+                limina_proto::Side::Left,
+            ),
+            Some((egui::pos2(10.0, 50.0), egui::pos2(10.0, 100.0)))
+        );
+        assert_eq!(
+            seam_segment(
+                from_pos,
+                &from_shape,
+                egui::pos2(50.0, 100.0),
+                &shape(60, 80),
+                limina_proto::Side::Bottom,
+            ),
+            Some((egui::pos2(50.0, 100.0), egui::pos2(110.0, 100.0)))
+        );
+        assert_eq!(
+            seam_segment(
+                from_pos,
+                &from_shape,
+                egui::pos2(50.0, 100.0),
+                &shape(60, 80),
+                limina_proto::Side::Top,
+            ),
+            Some((egui::pos2(50.0, 20.0), egui::pos2(110.0, 20.0)))
+        );
+    }
+
+    #[test]
+    fn seam_segment_skips_touching_and_degenerate_cards() {
+        let from_pos = egui::pos2(10.0, 20.0);
+        let from_shape = shape(100, 80);
+        assert_eq!(
+            seam_segment(
+                from_pos,
+                &from_shape,
+                egui::pos2(110.0, 200.0),
+                &shape(60, 80),
+                limina_proto::Side::Right,
+            ),
+            None
+        );
+        assert_eq!(
+            seam_segment(
+                from_pos,
+                &from_shape,
+                egui::pos2(50.0, 100.0),
+                &shape(60, 80),
+                limina_proto::Side::Right,
+            ),
+            None
+        );
+        assert_eq!(
+            seam_segment(
+                from_pos,
+                &from_shape,
+                egui::pos2(300.0, 100.0),
+                &shape(60, 80),
+                limina_proto::Side::Bottom,
+            ),
+            None
+        );
+        assert_eq!(
+            seam_segment(
+                from_pos,
+                &from_shape,
+                egui::pos2(110.0, 100.0),
+                &shape(60, 80),
+                limina_proto::Side::Bottom,
+            ),
+            None
+        );
+        assert_eq!(
+            seam_segment(
+                from_pos,
+                &shape(100, 0),
+                egui::pos2(10.0, 20.0),
+                &shape(100, 80),
+                limina_proto::Side::Right,
+            ),
+            None
+        );
+        assert_eq!(
+            seam_segment(
+                from_pos,
+                &shape(0, 80),
+                egui::pos2(50.0, 100.0),
+                &shape(100, 80),
+                limina_proto::Side::Bottom,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn seam_segment_handles_negative_coordinates() {
+        assert_eq!(
+            seam_segment(
+                egui::pos2(-50.0, -40.0),
+                &shape(100, 80),
+                egui::pos2(-20.0, -10.0),
+                &shape(100, 80),
+                limina_proto::Side::Right,
+            ),
+            Some((egui::pos2(50.0, -10.0), egui::pos2(50.0, 40.0)))
+        );
+    }
+
+    #[test]
+    fn seam_edges_prefers_drag_preview_then_pending_then_committed() {
+        let local = peer(1);
+        let remote = peer(2);
+        let topology = topology_with(&[local, remote]);
+        let nodes = topology.nodes().to_vec();
+        let positions = BTreeMap::from([
+            (local.0, egui::pos2(0.0, 0.0)),
+            (remote.0, egui::pos2(100.0, 0.0)),
+        ]);
+        let shapes = BTreeMap::from([(local.0, shape(100, 100)), (remote.0, shape(100, 100))]);
+        let sizes = [(local, 100, 100), (remote, 100, 100)];
+        let pending = CanvasPending {
+            revision: 1,
+            positions: BTreeMap::new(),
+            edges: vec![(remote, limina_proto::Side::Left, local)],
+            since: Instant::now(),
+        };
+        let drag = CanvasDrag {
+            peer: local.0,
+            start: egui::Pos2::ZERO,
+            pointer: egui::Pos2::ZERO,
+            viewport: viewport(&positions, &shapes),
+        };
+
+        assert!(seam_edges(&topology, &nodes, &positions, None, None, &sizes).is_empty());
+        assert_eq!(
+            seam_edges(&topology, &nodes, &positions, None, Some(&pending), &sizes),
+            [(remote, limina_proto::Side::Left, local)]
+        );
+        assert_eq!(
+            seam_edges(
+                &topology,
+                &nodes,
+                &positions,
+                Some(&drag),
+                Some(&pending),
+                &sizes
+            ),
+            [
+                (local, limina_proto::Side::Right, remote),
+                (remote, limina_proto::Side::Left, local),
+            ]
+        );
+    }
+
+    #[test]
+    fn seam_edges_keeps_committed_edges_when_preview_matches() {
+        let local = peer(1);
+        let remote = peer(2);
+        let mut topology = topology_with(&[local, remote]);
+        topology
+            .set_edge(local, local, limina_proto::Side::Right, remote)
+            .expect("edge");
+        let nodes = topology.nodes().to_vec();
+        let positions = BTreeMap::from([
+            (local.0, egui::pos2(0.0, 0.0)),
+            (remote.0, egui::pos2(100.0, 0.0)),
+        ]);
+        let shapes = BTreeMap::from([(local.0, shape(100, 100)), (remote.0, shape(100, 100))]);
+        let drag = CanvasDrag {
+            peer: local.0,
+            start: egui::Pos2::ZERO,
+            pointer: egui::Pos2::ZERO,
+            viewport: viewport(&positions, &shapes),
+        };
+        let sizes = [(local, 100, 100), (remote, 100, 100)];
+        assert_eq!(
+            seam_edges(&topology, &nodes, &positions, Some(&drag), None, &sizes),
+            [
+                (local, limina_proto::Side::Right, remote),
+                (remote, limina_proto::Side::Left, local),
+            ]
+        );
+    }
+
+    #[test]
+    fn seam_edges_returns_empty_when_preview_cannot_bump_revision() {
+        let local = peer(1);
+        let remote = peer(2);
+        let mut topology = topology_with(&[local, remote]);
+        let mut announcement = topology.announcement();
+        announcement.revision = u64::MAX - 1;
+        topology = limina_layout::Topology::from_announcement(announcement)
+            .expect("revision with one bump left");
+        let nodes = topology.nodes().to_vec();
+        let positions = BTreeMap::from([
+            (local.0, egui::pos2(0.0, 0.0)),
+            (remote.0, egui::pos2(100.0, 0.0)),
+        ]);
+        let shapes = BTreeMap::from([(local.0, shape(100, 100)), (remote.0, shape(100, 100))]);
+        let drag = CanvasDrag {
+            peer: local.0,
+            start: egui::Pos2::ZERO,
+            pointer: egui::Pos2::ZERO,
+            viewport: viewport(&positions, &shapes),
+        };
+        let sizes = [(local, 100, 100), (remote, 100, 100)];
+        assert!(seam_edges(&topology, &nodes, &positions, Some(&drag), None, &sizes).is_empty());
+    }
+
+    #[test]
+    fn node_label_origin_uses_fixed_padding() {
+        let card = egui::Rect::from_min_size(egui::pos2(40.0, 80.0), egui::vec2(220.0, 120.0));
+        assert_eq!(node_label_origin(card), egui::pos2(64.0, 88.0));
+        let negative =
+            egui::Rect::from_min_size(egui::pos2(-100.0, -200.0), egui::vec2(220.0, 120.0));
+        assert_eq!(node_label_origin(negative), egui::pos2(-76.0, -192.0));
+    }
+
+    #[test]
+    fn show_card_resolution_requires_height_width_and_gap() {
+        let resolution = egui::vec2(70.0, 14.0);
+        assert!(show_card_resolution(54.0, 78.0, resolution, 24.0, 26.0));
+        assert!(!show_card_resolution(53.999, 78.0, resolution, 24.0, 26.0));
+        assert!(!show_card_resolution(54.0, 77.999, resolution, 24.0, 26.0));
+        assert!(!show_card_resolution(54.0, 500.0, resolution, 24.0, 25.999));
+        assert!(!show_card_resolution(
+            f32::NAN,
+            500.0,
+            resolution,
+            0.0,
+            100.0
+        ));
+        assert!(!show_card_resolution(
+            100.0,
+            f32::NAN,
+            resolution,
+            0.0,
+            100.0
+        ));
+        assert!(!show_card_resolution(
+            100.0,
+            500.0,
+            egui::vec2(f32::NAN, 14.0),
+            0.0,
+            100.0
+        ));
+        assert!(!show_card_resolution(
+            100.0,
+            500.0,
+            resolution,
+            f32::NAN,
+            100.0
+        ));
+        assert!(!show_card_resolution(
+            100.0,
+            500.0,
+            resolution,
+            0.0,
+            f32::NAN
+        ));
+    }
+
+    #[test]
+    fn dot_grid_handles_negative_origin_and_non_finite_rects() {
+        let rect = egui::Rect::from_min_size(egui::pos2(-35.0, -5.0), egui::vec2(70.0, 25.0));
+        let points = dot_grid_positions(rect);
+        assert_eq!(points.first(), Some(&egui::pos2(-20.0, 0.0)));
+        assert!(points.contains(&egui::pos2(20.0, 20.0)));
+        assert!(points.iter().all(|point| rect.contains(*point)));
+        assert!(
+            dot_grid_positions(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::ZERO
+            ))
+            .is_empty()
+        );
+        assert!(dot_grid_positions(egui::Rect::NAN).is_empty());
+        let infinite = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(f32::INFINITY, 10.0));
+        assert!(dot_grid_positions(infinite).is_empty());
     }
 }

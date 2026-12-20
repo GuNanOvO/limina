@@ -534,127 +534,237 @@ async fn run_control_task(
     }
 }
 
-pub async fn worker(
+fn spawn_status_subscription(
     socket: PathBuf,
-    model: Arc<Mutex<Model>>,
-    actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
-    mut actions: UnboundedReceiver<Action>,
-    repaint: Arc<Mutex<Option<egui::Context>>>,
-    mut tray: Option<crate::tray::TrayHandle>,
-) {
-    let mut pairing_token = 0u64;
-    let mut discovery_token = 0u64;
-    let mut commute_token = 0u64;
-    let mut update_check_token = 0u64;
-    let mut local_log_generation = 0u64;
-    let mut pairing_start_cancel: Option<tokio::sync::oneshot::Sender<()>> = None;
-    let mut queued_actions: VecDeque<Action> = VecDeque::new();
-    let resume_generation = Arc::new(AtomicU64::new(0));
-    let auto_resume_busy = Arc::new(AtomicBool::new(false));
-    let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<ControlJob>();
-    let control_task = tokio::spawn(run_control_task(
-        socket.clone(),
-        Arc::clone(&model),
-        Arc::clone(&repaint),
-        actions_tx.clone(),
-        Arc::clone(&resume_generation),
-        Arc::clone(&auto_resume_busy),
-        control_rx,
-    ));
-    let status_actions = actions_tx.clone();
-    let status_socket = socket.clone();
-    let status_task = tokio::spawn(async move {
+    actions: tokio::sync::mpsc::UnboundedSender<Action>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         let mut last_error: Option<String> = None;
         loop {
             let mut on_status = || last_error = None;
-            match status_subscription_once(&status_socket, &status_actions, &mut on_status).await {
+            match status_subscription_once(&socket, &actions, &mut on_status).await {
                 Ok(()) => last_error = None,
                 Err(err) => {
                     if last_error.as_deref() != Some(err.as_str()) {
-                        let _ = status_actions.send(Action::StatusSubscriptionError(err.clone()));
+                        let _ = actions.send(Action::StatusSubscriptionError(err.clone()));
                         last_error = Some(err);
                     }
                 }
             }
             tokio::time::sleep(STATUS_RETRY_DELAY).await;
         }
-    });
-    macro_rules! queue_pending {
-        ($action:expr, $pending:expr, $command:expr) => {{
-            let action = $action;
-            if model
-                .lock()
-                .map(|model| model.pending_action.is_some())
-                .unwrap_or(false)
-            {
-                let pending_kind = pending_action_for(&action);
-                let duplicate_queued = pending_kind.is_some_and(|pending| {
-                    queued_actions
-                        .iter()
-                        .any(|queued| pending_action_for(queued) == Some(pending.clone()))
-                });
-                if !duplicate_queued {
-                    queued_actions.push_back(action);
-                }
-            } else {
-                let pending: PendingAction = $pending;
-                if let Ok(mut model) = model.lock() {
-                    model.pending_action = Some(pending.clone());
-                    model.error = None;
-                }
-                wake(&repaint, false);
-                let _ = control_tx.send(ControlJob::Pending {
-                    pending,
-                    command: $command,
-                });
-            }
-        }};
+    })
+}
+
+#[derive(Clone, Copy)]
+struct WorkerQuit {
+    force: bool,
+}
+
+struct Worker {
+    socket: PathBuf,
+    model: Arc<Mutex<Model>>,
+    actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
+    actions: UnboundedReceiver<Action>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
+    tray: Option<crate::tray::TrayHandle>,
+    pairing_token: u64,
+    discovery_token: u64,
+    commute_token: u64,
+    update_check_token: u64,
+    local_log_generation: u64,
+    pairing_start_cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    queued_actions: VecDeque<Action>,
+    resume_generation: Arc<AtomicU64>,
+    auto_resume_busy: Arc<AtomicBool>,
+    control_tx: tokio::sync::mpsc::UnboundedSender<ControlJob>,
+    control_task: tokio::task::JoinHandle<()>,
+    status_task: tokio::task::JoinHandle<()>,
+}
+
+impl Worker {
+    fn new(
+        socket: PathBuf,
+        model: Arc<Mutex<Model>>,
+        actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
+        actions: UnboundedReceiver<Action>,
+        repaint: Arc<Mutex<Option<egui::Context>>>,
+        tray: Option<crate::tray::TrayHandle>,
+    ) -> Self {
+        let resume_generation = Arc::new(AtomicU64::new(0));
+        let auto_resume_busy = Arc::new(AtomicBool::new(false));
+        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<ControlJob>();
+        let control_task = tokio::spawn(run_control_task(
+            socket.clone(),
+            Arc::clone(&model),
+            Arc::clone(&repaint),
+            actions_tx.clone(),
+            Arc::clone(&resume_generation),
+            Arc::clone(&auto_resume_busy),
+            control_rx,
+        ));
+        let status_task = spawn_status_subscription(socket.clone(), actions_tx.clone());
+        Self {
+            socket,
+            model,
+            actions_tx,
+            actions,
+            repaint,
+            tray,
+            pairing_token: 0,
+            discovery_token: 0,
+            commute_token: 0,
+            update_check_token: 0,
+            local_log_generation: 0,
+            pairing_start_cancel: None,
+            queued_actions: VecDeque::new(),
+            resume_generation,
+            auto_resume_busy,
+            control_tx,
+            control_task,
+            status_task,
+        }
     }
-    loop {
-        let pending_free = model
-            .lock()
-            .map(|model| model.pending_action.is_none())
-            .unwrap_or(true);
-        let action = if pending_free && let Some(action) = queued_actions.pop_front() {
-            action
-        } else {
-            let Some(action) = actions.recv().await else {
-                break;
+
+    async fn run(mut self) {
+        while let Some(action) = self.next_event().await {
+            let Some(quit) = self.handle_event(action).await else {
+                if let Some(tray) = self.tray.as_ref() {
+                    tray.update().await;
+                }
+                // Background work only repaints; explicit reveal actions
+                // already sent their focus request above.
+                wake(&self.repaint, false);
+                continue;
             };
-            action
-        };
-        if action_clears_notice(&action) {
-            if let Ok(mut model) = model.lock() {
-                begin_action(&mut model);
+            if !self.shutdown(quit).await {
+                continue;
+            }
+            break;
+        }
+        if let Ok(mut model) = self.model.lock() {
+            model.pending_action = None;
+        }
+        self.status_task.abort();
+        self.control_task.abort();
+    }
+
+    /// Pull the next non-duplicate event, preferring the queued pending
+    /// actions once the daemon has answered the previous one.
+    async fn next_event(&mut self) -> Option<Action> {
+        loop {
+            let pending_free = self
+                .model
+                .lock()
+                .map(|model| model.pending_action.is_none())
+                .unwrap_or(true);
+            let action = if pending_free && let Some(action) = self.queued_actions.pop_front() {
+                action
+            } else {
+                self.actions.recv().await?
+            };
+            if action_clears_notice(&action) {
+                if let Ok(mut model) = self.model.lock() {
+                    begin_action(&mut model);
+                }
+            }
+            let duplicate = self
+                .model
+                .lock()
+                .map(|model| action_pending(&model, &action))
+                .unwrap_or(false);
+            if !duplicate {
+                return Some(action);
             }
         }
-        let duplicate = model
-            .lock()
-            .map(|model| action_pending(&model, &action))
-            .unwrap_or(false);
-        if duplicate {
-            continue;
+    }
+
+    async fn handle_event(&mut self, action: Action) -> Option<WorkerQuit> {
+        match action {
+            action @ (Action::Show
+            | Action::Refresh
+            | Action::OpenNetworkSettings
+            | Action::Minimize
+            | Action::Hide
+            | Action::LanguageChanged) => self.handle_window(action).await,
+            action @ (Action::RequestQuit
+            | Action::RequestExit
+            | Action::DismissQuit
+            | Action::Quit { .. }) => return self.handle_quit(action),
+            action @ (Action::Away
+            | Action::ResumeNetwork
+            | Action::Reconnect
+            | Action::Operate(_)
+            | Action::ReleaseTarget
+            | Action::Suspend
+            | Action::AutoResume
+            | Action::Resume) => self.handle_link(action),
+            action @ (Action::Initialize
+            | Action::Initialized(_)
+            | Action::StartPortableNode
+            | Action::PortableNodeStarted(_)) => self.handle_setup(action).await,
+            action @ (Action::Pair
+            | Action::PairingBack
+            | Action::StartPairing
+            | Action::PairStartResult { .. }) => self.handle_pairing(action).await,
+            action @ (Action::Discover
+            | Action::DiscoveryPeer { .. }
+            | Action::Discovered { .. }) => self.handle_pairing_scan(action).await,
+            action @ (Action::Submit { .. }
+            | Action::PairingStage { .. }
+            | Action::PairConnectResult { .. }) => self.handle_pairing_submit(action),
+            action @ (Action::ShowSettings
+            | Action::ShowNetworks
+            | Action::ShowLayout
+            | Action::ShowAbout) => self.handle_navigation(action).await,
+            action @ (Action::SetDeviceName(_)
+            | Action::IdentifyScreen { .. }
+            | Action::SetTopology { .. }
+            | Action::NetworkCreate
+            | Action::NetworkActivate(_)
+            | Action::NetworkLeave(_)
+            | Action::NetworkClose(_)
+            | Action::NetworkRename(_)
+            | Action::NetworkRemoveMember { .. }
+            | Action::UpdateSettings(_)
+            | Action::PendingControlDone) => self.handle_control(action),
+            action @ (Action::CalibrationPreview { .. }
+            | Action::CalibrationEnd { .. }
+            | Action::CalibrationGesture { .. }
+            | Action::RelayCalibration { .. }
+            | Action::SetEdgeSuppress(_)) => self.handle_calibration(action),
+            action @ (Action::LoadNodeLog
+            | Action::LoadLocalLog(_)
+            | Action::LocalLogLoaded { .. }) => self.handle_logs(action).await,
+            action @ (Action::CheckForUpdate | Action::UpdateCheckResult { .. }) => {
+                self.handle_update(action)
+            }
+            action @ (Action::StatusUpdate { .. } | Action::StatusSubscriptionError(_)) => {
+                self.handle_status(action)
+            }
         }
-        let mut quit_requested = false;
-        let mut force_quit = false;
+        None
+    }
+
+    async fn handle_window(&mut self, action: Action) {
         match action {
             Action::Show => {
                 // Reveal immediately; cancelling an old pairing request must
                 // never delay the window behind IPC latency.
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     model.visible = true;
                     model.error = None;
                 }
-                wake(&repaint, true);
+                wake(&self.repaint, true);
                 let canceled_start = leave_pairing_if_active(
-                    &socket,
-                    &model,
-                    &mut pairing_token,
-                    &mut pairing_start_cancel,
+                    &self.socket,
+                    &self.model,
+                    &mut self.pairing_token,
+                    &mut self.pairing_start_cancel,
                 )
                 .await;
-                discovery_token = discovery_token.wrapping_add(1);
-                if let Ok(mut model) = model.lock() {
+                self.discovery_token = self.discovery_token.wrapping_add(1);
+                if let Ok(mut model) = self.model.lock() {
                     if canceled_start {
                         model.busy = false;
                         model.pairing_start_pending = false;
@@ -662,183 +772,232 @@ pub async fn worker(
                     set_view(&mut model, View::Status);
                     reset_discovery(&mut model);
                 }
-                wake(&repaint, true);
-                refresh(&socket, &model).await;
+                wake(&self.repaint, true);
+                refresh(&self.socket, &self.model).await;
             }
+            Action::Refresh => refresh(&self.socket, &self.model).await,
+            Action::OpenNetworkSettings => {
+                #[cfg(windows)]
+                if let Err(error) = crate::platform::open_network_settings() {
+                    if let Ok(mut model) = self.model.lock() {
+                        let _ = error;
+                        model.error = Some(t(Key::ErrorOpenNetworkSettings).to_owned());
+                    }
+                }
+                wake(&self.repaint, false);
+            }
+            Action::Minimize => {
+                // A real taskbar minimize on every platform; hiding to the
+                // tray is the close button's configured behavior.
+                minimize(&self.repaint);
+            }
+            Action::Hide => {
+                if !self
+                    .model
+                    .lock()
+                    .map(|model| model.tray_available)
+                    .unwrap_or(false)
+                {
+                    if let Ok(mut model) = self.model.lock() {
+                        model.visible = true;
+                        model.close_request = true;
+                    }
+                } else {
+                    set_visible(&self.model, false);
+                    hide(&self.repaint);
+                }
+            }
+            Action::LanguageChanged => {
+                if let Some(tray) = self.tray.as_ref() {
+                    tray.update().await;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_quit(&mut self, action: Action) -> Option<WorkerQuit> {
+        match action {
             Action::RequestQuit => {
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     model.visible = true;
                     model.close_request = true;
                     model.quit_confirm = false;
                     model.error = None;
                 }
-                wake(&repaint, true);
+                wake(&self.repaint, true);
+                None
             }
             Action::RequestExit => {
-                let active = model
+                let active = self
+                    .model
                     .lock()
                     .map(|model| has_active_cross_screen_session(&model.server.status))
                     .unwrap_or(false);
                 if active {
-                    if let Ok(mut model) = model.lock() {
+                    if let Ok(mut model) = self.model.lock() {
                         model.visible = true;
                         model.quit_confirm = true;
                         model.error = None;
                     }
-                    wake(&repaint, true);
+                    wake(&self.repaint, true);
+                    None
                 } else {
-                    if let Ok(mut model) = model.lock() {
+                    if let Ok(mut model) = self.model.lock() {
                         model.pending_action = None;
                         model.quit_confirm = false;
                     }
-                    quit_requested = true;
+                    Some(WorkerQuit { force: false })
                 }
             }
             Action::DismissQuit => {
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     model.quit_confirm = false;
                 }
-                wake(&repaint, true);
+                wake(&self.repaint, true);
+                None
             }
-            Action::Minimize => {
-                // A real taskbar minimize on every platform; hiding to the
-                // tray is the close button's configured behavior.
-                minimize(&repaint);
-            }
-            Action::Hide => {
-                if !model
-                    .lock()
-                    .map(|model| model.tray_available)
-                    .unwrap_or(false)
-                {
-                    if let Ok(mut model) = model.lock() {
-                        model.visible = true;
-                        model.close_request = true;
-                    }
-                } else {
-                    set_visible(&model, false);
-                    hide(&repaint);
+            Action::Quit { force } => {
+                if let Ok(mut model) = self.model.lock() {
+                    model.pending_action = None;
+                    model.quit_confirm = false;
                 }
+                Some(WorkerQuit { force })
             }
-            Action::Refresh => refresh(&socket, &model).await,
-            Action::OpenNetworkSettings => {
-                #[cfg(windows)]
-                if let Err(error) = crate::platform::open_network_settings() {
-                    if let Ok(mut model) = model.lock() {
-                        let _ = error;
-                        model.error = Some(t(Key::ErrorOpenNetworkSettings).to_owned());
-                    }
-                }
-                wake(&repaint, false);
+            _ => None,
+        }
+    }
+
+    async fn handle_navigation(&mut self, action: Action) {
+        let view = match action {
+            Action::ShowSettings => View::Settings,
+            Action::ShowNetworks => View::Networks,
+            Action::ShowLayout => View::Layout,
+            Action::ShowAbout => View::About,
+            _ => return,
+        };
+        self.show_view(view).await;
+    }
+
+    async fn show_view(&mut self, view: View) {
+        let settings = view == View::Settings;
+        if let Ok(mut model) = self.model.lock() {
+            model.visible = true;
+            model.error = None;
+        }
+        wake(&self.repaint, true);
+        let canceled_start = leave_pairing_if_active(
+            &self.socket,
+            &self.model,
+            &mut self.pairing_token,
+            &mut self.pairing_start_cancel,
+        )
+        .await;
+        self.discovery_token = self.discovery_token.wrapping_add(1);
+        if let Ok(mut model) = self.model.lock() {
+            if canceled_start {
+                model.busy = false;
+                model.pairing_start_pending = false;
             }
-            Action::LoadNodeLog => {
-                let result = control(&socket, &Command::ReadNodeLog { max_lines: 160 }).await;
-                if let Ok(mut model) = model.lock() {
-                    model.node_log_loading = false;
-                    model.node_log_tail = match result {
-                        Ok(reply) if reply.ok => Some(reply.message),
-                        _ => None,
-                    };
-                }
+            set_view(&mut model, view);
+            reset_discovery(&mut model);
+            if settings {
+                model.shortcut_capture = None;
+                model.emergency_capture = None;
             }
-            Action::LoadLocalLog(path) => {
-                local_log_generation = local_log_generation.wrapping_add(1);
-                let generation = local_log_generation;
-                if let Ok(mut model) = model.lock() {
-                    model.local_log_loading = true;
-                }
-                let actions_tx = actions_tx.clone();
-                tokio::spawn(async move {
-                    let result =
-                        tokio::task::spawn_blocking(move || read_log_tail(&path, 64 * 1024, 160))
-                            .await
-                            .ok()
-                            .flatten();
-                    let _ = actions_tx.send(Action::LocalLogLoaded {
-                        generation,
-                        tail: result,
-                    });
-                });
-            }
-            Action::LocalLogLoaded { generation, tail } => {
-                if generation == local_log_generation {
-                    if let Ok(mut model) = model.lock() {
-                        model.local_log_tail = tail;
-                        model.local_log_loading = false;
-                        model.local_log_loaded = true;
+        }
+        wake(&self.repaint, true);
+        refresh(&self.socket, &self.model).await;
+        if settings {
+            if let Ok(mut model) = self.model.lock() {
+                if !model.server.status.local_peer_id.is_empty() {
+                    let before = model.draft.receiver.clone();
+                    model.draft.receiver = ReceiverSettings::from_status(&model.server.status);
+                    if model.draft.receiver != before {
+                        model.draft.touch_receiver();
                     }
                 }
             }
-            Action::Away => {
-                queue_pending!(Action::Away, PendingAction::Away, Command::Away);
-            }
-            Action::ResumeNetwork => {
-                queue_pending!(
-                    Action::ResumeNetwork,
-                    PendingAction::ResumeNetwork,
-                    Command::ResumeNetwork
-                );
-            }
-            Action::Reconnect => {
-                queue_pending!(
-                    Action::Reconnect,
-                    PendingAction::Reconnect,
-                    Command::Reconnect
-                );
-            }
+        }
+    }
+
+    fn handle_link(&mut self, action: Action) {
+        match action {
+            Action::Away => self.queue_pending(Action::Away, PendingAction::Away, Command::Away),
+            Action::ResumeNetwork => self.queue_pending(
+                Action::ResumeNetwork,
+                PendingAction::ResumeNetwork,
+                Command::ResumeNetwork,
+            ),
+            Action::Reconnect => self.queue_pending(
+                Action::Reconnect,
+                PendingAction::Reconnect,
+                Command::Reconnect,
+            ),
             Action::Operate(target) => {
                 let pending = PendingAction::Operate(target.clone());
-                queue_pending!(
+                self.queue_pending(
                     Action::Operate(target.clone()),
                     pending,
-                    Command::Operate { target }
+                    Command::Operate { target },
                 );
             }
-            Action::ReleaseTarget => {
-                queue_pending!(
-                    Action::ReleaseTarget,
-                    PendingAction::ReleaseTarget,
-                    Command::ReleaseTarget
-                );
-            }
+            Action::ReleaseTarget => self.queue_pending(
+                Action::ReleaseTarget,
+                PendingAction::ReleaseTarget,
+                Command::ReleaseTarget,
+            ),
             Action::Suspend => {
-                let generation = resume_generation
+                let generation = self
+                    .resume_generation
                     .fetch_add(1, Ordering::SeqCst)
                     .wrapping_add(1);
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     model.auto_resume_pending = false;
                 }
-                let _ = control_tx.send(ControlJob::Capture {
+                let _ = self.control_tx.send(ControlJob::Capture {
                     enabled: false,
                     generation,
                     auto_resume: false,
                 });
             }
             Action::AutoResume => {
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     model.auto_resume_pending = true;
                 }
-                enqueue_auto_resume(&control_tx, &model, &resume_generation, &auto_resume_busy);
+                enqueue_auto_resume(
+                    &self.control_tx,
+                    &self.model,
+                    &self.resume_generation,
+                    &self.auto_resume_busy,
+                );
             }
             Action::Resume => {
-                let generation = resume_generation
+                let generation = self
+                    .resume_generation
                     .fetch_add(1, Ordering::SeqCst)
                     .wrapping_add(1);
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     model.auto_resume_pending = false;
                 }
-                let _ = control_tx.send(ControlJob::Capture {
+                let _ = self.control_tx.send(ControlJob::Capture {
                     enabled: true,
                     generation,
                     auto_resume: false,
                 });
             }
+            _ => {}
+        }
+    }
+
+    async fn handle_setup(&mut self, action: Action) {
+        match action {
             Action::Initialize => {
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     model.busy = true;
                     model.error = None;
                 }
-                let actions_tx = actions_tx.clone();
+                let actions_tx = self.actions_tx.clone();
                 tokio::spawn(async move {
                     let result = match crate::platform::setup::run().await {
                         Ok(message) => Ok(message),
@@ -848,13 +1007,13 @@ pub async fn worker(
                 });
             }
             Action::StartPortableNode => {
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     model.busy = true;
                     model.error = None;
                 }
-                wake(&repaint, false);
-                let actions_tx = actions_tx.clone();
-                let socket = socket.clone();
+                wake(&self.repaint, false);
+                let actions_tx = self.actions_tx.clone();
+                let socket = self.socket.clone();
                 tokio::spawn(async move {
                     let result = match crate::platform::start_portable_node() {
                         Ok(()) => {
@@ -880,7 +1039,7 @@ pub async fn worker(
                 });
             }
             Action::PortableNodeStarted(result) => {
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     model.busy = false;
                     match result {
                         Ok(message) => {
@@ -890,13 +1049,13 @@ pub async fn worker(
                         Err(message) => model.error = Some(message),
                     }
                 }
-                wake(&repaint, false);
-                refresh(&socket, &model).await;
+                wake(&self.repaint, false);
+                refresh(&self.socket, &self.model).await;
             }
             Action::Initialized(result) => {
-                cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                if let Ok(mut model) = model.lock() {
-                    discovery_token = discovery_token.wrapping_add(1);
+                cancel_pair_start(&mut self.pairing_token, &mut self.pairing_start_cancel);
+                if let Ok(mut model) = self.model.lock() {
+                    self.discovery_token = self.discovery_token.wrapping_add(1);
                     model.busy = false;
                     model.pairing_start_pending = false;
                     set_view(&mut model, View::Status);
@@ -919,28 +1078,36 @@ pub async fn worker(
                         }
                     }
                 }
-                refresh(&socket, &model).await;
+                refresh(&self.socket, &self.model).await;
             }
+            _ => {}
+        }
+    }
+
+    async fn handle_pairing(&mut self, action: Action) {
+        match action {
             Action::Pair => {
                 let canceled_start =
-                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                discovery_token = discovery_token.wrapping_add(1);
-                let had_pairing = model
+                    cancel_pair_start(&mut self.pairing_token, &mut self.pairing_start_cancel);
+                self.discovery_token = self.discovery_token.wrapping_add(1);
+                let had_pairing = self
+                    .model
                     .lock()
                     .map(|model| model.pairing.is_some())
                     .unwrap_or(false);
                 if !had_pairing {
-                    let active = model
+                    let active = self
+                        .model
                         .lock()
                         .map(|model| pairing_exit_needed(&model))
                         .unwrap_or(false);
                     if active {
-                        pairing_token = pairing_token.wrapping_add(1);
-                        cancel_pair_quiet(&socket, &model).await;
+                        self.pairing_token = self.pairing_token.wrapping_add(1);
+                        cancel_pair_quiet(&self.socket, &self.model).await;
                     }
                 }
                 if canceled_start {
-                    if let Ok(mut model) = model.lock() {
+                    if let Ok(mut model) = self.model.lock() {
                         model.busy = false;
                         model.pairing_start_pending = false;
                     }
@@ -950,23 +1117,23 @@ pub async fn worker(
                 } else {
                     PairingMode::Choose
                 };
-                show_pair(&model, mode);
-                if let Ok(mut model) = model.lock() {
+                show_pair(&self.model, mode);
+                if let Ok(mut model) = self.model.lock() {
                     model.pairing_auto_address = None;
                 }
-                wake(&repaint, true);
-                refresh(&socket, &model).await;
+                wake(&self.repaint, true);
+                refresh(&self.socket, &self.model).await;
             }
             Action::PairingBack => {
                 let canceled_start = leave_pairing_if_active(
-                    &socket,
-                    &model,
-                    &mut pairing_token,
-                    &mut pairing_start_cancel,
+                    &self.socket,
+                    &self.model,
+                    &mut self.pairing_token,
+                    &mut self.pairing_start_cancel,
                 )
                 .await;
-                discovery_token = discovery_token.wrapping_add(1);
-                if let Ok(mut model) = model.lock() {
+                self.discovery_token = self.discovery_token.wrapping_add(1);
+                if let Ok(mut model) = self.model.lock() {
                     if canceled_start {
                         model.busy = false;
                     }
@@ -980,29 +1147,24 @@ pub async fn worker(
                     model.pairing_mode = PairingMode::Choose;
                     reset_discovery(&mut model);
                 }
-                wake(&repaint, true);
-                refresh(&socket, &model).await;
-            }
-            Action::LanguageChanged => {
-                if let Some(tray) = tray.as_ref() {
-                    tray.update().await;
-                }
+                wake(&self.repaint, true);
+                refresh(&self.socket, &self.model).await;
             }
             Action::StartPairing => {
-                cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                discovery_token = discovery_token.wrapping_add(1);
-                pairing_token = pairing_token.wrapping_add(1);
-                let token = pairing_token;
-                show_pair(&model, PairingMode::ShowCode);
-                if let Ok(mut model) = model.lock() {
+                cancel_pair_start(&mut self.pairing_token, &mut self.pairing_start_cancel);
+                self.discovery_token = self.discovery_token.wrapping_add(1);
+                self.pairing_token = self.pairing_token.wrapping_add(1);
+                let token = self.pairing_token;
+                show_pair(&self.model, PairingMode::ShowCode);
+                if let Ok(mut model) = self.model.lock() {
                     model.pairing_auto_address = None;
                 }
-                begin_pairing_start(&model);
-                wake(&repaint, true);
+                begin_pairing_start(&self.model);
+                wake(&self.repaint, true);
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-                pairing_start_cancel = Some(cancel_tx);
-                let socket = socket.clone();
-                let actions_tx = actions_tx.clone();
+                self.pairing_start_cancel = Some(cancel_tx);
+                let socket = self.socket.clone();
+                let actions_tx = self.actions_tx.clone();
                 tokio::spawn(async move {
                     if let Some(result) = pair_start(&socket, cancel_rx).await {
                         let _ = actions_tx.send(Action::PairStartResult {
@@ -1012,285 +1174,61 @@ pub async fn worker(
                     }
                 });
             }
-            Action::PairStartResult { token, result } => {
-                if token == pairing_token {
-                    pairing_start_cancel = None;
-                    apply_pair_start_result(&model, *result);
-                }
+            Action::PairStartResult { token, result } if token == self.pairing_token => {
+                self.pairing_start_cancel = None;
+                apply_pair_start_result(&self.model, *result);
             }
-            Action::ShowSettings => {
-                if let Ok(mut model) = model.lock() {
-                    model.visible = true;
-                    model.error = None;
-                }
-                wake(&repaint, true);
-                let canceled_start = leave_pairing_if_active(
-                    &socket,
-                    &model,
-                    &mut pairing_token,
-                    &mut pairing_start_cancel,
-                )
-                .await;
-                discovery_token = discovery_token.wrapping_add(1);
-                if let Ok(mut model) = model.lock() {
-                    if canceled_start {
-                        model.busy = false;
-                        model.pairing_start_pending = false;
-                    }
-                    set_view(&mut model, View::Settings);
-                    reset_discovery(&mut model);
-                    model.shortcut_capture = None;
-                    model.emergency_capture = None;
-                }
-                wake(&repaint, true);
-                refresh(&socket, &model).await;
-                if let Ok(mut model) = model.lock() {
-                    if !model.server.status.local_peer_id.is_empty() {
-                        let before = model.draft.receiver.clone();
-                        model.draft.receiver = ReceiverSettings::from_status(&model.server.status);
-                        if model.draft.receiver != before {
-                            model.draft.touch_receiver();
-                        }
-                    }
-                }
-            }
-            Action::SetDeviceName(name) => {
-                let _ = control_tx.send(ControlJob::SetDeviceName(name));
-            }
-            Action::IdentifyScreen { peer, output } => {
-                let _ = control_tx.send(ControlJob::IdentifyScreen { peer, output });
-            }
-            Action::CalibrationPreview {
-                session,
-                seam,
-                u0,
-                u1,
-                v0,
-                v1,
-                cursor,
-                x_norm,
-                y_norm,
-            } => {
-                let _ = control_tx.send(ControlJob::CalibrationPreview {
-                    session,
-                    seam,
-                    u0,
-                    u1,
-                    v0,
-                    v1,
-                    cursor,
-                    x_norm,
-                    y_norm,
-                });
-            }
-            Action::CalibrationEnd { session } => {
-                let _ = control_tx.send(ControlJob::CalibrationEnd { session });
-            }
-            Action::CalibrationGesture { session, dragging } => {
-                let _ = control_tx.send(ControlJob::CalibrationGesture { session, dragging });
-            }
-            Action::RelayCalibration { session, action } => {
-                let _ = control_tx.send(ControlJob::CalibrationAction { session, action });
-            }
-            Action::SetEdgeSuppress(suppressed) => {
-                let _ = control_tx.send(ControlJob::SetEdgeSuppress(suppressed));
-            }
-            Action::UpdateSettings(patch) => {
-                let _ = control_tx.send(ControlJob::UpdateSettings(patch));
-            }
-            Action::ShowNetworks => {
-                if let Ok(mut model) = model.lock() {
-                    model.visible = true;
-                    model.error = None;
-                }
-                wake(&repaint, true);
-                let canceled_start = leave_pairing_if_active(
-                    &socket,
-                    &model,
-                    &mut pairing_token,
-                    &mut pairing_start_cancel,
-                )
-                .await;
-                discovery_token = discovery_token.wrapping_add(1);
-                if let Ok(mut model) = model.lock() {
-                    if canceled_start {
-                        model.busy = false;
-                        model.pairing_start_pending = false;
-                    }
-                    set_view(&mut model, View::Networks);
-                    reset_discovery(&mut model);
-                }
-                wake(&repaint, true);
-                refresh(&socket, &model).await;
-            }
-            Action::ShowLayout => {
-                if let Ok(mut model) = model.lock() {
-                    model.visible = true;
-                    model.error = None;
-                }
-                wake(&repaint, true);
-                let canceled_start = leave_pairing_if_active(
-                    &socket,
-                    &model,
-                    &mut pairing_token,
-                    &mut pairing_start_cancel,
-                )
-                .await;
-                discovery_token = discovery_token.wrapping_add(1);
-                if let Ok(mut model) = model.lock() {
-                    if canceled_start {
-                        model.busy = false;
-                        model.pairing_start_pending = false;
-                    }
-                    set_view(&mut model, View::Layout);
-                    reset_discovery(&mut model);
-                }
-                wake(&repaint, true);
-                refresh(&socket, &model).await;
-            }
-            Action::ShowAbout => {
-                if let Ok(mut model) = model.lock() {
-                    model.visible = true;
-                    model.error = None;
-                }
-                wake(&repaint, true);
-                let canceled_start = leave_pairing_if_active(
-                    &socket,
-                    &model,
-                    &mut pairing_token,
-                    &mut pairing_start_cancel,
-                )
-                .await;
-                discovery_token = discovery_token.wrapping_add(1);
-                if let Ok(mut model) = model.lock() {
-                    if canceled_start {
-                        model.busy = false;
-                        model.pairing_start_pending = false;
-                    }
-                    set_view(&mut model, View::About);
-                    reset_discovery(&mut model);
-                }
-                wake(&repaint, true);
-                refresh(&socket, &model).await;
-            }
-            Action::SetTopology {
-                topology,
-                expected_network_id,
-                expected_revision,
-            } => {
-                let _ = control_tx.send(ControlJob::SetTopology {
-                    topology,
-                    expected_network_id,
-                    expected_revision,
-                });
-            }
-            Action::NetworkCreate => {
-                let _ = control_tx.send(ControlJob::NetworkCreate);
-            }
-            Action::NetworkActivate(id) => {
-                let _ = control_tx.send(ControlJob::NetworkActivate(id));
-            }
-            Action::NetworkLeave(network) => {
-                let _ = control_tx.send(ControlJob::NetworkLeave(network));
-            }
-            Action::NetworkClose(network) => {
-                let _ = control_tx.send(ControlJob::NetworkClose(network));
-            }
-            Action::NetworkRename(name) => {
-                let _ = control_tx.send(ControlJob::NetworkRename(name));
-            }
-            Action::NetworkRemoveMember {
-                network_id,
-                peer_id,
-            } => {
-                let _ = control_tx.send(ControlJob::NetworkRemoveMember {
-                    network_id,
-                    peer_id,
-                });
-            }
-            Action::CheckForUpdate => {
-                let start = model
-                    .lock()
-                    .map(|model| {
-                        !matches!(
-                            model.update_check,
-                            crate::update::UpdateCheckState::Checking
-                        )
-                    })
-                    .unwrap_or(false);
-                if start {
-                    update_check_token = update_check_token.wrapping_add(1);
-                    let token = update_check_token;
-                    if let Ok(mut model) = model.lock() {
-                        model.update_check = crate::update::UpdateCheckState::Checking;
-                    }
-                    let actions_tx = actions_tx.clone();
-                    tokio::spawn(async move {
-                        let result =
-                            crate::update::check_latest_release(env!("CARGO_PKG_VERSION")).await;
-                        let _ = actions_tx.send(Action::UpdateCheckResult { token, result });
-                    });
-                }
-            }
-            Action::UpdateCheckResult { token, result } => {
-                if token == update_check_token
-                    && let Ok(mut model) = model.lock()
-                {
-                    model.update_check = match result {
-                        Ok(crate::update::UpdateOutcome::UpToDate { latest }) => {
-                            crate::update::UpdateCheckState::UpToDate { latest }
-                        }
-                        Ok(crate::update::UpdateOutcome::Available { latest, url, notes }) => {
-                            crate::update::UpdateCheckState::Available { latest, url, notes }
-                        }
-                        Err(err) => crate::update::UpdateCheckState::Failed(err),
-                    };
-                }
-            }
+            _ => {}
+        }
+    }
+
+    async fn handle_pairing_scan(&mut self, action: Action) {
+        match action {
             Action::Discover => {
-                cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                pairing_token = pairing_token.wrapping_add(1);
-                discovery_token = discovery_token.wrapping_add(1);
-                let token = discovery_token;
-                let active = model
+                cancel_pair_start(&mut self.pairing_token, &mut self.pairing_start_cancel);
+                self.pairing_token = self.pairing_token.wrapping_add(1);
+                self.discovery_token = self.discovery_token.wrapping_add(1);
+                let token = self.discovery_token;
+                let active = self
+                    .model
                     .lock()
                     .map(|model| pairing_exit_needed(&model))
                     .unwrap_or(false);
                 if active {
-                    cancel_pair_quiet(&socket, &model).await;
+                    cancel_pair_quiet(&self.socket, &self.model).await;
                 }
-                show_pair(&model, PairingMode::JoinDevice);
-                if let Ok(mut model) = model.lock() {
+                show_pair(&self.model, PairingMode::JoinDevice);
+                if let Ok(mut model) = self.model.lock() {
                     model.address.clear();
                     model.pairing_auto_address = None;
                     model.discovery_busy = true;
                     model.discovery_completed = false;
                 }
-                wake(&repaint, true);
-                spawn_discovery_round(&actions_tx, token, Duration::ZERO);
+                wake(&self.repaint, true);
+                spawn_discovery_round(&self.actions_tx, token, Duration::ZERO);
             }
             Action::DiscoveryPeer { token, peer } => {
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     let id = peer_hex(peer.announcement.peer_id);
                     model
                         .commute_discovered
                         .retain(|known| peer_hex(known.announcement.peer_id) != id);
                     model.commute_discovered.push(*peer.clone());
                 }
-                if token == discovery_token
-                    && let Ok(mut model) = model.lock()
+                if token == self.discovery_token
+                    && let Ok(mut model) = self.model.lock()
                     && model.view == View::Pairing
                     && model.pairing_mode == PairingMode::JoinDevice
                 {
                     crate::model::merge_pairing_discovered(&mut model, *peer);
                     model.error = None;
-                    wake(&repaint, true);
+                    wake(&self.repaint, true);
                 }
             }
             Action::Discovered { token, result } => {
                 let mut reschedule = None;
-                if token == discovery_token
-                    && let Ok(mut model) = model.lock()
+                if token == self.discovery_token
+                    && let Ok(mut model) = self.model.lock()
                     && model.view == View::Pairing
                     && model.pairing_mode == PairingMode::JoinDevice
                 {
@@ -1309,10 +1247,10 @@ pub async fn worker(
                     }
                 }
                 if let Some(delay) = reschedule {
-                    spawn_discovery_round(&actions_tx, token, delay);
+                    spawn_discovery_round(&self.actions_tx, token, delay);
                 }
-                if token == commute_token {
-                    let keep_scanning = model.lock().ok().is_some_and(|model| {
+                if token == self.commute_token {
+                    let keep_scanning = self.model.lock().ok().is_some_and(|model| {
                         model
                             .server
                             .status
@@ -1327,29 +1265,36 @@ pub async fn worker(
                             })
                     });
                     if keep_scanning {
-                        spawn_discovery_round(&actions_tx, token, Duration::from_secs(30));
+                        spawn_discovery_round(&self.actions_tx, token, Duration::from_secs(30));
                     }
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn handle_pairing_submit(&mut self, action: Action) {
+        match action {
             Action::Submit { address, code } => {
-                cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                discovery_token = discovery_token.wrapping_add(1);
+                cancel_pair_start(&mut self.pairing_token, &mut self.pairing_start_cancel);
+                self.discovery_token = self.discovery_token.wrapping_add(1);
                 let address = normalize_pairing_address(&address);
-                let plan = model
+                let plan = self
+                    .model
                     .lock()
                     .map(|model| pairing_connect_plan(&model, &address))
                     .unwrap_or_default();
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     model.address = address.clone();
                     model.busy = true;
                     model.pairing_start_pending = false;
                     model.pairing_stage = PairingStage::Connecting;
                     model.error = None;
                 }
-                pairing_token = pairing_token.wrapping_add(1);
-                let token = pairing_token;
-                let socket = socket.clone();
-                let actions_tx = actions_tx.clone();
+                self.pairing_token = self.pairing_token.wrapping_add(1);
+                let token = self.pairing_token;
+                let socket = self.socket.clone();
+                let actions_tx = self.actions_tx.clone();
                 let stage_actions = actions_tx.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1388,33 +1333,33 @@ pub async fn worker(
                 });
             }
             Action::PairingStage { token, stage } => {
-                if token == pairing_token
-                    && let Ok(mut model) = model.lock()
+                if token == self.pairing_token
+                    && let Ok(mut model) = self.model.lock()
                     && model.busy
                     && model.pairing_stage != PairingStage::None
                 {
                     model.pairing_stage = stage;
-                    wake(&repaint, false);
+                    wake(&self.repaint, false);
                 }
             }
             Action::PairConnectResult { token, result } => {
                 let mut resume_scan = false;
-                if token == pairing_token {
-                    if let Ok(mut model) = model.lock() {
+                if token == self.pairing_token {
+                    if let Ok(mut model) = self.model.lock() {
                         model.pairing_stage = PairingStage::None;
                     }
                     match *result {
                         Ok(reply) => {
                             if reply.code == Some(ReplyCode::PairingCancelled) {
-                                if let Ok(mut model) = model.lock() {
+                                if let Ok(mut model) = self.model.lock() {
                                     model.busy = false;
                                     model.notice = Some(t(Key::NoticePairingCancelled).to_owned());
                                 }
                             } else {
                                 let ok = reply.ok;
-                                apply_reply(&model, reply);
+                                apply_reply(&self.model, reply);
                                 if ok {
-                                    if let Ok(mut model) = model.lock() {
+                                    if let Ok(mut model) = self.model.lock() {
                                         let return_view = model.pairing_return;
                                         set_view(&mut model, return_view);
                                         model.code.clear();
@@ -1428,13 +1373,13 @@ pub async fn worker(
                             }
                         }
                         Err(err) => {
-                            if let Ok(mut model) = model.lock() {
+                            if let Ok(mut model) = self.model.lock() {
                                 model.busy = false;
                                 model.error = Some(err);
                             }
                         }
                     }
-                    if let Ok(mut model) = model.lock()
+                    if let Ok(mut model) = self.model.lock()
                         && !model.busy
                         && model.view == View::Pairing
                         && model.pairing_mode == PairingMode::JoinDevice
@@ -1445,16 +1390,217 @@ pub async fn worker(
                     }
                 }
                 if resume_scan {
-                    discovery_token = discovery_token.wrapping_add(1);
-                    spawn_discovery_round(&actions_tx, discovery_token, Duration::ZERO);
+                    self.discovery_token = self.discovery_token.wrapping_add(1);
+                    spawn_discovery_round(&self.actions_tx, self.discovery_token, Duration::ZERO);
                 }
             }
-            Action::StatusUpdate { status, backend } => {
-                let retry_resume = apply_status_update(&model, status, backend);
-                if retry_resume {
-                    enqueue_auto_resume(&control_tx, &model, &resume_generation, &auto_resume_busy);
+            _ => {}
+        }
+    }
+
+    fn handle_control(&mut self, action: Action) {
+        match action {
+            Action::SetDeviceName(name) => {
+                let _ = self.control_tx.send(ControlJob::SetDeviceName(name));
+            }
+            Action::IdentifyScreen { peer, output } => {
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::IdentifyScreen { peer, output });
+            }
+            Action::SetTopology {
+                topology,
+                expected_network_id,
+                expected_revision,
+            } => {
+                let _ = self.control_tx.send(ControlJob::SetTopology {
+                    topology,
+                    expected_network_id,
+                    expected_revision,
+                });
+            }
+            Action::NetworkCreate => {
+                let _ = self.control_tx.send(ControlJob::NetworkCreate);
+            }
+            Action::NetworkActivate(id) => {
+                let _ = self.control_tx.send(ControlJob::NetworkActivate(id));
+            }
+            Action::NetworkLeave(network) => {
+                let _ = self.control_tx.send(ControlJob::NetworkLeave(network));
+            }
+            Action::NetworkClose(network) => {
+                let _ = self.control_tx.send(ControlJob::NetworkClose(network));
+            }
+            Action::NetworkRename(name) => {
+                let _ = self.control_tx.send(ControlJob::NetworkRename(name));
+            }
+            Action::NetworkRemoveMember {
+                network_id,
+                peer_id,
+            } => {
+                let _ = self.control_tx.send(ControlJob::NetworkRemoveMember {
+                    network_id,
+                    peer_id,
+                });
+            }
+            Action::UpdateSettings(patch) => {
+                let _ = self.control_tx.send(ControlJob::UpdateSettings(patch));
+            }
+            Action::PendingControlDone => {}
+            _ => {}
+        }
+    }
+
+    fn handle_calibration(&mut self, action: Action) {
+        match action {
+            Action::CalibrationPreview {
+                session,
+                seam,
+                u0,
+                u1,
+                v0,
+                v1,
+                cursor,
+                x_norm,
+                y_norm,
+            } => {
+                let _ = self.control_tx.send(ControlJob::CalibrationPreview {
+                    session,
+                    seam,
+                    u0,
+                    u1,
+                    v0,
+                    v1,
+                    cursor,
+                    x_norm,
+                    y_norm,
+                });
+            }
+            Action::CalibrationEnd { session } => {
+                let _ = self.control_tx.send(ControlJob::CalibrationEnd { session });
+            }
+            Action::CalibrationGesture { session, dragging } => {
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::CalibrationGesture { session, dragging });
+            }
+            Action::RelayCalibration { session, action } => {
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::CalibrationAction { session, action });
+            }
+            Action::SetEdgeSuppress(suppressed) => {
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::SetEdgeSuppress(suppressed));
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_logs(&mut self, action: Action) {
+        match action {
+            Action::LoadNodeLog => {
+                let result = control(&self.socket, &Command::ReadNodeLog { max_lines: 160 }).await;
+                if let Ok(mut model) = self.model.lock() {
+                    model.node_log_loading = false;
+                    model.node_log_tail = match result {
+                        Ok(reply) if reply.ok => Some(reply.message),
+                        _ => None,
+                    };
                 }
-                let scan = model.lock().ok().is_some_and(|mut model| {
+            }
+            Action::LoadLocalLog(path) => {
+                self.local_log_generation = self.local_log_generation.wrapping_add(1);
+                let generation = self.local_log_generation;
+                if let Ok(mut model) = self.model.lock() {
+                    model.local_log_loading = true;
+                }
+                let actions_tx = self.actions_tx.clone();
+                tokio::spawn(async move {
+                    let result =
+                        tokio::task::spawn_blocking(move || read_log_tail(&path, 64 * 1024, 160))
+                            .await
+                            .ok()
+                            .flatten();
+                    let _ = actions_tx.send(Action::LocalLogLoaded {
+                        generation,
+                        tail: result,
+                    });
+                });
+            }
+            Action::LocalLogLoaded { generation, tail }
+                if generation == self.local_log_generation =>
+            {
+                if let Ok(mut model) = self.model.lock() {
+                    model.local_log_tail = tail;
+                    model.local_log_loading = false;
+                    model.local_log_loaded = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_update(&mut self, action: Action) {
+        match action {
+            Action::CheckForUpdate => {
+                let start = self
+                    .model
+                    .lock()
+                    .map(|model| {
+                        !matches!(
+                            model.update_check,
+                            crate::update::UpdateCheckState::Checking
+                        )
+                    })
+                    .unwrap_or(false);
+                if start {
+                    self.update_check_token = self.update_check_token.wrapping_add(1);
+                    let token = self.update_check_token;
+                    if let Ok(mut model) = self.model.lock() {
+                        model.update_check = crate::update::UpdateCheckState::Checking;
+                    }
+                    let actions_tx = self.actions_tx.clone();
+                    tokio::spawn(async move {
+                        let result =
+                            crate::update::check_latest_release(env!("CARGO_PKG_VERSION")).await;
+                        let _ = actions_tx.send(Action::UpdateCheckResult { token, result });
+                    });
+                }
+            }
+            Action::UpdateCheckResult { token, result } => {
+                if token == self.update_check_token
+                    && let Ok(mut model) = self.model.lock()
+                {
+                    model.update_check = match result {
+                        Ok(crate::update::UpdateOutcome::UpToDate { latest }) => {
+                            crate::update::UpdateCheckState::UpToDate { latest }
+                        }
+                        Ok(crate::update::UpdateOutcome::Available { latest, url, notes }) => {
+                            crate::update::UpdateCheckState::Available { latest, url, notes }
+                        }
+                        Err(err) => crate::update::UpdateCheckState::Failed(err),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_status(&mut self, action: Action) {
+        match action {
+            Action::StatusUpdate { status, backend } => {
+                let retry_resume = apply_status_update(&self.model, status, backend);
+                if retry_resume {
+                    enqueue_auto_resume(
+                        &self.control_tx,
+                        &self.model,
+                        &self.resume_generation,
+                        &self.auto_resume_busy,
+                    );
+                }
+                let scan = self.model.lock().ok().is_some_and(|mut model| {
                     let active = model.server.status.networks.iter().find(|network| {
                         Some(network.id.as_str()) == model.server.status.active_network.as_deref()
                     });
@@ -1474,61 +1620,92 @@ pub async fn worker(
                     }
                 });
                 if scan {
-                    commute_token = commute_token.wrapping_add(1);
-                    spawn_discovery_round(&actions_tx, commute_token, Duration::ZERO);
+                    self.commute_token = self.commute_token.wrapping_add(1);
+                    spawn_discovery_round(&self.actions_tx, self.commute_token, Duration::ZERO);
                 }
             }
             Action::StatusSubscriptionError(err) => {
-                if let Ok(mut model) = model.lock() {
+                if let Ok(mut model) = self.model.lock() {
                     apply_status_disconnect(&mut model, err);
                 }
             }
-            Action::PendingControlDone => {}
-            Action::Quit { force } => {
-                if let Ok(mut model) = model.lock() {
-                    model.pending_action = None;
-                    model.quit_confirm = false;
+            _ => {}
+        }
+    }
+
+    fn queue_pending(&mut self, action: Action, pending: PendingAction, command: Command) {
+        if self
+            .model
+            .lock()
+            .map(|model| model.pending_action.is_some())
+            .unwrap_or(false)
+        {
+            let pending_kind = pending_action_for(&action);
+            let duplicate_queued = pending_kind.is_some_and(|pending| {
+                self.queued_actions
+                    .iter()
+                    .any(|queued| pending_action_for(queued) == Some(pending.clone()))
+            });
+            if !duplicate_queued {
+                self.queued_actions.push_back(action);
+            }
+        } else {
+            if let Ok(mut model) = self.model.lock() {
+                model.pending_action = Some(pending.clone());
+                model.error = None;
+            }
+            wake(&self.repaint, false);
+            let _ = self
+                .control_tx
+                .send(ControlJob::Pending { pending, command });
+        }
+    }
+
+    async fn shutdown(&mut self, quit: WorkerQuit) -> bool {
+        let result = shutdown_for_quit(
+            &self.socket,
+            &self.model,
+            crate::platform::service::stop_bridge,
+        )
+        .await;
+        if let Err(error) = result {
+            if quit.force {
+                tracing::warn!(%error, "forced quit could not stop every component");
+            } else {
+                if let Ok(mut model) = self.model.lock() {
+                    model.visible = true;
+                    model.error = Some(error);
                 }
-                force_quit = force;
-                quit_requested = true;
+                wake(&self.repaint, true);
+                return false;
             }
         }
-        if quit_requested {
-            let result =
-                shutdown_for_quit(&socket, &model, crate::platform::service::stop_bridge).await;
-            if let Err(error) = result {
-                if force_quit {
-                    tracing::warn!(%error, "forced quit could not stop every component");
-                } else {
-                    if let Ok(mut model) = model.lock() {
-                        model.visible = true;
-                        model.error = Some(error);
-                    }
-                    wake(&repaint, true);
-                    continue;
-                }
-            }
-            // Drop the tray before process::exit skips destructors;
-            // the handle's drop removes the icon and joins its
-            // thread with a bounded wait.
-            drop(tray.take());
-            #[cfg(not(test))]
-            std::process::exit(0);
-            #[cfg(test)]
-            break;
+        // Drop the tray before process::exit skips destructors;
+        // the handle's drop removes the icon and joins its
+        // thread with a bounded wait.
+        drop(self.tray.take());
+        #[cfg(test)]
+        {
+            true
         }
-        if let Some(tray) = tray.as_ref() {
-            tray.update().await;
+        #[cfg(not(test))]
+        {
+            std::process::exit(0)
         }
-        // Background work only repaints; explicit reveal actions
-        // already sent their focus request above.
-        wake(&repaint, false);
     }
-    if let Ok(mut model) = model.lock() {
-        model.pending_action = None;
-    }
-    status_task.abort();
-    control_task.abort();
+}
+
+pub async fn worker(
+    socket: PathBuf,
+    model: Arc<Mutex<Model>>,
+    actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
+    actions: UnboundedReceiver<Action>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
+    tray: Option<crate::tray::TrayHandle>,
+) {
+    Worker::new(socket, model, actions_tx, actions, repaint, tray)
+        .run()
+        .await;
 }
 
 #[cfg(test)]
@@ -1548,6 +1725,35 @@ mod tests {
         let tail = log_tail(&text, 3);
         assert_eq!(tail, "line 197\nline 198\nline 199");
         assert_eq!(log_tail("only", 3), "only");
+    }
+
+    #[test]
+    fn cancel_pair_start_bumps_only_when_a_start_is_pending() {
+        let mut token = 7u64;
+        let mut pending = None;
+        assert!(!cancel_pair_start(&mut token, &mut pending));
+        assert_eq!(token, 7);
+        let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel();
+        pending = Some(cancel_tx);
+        assert!(cancel_pair_start(&mut token, &mut pending));
+        assert_eq!(token, 8);
+        assert!(pending.is_none());
+        assert!(!cancel_pair_start(&mut token, &mut pending));
+        assert_eq!(token, 8);
+    }
+
+    #[test]
+    fn pairing_exit_needed_covers_pending_start_and_busy_pairing_view() {
+        let mut model = Model::default();
+        assert!(!pairing_exit_needed(&model));
+        model.pairing_start_pending = true;
+        assert!(pairing_exit_needed(&model));
+        model.pairing_start_pending = false;
+        model.view = View::Pairing;
+        model.busy = true;
+        assert!(pairing_exit_needed(&model));
+        model.busy = false;
+        assert!(!pairing_exit_needed(&model));
     }
 
     #[tokio::test]
