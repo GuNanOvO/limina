@@ -186,10 +186,10 @@ pub(crate) async fn serve_control(
             0o600
         };
         let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(mode));
-        if let Some(group) = control_group.as_deref() {
-            if let Some(gid) = gid_for_name(group) {
-                let _ = std::os::unix::fs::chown(&socket, None, Some(gid));
-            }
+        if let Some(group) = control_group.as_deref()
+            && let Some(gid) = gid_for_name(group)
+        {
+            let _ = std::os::unix::fs::chown(&socket, None, Some(gid));
         }
         let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     }

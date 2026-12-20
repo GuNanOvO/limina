@@ -11,13 +11,27 @@ fn set_local_input_presence(runtime: &mut Runtime, present: Option<bool>) {
     runtime.shared_status.mark_dirty();
 }
 
+fn clipboard_gate_allowed(
+    network_presence: NetworkPresence,
+    platform_session: PlatformSession,
+    logind_lockdown: bool,
+    sleeping: bool,
+) -> bool {
+    network_presence == NetworkPresence::Active
+        && platform_session == PlatformSession::Allowed
+        && !logind_lockdown
+        && !sleeping
+}
+
 /// Clipboard may cross the mesh only while this node is active, the platform
 /// session is allowed, and neither logind lockdown nor sleep is latched.
 pub(super) fn clipboard_allowed(runtime: &Runtime) -> bool {
-    runtime.network.network_presence == NetworkPresence::Active
-        && runtime.session_state.session.platform_session == PlatformSession::Allowed
-        && !runtime.session_state.session.logind_lockdown
-        && !runtime.session_state.session.sleeping()
+    clipboard_gate_allowed(
+        runtime.network.network_presence,
+        runtime.session_state.session.platform_session,
+        runtime.session_state.session.logind_lockdown,
+        runtime.session_state.session.sleeping(),
+    )
 }
 
 /// Discard every in-flight clipboard transfer and purge queued clipboard
@@ -38,15 +52,19 @@ pub(super) fn enforce_clipboard_gate(runtime: &mut Runtime) {
     }
 }
 
-pub(super) fn next_outputs_revision(runtime: &mut Runtime) -> u64 {
-    let revision = runtime.network.outputs_revision.saturating_add(1);
-    runtime.network.outputs_revision = revision;
+fn next_revision(current: &mut u64) -> u64 {
+    let revision = current.saturating_add(1);
+    *current = revision;
     revision
 }
 
-pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
-    let enforces_clipboard_gate = matches!(
-        &event,
+pub(super) fn next_outputs_revision(runtime: &mut Runtime) -> u64 {
+    next_revision(&mut runtime.network.outputs_revision)
+}
+
+fn control_event_enforces_clipboard_gate(event: &Event) -> bool {
+    matches!(
+        event,
         Event::LogindState(_)
             | Event::PrepareForSleep { .. }
             | Event::HelperConnected
@@ -64,7 +82,11 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             | Event::Away { .. }
             | Event::ResumeNetwork { .. }
             | Event::Capture { enabled: false, .. }
-    );
+    )
+}
+
+pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
+    let enforces_clipboard_gate = control_event_enforces_clipboard_gate(&event);
     match event {
         Event::EdgePrepare => runtime.on_edge_prepare().await,
         Event::LocalActivity { key } => runtime.on_local_activity(key).await,
@@ -346,7 +368,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .network
                 .network_state
                 .lock()
-                .expect("network state mutex")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .active()
                 .map(ToOwned::to_owned);
             if active.as_deref() == Some(id.as_str()) {
@@ -359,7 +381,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                         .network
                         .network_state
                         .lock()
-                        .expect("network state mutex")
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .set_local_presence(NodePresence::Active);
                     runtime.network.refresh_discovery_announcement();
                     runtime.refresh_runtime_status();
@@ -436,7 +458,11 @@ async fn on_outputs_reported(
     let mut warning = None;
     let mut graph_changed = false;
     {
-        let mut graph = runtime.network.layout.lock().expect("layout mutex");
+        let mut graph = runtime
+            .network
+            .layout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if graph.outputs() != outputs.as_slice() {
             let output_ids: std::collections::HashSet<u16> =
                 outputs.iter().map(|output| output.id).collect();
@@ -492,12 +518,16 @@ async fn on_outputs_reported(
         runtime.local,
     );
     let topology_mismatch = {
-        let graph = runtime.network.layout.lock().expect("layout mutex");
+        let graph = runtime
+            .network
+            .layout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = runtime
             .network
             .network_state
             .lock()
-            .expect("network state mutex");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state
             .topology()
             .is_some_and(|topology| topology.nodes().len() > 1 && graph.edges().is_empty())
@@ -524,10 +554,10 @@ async fn on_outputs_reported(
     if let Some(warning) = warning.as_deref() {
         tracing::warn!(%warning, "display geometry change warning");
     }
-    if let Ok(mut status) = runtime.shared_status.lock() {
-        if let Some(warning) = warning {
-            status.layout_warning = Some(warning);
-        }
+    if let Ok(mut status) = runtime.shared_status.lock()
+        && let Some(warning) = warning
+    {
+        status.layout_warning = Some(warning);
     }
     runtime.shared_status.mark_dirty();
 }
@@ -549,4 +579,146 @@ pub(super) async fn on_outputs_tick(runtime: &mut Runtime) {
             outputs,
         })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_gate_requires_every_precondition() {
+        let presences = [
+            NetworkPresence::Active,
+            NetworkPresence::Away,
+            NetworkPresence::Left,
+            NetworkPresence::Closed,
+        ];
+        let sessions = [
+            PlatformSession::Allowed,
+            PlatformSession::Locked,
+            PlatformSession::Inactive,
+            PlatformSession::Unknown,
+            PlatformSession::Blocked,
+        ];
+        for presence in presences {
+            for session in sessions {
+                for logind_lockdown in [false, true] {
+                    for sleeping in [false, true] {
+                        let expected = presence == NetworkPresence::Active
+                            && session == PlatformSession::Allowed
+                            && !logind_lockdown
+                            && !sleeping;
+                        assert_eq!(
+                            clipboard_gate_allowed(presence, session, logind_lockdown, sleeping),
+                            expected,
+                            "presence={presence:?} session={session:?} \
+                             logind_lockdown={logind_lockdown} sleeping={sleeping}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_gate_is_rechecked_after_state_changing_control_events() {
+        let reply = || -> oneshot::Sender<Reply> { oneshot::channel().0 };
+        let enforced = [
+            Event::LogindState(LogindState::default()),
+            Event::PrepareForSleep {
+                sleeping: true,
+                ack: None,
+            },
+            Event::HelperConnected,
+            Event::HelperDisconnected,
+            Event::HelperCaptureBlocked {
+                reason: "integrity".to_owned(),
+                generation: 1,
+            },
+            Event::HelperCaptureReady { generation: 1 },
+            Event::NetworkPrepared {
+                id: "network".to_owned(),
+            },
+            Event::NetworkCreate {
+                name: None,
+                reply: reply(),
+            },
+            Event::NetworkActivate {
+                id: "network".to_owned(),
+                reply: reply(),
+            },
+            Event::NetworkLeave {
+                network: "network".to_owned(),
+                reply: reply(),
+            },
+            Event::NetworkClose {
+                network: "network".to_owned(),
+                reply: reply(),
+            },
+            Event::NetworkRename {
+                id: "network".to_owned(),
+                name: "renamed".to_owned(),
+                reply: reply(),
+            },
+            Event::NetworkRemoveMember {
+                network_id: "network".to_owned(),
+                peer_id: "peer".to_owned(),
+                reply: reply(),
+            },
+            Event::PeerPaired {
+                peer: PeerId([0x11; 16]),
+                network: "network".to_owned(),
+                inviter: false,
+            },
+            Event::Away { reply: reply() },
+            Event::ResumeNetwork { reply: reply() },
+            Event::Capture {
+                enabled: false,
+                reply: reply(),
+            },
+        ];
+        for (index, event) in enforced.iter().enumerate() {
+            assert!(
+                control_event_enforces_clipboard_gate(event),
+                "expected clipboard gate recheck after enforced event {index}"
+            );
+        }
+
+        let not_enforced = [
+            Event::EdgePrepare,
+            Event::LocalActivity { key: false },
+            Event::PairDone,
+            Event::WarpStarted { generation: 1 },
+            Event::ExpireVisualCue { sequence: 1 },
+            Event::Capture {
+                enabled: true,
+                reply: reply(),
+            },
+        ];
+        for (index, event) in not_enforced.iter().enumerate() {
+            assert!(
+                !control_event_enforces_clipboard_gate(event),
+                "unrelated event {index} must not force clipboard gate churn"
+            );
+        }
+    }
+
+    #[test]
+    fn outputs_revisions_increment_monotonically_and_saturate() {
+        let mut revision = 0u64;
+        assert_eq!(next_revision(&mut revision), 1);
+        assert_eq!(revision, 1);
+        assert_eq!(next_revision(&mut revision), 2);
+        assert_eq!(revision, 2);
+
+        revision = u64::MAX - 1;
+        assert_eq!(next_revision(&mut revision), u64::MAX);
+        assert_eq!(revision, u64::MAX);
+        assert_eq!(
+            next_revision(&mut revision),
+            u64::MAX,
+            "revision must saturate instead of wrapping below peer watermarks"
+        );
+        assert_eq!(revision, u64::MAX);
+    }
 }

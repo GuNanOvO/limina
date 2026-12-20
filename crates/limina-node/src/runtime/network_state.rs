@@ -38,7 +38,9 @@ pub(super) fn project_layout_from_topology(
     layout: &Arc<Mutex<Layout>>,
     local: PeerId,
 ) -> Option<LayoutAnnounce> {
-    let mut graph = layout.lock().expect("layout mutex");
+    let mut graph = layout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     project_layout_locked(state, &mut graph, local)
 }
 
@@ -48,9 +50,13 @@ pub(super) fn sync_layout_from_topology(
     status: &Arc<StatusFeed>,
     local: PeerId,
 ) {
-    let mut graph = layout.lock().expect("layout mutex");
+    let mut graph = layout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (announcement, unresolved_warning) = {
-        let state = networks.lock().expect("network state mutex");
+        let state = networks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let announcement = project_layout_locked(&state, &mut graph, local);
         let unresolved_warning = announcement.as_ref().is_some_and(|announcement| {
             let output_ids: std::collections::HashSet<u16> = announcement
@@ -108,7 +114,10 @@ impl NetworkRuntimeState {
             return;
         };
         let (network_id, network_name) = {
-            let state = self.network_state.lock().expect("network state mutex");
+            let state = self
+                .network_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let network_id = state.active().map(ToOwned::to_owned);
             let network_name = network_id.as_ref().and_then(|id| {
                 state
@@ -136,7 +145,10 @@ impl NetworkRuntimeState {
     }
 
     pub(super) fn closed_network_tombstones(&self) -> Vec<MeshMessage> {
-        let state = self.network_state.lock().expect("network state mutex");
+        let state = self
+            .network_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state
             .store()
             .iter()
@@ -218,7 +230,9 @@ pub(crate) fn build_snapshot(
     cert: &[u8],
     local_session_port: u16,
 ) -> Option<MeshMessage> {
-    let state = networks.lock().expect("network state mutex");
+    let state = networks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let network = state.active()?.to_owned();
     let topology = state.topology().map(|topology| topology.announcement());
     let epoch = state
@@ -236,7 +250,7 @@ pub(crate) fn build_snapshot(
     });
     for record in store
         .lock()
-        .expect("peer store mutex")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter_network(&network)
     {
         if record.peer_id != local {

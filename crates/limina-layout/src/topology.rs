@@ -790,16 +790,15 @@ impl Topology {
             if !visited.insert(current) {
                 continue;
             }
-            if shifted.insert((current, side)) {
-                if let Some(node) = self
+            if shifted.insert((current, side))
+                && let Some(node) = self
                     .announce
                     .nodes
                     .iter_mut()
                     .find(|node| node.peer == current)
-                {
-                    node.x += dx;
-                    node.y += dy;
-                }
+            {
+                node.x += dx;
+                node.y += dy;
             }
             for edge in self
                 .announce

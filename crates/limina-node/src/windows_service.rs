@@ -29,6 +29,15 @@ use limina_node::windows_session::{
     SessionAction, SessionChangeAction, SessionChangeKind, reconcile_sessions,
 };
 
+/// Acquire the service mutex without propagating poisoning so startup can
+/// still recover the parsed arguments after an unrelated panic.
+fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("recovering a poisoned Windows service mutex");
+        poisoned.into_inner()
+    })
+}
+
 const SERVICE_NAME: &str = "LiminaNode";
 const HELPER_PIPE_PREFIX: &str = r"\\.\pipe\limina-helper-";
 const HELPER_EXE: &str = "limina-helper.exe";
@@ -48,6 +57,13 @@ const HELPER_KILL_WAIT: Duration = Duration::from_secs(1);
 /// Bound the SCM power-control callback wait for the runtime to finish its
 /// suspend cleanup before Windows is allowed to enter sleep.
 const POWER_EVENT_ACK_WAIT: Duration = Duration::from_secs(2);
+/// Power controls are rare and serialized by the SCM. The bounded queue gives
+/// the synchronous handler a non-blocking path; if it ever fills, the newest
+/// event is dropped with a warning instead of growing memory.
+const POWER_EVENT_CAPACITY: usize = 4;
+/// Only one pending helper-mode restart is needed. Additional notifications
+/// coalesce onto the already queued request.
+const HELPER_RESTART_CAPACITY: usize = 1;
 
 /// The command line is parsed by `main` before the SCM dispatcher starts.
 /// `ServiceMain` does not receive the ImagePath arguments, so retain the parsed
@@ -57,14 +73,16 @@ static SERVICE_ARGS: OnceLock<Mutex<Option<Args>>> = OnceLock::new();
 
 pub(crate) fn run(args: Args) -> windows_service::Result<()> {
     let slot = SERVICE_ARGS.get_or_init(|| Mutex::new(None));
-    *slot.lock().expect("service args mutex") = Some(args);
+    *lock_recover(slot) = Some(args);
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
 }
 
 define_windows_service!(ffi_service_main, service_main);
 
 fn service_main(arguments: Vec<OsString>) {
-    let initial_args = SERVICE_ARGS.get().and_then(|slot| slot.lock().ok()?.take());
+    let initial_args = SERVICE_ARGS
+        .get()
+        .and_then(|slot| lock_recover(slot).take());
     let _ = run_service(initial_args, arguments);
 }
 
@@ -111,7 +129,7 @@ fn run_service(
     let stop = Arc::new(AtomicBool::new(false));
     let reconcile = Arc::new(AtomicBool::new(true));
     let (power_tx, power_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(bool, std::sync::mpsc::SyncSender<()>)>();
+        tokio::sync::mpsc::channel::<(bool, std::sync::mpsc::SyncSender<()>)>(POWER_EVENT_CAPACITY);
     let handler_power = power_tx.clone();
     let handler_stop = Arc::clone(&stop);
     let handler_reconcile = Arc::clone(&reconcile);
@@ -131,15 +149,30 @@ fn run_service(
             ServiceControl::PowerEvent(param) => {
                 if let Some(action) = power_event_action(param) {
                     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-                    if handler_power
-                        .send((action == PowerAction::Suspend, done_tx))
-                        .is_ok()
-                        && done_rx.recv_timeout(POWER_EVENT_ACK_WAIT).is_err()
-                    {
-                        tracing::warn!(
+                    let payload = (action == PowerAction::Suspend, done_tx);
+                    match handler_power.try_send(payload) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            tracing::error!(
+                                action = ?action,
+                                "Windows power event queue full; refusing silent suspend"
+                            );
+                            return ServiceControlHandlerResult::Other(1);
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            tracing::error!(
+                                action = ?action,
+                                "Windows power event receiver unavailable; refusing silent suspend"
+                            );
+                            return ServiceControlHandlerResult::Other(1);
+                        }
+                    }
+                    if done_rx.recv_timeout(POWER_EVENT_ACK_WAIT).is_err() {
+                        tracing::error!(
                             action = ?action,
                             "Windows power event cleanup acknowledgement timed out"
                         );
+                        return ServiceControlHandlerResult::Other(1);
                     }
                 }
                 ServiceControlHandlerResult::NoError
@@ -216,7 +249,8 @@ fn run_service(
         .unwrap_or_else(|| HELPER_PIPE_PREFIX.to_owned());
     let require_signature = args.require_signature;
     let helper_settings_path = config_dir.join("settings.toml");
-    let (helper_restart_tx, helper_restart_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (helper_restart_tx, helper_restart_rx) =
+        tokio::sync::mpsc::channel::<()>(HELPER_RESTART_CAPACITY);
     let supervisor = std::thread::Builder::new()
         .name("limina-session-helpers".to_owned())
         .spawn(move || {
@@ -363,7 +397,7 @@ struct SuperviseHelpers {
     drained: Arc<AtomicBool>,
     require_signature: bool,
     settings_path: PathBuf,
-    helper_restart_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    helper_restart_tx: tokio::sync::mpsc::Sender<()>,
 }
 
 fn supervise_helpers(args: SuperviseHelpers) {
@@ -420,11 +454,22 @@ fn supervise_helpers(args: SuperviseHelpers) {
             }
             if !helpers.is_empty() {
                 if mode_shutdown_deadline.is_none() {
-                    if helper_restart_tx.send(()).is_err() {
-                        mode_shutdown_deadline = Some(Instant::now());
-                    } else {
+                    let delivered = match helper_restart_tx.try_send(()) {
+                        Ok(()) => true,
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                            tracing::debug!("helper restart notification coalesced");
+                            true
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                            tracing::debug!("helper restart receiver is closed");
+                            false
+                        }
+                    };
+                    if delivered {
                         mode_shutdown_deadline =
                             Some(Instant::now() + HELPER_DRAIN_WAIT + HELPER_EXIT_GRACE);
+                    } else {
+                        mode_shutdown_deadline = Some(Instant::now());
                     }
                 }
                 helpers.retain(|_, helper| helper.is_alive());

@@ -132,7 +132,6 @@ impl Runtime {
             status.input_latency_p99_ms = percentile(&latencies, 99);
             status.local_name = Some(self.network.name.clone());
         }
-        self.shared_status.mark_dirty();
     }
 }
 

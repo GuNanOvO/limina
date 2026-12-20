@@ -424,7 +424,10 @@ fn status(context: &CommandContext) -> Reply {
 
 async fn report_outputs(context: &CommandContext, outputs: Vec<OutputAnnounce>) -> Reply {
     {
-        let graph = context.layout.lock().expect("layout mutex");
+        let graph = context
+            .layout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if graph.outputs() == outputs.as_slice() {
             // KWin can re-report identical geometry on cursor movement.
             // Do not bump the revision or synchronously rewrite disk.
@@ -629,6 +632,7 @@ mod tests {
             local_name: Arc::new(Mutex::new("Desk".to_owned())),
             discovery_announcement: None,
             connect_cancel: Arc::new(Mutex::new(None)),
+            install_token: Arc::new(Mutex::new(None)),
             cooldown_until: Arc::new(Mutex::new(None)),
             code_ttl: Duration::from_secs(120),
             audit: None,

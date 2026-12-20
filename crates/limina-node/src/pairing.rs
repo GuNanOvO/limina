@@ -2,7 +2,7 @@ use crate::status_feed::StatusFeed;
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -27,7 +27,17 @@ use crate::consts::SESSION_PORT;
 use crate::events::Event;
 use crate::status_view::refresh_network_status;
 
+pub(crate) fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("recovering a poisoned node mutex");
+        poisoned.into_inner()
+    })
+}
+
 const PAIRING_COOLDOWN: Duration = Duration::from_secs(10);
+const INSTALL_RUNNING: u8 = 0;
+const INSTALL_CANCELLED: u8 = 1;
+const INSTALL_COMMITTED: u8 = 2;
 pub(crate) const PAIRING_CODE_TTL: Duration = Duration::from_secs(120);
 const MAX_PAIRING_MISMATCHES: u32 = 5;
 const MAX_CONCURRENT_PAIRING_HANDSHAKES: usize = 2;
@@ -195,6 +205,7 @@ pub(crate) struct PairingService {
     pub(crate) local_name: Arc<Mutex<String>>,
     pub(crate) discovery_announcement: Option<Arc<Mutex<limina_discovery::Announcement>>>,
     pub(crate) connect_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    pub(crate) install_token: Arc<Mutex<Option<InstallToken>>>,
     pub(crate) cooldown_until: Arc<Mutex<Option<Instant>>>,
     pub(crate) code_ttl: Duration,
     pub(crate) audit: Option<Arc<AuditLog>>,
@@ -351,11 +362,81 @@ struct PairingInstall {
     peer_name: String,
 }
 
-struct InstallContext<'a> {
+#[derive(Clone)]
+pub(crate) struct InstallToken {
+    state: Arc<AtomicU8>,
+    finished: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl InstallToken {
+    fn new() -> Self {
+        let (finished, _) = tokio::sync::watch::channel(false);
+        Self {
+            state: Arc::new(AtomicU8::new(INSTALL_RUNNING)),
+            finished: Arc::new(finished),
+        }
+    }
+
+    fn try_commit(&self) -> bool {
+        self.state
+            .compare_exchange(
+                INSTALL_RUNNING,
+                INSTALL_COMMITTED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    fn cancel(&self) -> bool {
+        self.state
+            .compare_exchange(
+                INSTALL_RUNNING,
+                INSTALL_CANCELLED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    fn is_committed(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == INSTALL_COMMITTED
+    }
+
+    fn finish(&self) {
+        self.finished.send_replace(true);
+    }
+
+    async fn wait_finished(&self) {
+        let mut finished = self.finished.subscribe();
+        let _ = finished.wait_for(|done| *done).await;
+    }
+}
+
+struct InstallFinish(InstallToken);
+
+impl Drop for InstallFinish {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+struct InstallContext {
     local: PeerId,
-    local_name: &'a str,
-    networks: &'a Arc<Mutex<NetworkState>>,
-    store: &'a Arc<Mutex<PeerStore>>,
+    local_name: String,
+    networks: Arc<Mutex<NetworkState>>,
+    store: Arc<Mutex<PeerStore>>,
+    install_token: InstallToken,
+}
+
+struct ConnectRequest<'a> {
+    address: &'a str,
+    code: &'a str,
+    name: Option<&'a str>,
+    expected_peer_id: Option<PeerId>,
+    expected_session_id: Option<&'a str>,
+    target: &'a PairingTarget,
+    install_token: InstallToken,
 }
 
 struct StartMetadata {
@@ -376,11 +457,7 @@ fn connected_peers(
     networks: &Arc<Mutex<NetworkState>>,
     store: &Arc<Mutex<PeerStore>>,
 ) -> HashSet<PeerId> {
-    let active = networks
-        .lock()
-        .expect("network state mutex")
-        .active()
-        .map(ToOwned::to_owned);
+    let active = lock_recover(networks).active().map(ToOwned::to_owned);
     let Some(active) = active else {
         return HashSet::new();
     };
@@ -395,26 +472,22 @@ fn connected_peers(
                 .collect()
         })
         .unwrap_or_default();
-    store
-        .lock()
-        .expect("peer store mutex")
+    lock_recover(store)
         .iter_network(&active)
         .filter(|record| online.contains(&hex(&record.peer_id.0)))
         .map(|record| record.peer_id)
         .collect()
 }
 
-fn install_pairing(
-    context: &InstallContext<'_>,
+fn install_pairing_blocking(
+    context: &InstallContext,
     local_metadata: &PairingMetadata,
     remote: &PairedPeer,
     host: std::net::IpAddr,
     preferred_name: Option<&str>,
 ) -> Result<PairingInstall, (ReplyCode, String)> {
     let local = context.local;
-    let local_name = context.local_name;
-    let networks = context.networks;
-    let store = context.store;
+    let local_name = &context.local_name;
     let plan = negotiate_network(local_metadata, remote, &remote.session_id)
         .map_err(|message| (ReplyCode::PairingFailed, message))?;
     let peer_name = preferred_name
@@ -434,8 +507,8 @@ fn install_pairing(
         })
         .map_err(|err| (ReplyCode::PeerStoreFailed, err.to_string()))?;
 
-    let mut state = networks.lock().expect("network state mutex");
-    let mut peer_store = store.lock().expect("peer store mutex");
+    let mut state = lock_recover(&context.networks);
+    let mut peer_store = lock_recover(&context.store);
     let _config_lock = limina_config::lock_config_state(peer_store.path()).map_err(|err| {
         (
             ReplyCode::NetworkJoinFailed,
@@ -453,11 +526,27 @@ fn install_pairing(
         ));
     }
     let existing_network = state.store().get(&plan.network_id).is_some();
+    let state_before = state.clone();
+    // Reload under the held config lock so rollback restores the actual
+    // on-disk peer state rather than a stale in-memory snapshot.
+    *peer_store = PeerStore::load(peer_store.path()).map_err(|err| {
+        (
+            ReplyCode::PeerStoreFailed,
+            format!("peer record failed: {err}"),
+        )
+    })?;
     let previous_peer = peer_store.get_in(&plan.network_id, remote.peer_id).cloned();
+    if !context.install_token.try_commit() {
+        return Err((
+            ReplyCode::PairingCancelled,
+            "pairing cancelled before install commit".to_owned(),
+        ));
+    }
+    let _install_finish = InstallFinish(context.install_token.clone());
     // Persist the peer before touching active-network state. A peer-store
     // failure must not leave the node switched into a network without the
     // pairing record.
-    peer_store.upsert_reloading(record).map_err(|err| {
+    peer_store.upsert(record).map_err(|err| {
         (
             ReplyCode::PeerStoreFailed,
             format!("peer record failed: {err}"),
@@ -480,15 +569,24 @@ fn install_pairing(
                 state.activate(&plan.network_id)?;
             }
         }
-        let _ = state.add_member(remote.peer_id, &peer_name);
-        let _ = state.place_new_member(remote.peer_id);
+        let _ = state.add_member(remote.peer_id, &peer_name)?;
+        let _ = state.place_new_member(remote.peer_id)?;
         Ok(())
     })();
     if let Err(err) = state_result {
-        if let Some(previous) = previous_peer {
-            let _ = peer_store.upsert_reloading(previous);
+        *state = state_before;
+        if let Err(restore_err) = state.persist_store() {
+            tracing::error!(%restore_err, "could not restore networks.toml after failed pairing");
+        }
+        let restored = if let Some(previous) = previous_peer {
+            peer_store.upsert_reloading(previous)
         } else {
-            let _ = peer_store.remove_in(&plan.network_id, remote.peer_id);
+            peer_store
+                .remove_in(&plan.network_id, remote.peer_id)
+                .map(|_| ())
+        };
+        if let Err(restore_err) = restored {
+            tracing::error!(%restore_err, "could not restore peers.toml after failed pairing");
         }
         return Err((
             ReplyCode::NetworkJoinFailed,
@@ -501,6 +599,78 @@ fn install_pairing(
         network_id: plan.network_id,
         peer_name,
     })
+}
+
+async fn install_pairing(
+    context: InstallContext,
+    local_metadata: PairingMetadata,
+    remote: PairedPeer,
+    host: std::net::IpAddr,
+    preferred_name: Option<String>,
+) -> Result<PairingInstall, (ReplyCode, String)> {
+    match tokio::task::spawn_blocking(move || {
+        install_pairing_blocking(
+            &context,
+            &local_metadata,
+            &remote,
+            host,
+            preferred_name.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => Err((
+            ReplyCode::NetworkJoinFailed,
+            format!("network join failed: pairing persistence task failed: {err}"),
+        )),
+    }
+}
+
+/// The controlled handshake invokes its finalize callback synchronously before
+/// sending the acceptance ack. Persist on the blocking pool and wait for its
+/// result so a failed install still refuses the ack.
+fn install_pairing_blocking_wait(
+    context: InstallContext,
+    local_metadata: PairingMetadata,
+    remote: PairedPeer,
+    host: std::net::IpAddr,
+    preferred_name: Option<String>,
+) -> Result<PairingInstall, (ReplyCode, String)> {
+    let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+        (
+            ReplyCode::NetworkJoinFailed,
+            "network join failed: pairing persistence task failed".to_owned(),
+        )
+    })?;
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let task = tokio::task::spawn_blocking(move || {
+        let result = install_pairing_blocking(
+            &context,
+            &local_metadata,
+            &remote,
+            host,
+            preferred_name.as_deref(),
+        );
+        let _ = result_tx.send(result);
+    });
+    drop(task);
+    let wait = || {
+        result_rx.recv().unwrap_or_else(|_| {
+            Err((
+                ReplyCode::NetworkJoinFailed,
+                "network join failed: pairing persistence task failed".to_owned(),
+            ))
+        })
+    };
+    if matches!(
+        handle.runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread
+    ) {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
+    }
 }
 
 enum ConnectionOutcome {
@@ -530,9 +700,9 @@ impl PairingService {
         let Some(shared) = self.discovery_announcement.as_ref() else {
             return;
         };
-        let local_name = self.local_name.lock().expect("local name mutex").clone();
+        let local_name = lock_recover(&self.local_name).clone();
         let (network_id, network_name) = {
-            let state = self.networks.lock().expect("network state mutex");
+            let state = lock_recover(&self.networks);
             let network_id = state.active().map(ToOwned::to_owned);
             let network_name = network_id.as_ref().and_then(|id| {
                 state
@@ -570,7 +740,18 @@ impl PairingService {
         slot.is_some()
     }
 
+    async fn cancel_current_install(&self) {
+        let token = self.install_token.lock().ok().and_then(|slot| slot.clone());
+        if let Some(token) = token {
+            let cancelled = token.cancel();
+            if !cancelled && token.is_committed() {
+                token.wait_finished().await;
+            }
+        }
+    }
+
     async fn cancel_connect(&self) {
+        self.cancel_current_install().await;
         let sender = self
             .connect_cancel
             .lock()
@@ -602,6 +783,7 @@ impl PairingService {
     }
 
     async fn abort(&self) {
+        self.cancel_current_install().await;
         let task = self.task.lock().ok().and_then(|mut slot| slot.take());
         let had_task = task.is_some();
         if let Some(task) = task {
@@ -623,7 +805,7 @@ impl PairingService {
     }
 
     fn active_network_context(&self) -> (Option<String>, Option<String>) {
-        let state = self.networks.lock().expect("network state mutex");
+        let state = lock_recover(&self.networks);
         let id = state.active().map(ToOwned::to_owned);
         let name = id.as_ref().and_then(|id| {
             state
@@ -645,7 +827,7 @@ impl PairingService {
             session_port: self.session_port,
             network_id,
             network_name,
-            device_name: self.local_name.lock().expect("local name mutex").clone(),
+            device_name: lock_recover(&self.local_name).clone(),
             intent,
         }
     }
@@ -673,7 +855,7 @@ impl PairingService {
                         "invalid network id".to_owned(),
                     ));
                 }
-                let state = self.networks.lock().expect("network state mutex");
+                let state = lock_recover(&self.networks);
                 let active_match = state.active() == Some(network_id.as_str());
                 let name = state
                     .store()
@@ -894,7 +1076,7 @@ impl PairingService {
         let status = self.status.clone();
         let events = self.events.clone();
         let networks = self.networks.clone();
-        let local_name_for_task = self.local_name.lock().expect("local name mutex").clone();
+        let local_name_for_task = lock_recover(&self.local_name).clone();
         let local_id = self.local;
         let cooldown_until = self.cooldown_until.clone();
         let task_slot = self.task.clone();
@@ -904,6 +1086,10 @@ impl PairingService {
         let session_id = session_id.clone();
         let local_metadata = Arc::new(local_metadata);
         let code_ttl = self.code_ttl;
+        let install_token = InstallToken::new();
+        if let Ok(mut slot) = self.install_token.lock() {
+            *slot = Some(install_token.clone());
+        }
         let task = tokio::spawn(async move {
             let deadline = tokio::time::Instant::now() + code_ttl;
             let mut mismatches = 0u32;
@@ -918,8 +1104,10 @@ impl PairingService {
                 Arc::new(Mutex::new(None));
             let mut connections = tokio::task::JoinSet::new();
             let claimed = Arc::new(AtomicBool::new(false));
-            let (outcome_tx, mut outcome_rx) =
-                mpsc::unbounded_channel::<(ConnectionOutcome, oneshot::Sender<()>)>();
+            let (outcome_tx, mut outcome_rx) = mpsc::channel::<(
+                ConnectionOutcome,
+                oneshot::Sender<()>,
+            )>(MAX_CONCURRENT_PAIRING_HANDSHAKES);
             let mut pending_ack: Option<oneshot::Sender<()>> = None;
             let result = 'accept: loop {
                 while connections.try_join_next().is_some() {}
@@ -960,11 +1148,10 @@ impl PairingService {
                                     drop(stream);
                                     continue;
                                 };
-                                if let Ok(mut status) = status.lock() {
-                                    if let Some(info) = status.pairing.as_mut() {
+                                if let Ok(mut status) = status.lock()
+                                    && let Some(info) = status.pairing.as_mut() {
                                         info.source = Some(peer.ip().to_string());
                                     }
-                                }
                                 let code = code.clone();
                                 let session_id = session_id.clone();
                                 let local_metadata = local_metadata.clone();
@@ -978,6 +1165,7 @@ impl PairingService {
                                 let attempt_gate = attempt_gate.clone();
                                 let gate_closed_until = gate_closed_until.clone();
                                 let audit = audit.clone();
+                                let install_token = install_token.clone();
                                 connections.spawn(async move {
                                     let _pending_slot = pending_slot;
                                     let Ok(_permit) = tokio::time::timeout_at(
@@ -1011,8 +1199,7 @@ impl PairingService {
                                         .lock()
                                         .ok()
                                         .and_then(|closed| *closed)
-                                    {
-                                        if until > tokio::time::Instant::now()
+                                        && until > tokio::time::Instant::now()
                                             && tokio::time::timeout_at(
                                                 deadline,
                                                 tokio::time::sleep_until(until),
@@ -1022,7 +1209,6 @@ impl PairingService {
                                         {
                                             return;
                                         }
-                                    }
                                     // Stalled clients that send no first frame
                                     // release the permit after a short bound
                                     // instead of holding it for 15 seconds.
@@ -1050,21 +1236,22 @@ impl PairingService {
                                                 let host = peer.ip();
                                                 let context = InstallContext {
                                                     local: local_id,
-                                                    local_name: &local_name,
-                                                    networks: &networks,
-                                                    store: &store,
+                                                    local_name: local_name.clone(),
+                                                    networks: networks.clone(),
+                                                    store: store.clone(),
+                                                    install_token: install_token.clone(),
                                                 };
-                                                match install_pairing(
-                                                    &context,
-                                                    local_metadata.as_ref(),
-                                                    paired,
+                                                match install_pairing_blocking_wait(
+                                                    context,
+                                                    local_metadata.as_ref().clone(),
+                                                    paired.clone(),
                                                     host,
                                                     None,
                                                 ) {
                                                     Ok(value) => {
                                                         installed = Some(value);
-                                                        if let Some(value) = installed.as_ref() {
-                                                            if let Ok(mut status) = status.lock() {
+                                                        if let Some(value) = installed.as_ref()
+                                                            && let Ok(mut status) = status.lock() {
                                                                 status.pairing = None;
                                                                 status.pairing_active = false;
                                                                 status.pairing_error = None;
@@ -1082,7 +1269,6 @@ impl PairingService {
                                                                         &value.cert,
                                                                     ));
                                                             }
-                                                        }
                                                         let connected = connected_peers(
                                                             &status, &networks, &store,
                                                         );
@@ -1163,7 +1349,7 @@ impl PairingService {
                                         }
                                     }
                                     let (ack_tx, ack_rx) = oneshot::channel();
-                                    if outcome_tx.send((outcome, ack_tx)).is_ok() {
+                                    if outcome_tx.send((outcome, ack_tx)).await.is_ok() {
                                         let _ = ack_rx.await;
                                     }
                                 });
@@ -1288,13 +1474,23 @@ impl PairingService {
             )
             .with_param("address", address);
         }
+        let install_token = InstallToken::new();
+        if let Ok(mut slot) = self.install_token.lock() {
+            *slot = Some(install_token.clone());
+        }
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         {
             let Ok(mut slot) = self.connect_cancel.lock() else {
+                if let Ok(mut slot) = self.install_token.lock() {
+                    *slot = None;
+                }
                 return Reply::coded(ReplyCode::PairingFailed, "pairing state unavailable")
                     .with_param("address", address);
             };
             if slot.is_some() {
+                if let Ok(mut slot) = self.install_token.lock() {
+                    *slot = None;
+                }
                 return Reply::coded(
                     ReplyCode::PairingFailed,
                     "another pairing operation is active",
@@ -1303,18 +1499,36 @@ impl PairingService {
             }
             *slot = Some(cancel_tx);
         }
-        let result = tokio::select! {
-            reply = self.connect_inner(
-                address,
-                code,
-                name,
-                expected_peer_id,
-                expected_session_id,
-                &target,
-            ) => reply,
-            _ = &mut cancel_rx => Reply::coded(ReplyCode::PairingCancelled, "pairing cancelled"),
+        let mut inner = Box::pin(self.connect_inner(ConnectRequest {
+            address,
+            code,
+            name,
+            expected_peer_id,
+            expected_session_id,
+            target: &target,
+            install_token: install_token.clone(),
+        }));
+        let mut reply = None;
+        let mut wait_committed = false;
+        tokio::select! {
+            outcome = &mut inner => reply = Some(outcome),
+            _ = &mut cancel_rx => {
+                if !install_token.cancel() && install_token.is_committed() {
+                    wait_committed = true;
+                }
+            }
+        }
+        let result = if let Some(reply) = reply {
+            reply
+        } else if wait_committed {
+            inner.await
+        } else {
+            Reply::coded(ReplyCode::PairingCancelled, "pairing cancelled")
         };
         if let Ok(mut slot) = self.connect_cancel.lock() {
+            *slot = None;
+        }
+        if let Ok(mut slot) = self.install_token.lock() {
             *slot = None;
         }
         if result.ok
@@ -1328,16 +1542,17 @@ impl PairingService {
         result
     }
 
-    async fn connect_inner(
-        &self,
-        address: &str,
-        code: &str,
-        name: Option<&str>,
-        expected_peer_id: Option<PeerId>,
-        expected_session_id: Option<&str>,
-        target: &PairingTarget,
-    ) -> Reply {
-        let local_name = self.local_name.lock().expect("local name mutex").clone();
+    async fn connect_inner(&self, request: ConnectRequest<'_>) -> Reply {
+        let ConnectRequest {
+            address,
+            code,
+            name,
+            expected_peer_id,
+            expected_session_id,
+            target,
+            install_token,
+        } = request;
+        let local_name = lock_recover(&self.local_name).clone();
         let code = match PairingCode::new(code) {
             Ok(code) => code,
             Err(err) => return Reply::coded(ReplyCode::PairingCodeInvalid, err.to_string()),
@@ -1379,7 +1594,7 @@ impl PairingService {
                 |remote| {
                     let plan = negotiate_network(&local_metadata, remote, &remote.session_id)
                         .map_err(|_| PairingError::IntentConflict)?;
-                    let state = self.networks.lock().expect("network state mutex");
+                    let state = lock_recover(&self.networks);
                     if state
                         .store()
                         .get(&plan.network_id)
@@ -1404,20 +1619,29 @@ impl PairingService {
                         .with_param("address", address);
                     }
                 };
+                let paired_peer_id = paired.peer_id;
                 let context = InstallContext {
                     local: self.local,
-                    local_name: &local_name,
-                    networks: &self.networks,
-                    store: &self.store,
+                    local_name: local_name.clone(),
+                    networks: self.networks.clone(),
+                    store: self.store.clone(),
+                    install_token,
                 };
-                let installed =
-                    match install_pairing(&context, &local_metadata, &paired, host, name) {
-                        Ok(installed) => installed,
-                        Err((code, message)) => {
-                            return Reply::coded(code, message)
-                                .with_param("peer", hex(&paired.peer_id.0));
-                        }
-                    };
+                let installed = match install_pairing(
+                    context,
+                    local_metadata,
+                    paired,
+                    host,
+                    name.map(ToOwned::to_owned),
+                )
+                .await
+                {
+                    Ok(installed) => installed,
+                    Err((code, message)) => {
+                        return Reply::coded(code, message)
+                            .with_param("peer", hex(&paired_peer_id.0));
+                    }
+                };
                 self.refresh_discovery_announcement();
                 let connected = connected_peers(&self.status, &self.networks, &self.store);
                 refresh_network_status(&self.status, &self.networks, &self.store, &connected);
@@ -1435,13 +1659,13 @@ impl PairingService {
                 let _ = self
                     .events
                     .send(Event::PeerPaired {
-                        peer: paired.peer_id,
+                        peer: paired_peer_id,
                         network: installed.network_id.clone(),
                         inviter: false,
                     })
                     .await;
                 Reply::ok(
-                    format!("joined network with peer {}", hex(&paired.peer_id.0)),
+                    format!("joined network with peer {}", hex(&paired_peer_id.0)),
                     self.snapshot(),
                 )
             }
@@ -1735,6 +1959,7 @@ mod lifecycle_tests {
             local_name: Arc::new(Mutex::new("Desk".to_owned())),
             discovery_announcement: None,
             connect_cancel: Arc::new(Mutex::new(None)),
+            install_token: Arc::new(Mutex::new(None)),
             cooldown_until: Arc::new(Mutex::new(None)),
             code_ttl: PAIRING_CODE_TTL,
             audit: None,
@@ -2399,6 +2624,62 @@ mod lifecycle_tests {
                     .contains_in(&network_id, peer)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_install_does_not_persist_peer_or_network() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = service(dir.path()).await;
+        let remote_dir = tempfile::tempdir().expect("remote tempdir");
+        let remote_identity = Identity::load_or_create(remote_dir.path()).expect("identity");
+        let local_metadata = service
+            .connect_metadata(&PairingTarget::Auto)
+            .expect("local metadata");
+        let session_id = "0123456789abcdef0123456789abcdef".to_owned();
+        let remote = PairedPeer {
+            peer_id: remote_identity.peer_id(),
+            cert: remote_identity.tls().cert_der().to_vec(),
+            session_port: 7381,
+            network_id: String::new(),
+            network_name: String::new(),
+            device_name: "laptop".to_owned(),
+            intent: PairingIntent::Auto,
+            session_id: session_id.clone(),
+        };
+        let token = InstallToken::new();
+        assert!(token.cancel(), "test token starts running");
+        let context = InstallContext {
+            local: service.local,
+            local_name: "Desk".to_owned(),
+            networks: service.networks.clone(),
+            store: service.store.clone(),
+            install_token: token,
+        };
+        let result = install_pairing_blocking(
+            &context,
+            &local_metadata,
+            &remote,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            Some("Laptop"),
+        );
+        assert!(matches!(result, Err((ReplyCode::PairingCancelled, _))));
+        assert!(
+            service
+                .store
+                .lock()
+                .expect("peer store")
+                .get_in(&session_id, remote.peer_id)
+                .is_none()
+        );
+        assert!(
+            service
+                .networks
+                .lock()
+                .expect("network state")
+                .store()
+                .get(&session_id)
+                .is_none()
+        );
     }
 
     #[tokio::test]

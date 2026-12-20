@@ -314,10 +314,10 @@ pub fn lock_config_dir(config_dir: impl AsRef<Path>) -> Result<ConfigStateLock, 
 /// the wire-visible name on purpose: a second writer must not delete or rename
 /// our temporary.
 fn write_private_for_process(path: &Path, contents: &[u8], pid: u32) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            ensure_private_dir(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_dir(parent)?;
     }
     let seq = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp = temp_path(path, pid, seq);
@@ -822,7 +822,7 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn hex_decode(input: &str) -> Result<Vec<u8>, ConfigError> {
-    if input.len() % 2 != 0 {
+    if !input.len().is_multiple_of(2) {
         return Err(ConfigError::InvalidHex);
     }
     let mut output = Vec::with_capacity(input.len() / 2);

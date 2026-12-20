@@ -209,11 +209,11 @@ impl PeerStore {
         let before = self.peers.len();
         self.peers.retain(|peer| peer.network_id != network);
         let removed = before - self.peers.len();
-        if removed > 0 {
-            if let Err(err) = self.save() {
-                self.peers = previous;
-                return Err(err);
-            }
+        if removed > 0
+            && let Err(err) = self.save()
+        {
+            self.peers = previous;
+            return Err(err);
         }
         Ok(removed)
     }
@@ -339,11 +339,9 @@ impl PeerStore {
         self.peers
             .retain(|peer| !(peer.network_id == network && peer.peer_id == peer_id));
         let removed = self.peers.len() != before;
-        if removed {
-            if let Err(err) = self.save() {
-                self.peers = previous;
-                return Err(err);
-            }
+        if removed && let Err(err) = self.save() {
+            self.peers = previous;
+            return Err(err);
         }
         Ok(removed)
     }

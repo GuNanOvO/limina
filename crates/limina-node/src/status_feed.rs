@@ -1,7 +1,8 @@
 //! Shared status storage and debounced watch-based change feed.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LockResult, Mutex, MutexGuard};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use limina_ipc::Status;
@@ -14,20 +15,56 @@ pub(crate) const STATUS_DEBOUNCE: Duration = Duration::from_millis(50);
 pub(crate) struct StatusFeed {
     inner: Mutex<Status>,
     watch: watch::Sender<Status>,
-    dirty: Notify,
-    scheduled: Mutex<Status>,
+    dirty: AtomicBool,
+    wake: Notify,
     visual_sequence: AtomicU64,
+    #[cfg(test)]
+    snapshots: AtomicU64,
+}
+
+/// Guard returned by [`StatusFeed::lock`]. Read-only access through `Deref`
+/// leaves the feed clean; the first `DerefMut` schedules a debounced publish
+/// when the guard drops.
+pub(crate) struct StatusGuard<'a> {
+    guard: MutexGuard<'a, Status>,
+    feed: &'a StatusFeed,
+    dirty: bool,
+}
+
+impl Deref for StatusGuard<'_> {
+    type Target = Status;
+
+    fn deref(&self) -> &Status {
+        &self.guard
+    }
+}
+
+impl DerefMut for StatusGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Status {
+        self.dirty = true;
+        &mut self.guard
+    }
+}
+
+impl Drop for StatusGuard<'_> {
+    fn drop(&mut self) {
+        if self.dirty {
+            self.feed.mark_dirty();
+        }
+    }
 }
 
 impl StatusFeed {
     pub(crate) fn new(status: Status) -> Self {
         let (watch, _) = watch::channel(status.clone());
         Self {
-            inner: Mutex::new(status.clone()),
+            inner: Mutex::new(status),
             watch,
-            dirty: Notify::new(),
-            scheduled: Mutex::new(status),
+            dirty: AtomicBool::new(false),
+            wake: Notify::new(),
             visual_sequence: AtomicU64::new(0),
+            #[cfg(test)]
+            snapshots: AtomicU64::new(0),
         }
     }
 
@@ -37,13 +74,26 @@ impl StatusFeed {
         self.visual_sequence.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Same `LockResult<MutexGuard<Status>>` ergonomics as the old shared
-    /// `Arc<Mutex<Status>>`, so existing status projections keep working.
-    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, Status>> {
-        self.inner.lock()
+    /// Same `LockResult` ergonomics as the old shared `Arc<Mutex<Status>>`,
+    /// while automatically marking the status dirty when it is mutated.
+    pub(crate) fn lock(&self) -> LockResult<StatusGuard<'_>> {
+        match self.inner.lock() {
+            Ok(guard) => Ok(StatusGuard {
+                guard,
+                feed: self,
+                dirty: false,
+            }),
+            Err(poisoned) => Err(PoisonError::new(StatusGuard {
+                guard: poisoned.into_inner(),
+                feed: self,
+                dirty: false,
+            })),
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Status {
+        #[cfg(test)]
+        self.snapshots.fetch_add(1, Ordering::Relaxed);
         self.inner
             .lock()
             .map(|status| status.clone())
@@ -54,24 +104,28 @@ impl StatusFeed {
         self.watch.subscribe()
     }
 
-    /// Request a debounced republish when the shared status actually changed.
-    /// Unchanged idle refreshes do not wake the publisher task.
+    /// Request a debounced republish. This is O(1) and never inspects or
+    /// clones the status; unchanged publishes are suppressed by `run`.
     pub(crate) fn mark_dirty(&self) {
-        let current = self.snapshot();
-        let Ok(mut scheduled) = self.scheduled.lock() else {
-            return;
-        };
-        if *scheduled == current {
-            return;
-        }
-        *scheduled = current;
-        self.dirty.notify_one();
+        self.dirty.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_count(&self) -> u64 {
+        self.snapshots.load(Ordering::Acquire)
     }
 
     pub(crate) async fn run(self: Arc<Self>) {
         loop {
-            self.dirty.notified().await;
+            while !self.dirty.swap(false, Ordering::AcqRel) {
+                self.wake.notified().await;
+            }
             tokio::time::sleep(STATUS_DEBOUNCE).await;
+            // Clear after the debounce window and before snapshotting: a
+            // mutation after this point sets the flag again and is published
+            // on the next cycle, so debounced changes cannot be lost.
+            self.dirty.store(false, Ordering::Release);
             let current = self.snapshot();
             let _ = self.watch.send_if_modified(|published| {
                 if *published == current {
@@ -90,5 +144,105 @@ impl FocusStatus for StatusFeed {
         if let Ok(mut status) = self.lock() {
             update(&mut status);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn mark_dirty_is_o1_and_never_snapshots() {
+        let feed = StatusFeed::new(Status::default());
+        assert_eq!(feed.snapshot_count(), 0);
+        for _ in 0..1000 {
+            feed.mark_dirty();
+        }
+        assert_eq!(feed.snapshot_count(), 0);
+    }
+
+    #[test]
+    fn read_only_lock_does_not_mark_dirty() {
+        let feed = StatusFeed::new(Status::default());
+        {
+            let guard = feed.lock().expect("status lock");
+            assert!(!guard.connected);
+        }
+        assert!(!feed.dirty.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mutating_lock_marks_dirty_on_deref_mut() {
+        let feed = StatusFeed::new(Status::default());
+        {
+            let mut guard = feed.lock().expect("status lock");
+            guard.connected = true;
+        }
+        assert!(feed.dirty.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn read_only_lock_does_not_publish() {
+        let feed = Arc::new(StatusFeed::new(Status::default()));
+        let mut rx = feed.subscribe();
+        let publisher = tokio::spawn(feed.clone().run());
+        {
+            let guard = feed.lock().expect("status lock");
+            assert!(!guard.connected);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), rx.changed())
+                .await
+                .is_err(),
+            "read-only lock must not publish status"
+        );
+        assert_eq!(feed.snapshot_count(), 0);
+        publisher.abort();
+    }
+
+    #[tokio::test]
+    async fn mutating_lock_publishes_after_debounce() {
+        let feed = Arc::new(StatusFeed::new(Status::default()));
+        let mut rx = feed.subscribe();
+        let publisher = tokio::spawn(feed.clone().run());
+        {
+            let mut guard = feed.lock().expect("status lock");
+            guard.connected = true;
+        }
+        tokio::time::timeout(Duration::from_millis(500), rx.changed())
+            .await
+            .expect("status publish must arrive after debounce")
+            .expect("watch channel open");
+        assert!(rx.borrow_and_update().connected);
+        assert_eq!(feed.snapshot_count(), 1);
+        publisher.abort();
+    }
+
+    #[tokio::test]
+    async fn mutations_during_debounce_are_not_lost() {
+        let feed = Arc::new(StatusFeed::new(Status::default()));
+        let mut rx = feed.subscribe();
+        let publisher = tokio::spawn(feed.clone().run());
+        {
+            let mut guard = feed.lock().expect("status lock");
+            guard.connected = true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        {
+            let mut guard = feed.lock().expect("status lock");
+            guard.local_name = Some("after-debounce".to_owned());
+        }
+        loop {
+            tokio::time::timeout(Duration::from_millis(500), rx.changed())
+                .await
+                .expect("status publish must arrive")
+                .expect("watch channel open");
+            let published = rx.borrow_and_update();
+            if published.connected && published.local_name.as_deref() == Some("after-debounce") {
+                break;
+            }
+        }
+        publisher.abort();
     }
 }

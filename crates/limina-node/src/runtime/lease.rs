@@ -1153,11 +1153,12 @@ impl Runtime {
         if parse_peer(&source) != Some(self.local) || parse_peer(&target) != Some(peer) {
             return;
         }
-        if let Some(handoff) = self.edge_state.handoff.pending {
-            if handoff.next == peer && handoff.next_epoch == epoch {
-                self.abort_handoff("handoff candidate rejected", true).await;
-                return;
-            }
+        if let Some(handoff) = self.edge_state.handoff.pending
+            && handoff.next == peer
+            && handoff.next_epoch == epoch
+        {
+            self.abort_handoff("handoff candidate rejected", true).await;
+            return;
         }
         if self
             .pending_lease
@@ -1177,13 +1178,11 @@ impl Runtime {
         if !matching_pending && !had_outbound {
             return;
         }
-        if matching_pending {
-            if let Some(pending) = self.pending_lease.take() {
-                let _ = pending.reply.send(Reply::coded(
-                    ReplyCode::CaptureSuspended,
-                    format!("lease rejected: {reason}"),
-                ));
-            }
+        if matching_pending && let Some(pending) = self.pending_lease.take() {
+            let _ = pending.reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                format!("lease rejected: {reason}"),
+            ));
         }
         self.leases.clear_outbound_if(peer, epoch);
         suppress::clear(self);

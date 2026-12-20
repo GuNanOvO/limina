@@ -286,3 +286,379 @@ pub(crate) fn authorize_connection(
 ) -> Result<bool, ControlReject> {
     authorize_windows_peer(peer, allowlist, require_signature, current_user_control).map(|()| false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_binary(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        fs::write(&path, b"#!/bin/sh\nexit 0\n").expect("write test executable");
+        fs::canonicalize(path).expect("canonicalize test executable")
+    }
+
+    #[test]
+    fn canonical_allowlist_deduplicates_and_drops_unresolvable_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = temp_binary(&dir, "limina");
+        let missing = dir.path().join("missing-limina");
+        let allowlist = canonical_allowlist(vec![binary.clone(), missing, binary.clone()]);
+        assert_eq!(allowlist, vec![binary]);
+    }
+
+    #[test]
+    fn allowlist_override_ignores_relative_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = temp_binary(&dir, "limina-dev");
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let spec = format!(
+            "{}{separator}relative/limina{separator}./limina{separator}../limina{separator}",
+            binary.display()
+        );
+        let entries = control_exe_entries(Some(OsStr::new(&spec)));
+        assert!(entries.contains(&binary));
+        for relative in ["relative/limina", "./limina", "../limina"] {
+            assert!(!entries.iter().any(|path| path == Path::new(relative)));
+        }
+        let allowlist = control_exe_allowlist_with(Some(OsStr::new(&spec)));
+        assert!(allowlist.contains(&binary));
+    }
+
+    #[test]
+    fn allowlist_override_empty_segments_do_not_widen_policy() {
+        assert_eq!(
+            control_exe_entries(Some(OsStr::new("::"))),
+            control_exe_entries(None)
+        );
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn canonical_allowlist_resolves_symlinks_to_their_target() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let binary = temp_binary(&dir, "limina");
+            let alias = dir.path().join("limina-alias");
+            symlink(&binary, &alias).expect("symlink test executable");
+            let allowlist = canonical_allowlist(vec![alias.clone(), binary.clone()]);
+            assert_eq!(allowlist, vec![binary]);
+        }
+
+        #[test]
+        fn cmdline_matching_requires_the_exact_first_argument() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let binary = temp_binary(&dir, "limina");
+            let sibling = temp_binary(&dir, "limina-extra");
+            let allowlist = canonical_allowlist(vec![binary.clone()]);
+            let cmdline = dir.path().join("cmdline");
+
+            fs::write(&cmdline, format!("{}\0status\0", binary.display())).expect("write cmdline");
+            assert!(cmdline_matches_allowlist_in(&cmdline, &allowlist, &[]));
+
+            fs::write(&cmdline, format!("{}\0", sibling.display())).expect("write cmdline");
+            assert!(
+                !cmdline_matches_allowlist_in(&cmdline, &allowlist, &[]),
+                "a sibling path sharing a prefix must not match"
+            );
+
+            fs::write(&cmdline, format!("status\0{}\0", binary.display())).expect("write cmdline");
+            assert!(
+                !cmdline_matches_allowlist_in(&cmdline, &allowlist, &[]),
+                "only argv[0] may satisfy the allowlist"
+            );
+
+            fs::write(&cmdline, b"").expect("write empty cmdline");
+            assert!(!cmdline_matches_allowlist_in(&cmdline, &allowlist, &[]));
+
+            fs::write(&cmdline, [0xff, 0x00]).expect("write invalid utf8 cmdline");
+            assert!(!cmdline_matches_allowlist_in(&cmdline, &allowlist, &[]));
+
+            assert!(!cmdline_matches_allowlist_in(
+                &dir.path().join("missing-cmdline"),
+                &allowlist,
+                &[]
+            ));
+        }
+
+        #[test]
+        fn cmdline_matching_rejects_relative_paths_and_resolves_bare_names_in_fixed_dirs() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let bin_dir = dir.path().join("bin");
+            fs::create_dir_all(&bin_dir).expect("create bin dir");
+            let binary = temp_binary(&dir, "limina");
+            let allowlist = canonical_allowlist(vec![binary.clone()]);
+            let cmdline = dir.path().join("cmdline");
+            let search = [bin_dir.clone()];
+
+            for arg0 in [
+                binary.to_string_lossy().into_owned(),
+                "./limina".to_owned(),
+                "../limina".to_owned(),
+                "relative/limina".to_owned(),
+                "sub/limina".to_owned(),
+            ] {
+                fs::write(&cmdline, format!("{arg0}\0status\0")).expect("write cmdline");
+                let expected = Path::new(&arg0).is_absolute();
+                assert_eq!(
+                    cmdline_matches_allowlist_in(&cmdline, &allowlist, &search),
+                    expected,
+                    "cmdline argv[0] {arg0:?}"
+                );
+            }
+
+            fs::write(&cmdline, "limina\0status\0").expect("write bare-name cmdline");
+            assert!(
+                !cmdline_matches_allowlist_in(&cmdline, &allowlist, &search),
+                "a bare name must not resolve when it is absent from fixed directories"
+            );
+            assert!(!cmdline_matches_allowlist_in(&cmdline, &allowlist, &[]));
+
+            symlink(&binary, bin_dir.join("limina")).expect("symlink into fixed directory");
+            assert!(
+                cmdline_matches_allowlist_in(&cmdline, &allowlist, &search),
+                "a fixed-directory hit must still resolve to the canonical allowed executable"
+            );
+        }
+
+        #[test]
+        fn authorize_peer_fails_closed_on_identity_gaps_and_noncanonical_paths() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let binary = temp_binary(&dir, "limina");
+            let other = temp_binary(&dir, "untrusted");
+            let alias = dir.path().join("limina-alias");
+            symlink(&binary, &alias).expect("symlink test executable");
+            let allowlist = canonical_allowlist(vec![binary.clone()]);
+
+            assert_eq!(
+                authorize_peer(1001, None, None, 1000, &allowlist),
+                Err(ControlReject::Uid { uid: 1001 })
+            );
+            assert_eq!(
+                authorize_peer(1000, None, Some(&binary), 1000, &allowlist),
+                Err(ControlReject::PidUnavailable { uid: 1000 })
+            );
+            assert_eq!(
+                authorize_peer(0, None, None, 1000, &allowlist),
+                Err(ControlReject::PidUnavailable { uid: 0 })
+            );
+            assert_eq!(
+                authorize_peer(1000, Some(42), None, 1000, &allowlist),
+                Err(ControlReject::ExeUnavailable { uid: 1000, pid: 42 })
+            );
+            assert_eq!(
+                authorize_peer(1000, Some(42), Some(&alias), 1000, &allowlist),
+                Err(ControlReject::ExeNotAllowed {
+                    uid: 1000,
+                    pid: 42,
+                    exe: alias,
+                })
+            );
+            assert_eq!(
+                authorize_peer(1000, Some(42), Some(&other), 1000, &[]),
+                Err(ControlReject::ExeNotAllowed {
+                    uid: 1000,
+                    pid: 42,
+                    exe: other,
+                })
+            );
+            assert!(authorize_peer(1000, Some(42), Some(&binary), 1000, &allowlist).is_ok());
+            assert!(authorize_peer(0, Some(42), Some(&binary), 1000, &allowlist).is_ok());
+        }
+
+        #[test]
+        fn authorize_connection_rejects_missing_credentials_and_nonmatching_fallbacks() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let binary = temp_binary(&dir, "limina");
+            let other = temp_binary(&dir, "untrusted");
+            let allowlist = canonical_allowlist(vec![binary.clone()]);
+            let peer = |pid, uid, exe| PeerIdentity {
+                pid,
+                uid,
+                exe,
+                session_id: None,
+            };
+
+            assert_eq!(
+                authorize_connection(
+                    &peer(Some(42), None, Some(binary.clone())),
+                    1000,
+                    false,
+                    false,
+                    &allowlist,
+                ),
+                Err(ControlReject::Uid { uid: u32::MAX })
+            );
+            assert_eq!(
+                authorize_connection(
+                    &peer(Some(42), Some(1001), Some(binary.clone())),
+                    1000,
+                    false,
+                    false,
+                    &allowlist,
+                ),
+                Err(ControlReject::Uid { uid: 1001 })
+            );
+            assert_eq!(
+                authorize_connection(
+                    &peer(None, Some(1000), Some(binary.clone())),
+                    1000,
+                    false,
+                    false,
+                    &allowlist,
+                ),
+                Err(ControlReject::PidUnavailable { uid: 1000 })
+            );
+            assert_eq!(
+                authorize_connection(
+                    &peer(Some(u32::MAX), Some(1000), None),
+                    1000,
+                    false,
+                    false,
+                    &allowlist,
+                ),
+                Err(ControlReject::ExeUnavailable {
+                    uid: 1000,
+                    pid: u32::MAX,
+                })
+            );
+            assert_eq!(
+                authorize_connection(
+                    &peer(Some(u32::MAX), Some(0), None),
+                    1000,
+                    false,
+                    false,
+                    &allowlist,
+                ),
+                Err(ControlReject::ExeUnavailable {
+                    uid: 0,
+                    pid: u32::MAX,
+                }),
+                "root must not use the target-user cmdline fallback"
+            );
+            assert_eq!(
+                authorize_connection(
+                    &peer(Some(std::process::id()), Some(1000), None),
+                    1000,
+                    false,
+                    false,
+                    &allowlist,
+                ),
+                Err(ControlReject::ExeUnavailable {
+                    uid: 1000,
+                    pid: std::process::id(),
+                }),
+                "an unrelated live process must not satisfy the cmdline fallback"
+            );
+            assert_eq!(
+                authorize_connection(
+                    &peer(Some(std::process::id()), Some(1000), Some(other.clone())),
+                    1000,
+                    false,
+                    false,
+                    &allowlist,
+                ),
+                Err(ControlReject::ExeNotAllowed {
+                    uid: 1000,
+                    pid: std::process::id(),
+                    exe: other,
+                }),
+                "an explicit non-allowlisted exe must not fall back to cmdline matching"
+            );
+            assert_eq!(
+                authorize_connection(
+                    &peer(Some(42), Some(1000), Some(binary)),
+                    1000,
+                    true,
+                    true,
+                    &allowlist,
+                ),
+                Ok(false)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_connection_policy_fails_closed_on_unknown_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = temp_binary(&dir, "limina.exe");
+        let allowlist = vec![binary.clone()];
+        let peer = |pid, exe, session_id| PeerIdentity {
+            pid,
+            uid: None,
+            exe,
+            session_id,
+        };
+
+        assert_eq!(
+            authorize_windows_peer_for_session(
+                &peer(None, Some(binary.clone()), Some(2)),
+                Some(2),
+                &allowlist,
+                false,
+            ),
+            Err(ControlReject::PidUnavailable { uid: 0 })
+        );
+        assert_eq!(
+            authorize_windows_peer_for_session(
+                &peer(Some(42), None, Some(2)),
+                Some(2),
+                &allowlist,
+                false,
+            ),
+            Err(ControlReject::ExeUnavailable { uid: 0, pid: 42 })
+        );
+        assert_eq!(
+            authorize_windows_peer_for_session(
+                &peer(Some(42), Some(binary.clone()), Some(0)),
+                Some(0),
+                &allowlist,
+                false,
+            ),
+            Err(ControlReject::ExeNotAllowed {
+                uid: 0,
+                pid: 42,
+                exe: binary.clone(),
+            })
+        );
+        assert_eq!(
+            authorize_windows_peer_for_session(
+                &peer(Some(42), Some(binary.clone()), Some(2)),
+                Some(3),
+                &allowlist,
+                false,
+            ),
+            Err(ControlReject::ExeNotAllowed {
+                uid: 0,
+                pid: 42,
+                exe: binary.clone(),
+            })
+        );
+        assert_eq!(
+            authorize_windows_peer_for_session(
+                &peer(Some(42), Some(binary.clone()), None),
+                None,
+                &allowlist,
+                false,
+            ),
+            Err(ControlReject::ExeNotAllowed {
+                uid: 0,
+                pid: 42,
+                exe: binary.clone(),
+            }),
+            "missing sessions on both sides must not compare equal"
+        );
+        assert_eq!(
+            authorize_windows_peer_for_session(
+                &peer(Some(42), Some(binary.clone()), Some(2)),
+                Some(2),
+                &allowlist,
+                false,
+            ),
+            Ok(())
+        );
+    }
+}
