@@ -4551,6 +4551,7 @@ mod runtime_event_tests {
         let home = create_active_network(runtime, "home");
         let (peer, cert) = valid_snapshot_identity(0xe4);
         add_snapshot_peer(runtime, &home, peer, cert, "peer-e");
+        let networks = node._dir.path().join("networks.toml");
         let peers = node._dir.path().join("peers.toml");
         let _ = std::fs::remove_file(&peers);
         std::fs::create_dir(&peers).expect("block peers path");
@@ -4568,6 +4569,13 @@ mod runtime_event_tests {
         assert!(
             state.topology().is_some(),
             "peer-store failure must not clear the active topology"
+        );
+        drop(state);
+        let reloaded = limina_config::NetworkStore::load(&networks).expect("reload networks");
+        assert_eq!(
+            reloaded.active(),
+            Some(home.as_str()),
+            "failed leave must not become effective on disk after restart"
         );
     }
 

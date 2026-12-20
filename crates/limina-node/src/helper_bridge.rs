@@ -124,8 +124,6 @@ pub(crate) struct CriticalRetry {
     running: AtomicBool,
 }
 
-const CRITICAL_RETRY_LIMIT: usize = 256;
-
 pub(crate) struct HelperHandle {
     pub(crate) apply: mpsc::Sender<HelperCommand>,
     pub(crate) critical: mpsc::Sender<HelperCommand>,
@@ -140,11 +138,21 @@ impl HelperHandle {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if queue.len() >= CRITICAL_RETRY_LIMIT {
-            tracing::error!("helper critical retry queue full; dropping command");
-            return false;
+        // These emergency commands are idempotent: one pending release/grab
+        // is enough, and coalescing prevents a key storm from growing the
+        // queue without losing the final state.
+        let coalesced = matches!(
+            command,
+            HelperCommand::ReleaseAll
+                | HelperCommand::ReleaseLocal
+                | HelperCommand::GrabLocal
+                | HelperCommand::LockWorkstation
+        ) && queue
+            .iter()
+            .any(|queued| std::mem::discriminant(queued) == std::mem::discriminant(&command));
+        if !coalesced {
+            queue.push_back(command);
         }
-        queue.push_back(command);
         drop(queue);
         self.critical_retry.notify.notify_one();
         if !self.critical_retry.running.swap(true, Ordering::SeqCst) {
@@ -168,6 +176,11 @@ impl HelperHandle {
     /// queued for one ordered forwarder instead of blocking or dropping an
     /// emergency release/capture command.
     pub(crate) fn try_critical(&self, command: HelperCommand) -> bool {
+        // Once an overflow forwarder exists, all critical commands go through
+        // its ordered queue so a direct send cannot overtake a pending release.
+        if self.critical_retry.running.load(Ordering::SeqCst) {
+            return self.defer_critical(command);
+        }
         match self.critical.try_send(command) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(command)) => self.defer_critical(command),

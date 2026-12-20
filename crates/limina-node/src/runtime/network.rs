@@ -57,18 +57,26 @@ where
     let state = Arc::clone(state);
     let store = Arc::clone(store);
     match tokio::task::spawn_blocking(move || {
-        let state_before = lock_recover(&state).clone();
-        let store_before = lock_recover(&store).clone();
+        let mut state = lock_recover(&state);
+        let mut store = lock_recover(&store);
+        let state_before = state.clone();
+        let store_before = store.clone();
         let result = (|| {
-            let mut state = lock_recover(&state);
-            let mut store = lock_recover(&store);
             let _config_lock = limina_config::lock_config_state(store.path())
                 .map_err(|err| persist_failure(format!("config state lock failed: {err}")))?;
             mutate(&mut state, &mut store)
         })();
         if result.is_err() {
-            *lock_recover(&state) = state_before;
-            *lock_recover(&store) = store_before;
+            *state = state_before;
+            *store = store_before;
+            // A failure may have persisted only one side already. Put both
+            // restored snapshots back on disk while the locks are still held.
+            if let Err(err) = state.persist_store() {
+                tracing::error!(%err, "could not restore networks.toml after failed transaction");
+            }
+            if let Err(err) = store.persist() {
+                tracing::error!(%err, "could not restore peers.toml after failed transaction");
+            }
         }
         result
     })

@@ -352,6 +352,10 @@ impl PeerStore {
         lock_config_state(&self.path)
     }
 
+    pub fn persist(&self) -> Result<(), ConfigError> {
+        self.save()
+    }
+
     fn save(&self) -> Result<(), ConfigError> {
         let mut peers: Vec<&PeerRecord> = self.peers.iter().collect();
         peers.sort_by_key(|peer| peer.peer_id.0);
@@ -657,6 +661,10 @@ impl NetworkStore {
             }
         }
         Ok(())
+    }
+
+    pub fn persist(&self) -> Result<(), ConfigError> {
+        self.save()
     }
 
     fn save(&self) -> Result<(), ConfigError> {

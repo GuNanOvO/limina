@@ -42,8 +42,6 @@ pub(crate) struct DeferredCommands {
     running: AtomicBool,
 }
 
-const DEFERRED_COMMAND_LIMIT: usize = 1024;
-
 #[derive(Clone)]
 pub struct MeshHandle {
     pub(crate) local: PeerId,
@@ -65,6 +63,10 @@ impl MeshHandle {
         let clipboard_epoch = matches!(message, MeshMessage::Clipboard { .. })
             .then(|| self.clipboard_epoch.load(Ordering::SeqCst));
         let command = Command::Send(target, message, clipboard_epoch);
+        if self.deferred.running.load(Ordering::SeqCst) {
+            self.defer_control(command);
+            return;
+        }
         match self.commands.try_send(command) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(command)) => self.defer_control(command),
@@ -78,6 +80,10 @@ impl MeshHandle {
         let clipboard_epoch = matches!(message, MeshMessage::Clipboard { .. })
             .then(|| self.clipboard_epoch.load(Ordering::SeqCst));
         let command = Command::Broadcast(message, clipboard_epoch);
+        if self.deferred.running.load(Ordering::SeqCst) {
+            self.defer_control(command);
+            return;
+        }
         match self.commands.try_send(command) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(command)) => self.defer_control(command),
@@ -144,13 +150,6 @@ impl MeshHandle {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if queue.len() >= DEFERRED_COMMAND_LIMIT {
-            tracing::error!(
-                command = label,
-                "mesh deferred command queue full; dropping control command"
-            );
-            return;
-        }
         queue.push_back(command);
         drop(queue);
         self.deferred.notify.notify_one();
@@ -179,6 +178,10 @@ impl MeshHandle {
     }
 
     fn enqueue_control(&self, command: Command) {
+        if self.deferred.running.load(Ordering::SeqCst) {
+            self.defer_control(command);
+            return;
+        }
         match self.commands.try_send(command) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(command)) => self.defer_control(command),
@@ -283,6 +286,26 @@ mod tests {
         handle.set_network("alpha");
         handle.set_network("beta");
         assert!(matches!(rx.recv().await, Some(Command::Reload)));
+        for expected in ["alpha", "beta"] {
+            let command = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("deferred command timed out")
+                .expect("command channel closed");
+            match command {
+                Command::SetNetwork(network) => assert_eq!(network, expected),
+                _ => panic!("unexpected command variant"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_direct_control_cannot_overtake_a_deferred_command() {
+        let (commands, mut rx) = mpsc::channel(1);
+        commands.try_send(Command::Reload).expect("prime lane");
+        let handle = handle_with(commands);
+        handle.set_network("alpha");
+        assert!(matches!(rx.recv().await, Some(Command::Reload)));
+        handle.set_network("beta");
         for expected in ["alpha", "beta"] {
             let command = tokio::time::timeout(Duration::from_secs(1), rx.recv())
                 .await

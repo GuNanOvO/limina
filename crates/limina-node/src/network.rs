@@ -54,6 +54,12 @@ impl NetworkState {
         self.removed_members.clone()
     }
 
+    /// Persist the current network record set (used after a failed
+    /// cross-store transaction restores the in-memory snapshot).
+    pub fn persist_store(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.store.persist().map_err(Into::into)
+    }
+
     fn lock_state(&self) -> Result<limina_config::ConfigStateLock, Box<dyn std::error::Error>> {
         Ok(limina_config::lock_config_state(self.store.path())?)
     }
