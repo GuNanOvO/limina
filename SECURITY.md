@@ -49,13 +49,15 @@ privilege, and fail-closed session boundaries:
   capability and owns `evdev`/`uinput` through udev. On Linux, the helper
   socket and control socket enforce executable and UID checks, and the helper
   additionally verifies its systemd unit/cgroup. The helper installs a
-  seccomp filter before creating its runtime: post-exploitation syscalls such
-  as `ptrace`, `bpf`, `perf_event_open`, `unshare`/`setns`, mount/module
-  operations, and `io_uring` are denied, and every `ioctl` request is checked
-  against an explicit evdev/uinput allowlist. The systemd unit additionally
-  applies the `@system-service` syscall allowlist and `RestrictNamespaces=yes`;
-  a filter installation failure is fatal. The node
-  does not run as root during normal operation.
+  seccomp filter before creating its runtime. The helper filter is a
+  **denylist-based, allow-by-default BPF program**: it rejects the x32 ABI and
+  41 post-exploitation syscalls such as `ptrace`, `bpf`, `perf_event_open`,
+  `unshare`/`setns`, mount/module operations, and `io_uring`, while enforcing
+  an explicit `ioctl` allowlist for evdev/uinput requests. The systemd unit
+  additionally applies the `@system-service` syscall allowlist and
+  `RestrictNamespaces=yes`; do not describe the process-local BPF filter alone
+  as a strict syscall allowlist. A filter installation failure is fatal. The
+  node does not run as root during normal operation.
 - **Windows privilege split** uses a Session 0 `LocalSystem` service for
   networking/state/control and a per-session helper for input; the tray agent
   stays at ordinary user integrity. Named pipes enforce restricted DACLs,

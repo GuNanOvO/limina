@@ -26,8 +26,10 @@ remains deferred; edge and entry cues are unit-tested only and remain unverified
 on live compositors and Windows desktops.
 
 Physical-hardware verification remains pending; QEMU lifecycle or
-secure-desktop smoke results are not physical-hardware verification. The
-desktop agent UI (light/dark themes, adaptive shortcut dialog, topology card
+secure-desktop smoke results are not physical-hardware verification.
+Weak-network simulations, coalescing/RTT unit tests, and architecture checks
+run in software only; they do not change any matrix row to hardware-verified.
+The desktop agent UI (light/dark themes, adaptive shortcut dialog, topology card
 clipping, staged pairing/cancel, and responsive status/IPC sync) is implemented
 and covered by unit/layout tests on Linux; live Wayland wheel feel and Windows
 rendering/DPI/scroll behavior remain hardware-unverified. The remote
@@ -45,9 +47,9 @@ pixels and converts them with `OutputAnnounce.scale_milli` to logical size.
 while `aligned=false` uses proportional along-edge mapping.
 
 Clipboard transfer is gated to an active network, an allowed platform session,
-no logind lock-down, and no sleep state; chunks use compact base64 JSON on the
-bulk lane, while input and output reports use a reliable ordered lane that
-clipboard traffic cannot overtake. Linux clipboard transfer is implemented by
+no logind lock-down, and no sleep state; 4 KiB chunks use compact base64 JSON
+on the bulk lane, while input, input acknowledgements, and output reports use
+a reliable ordered lane that clipboard traffic cannot overtake. Linux clipboard transfer is implemented by
 the Wayland `limina-bridge` backend and requires a compositor exposing
 `ext_data_control_manager_v1` or `zwlr_data_control_manager_v1`; X11 clipboard
 sync is unsupported.
@@ -211,7 +213,7 @@ verification pending.
   service `--clipboard` switch) supports bounded Unicode text and PNG
   images. It reads a native PNG clipboard format or converts uncompressed
   24/32-bit CF_DIB to PNG, and writes remote images as CF_DIB plus PNG; the
-  existing 8 MiB payload and 24 KiB chunk limits apply. `CF_HDROP` file
+  existing 8 MiB payload and 4 KiB chunk limits apply. `CF_HDROP` file
   clipboard transfer and file-format advertisement remain unsupported.
 - Coexistence with external Windows clipboard managers under rapid alternating
   copies remains a real-desktop validation boundary; echo suppression is
