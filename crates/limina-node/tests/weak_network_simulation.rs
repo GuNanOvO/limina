@@ -5,12 +5,20 @@
 //! They run in software and are not a physical-network or hardware acceptance
 //! claim.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use limina_config::{Identity, PeerRecord, PeerStore};
 use limina_input::coalesce::PointerCoalescer;
+use limina_mesh::{MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
 use limina_node::edge_push::EdgePush;
 use limina_node::input_state::{RttEstimator, entry_motion_arms};
-use limina_proto::{InputEvent, Side};
+use limina_proto::{ClipboardChunk, ClipboardMessage, InputBatch, InputEvent, Side};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 fn motion_frame(dx: i32) -> Vec<InputEvent> {
     vec![
@@ -128,6 +136,400 @@ fn rtt_estimator_adapts_ack_timeout_for_wired_and_flaky_wireless() {
     );
     assert!(timeout > 450, "jitter must raise the ACK timeout");
     assert!(timeout <= 3_000);
+}
+
+#[test]
+fn hot_path_pointer_pipeline_benchmark_1000_and_8000hz() {
+    for rate in [1000u32, 8000u32] {
+        let started = Instant::now();
+        let (frames, total, mut latencies) = simulate_pointer_stream(rate, 0.0, 0.0);
+        let elapsed = started.elapsed();
+        let p50 = percentile(&mut latencies, 50);
+        let p99 = percentile(&mut latencies, 99);
+        let per_frame_us = elapsed.as_secs_f64() * 1_000_000.0 / f64::from(rate);
+        println!(
+            "hot path {rate} Hz: frames={frames} total={total} p50={p50:.2}ms p99={p99:.2}ms cpu={per_frame_us:.2}us/frame"
+        );
+        assert_eq!(total, i64::from(rate), "coalescing preserves motion");
+        if rate == 8000 {
+            assert!((500..=666).contains(&frames), "8000 Hz frames={frames}");
+            assert!(p99 <= 8.0, "8000 Hz p99={p99}ms");
+        } else {
+            assert!((250..=666).contains(&frames), "1000 Hz frames={frames}");
+            assert!(p99 <= 8.0, "1000 Hz p99={p99}ms");
+        }
+        assert!(
+            per_frame_us < 500.0,
+            "hot path regressed: {per_frame_us}us/frame"
+        );
+    }
+}
+
+fn reserve_tcp_addr() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve tcp");
+    listener.local_addr().expect("tcp addr")
+}
+
+fn reserve_udp_addr() -> SocketAddr {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve udp");
+    socket.local_addr().expect("udp addr")
+}
+
+async fn impaired_copy<R, W>(reader: &mut R, writer: &mut W, seed: u64) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = [0u8; 16 * 1024];
+    let mut state = seed;
+    let mut reads = 0u64;
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            writer.shutdown().await?;
+            return Ok(());
+        }
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let jitter_us = (state >> 33) % 3_000;
+        let burst = if reads % 37 == 36 {
+            Duration::from_millis(25)
+        } else {
+            Duration::ZERO
+        };
+        reads += 1;
+        tokio::time::sleep(Duration::from_millis(1) + Duration::from_micros(jitter_us) + burst)
+            .await;
+        writer.write_all(&buffer[..count]).await?;
+        writer.flush().await?;
+    }
+}
+
+async fn spawn_tcp_proxy(target: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp proxy");
+    let address = listener.local_addr().expect("proxy addr");
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((inbound, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(outbound) = tokio::net::TcpStream::connect(target).await else {
+                continue;
+            };
+            let (mut in_read, mut in_write) = inbound.into_split();
+            let (mut out_read, mut out_write) = outbound.into_split();
+            tokio::spawn(async move {
+                let _ = impaired_copy(&mut in_read, &mut out_write, 0x1111).await;
+            });
+            tokio::spawn(async move {
+                let _ = impaired_copy(&mut out_read, &mut in_write, 0x2222).await;
+            });
+        }
+    });
+    (address, task)
+}
+
+async fn start_raw_mesh(
+    dir: &std::path::Path,
+    name: &str,
+    listen: SocketAddr,
+    udp_port: u16,
+    advertise_udp: Option<u16>,
+    peers: Vec<PeerRecord>,
+    events: mpsc::Sender<MeshEvent>,
+) -> MeshHandle {
+    let identity = Arc::new(Identity::load_or_create(dir).expect("identity"));
+    let store = Arc::new(Mutex::new(
+        PeerStore::load(dir.join("peers.toml")).expect("peer store"),
+    ));
+    {
+        let mut guard = store.lock().expect("peer store");
+        for record in peers {
+            guard.upsert(record).expect("store peer");
+        }
+    }
+    start_mesh(
+        identity,
+        name.to_owned(),
+        "net".to_owned(),
+        store,
+        listen,
+        udp_port,
+        advertise_udp,
+        events,
+    )
+    .await
+    .expect("mesh starts")
+}
+
+#[tokio::test]
+async fn loopback_damaged_network_preserves_wheel_and_key_latency() {
+    let a_dir = tempfile::tempdir().expect("a dir");
+    let b_dir = tempfile::tempdir().expect("b dir");
+    let a_identity = Identity::load_or_create(a_dir.path()).expect("a identity");
+    let b_identity = Identity::load_or_create(b_dir.path()).expect("b identity");
+    let a_peer = a_identity.peer_id();
+    let b_peer = b_identity.peer_id();
+    let b_cert = b_identity.tls().cert_der().to_vec();
+
+    let b_listen = reserve_tcp_addr();
+    let b_udp_addr = reserve_udp_addr();
+    let (proxy_tcp, proxy_task) = spawn_tcp_proxy(b_listen).await;
+    let proxy_udp = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind udp proxy");
+    let proxy_udp_addr = proxy_udp.local_addr().expect("udp proxy addr");
+    let udp_target = SocketAddr::new(b_listen.ip(), b_udp_addr.port());
+    let udp_drops = Arc::new(AtomicU64::new(0));
+    let udp_drops_task = udp_drops.clone();
+    let udp_task = tokio::spawn(async move {
+        let mut buffer = [0u8; 2048];
+        let mut received = 0u64;
+        loop {
+            let Ok((len, _)) = proxy_udp.recv_from(&mut buffer).await else {
+                break;
+            };
+            let index = received;
+            received += 1;
+            if index % 20 < 3 {
+                udp_drops_task.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let _ = proxy_udp.send_to(&buffer[..len], udp_target).await;
+        }
+    });
+
+    let (b_tx, mut b_events) = mpsc::channel(4096);
+    let b_peer_record = |identity: &Identity| {
+        PeerRecord::new_with_cert(a_peer, "node-a", identity.tls().cert_der().to_vec())
+            .expect("a record")
+            .with_network("net")
+            .expect("net")
+    };
+    let _b_mesh = start_raw_mesh(
+        b_dir.path(),
+        "node-b",
+        b_listen,
+        b_udp_addr.port(),
+        Some(proxy_udp_addr.port()),
+        vec![b_peer_record(&a_identity)],
+        b_tx,
+    )
+    .await;
+    let (a_tx, mut a_events) = mpsc::channel(256);
+    let b_record = PeerRecord::new_with_cert(b_peer, "node-b", b_cert)
+        .expect("b record")
+        .with_address(proxy_tcp.to_string())
+        .expect("proxy address")
+        .with_network("net")
+        .expect("net");
+    let a_mesh = start_raw_mesh(
+        a_dir.path(),
+        "node-a",
+        reserve_tcp_addr(),
+        0,
+        None,
+        vec![b_record],
+        a_tx,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match a_events.recv().await {
+                Some(MeshEvent::Connected { peer, .. }) if peer == b_peer => return,
+                Some(_) => {}
+                None => panic!("a mesh events closed"),
+            }
+        }
+    })
+    .await
+    .expect("damaged loopback connection");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match b_events.recv().await {
+                Some(MeshEvent::Connected { peer, .. }) if peer == a_peer => return,
+                Some(_) => {}
+                None => panic!("b mesh events closed"),
+            }
+        }
+    })
+    .await
+    .expect("b sees damaged connection");
+
+    for seq in 1..=80u64 {
+        a_mesh
+            .send_pointer(
+                b_peer,
+                InputBatch {
+                    epoch: 7,
+                    seq,
+                    events: vec![
+                        InputEvent {
+                            kind: 2,
+                            code: 0,
+                            value: 1,
+                        },
+                        InputEvent {
+                            kind: 0,
+                            code: 0,
+                            value: 0,
+                        },
+                    ],
+                },
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    let drain_until = Instant::now() + Duration::from_millis(300);
+    let mut pointer_batches = 0usize;
+    let mut observed_loss = false;
+    while Instant::now() < drain_until {
+        let remaining = drain_until.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, b_events.recv()).await {
+            Ok(Some(MeshEvent::Pointer { .. })) => pointer_batches += 1,
+            Ok(Some(MeshEvent::Rtt { loss_hint, .. })) if loss_hint > 0.0 => {
+                observed_loss = true;
+            }
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => panic!("b mesh events closed"),
+        }
+    }
+    assert!(
+        udp_drops.load(Ordering::Relaxed) > 0,
+        "damage proxy must drop burst pointer packets"
+    );
+    assert!(
+        pointer_batches > 0 && pointer_batches < 80,
+        "expected some UDP pointer batches delivered/dropped, got {pointer_batches}"
+    );
+
+    let transfer_id = [0x33; 16];
+    for index in 0..512u32 {
+        a_mesh
+            .send(
+                b_peer,
+                MeshMessage::Clipboard {
+                    message: ClipboardMessage::Chunk(ClipboardChunk {
+                        transfer_id,
+                        offset: index * 4096,
+                        data: vec![0x5a; 4096],
+                    }),
+                },
+            )
+            .await;
+    }
+    let sent_at = Arc::new(Mutex::new(HashMap::<u64, Instant>::new()));
+    let sender_mesh = a_mesh.clone();
+    let sender_times = sent_at.clone();
+    let sender = tokio::spawn(async move {
+        for index in 0..100u64 {
+            let seq = 81 + index;
+            sender_times
+                .lock()
+                .expect("sent map")
+                .insert(seq, Instant::now());
+            sender_mesh
+                .send(
+                    b_peer,
+                    MeshMessage::Input {
+                        source: limina_node::hex(&a_peer.0),
+                        epoch: 9,
+                        seq,
+                        events: vec![
+                            InputEvent {
+                                kind: 2,
+                                code: 8,
+                                value: 1,
+                            },
+                            InputEvent {
+                                kind: 1,
+                                code: 30,
+                                value: if index % 2 == 0 { 1 } else { 0 },
+                            },
+                            InputEvent {
+                                kind: 0,
+                                code: 0,
+                                value: 0,
+                            },
+                        ],
+                    },
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+    let mut wheels = 0i32;
+    let mut keys = 0usize;
+    let mut chunks = 0usize;
+    let mut latencies = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while wheels < 100 || chunks < 512 || keys < 100 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, b_events.recv()).await {
+            Ok(Some(MeshEvent::Message { message, .. })) => match message {
+                MeshMessage::Input { seq, events, .. } if (81..=180).contains(&seq) => {
+                    for event in events {
+                        if event.kind == 2 && event.code == 8 {
+                            wheels += event.value;
+                        }
+                        if event.kind == 1 && event.code == 30 {
+                            keys += 1;
+                        }
+                    }
+                    if let Some(sent) = sent_at.lock().expect("sent map").remove(&seq) {
+                        latencies.push(sent.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                MeshMessage::Clipboard {
+                    message: ClipboardMessage::Chunk(_),
+                } => chunks += 1,
+                _ => {}
+            },
+            Ok(Some(MeshEvent::Rtt { loss_hint, .. })) => {
+                if loss_hint > 0.0 {
+                    observed_loss = true;
+                }
+            }
+            Ok(Some(_)) => {}
+            Err(_) => panic!(
+                "damaged loopback timed out: wheels={wheels} keys={keys} chunks={chunks} p99={:?}",
+                latencies.last()
+            ),
+            Ok(None) => panic!("b mesh events closed"),
+        }
+    }
+    sender.await.expect("sender task");
+    assert_eq!(wheels, 100, "100 wheel notches must arrive reliably");
+    assert_eq!(keys, 100, "key events must arrive reliably");
+    assert_eq!(chunks, 512, "full 2 MiB clipboard transfer must complete");
+    latencies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p50 = latencies[latencies.len() / 2];
+    let p99 = latencies[(latencies.len() * 99 / 100).min(latencies.len() - 1)];
+    println!(
+        "damaged loopback: keys={keys} wheels={wheels} chunks={chunks} p50={p50:.2}ms p99={p99:.2}ms"
+    );
+    assert!(p99 < 500.0, "control lane p99 latency too high: {p99}ms");
+    if !observed_loss {
+        let wait_until = Instant::now() + Duration::from_secs(3);
+        while !observed_loss && Instant::now() < wait_until {
+            let remaining = wait_until.saturating_duration_since(Instant::now());
+            if let Ok(Some(MeshEvent::Rtt { loss_hint, .. })) =
+                tokio::time::timeout(remaining, b_events.recv()).await
+                && loss_hint > 0.0
+            {
+                observed_loss = true;
+            }
+        }
+    }
+    assert!(
+        observed_loss,
+        "UDP sequence gaps must surface a positive RTT loss hint"
+    );
+    proxy_task.abort();
+    udp_task.abort();
 }
 
 #[test]
