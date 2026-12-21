@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::i18n::{Key, t};
+use crate::i18n::{Key, Lang, lang, t};
 use crate::model::{
     Action, CalibrationDrag, CalibrationSeamDraft, CalibrationUi, Model, OverlayRestore,
 };
@@ -20,7 +20,7 @@ use super::super::AgentApp;
 use super::super::icons::{self, Glyph};
 use super::super::theme::*;
 use super::calibration_geometry::{
-    HandleGeometry, HandleKind, OutputLayout, SeamLayoutInput, layout_output,
+    HandleGeometry, HandleKind, LABEL_HEIGHT, OutputLayout, SeamLayoutInput, layout_output,
 };
 use super::layout::calibratable_seams;
 
@@ -28,6 +28,216 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(33);
 const DRAG_THRESHOLD_PX: f32 = 4.0;
 const MIN_SPAN_PX: f32 = 80.0;
 const RAY_GAP_PX: f32 = 10.0;
+const HUD_FADE_OPACITY: f32 = 0.12;
+const HUD_POINTER_MARGIN: f32 = 40.0;
+const HUD_RAY_MARGIN: f32 = 24.0;
+const HUD_FULL_WIDTH: f32 = 356.0;
+const HUD_FULL_HEIGHT: f32 = 156.0;
+const HUD_FULL_NOTE_HEIGHT: f32 = 182.0;
+const HUD_COMPACT_WIDTH: f32 = 300.0;
+const HUD_COMPACT_HEIGHT: f32 = 34.0;
+const HUD_SMALL_WIDTH: f32 = 640.0;
+const HUD_SMALL_HEIGHT: f32 = 420.0;
+const HUD_TINY_WIDTH: f32 = 360.0;
+const HUD_TINY_HEIGHT: f32 = 240.0;
+
+fn tr(en: &'static str, zh: &'static str) -> &'static str {
+    match lang() {
+        Lang::Zh => zh,
+        Lang::En => en,
+    }
+}
+
+fn screen_title(output_id: u16) -> String {
+    format!("{} {}", t(Key::LayoutCalibrationScreen), output_id + 1)
+}
+
+fn measured_button_width(ctx: &egui::Context, raw: &str, min_width: f32) -> f32 {
+    let (icon, label) = icons::split_label(raw);
+    let text_font = egui::FontId::new(ControlSize::Standard.font_size(), semibold_family());
+    let content = match icon {
+        Some(icon) => {
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                icon.ch(),
+                0.0,
+                egui::TextFormat {
+                    font_id: icons::font(ControlSize::Standard.icon_size()),
+                    color: egui::Color32::PLACEHOLDER,
+                    valign: egui::Align::Center,
+                    ..Default::default()
+                },
+            );
+            job.append(
+                " ",
+                0.0,
+                egui::TextFormat {
+                    font_id: text_font.clone(),
+                    color: egui::Color32::PLACEHOLDER,
+                    valign: egui::Align::Center,
+                    ..Default::default()
+                },
+            );
+            job.append(
+                label,
+                0.0,
+                egui::TextFormat {
+                    font_id: text_font,
+                    color: egui::Color32::PLACEHOLDER,
+                    valign: egui::Align::Center,
+                    ..Default::default()
+                },
+            );
+            ctx.fonts(|fonts| fonts.layout_job(job)).size().x
+        }
+        None => {
+            ctx.fonts(|fonts| {
+                fonts.layout_no_wrap(label.to_owned(), text_font, egui::Color32::PLACEHOLDER)
+            })
+            .size()
+            .x
+        }
+    };
+    min_width.max(content + 2.0 * ControlSize::Standard.padding().x)
+}
+
+fn calibration_bar_outer_width(ctx: &egui::Context, title: &str, buttons: [&str; 3]) -> f32 {
+    let title_width = ctx
+        .fonts(|fonts| fonts.layout_no_wrap(title.to_owned(), TypeRole::Label.font_id(), ink()))
+        .size()
+        .x;
+    let button_widths: Vec<f32> = buttons
+        .into_iter()
+        .map(|raw| measured_button_width(ctx, raw, ControlWidth::Regular.resolve(0.0)))
+        .collect();
+    let gap = SPACE_2;
+    let content = title_width + 1.0 + 4.0 * gap + button_widths.iter().sum::<f32>();
+    content + 2.0 * SPACE_3 + 2.0
+}
+
+fn wayland_fallback_active(model: &Model) -> bool {
+    model.calibration.fallback_applied
+        && model
+            .server
+            .status
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.outputs.len() > 1)
+}
+
+fn wayland_fallback_note(model: &Model) -> Option<&'static str> {
+    wayland_fallback_active(model).then(|| t(Key::LayoutCalibrationWaylandFallback))
+}
+
+fn with_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+fn scale_alpha(color: egui::Color32, factor: f32) -> egui::Color32 {
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    let alpha = (f32::from(a) * factor.clamp(0.0, 1.0)).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+fn blend(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let [ar, ag, ab, aa] = a.to_srgba_unmultiplied();
+    let [br, bg, bb, ba] = b.to_srgba_unmultiplied();
+    let lerp = |x: u8, y: u8| -> u8 {
+        (f32::from(x) + (f32::from(y) - f32::from(x)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    egui::Color32::from_rgba_unmultiplied(lerp(ar, br), lerp(ag, bg), lerp(ab, bb), lerp(aa, ba))
+}
+
+fn is_light(color: egui::Color32) -> bool {
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) > 150.0
+}
+
+fn overlaps(a: egui::Rect, b: egui::Rect) -> bool {
+    let width = (a.right().min(b.right()) - a.left().max(b.left())).max(0.0);
+    let height = (a.bottom().min(b.bottom()) - a.top().max(b.top())).max(0.0);
+    width * height > 0.01
+}
+
+fn snap_to_pixel_center(value: f32, ppp: f32) -> f32 {
+    let ppp = ppp.max(0.01);
+    ((value * ppp).floor() + 0.5) / ppp
+}
+
+fn snap_edge_along(along: f32, rect: egui::Rect, side: limina_proto::Side) -> f32 {
+    let extent = match side {
+        limina_proto::Side::Left | limina_proto::Side::Right => rect.height().max(1.0),
+        limina_proto::Side::Top | limina_proto::Side::Bottom => rect.width().max(1.0),
+    };
+    let threshold = (DRAG_THRESHOLD_PX / extent).max(0.004);
+    if along <= threshold {
+        0.0
+    } else if along >= 1.0 - threshold {
+        1.0
+    } else {
+        along
+    }
+}
+
+fn selected_fill_color(
+    colors: CalibrationColors,
+    seam: egui::Color32,
+    active: bool,
+    hovered: bool,
+) -> egui::Color32 {
+    let base = blend(colors.selected_fill, seam, 0.25);
+    let alpha = if active {
+        156
+    } else if hovered {
+        122
+    } else {
+        78
+    };
+    with_alpha(base, alpha)
+}
+
+fn band_color(
+    colors: CalibrationColors,
+    side: limina_proto::Side,
+    track: u8,
+    active: bool,
+    hovered: bool,
+) -> egui::Color32 {
+    let (base, hover) = seam_palette(colors, side, track);
+    if active || hovered { hover } else { base }
+}
+
+fn seam_palette(
+    colors: CalibrationColors,
+    side: limina_proto::Side,
+    track: u8,
+) -> (egui::Color32, egui::Color32) {
+    let (base, hover) = match side {
+        limina_proto::Side::Left => (colors.start, colors.start_hover),
+        limina_proto::Side::Top => (
+            blend(colors.start, colors.band, 0.55),
+            blend(colors.start_hover, colors.band, 0.55),
+        ),
+        limina_proto::Side::Right => (colors.end, colors.end_hover),
+        limina_proto::Side::Bottom => (
+            blend(colors.end, colors.band, 0.55),
+            blend(colors.end_hover, colors.band, 0.55),
+        ),
+    };
+    if track == 0 {
+        (base, hover)
+    } else {
+        let shift = (f32::from(track) * 0.14).min(0.5);
+        (
+            blend(base, colors.selected_fill, shift),
+            blend(hover, colors.selected_fill, shift * 0.5),
+        )
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CalibrationOutputOverlay {
@@ -337,7 +547,17 @@ fn handle_kind(drag: CalibrationDrag) -> Option<HandleKind> {
     }
 }
 
+fn measure_label_size(painter: &egui::Painter, text: &str) -> egui::Vec2 {
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        TypeRole::Label.font_id(),
+        egui::Color32::PLACEHOLDER,
+    );
+    egui::vec2((galley.size().x + 12.0).max(28.0), LABEL_HEIGHT)
+}
+
 fn build_inputs<'a>(
+    painter: &egui::Painter,
     seams: &'a [CalibrationSeamOverlay],
     model: &Model,
     active: &[Option<CalibrationDrag>],
@@ -358,6 +578,8 @@ fn build_inputs<'a>(
                 end: end.clamp(0.0, 1.0),
                 label_start,
                 label_end,
+                label_start_size: Some(measure_label_size(painter, label_start)),
+                label_end_size: Some(measure_label_size(painter, label_end)),
                 active: active.get(index).copied().flatten().and_then(handle_kind),
                 hovered: hovered.get(index).copied().flatten().and_then(handle_kind),
             }
@@ -431,88 +653,172 @@ fn drag_handle_state(draft: &CalibrationSeamDraft) -> Option<CalibrationDrag> {
     draft.grabbed.or(draft.drag)
 }
 
+#[derive(Debug, Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct CalibrationBarChrome {
+    bar_rect: egui::Rect,
+    notice_rect: Option<egui::Rect>,
+    title_center_y: f32,
+    button_centers_y: [f32; 3],
+    button_heights: [f32; 3],
+    wayland_note_visible: bool,
+}
+
+impl CalibrationBarChrome {
+    fn blocking_rect(&self) -> egui::Rect {
+        let rect = self
+            .notice_rect
+            .map_or(self.bar_rect, |notice| self.bar_rect.union(notice));
+        rect.expand(4.0)
+    }
+}
+
 fn calibration_bar(
     ctx: &egui::Context,
     model: &mut Model,
     actions: &UnboundedSender<Action>,
     output: &CalibrationOutputOverlay,
-) -> Option<egui::Rect> {
+) -> Option<CalibrationBarChrome> {
     let session = model
         .server
         .status
         .calibration_session
         .as_ref()
         .map(|session| session.session_id)?;
-    let screen = format!(
-        "{} {}",
-        t(Key::LayoutCalibrationScreen),
-        output.output.id + 1
-    );
+    let screen = screen_title(output.output.id);
+    let wayland_note_visible = wayland_fallback_active(model);
+    let notice = if let Some(error) = model.server.status.calibration_error {
+        Some((calibration_error_text(error).to_owned(), error_tone()))
+    } else {
+        model.notice.clone().map(|notice| (notice, muted_tone()))
+    };
+    let mut bar_rect = None;
+    let mut notice_rect = None;
+    let mut title_center_y = 0.0_f32;
+    let mut button_centers_y = [0.0_f32; 3];
+    let mut button_heights = [0.0_f32; 3];
+    let row_height = ControlSize::Standard.height();
+    let save_text = icons::with_text(Glyph::Check, t(Key::LayoutCalibrationSave));
+    let reset_text = icons::with_text(Glyph::Refresh, t(Key::LayoutCalibrationReset));
+    let cancel_text = icons::with_text(Glyph::Close, t(Key::LayoutCalibrationCancel));
+    let outer_width =
+        calibration_bar_outer_width(ctx, &screen, [&save_text, &reset_text, &cancel_text]);
     let area = egui::Area::new(egui::Id::new(("limina-calibration-bar", output.output.id)))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 12.0))
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, SPACE_3))
+        .default_size(egui::vec2(outer_width, 0.0))
         .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(card_bg())
-                .stroke(egui::Stroke::new(1.0_f32, divider()))
-                .corner_radius(2.0)
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(secondary(screen));
-                        if model.calibration.fallback_applied {
-                            ui.label(secondary(t(Key::LayoutCalibrationWaylandFallback)));
-                        }
-                        if AgentApp::primary_button(
-                            ui,
-                            icons::with_text(Glyph::Check, t(Key::LayoutCalibrationSave)),
-                            76.0,
-                        )
-                        .clicked()
-                        {
-                            flush_pending_drafts(model, actions, session);
-                            let _ = actions.send(Action::RelayCalibration {
-                                session,
-                                action: "save".to_owned(),
-                            });
-                        }
-                        if AgentApp::secondary_button(
-                            ui,
-                            icons::with_text(Glyph::Refresh, t(Key::LayoutCalibrationReset)),
-                            86.0,
-                        )
-                        .clicked()
-                        {
-                            let _ = actions.send(Action::RelayCalibration {
-                                session,
-                                action: "reset".to_owned(),
-                            });
-                        }
-                        if AgentApp::ghost_button(
-                            ui,
-                            icons::with_text(Glyph::Close, t(Key::LayoutCalibrationCancel)),
-                        )
-                        .clicked()
-                        {
-                            cancel_calibration(model, actions);
-                        }
-                        if let Some(error) = model.server.status.calibration_error {
-                            ui.label(
-                                egui::RichText::new(calibration_error_text(error))
-                                    .size(SECONDARY_SIZE)
-                                    .color(error_tone()),
+            ui.vertical_centered(|ui| {
+                let frame = egui::Frame::NONE
+                    .fill(card_bg())
+                    .stroke(egui::Stroke::new(1.0_f32, divider()))
+                    .corner_radius(2.0)
+                    .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(SPACE_2, 0.0);
+                            ui.spacing_mut().interact_size.y = row_height;
+                            let title_galley = ui.painter().layout_no_wrap(
+                                screen.clone(),
+                                TypeRole::Label.font_id(),
+                                ink(),
                             );
-                        } else if let Some(notice) = model.notice.as_deref() {
-                            ui.label(
-                                egui::RichText::new(notice)
-                                    .size(SECONDARY_SIZE)
-                                    .color(error_tone()),
+                            let (title_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(title_galley.size().x, row_height),
+                                egui::Sense::hover(),
                             );
-                        }
+                            title_center_y = title_rect.center().y;
+                            ui.painter().galley(
+                                egui::pos2(
+                                    title_rect.left(),
+                                    title_rect.center().y - title_galley.size().y * 0.5,
+                                ),
+                                title_galley,
+                                ink(),
+                            );
+                            let (divider_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(1.0, row_height),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(
+                                        divider_rect.center().x,
+                                        divider_rect.center().y - 9.0,
+                                    ),
+                                    egui::pos2(
+                                        divider_rect.center().x,
+                                        divider_rect.center().y + 9.0,
+                                    ),
+                                ],
+                                egui::Stroke::new(1.0_f32, divider()),
+                            );
+                            let save = AgentApp::primary_button_width_enabled(
+                                ui,
+                                &save_text,
+                                ControlWidth::Regular,
+                                true,
+                            );
+                            button_centers_y[0] = save.rect.center().y;
+                            button_heights[0] = save.rect.height();
+                            if save.clicked() {
+                                flush_pending_drafts(model, actions, session);
+                                let _ = actions.send(Action::RelayCalibration {
+                                    session,
+                                    action: "save".to_owned(),
+                                });
+                            }
+                            let reset = AgentApp::secondary_button_width_enabled(
+                                ui,
+                                &reset_text,
+                                ControlWidth::Regular,
+                                true,
+                            );
+                            button_centers_y[1] = reset.rect.center().y;
+                            button_heights[1] = reset.rect.height();
+                            if reset.clicked() {
+                                let _ = actions.send(Action::RelayCalibration {
+                                    session,
+                                    action: "reset".to_owned(),
+                                });
+                            }
+                            let cancel = AgentApp::secondary_button_width_enabled(
+                                ui,
+                                &cancel_text,
+                                ControlWidth::Regular,
+                                true,
+                            );
+                            button_centers_y[2] = cancel.rect.center().y;
+                            button_heights[2] = cancel.rect.height();
+                            if cancel.clicked() {
+                                cancel_calibration(model, actions);
+                            }
+                        });
                     });
-                });
+                bar_rect = Some(frame.response.rect);
+                if let Some((text, color)) = notice {
+                    ui.add_space(SPACE_2);
+                    let pill = egui::Frame::NONE
+                        .fill(card_bg())
+                        .stroke(egui::Stroke::new(1.0_f32, with_alpha(color, 170)))
+                        .corner_radius(2.0)
+                        .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_1 as i8))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(text).size(SECONDARY_SIZE).color(color));
+                        });
+                    notice_rect = Some(pill.response.rect);
+                }
+            });
         });
-    Some(area.response.rect)
+    let bar_rect = bar_rect.unwrap_or(area.response.rect);
+    Some(CalibrationBarChrome {
+        bar_rect,
+        notice_rect,
+        title_center_y,
+        button_centers_y,
+        button_heights,
+        wayland_note_visible,
+    })
 }
 
 fn draw_overlay_background(painter: &egui::Painter, rect: egui::Rect, colors: CalibrationColors) {
@@ -533,34 +839,64 @@ fn draw_overlay_background(painter: &egui::Painter, rect: egui::Rect, colors: Ca
     );
 }
 
+#[derive(Debug, Clone)]
+struct ActiveRayOverlay {
+    rays: limina_layout::ScreenRays,
+    cursor: Option<egui::Pos2>,
+}
+
+fn paint_ray_segment(
+    painter: &egui::Painter,
+    segment: [egui::Pos2; 2],
+    colors: CalibrationColors,
+    ppp: f32,
+    light_background: bool,
+) {
+    let [_, _, _, glow_alpha] = colors.ray_glow.to_srgba_unmultiplied();
+    let outer = with_alpha(colors.ray_glow, glow_alpha.clamp(32, 72));
+    let middle = with_alpha(colors.ray_glow, glow_alpha.clamp(88, 108));
+    if light_background {
+        painter.line_segment(
+            segment,
+            egui::Stroke::new(4.0_f32, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 28)),
+        );
+    }
+    painter.line_segment(segment, egui::Stroke::new(4.0_f32, outer));
+    painter.line_segment(segment, egui::Stroke::new(2.0_f32, middle));
+    let core_width = 1.1_f32.max(1.0 / ppp.max(0.01));
+    painter.line_segment(segment, egui::Stroke::new(core_width, colors.ray_core));
+}
+
 fn draw_rays(
     painter: &egui::Painter,
     rect: egui::Rect,
-    rays: &limina_layout::ScreenRays,
-    owner_here: bool,
-    pointer: Option<egui::Pos2>,
+    overlay: &ActiveRayOverlay,
     colors: CalibrationColors,
 ) {
-    let halo = egui::Stroke::new(3.5_f32, colors.ray_halo);
-    let core = egui::Stroke::new(1.8_f32, colors.ray_core);
-    for &y_norm in &rays.horizontal {
-        let y = rect.top() + rect.height() * f32::from(y_norm) / 1000.0;
+    let ppp = painter.pixels_per_point().max(0.01);
+    let light_background = is_light(colors.background);
+    let tick_width = 1.0_f32.max(1.0 / ppp);
+    let tick_stroke = egui::Stroke::new(tick_width, colors.ray_core);
+    for &y_norm in &overlay.rays.horizontal {
+        let raw_y = rect.top() + rect.height() * f32::from(y_norm) / 1000.0;
+        let y = snap_to_pixel_center(raw_y, ppp);
         if !(rect.top() - 0.5..=rect.bottom() + 0.5).contains(&y) {
             continue;
         }
-        let segments: Vec<[egui::Pos2; 2]> = match pointer.filter(|_| owner_here) {
+        let segments = match overlay.cursor {
             Some(cursor) => {
-                let gap = RAY_GAP_PX;
-                let mut segments = Vec::new();
-                if cursor.x - gap > rect.left() {
+                let gap_left = snap_to_pixel_center(cursor.x - RAY_GAP_PX, ppp);
+                let gap_right = snap_to_pixel_center(cursor.x + RAY_GAP_PX, ppp);
+                let mut segments = Vec::with_capacity(2);
+                if gap_left > rect.left() {
                     segments.push([
                         egui::pos2(rect.left(), y),
-                        egui::pos2((cursor.x - gap).min(rect.right()), y),
+                        egui::pos2(gap_left.min(rect.right()), y),
                     ]);
                 }
-                if cursor.x + gap < rect.right() {
+                if gap_right < rect.right() {
                     segments.push([
-                        egui::pos2((cursor.x + gap).max(rect.left()), y),
+                        egui::pos2(gap_right.max(rect.left()), y),
                         egui::pos2(rect.right(), y),
                     ]);
                 }
@@ -569,28 +905,44 @@ fn draw_rays(
             None => vec![[egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)]],
         };
         for segment in segments {
-            painter.line_segment(segment, halo);
-            painter.line_segment(segment, core);
+            paint_ray_segment(painter, segment, colors, ppp, light_background);
+        }
+        if let Some(cursor) = overlay.cursor {
+            for gap_x in [
+                snap_to_pixel_center(cursor.x - RAY_GAP_PX, ppp),
+                snap_to_pixel_center(cursor.x + RAY_GAP_PX, ppp),
+            ] {
+                if gap_x >= rect.left() && gap_x <= rect.right() {
+                    let top = snap_to_pixel_center(y - 2.0, ppp);
+                    let bottom = snap_to_pixel_center(y + 2.0, ppp);
+                    painter.line_segment(
+                        [egui::pos2(gap_x, top), egui::pos2(gap_x, bottom)],
+                        tick_stroke,
+                    );
+                }
+            }
         }
     }
-    for &x_norm in &rays.vertical {
-        let x = rect.left() + rect.width() * f32::from(x_norm) / 1000.0;
+    for &x_norm in &overlay.rays.vertical {
+        let raw_x = rect.left() + rect.width() * f32::from(x_norm) / 1000.0;
+        let x = snap_to_pixel_center(raw_x, ppp);
         if !(rect.left() - 0.5..=rect.right() + 0.5).contains(&x) {
             continue;
         }
-        let segments: Vec<[egui::Pos2; 2]> = match pointer.filter(|_| owner_here) {
+        let segments = match overlay.cursor {
             Some(cursor) => {
-                let gap = RAY_GAP_PX;
-                let mut segments = Vec::new();
-                if cursor.y - gap > rect.top() {
+                let gap_top = snap_to_pixel_center(cursor.y - RAY_GAP_PX, ppp);
+                let gap_bottom = snap_to_pixel_center(cursor.y + RAY_GAP_PX, ppp);
+                let mut segments = Vec::with_capacity(2);
+                if gap_top > rect.top() {
                     segments.push([
                         egui::pos2(x, rect.top()),
-                        egui::pos2(x, (cursor.y - gap).min(rect.bottom())),
+                        egui::pos2(x, gap_top.min(rect.bottom())),
                     ]);
                 }
-                if cursor.y + gap < rect.bottom() {
+                if gap_bottom < rect.bottom() {
                     segments.push([
-                        egui::pos2(x, (cursor.y + gap).max(rect.top())),
+                        egui::pos2(x, gap_bottom.max(rect.top())),
                         egui::pos2(x, rect.bottom()),
                     ]);
                 }
@@ -599,77 +951,569 @@ fn draw_rays(
             None => vec![[egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())]],
         };
         for segment in segments {
-            painter.line_segment(segment, halo);
-            painter.line_segment(segment, core);
+            paint_ray_segment(painter, segment, colors, ppp, light_background);
+        }
+        if let Some(cursor) = overlay.cursor {
+            for gap_y in [
+                snap_to_pixel_center(cursor.y - RAY_GAP_PX, ppp),
+                snap_to_pixel_center(cursor.y + RAY_GAP_PX, ppp),
+            ] {
+                if gap_y >= rect.top() && gap_y <= rect.bottom() {
+                    let left = snap_to_pixel_center(x - 2.0, ppp);
+                    let right = snap_to_pixel_center(x + 2.0, ppp);
+                    painter.line_segment(
+                        [egui::pos2(left, gap_y), egui::pos2(right, gap_y)],
+                        tick_stroke,
+                    );
+                }
+            }
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HudPresentation {
+    Hidden,
+    Compact(egui::Rect),
+    Full(egui::Rect),
+}
+
+fn hud_rect(rect: egui::Rect, has_note: bool, compact: bool) -> egui::Rect {
+    let (width, height) = if compact {
+        (HUD_COMPACT_WIDTH, HUD_COMPACT_HEIGHT)
+    } else if has_note {
+        (HUD_FULL_WIDTH, HUD_FULL_NOTE_HEIGHT)
+    } else {
+        (HUD_FULL_WIDTH, HUD_FULL_HEIGHT)
+    };
+    let max_width = (rect.width() - SPACE_4 * 2.0).max(120.0);
+    let max_height = (rect.height() - SPACE_4 * 2.0).max(24.0);
+    egui::Rect::from_center_size(
+        rect.center(),
+        egui::vec2(width.min(max_width), height.min(max_height)),
+    )
+}
+
+fn hud_presentation(rect: egui::Rect, labels: &[egui::Rect], has_note: bool) -> HudPresentation {
+    if rect.width() < HUD_TINY_WIDTH || rect.height() < HUD_TINY_HEIGHT {
+        return HudPresentation::Hidden;
+    }
+    let full = hud_rect(rect, has_note, false);
+    let small = rect.width() < HUD_SMALL_WIDTH || rect.height() < HUD_SMALL_HEIGHT;
+    let crowded = labels
+        .iter()
+        .any(|label| overlaps(full.expand(SPACE_2), *label));
+    if small || crowded {
+        let compact = hud_rect(rect, has_note, true);
+        if labels
+            .iter()
+            .any(|label| overlaps(compact.expand(SPACE_1), *label))
+        {
+            HudPresentation::Hidden
+        } else {
+            HudPresentation::Compact(compact)
+        }
+    } else {
+        HudPresentation::Full(full)
+    }
+}
+
+fn rays_cross_rect(rect: egui::Rect, rays: &limina_layout::ScreenRays, target: egui::Rect) -> bool {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return false;
+    }
+    for &y_norm in &rays.horizontal {
+        let y = rect.top() + rect.height() * f32::from(y_norm) / 1000.0;
+        if y >= target.top() && y <= target.bottom() {
+            return true;
+        }
+    }
+    for &x_norm in &rays.vertical {
+        let x = rect.left() + rect.width() * f32::from(x_norm) / 1000.0;
+        if x >= target.left() && x <= target.right() {
+            return true;
+        }
+    }
+    false
+}
+
+fn hud_opacity(
+    rect: egui::Rect,
+    card: egui::Rect,
+    pointer: Option<egui::Pos2>,
+    rays: Option<&limina_layout::ScreenRays>,
+    dragging: bool,
+) -> f32 {
+    if dragging {
+        return HUD_FADE_OPACITY;
+    }
+    if pointer.is_some_and(|pos| card.expand(HUD_POINTER_MARGIN).contains(pos)) {
+        return HUD_FADE_OPACITY;
+    }
+    if rays.is_some_and(|rays| rays_cross_rect(rect, rays, card.expand(HUD_RAY_MARGIN))) {
+        return HUD_FADE_OPACITY;
+    }
+    1.0
+}
+
+struct GuidanceHud<'a> {
+    title: &'a str,
+    wayland_note: Option<&'a str>,
+    pointer: Option<egui::Pos2>,
+    rays: Option<&'a limina_layout::ScreenRays>,
+    dragging: bool,
+    labels: &'a [egui::Rect],
+}
+
+fn draw_guidance_hud(painter: &egui::Painter, rect: egui::Rect, hud: &GuidanceHud<'_>) {
+    let GuidanceHud {
+        title,
+        wayland_note,
+        pointer,
+        rays,
+        dragging,
+        labels,
+    } = *hud;
+    let has_note = wayland_note.is_some();
+    let presentation = hud_presentation(rect, labels, has_note);
+    let (card, compact) = match presentation {
+        HudPresentation::Hidden => return,
+        HudPresentation::Compact(card) => (card, true),
+        HudPresentation::Full(card) => (card, false),
+    };
+    let opacity = hud_opacity(rect, card, pointer, rays, dragging);
+    let card_fill = with_alpha(card_bg(), (236.0 * opacity).round().clamp(0.0, 255.0) as u8);
+    let card_stroke = scale_alpha(divider(), opacity);
+    painter.rect_filled(card, 2.0, card_fill);
+    painter.rect_stroke(
+        card,
+        2.0,
+        egui::Stroke::new(1.0_f32, card_stroke),
+        egui::StrokeKind::Inside,
+    );
+    if compact {
+        let line = format!(
+            "{}  ·  {}",
+            title,
+            tr("Drag or click an edge to adjust", "拖动或点击边缘进行调整")
+        );
+        let color = scale_alpha(ink(), opacity);
+        let galley = painter.layout_no_wrap(line, TypeRole::Label.font_id(), color);
+        painter.galley(
+            egui::pos2(
+                card.center().x - galley.size().x * 0.5,
+                card.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            color,
+        );
+        return;
+    }
+    let padding = SPACE_4;
+    let left = card.left() + padding;
+    let title_color = scale_alpha(ink(), opacity);
+    let text_color = scale_alpha(ink(), opacity);
+    let muted_color = scale_alpha(muted_tone(), opacity);
+    let keycap_fill = with_alpha(
+        blend(card_bg(), ink(), 0.08),
+        (190.0 * opacity).round().clamp(0.0, 255.0) as u8,
+    );
+    let keycap_stroke = scale_alpha(divider(), opacity);
+    let title_galley = painter.layout_no_wrap(
+        title.to_owned(),
+        TypeRole::SectionTitle.font_id(),
+        title_color,
+    );
+    let title_height = title_galley.size().y;
+    painter.galley(
+        egui::pos2(left, card.top() + padding),
+        title_galley,
+        title_color,
+    );
+    let hints = [
+        (
+            tr("Drag / click edge", "拖动 / 点击边缘"),
+            tr("Adjust crossable range", "调整可跨越范围"),
+        ),
+        (
+            tr("Move mouse", "移动鼠标"),
+            tr("Check laser alignment", "核对激光对齐线"),
+        ),
+        (
+            tr("Right-click / Esc", "右键 / Esc"),
+            tr("Undo drag or exit", "撤销拖动或退出"),
+        ),
+    ];
+    let keycap_galleys: Vec<_> = hints
+        .iter()
+        .map(|(keycap, _)| {
+            painter.layout_no_wrap((*keycap).to_owned(), TypeRole::Label.font_id(), title_color)
+        })
+        .collect();
+    let max_keycap_width = keycap_galleys
+        .iter()
+        .map(|galley| galley.size().x + 12.0)
+        .fold(0.0_f32, f32::max);
+    let row_height = 22.0_f32;
+    let mut row_y = card.top() + padding + title_height + SPACE_3;
+    for (keycap_galley, &(_, phrase)) in keycap_galleys.into_iter().zip(hints.iter()) {
+        let keycap_rect = egui::Rect::from_min_size(
+            egui::pos2(left, row_y + (row_height - 20.0) * 0.5),
+            egui::vec2(max_keycap_width, 20.0),
+        );
+        painter.rect_filled(keycap_rect, 2.0, keycap_fill);
+        painter.rect_stroke(
+            keycap_rect,
+            2.0,
+            egui::Stroke::new(1.0_f32, keycap_stroke),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            egui::pos2(
+                keycap_rect.center().x - keycap_galley.size().x * 0.5,
+                keycap_rect.center().y - keycap_galley.size().y * 0.5,
+            ),
+            keycap_galley,
+            title_color,
+        );
+        let phrase_galley = painter.layout_no_wrap(
+            (*phrase).to_owned(),
+            TypeRole::Caption.font_id(),
+            text_color,
+        );
+        painter.galley(
+            egui::pos2(
+                keycap_rect.right() + SPACE_2,
+                keycap_rect.center().y - phrase_galley.size().y * 0.5,
+            ),
+            phrase_galley,
+            text_color,
+        );
+        row_y += row_height + SPACE_1;
+    }
+    if let Some(note) = wayland_note {
+        let note_galley = ellipsize_galley(
+            painter,
+            note,
+            TypeRole::Caption.font_id(),
+            muted_color,
+            card.width() - padding * 2.0,
+        );
+        let note_y = (card.bottom() - padding - note_galley.size().y).max(row_y);
+        painter.galley(egui::pos2(left, note_y), note_galley, muted_color);
+    }
+}
+
+fn vertex_badge_rect(
+    rect: egui::Rect,
+    handle: &HandleGeometry,
+    size: egui::Vec2,
+) -> Option<egui::Rect> {
+    let label = handle.label_rect;
+    let min = match handle.side {
+        limina_proto::Side::Left => {
+            egui::pos2(label.right() + SPACE_1, label.center().y - size.y * 0.5)
+        }
+        limina_proto::Side::Right => egui::pos2(
+            label.left() - SPACE_1 - size.x,
+            label.center().y - size.y * 0.5,
+        ),
+        limina_proto::Side::Top => {
+            egui::pos2(label.center().x - size.x * 0.5, label.bottom() + SPACE_1)
+        }
+        limina_proto::Side::Bottom => egui::pos2(
+            label.center().x - size.x * 0.5,
+            label.top() - SPACE_1 - size.y,
+        ),
+    };
+    let badge = egui::Rect::from_min_size(min, size);
+    rect.contains_rect(badge).then_some(badge)
+}
+
 fn draw_handle(
     painter: &egui::Painter,
+    rect: egui::Rect,
     handle: &HandleGeometry,
     active: bool,
     hovered: bool,
     colors: CalibrationColors,
+    track: u8,
 ) {
-    let (base, hover) = match handle.kind {
-        HandleKind::Start => (colors.start, colors.start_hover),
-        HandleKind::End => (colors.end, colors.end_hover),
-    };
+    let (base, hover) = seam_palette(colors, handle.side, track);
     let color = if active || hovered { hover } else { base };
     let thickness = if active {
-        5.0
-    } else if hovered {
-        3.5
-    } else {
         2.5_f32
+    } else if hovered {
+        2.0_f32
+    } else {
+        1.5_f32
     };
     painter.line_segment(handle.tick_line, egui::Stroke::new(thickness, color));
-    painter.rect_filled(handle.grip_rect, 1.0, color);
-    painter.rect_filled(handle.label_rect, 2.0, colors.label_bg);
+    let cap_half = 4.0_f32;
+    let cap = match handle.side {
+        limina_proto::Side::Left | limina_proto::Side::Right => [
+            egui::pos2(handle.tick_line[1].x, handle.tick_line[1].y - cap_half),
+            egui::pos2(handle.tick_line[1].x, handle.tick_line[1].y + cap_half),
+        ],
+        limina_proto::Side::Top | limina_proto::Side::Bottom => [
+            egui::pos2(handle.tick_line[1].x - cap_half, handle.tick_line[1].y),
+            egui::pos2(handle.tick_line[1].x + cap_half, handle.tick_line[1].y),
+        ],
+    };
+    painter.line_segment(cap, egui::Stroke::new(thickness.max(1.5_f32), color));
+    if let Some(guide) = handle.label_guide {
+        painter.line_segment(guide, egui::Stroke::new(1.0_f32, with_alpha(color, 150)));
+    }
+    let anchor = handle.anchor;
+    let grip_points = match handle.side {
+        limina_proto::Side::Left => [
+            egui::pos2(
+                rect.left(),
+                (anchor.y - 6.0).clamp(rect.top(), rect.bottom()),
+            ),
+            egui::pos2(
+                rect.left(),
+                (anchor.y + 6.0).clamp(rect.top(), rect.bottom()),
+            ),
+            egui::pos2((rect.left() + 12.0).min(rect.right()), anchor.y),
+        ],
+        limina_proto::Side::Right => [
+            egui::pos2(
+                rect.right(),
+                (anchor.y - 6.0).clamp(rect.top(), rect.bottom()),
+            ),
+            egui::pos2(
+                rect.right(),
+                (anchor.y + 6.0).clamp(rect.top(), rect.bottom()),
+            ),
+            egui::pos2((rect.right() - 12.0).max(rect.left()), anchor.y),
+        ],
+        limina_proto::Side::Top => [
+            egui::pos2(
+                (anchor.x - 6.0).clamp(rect.left(), rect.right()),
+                rect.top(),
+            ),
+            egui::pos2(
+                (anchor.x + 6.0).clamp(rect.left(), rect.right()),
+                rect.top(),
+            ),
+            egui::pos2(anchor.x, (rect.top() + 12.0).min(rect.bottom())),
+        ],
+        limina_proto::Side::Bottom => [
+            egui::pos2(
+                (anchor.x - 6.0).clamp(rect.left(), rect.right()),
+                rect.bottom(),
+            ),
+            egui::pos2(
+                (anchor.x + 6.0).clamp(rect.left(), rect.right()),
+                rect.bottom(),
+            ),
+            egui::pos2(anchor.x, (rect.bottom() - 12.0).max(rect.top())),
+        ],
+    };
+    painter.add(egui::Shape::convex_polygon(
+        grip_points.to_vec(),
+        color,
+        egui::Stroke::new(1.0_f32, with_alpha(colors.label_bg, 180)),
+    ));
+    if handle.is_at_edge_vertex {
+        let dx = if anchor.x <= rect.center().x {
+            1.0
+        } else {
+            -1.0
+        };
+        let dy = if anchor.y <= rect.center().y {
+            1.0
+        } else {
+            -1.0
+        };
+        let arm = 16.0_f32;
+        painter.line_segment(
+            [
+                anchor,
+                egui::pos2(
+                    (anchor.x + dx * arm).clamp(rect.left(), rect.right()),
+                    anchor.y,
+                ),
+            ],
+            egui::Stroke::new(2.0_f32, color),
+        );
+        painter.line_segment(
+            [
+                anchor,
+                egui::pos2(
+                    anchor.x,
+                    (anchor.y + dy * arm).clamp(rect.top(), rect.bottom()),
+                ),
+            ],
+            egui::Stroke::new(2.0_f32, color),
+        );
+        painter.circle_filled(anchor, 3.5, color);
+    }
+    let label_fill = if active {
+        hover
+    } else if hovered {
+        blend(colors.label_bg, hover, 0.35)
+    } else {
+        colors.label_bg
+    };
+    let label_border = if active || hovered { hover } else { base };
+    let border_width = if active {
+        2.0_f32
+    } else if hovered {
+        1.5_f32
+    } else {
+        1.0_f32
+    };
+    painter.rect_filled(handle.label_rect, 2.0, label_fill);
     painter.rect_stroke(
         handle.label_rect,
         2.0,
-        egui::Stroke::new(if active { 2.0_f32 } else { 1.5_f32 }, color),
+        egui::Stroke::new(border_width, label_border),
         egui::StrokeKind::Inside,
     );
+    let text_color = if active {
+        colors.label_bg
+    } else {
+        colors.label_text
+    };
     painter.text(
         handle.label_rect.center(),
         egui::Align2::CENTER_CENTER,
         &handle.label,
         TypeRole::Label.font_id(),
-        colors.label_text,
+        text_color,
     );
+    let arrow_color = if active {
+        colors.label_bg
+    } else {
+        label_border
+    };
+    let label = handle.label_rect;
+    let cy = label.center().y;
+    let arrow = match handle.kind {
+        HandleKind::Start => vec![
+            egui::pos2(label.left() + 2.0, cy),
+            egui::pos2(label.left() + 5.0, cy - 3.0),
+            egui::pos2(label.left() + 5.0, cy + 3.0),
+        ],
+        HandleKind::End => vec![
+            egui::pos2(label.right() - 2.0, cy),
+            egui::pos2(label.right() - 5.0, cy - 3.0),
+            egui::pos2(label.right() - 5.0, cy + 3.0),
+        ],
+    };
+    painter.add(egui::Shape::convex_polygon(
+        arrow,
+        arrow_color,
+        egui::Stroke::NONE,
+    ));
+    if handle.is_at_edge_vertex {
+        let text = if handle.true_along <= 0.5 {
+            "0%"
+        } else {
+            "100%"
+        };
+        let badge_text_color = if active || hovered { hover } else { base };
+        let galley = painter.layout_no_wrap(
+            text.to_owned(),
+            TypeRole::Caption.font_id(),
+            badge_text_color,
+        );
+        let size = egui::vec2(galley.size().x + SPACE_2, galley.size().y + 2.0);
+        if let Some(badge) = vertex_badge_rect(rect, handle, size) {
+            let badge_fill = if active || hovered {
+                blend(colors.label_bg, hover, 0.35)
+            } else {
+                colors.label_bg
+            };
+            painter.rect_filled(badge, 2.0, badge_fill);
+            painter.rect_stroke(
+                badge,
+                2.0,
+                egui::Stroke::new(1.0_f32, badge_text_color),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                egui::pos2(
+                    badge.center().x - galley.size().x * 0.5,
+                    badge.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                badge_text_color,
+            );
+        }
+    }
 }
 
 fn draw_layout(
     painter: &egui::Painter,
+    rect: egui::Rect,
     layout: &OutputLayout,
     active: &[Option<CalibrationDrag>],
     hovered: &[Option<CalibrationDrag>],
     colors: CalibrationColors,
 ) {
-    let protected = egui::Color32::from_rgba_unmultiplied(
-        colors.protected.r(),
-        colors.protected.g(),
-        colors.protected.b(),
-        210,
-    );
-    let band = egui::Color32::from_rgba_unmultiplied(
-        colors.band.r(),
-        colors.band.g(),
-        colors.band.b(),
-        200,
-    );
     for seam in &layout.seams {
-        for rect in &seam.protected_rects {
-            painter.rect_filled(*rect, 0.0, protected);
+        for protected_rect in &seam.protected_rects {
+            painter.rect_filled(*protected_rect, 0.0, with_alpha(colors.protected, 115));
+            let (start, end) = if protected_rect.width() < protected_rect.height() {
+                (
+                    egui::pos2(protected_rect.center().x, protected_rect.top()),
+                    egui::pos2(protected_rect.center().x, protected_rect.bottom()),
+                )
+            } else {
+                (
+                    egui::pos2(protected_rect.left(), protected_rect.center().y),
+                    egui::pos2(protected_rect.right(), protected_rect.center().y),
+                )
+            };
+            painter.add(egui::Shape::dashed_line(
+                &[start, end],
+                egui::Stroke::new(1.0_f32, with_alpha(colors.protected, 220)),
+                4.0,
+                3.0,
+            ));
         }
     }
-    for seam in &layout.seams {
-        painter.rect_filled(seam.band_rect, 0.0, band);
+    for (index, seam) in layout.seams.iter().enumerate() {
+        let active_drag = active.get(index).copied().flatten();
+        let hovered_drag = hovered.get(index).copied().flatten();
+        let band_active = active_drag == Some(CalibrationDrag::Band);
+        let band_hovered = hovered_drag == Some(CalibrationDrag::Band);
+        let any_hover = hovered_drag.is_some();
+        let side = seam.start_handle.side;
+        let (base, _) = seam_palette(colors, side, seam.track);
+        let fill = selected_fill_color(
+            colors,
+            base,
+            band_active,
+            band_hovered || (any_hover && !band_hovered),
+        );
+        painter.rect_filled(seam.selected_fill_rect, 1.0, fill);
+        let band_rect = if band_active || band_hovered {
+            seam.band_active_rect
+        } else {
+            seam.band_rect
+        };
+        let color = band_color(
+            colors,
+            side,
+            seam.track,
+            band_active,
+            band_hovered || any_hover,
+        );
+        painter.rect_filled(band_rect, 0.0, color);
+        if band_active || band_hovered {
+            painter.rect_stroke(
+                band_rect,
+                0.0,
+                egui::Stroke::new(1.0_f32, blend(color, colors.label_text, 0.35)),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
-    let mut handles: Vec<(bool, bool, &HandleGeometry)> = Vec::new();
+    let mut handles: Vec<(bool, bool, &HandleGeometry, u8)> = Vec::new();
     for (index, seam) in layout.seams.iter().enumerate() {
         let active_drag = active.get(index).copied().flatten();
         let hovered_drag = hovered.get(index).copied().flatten();
@@ -679,14 +1523,23 @@ fn draw_layout(
                 active_drag == Some(drag),
                 hovered_drag == Some(drag),
                 handle,
+                seam.track,
             ));
         }
     }
-    handles.sort_by_key(|(active_here, hovered_here, handle)| {
+    handles.sort_by_key(|(active_here, hovered_here, handle, _)| {
         (*active_here || *hovered_here, handle.layer)
     });
-    for (active_here, hovered_here, handle) in handles {
-        draw_handle(painter, handle, active_here, hovered_here, colors);
+    for (active_here, hovered_here, handle, track) in handles {
+        draw_handle(
+            painter,
+            rect,
+            handle,
+            active_here,
+            hovered_here,
+            colors,
+            track,
+        );
     }
 }
 
@@ -756,28 +1609,19 @@ fn active_pointer_layouts(
     (edges, layouts)
 }
 
-fn draw_active_rays(
-    painter: &egui::Painter,
+fn active_ray_overlay(
     rect: egui::Rect,
     model: &Model,
     output: &CalibrationOutputOverlay,
-    colors: CalibrationColors,
-) {
-    let Some(pointer) = model
+) -> Option<ActiveRayOverlay> {
+    let pointer = model
         .server
         .status
         .calibration_session
         .as_ref()
-        .and_then(|session| session.pointer.as_ref())
-    else {
-        return;
-    };
-    let Some(owner) = parse_peer_id(&pointer.peer) else {
-        return;
-    };
-    let Some(local) = parse_peer_id(&model.server.status.local_peer_id) else {
-        return;
-    };
+        .and_then(|session| session.pointer.as_ref())?;
+    let owner = parse_peer_id(&pointer.peer)?;
+    let local = parse_peer_id(&model.server.status.local_peer_id)?;
     let active = limina_layout::ActivePointer {
         owner_peer: owner,
         owner_output: pointer.output,
@@ -795,7 +1639,37 @@ fn draw_active_rays(
             rect.top() + rect.height() * f32::from(pointer.y_norm) / 1000.0,
         )
     });
-    draw_rays(painter, rect, &rays, owner_here, cursor, colors);
+    Some(ActiveRayOverlay { rays, cursor })
+}
+
+fn hovered_drag_for(
+    layout: &OutputLayout,
+    rect: egui::Rect,
+    pointer: Option<egui::Pos2>,
+    over_bar: bool,
+    seam_count: usize,
+) -> Vec<Option<CalibrationDrag>> {
+    let mut hovered: Vec<Option<CalibrationDrag>> = vec![None; seam_count];
+    if over_bar {
+        return hovered;
+    }
+    let Some(pos) = pointer.filter(|pos| rect.contains(*pos)) else {
+        return hovered;
+    };
+    if let Some((index, kind)) = layout.hit_test(rect, pos) {
+        if index < hovered.len() {
+            hovered[index] = Some(drag_kind(kind));
+        }
+    } else if let Some((index, _)) = layout
+        .seams
+        .iter()
+        .enumerate()
+        .find(|(_, seam)| seam.band_rect.expand(4.0).contains(pos))
+        && index < hovered.len()
+    {
+        hovered[index] = Some(CalibrationDrag::Band);
+    }
+    hovered
 }
 
 fn report_local_pointer(
@@ -880,7 +1754,7 @@ pub(crate) fn calibration_output_ui(
     else {
         return true;
     };
-    let bar_rect = calibration_bar(ctx, model, actions, output);
+    let chrome = calibration_bar(ctx, model, actions, output);
     let still_active = model.server.status.calibration_session.is_some();
     if !still_active {
         return true;
@@ -892,6 +1766,7 @@ pub(crate) fn calibration_output_ui(
         .as_ref()
         .map(|session| session.session_id)
         .unwrap_or(session);
+    let top_avoid = chrome.as_ref().map(CalibrationBarChrome::blocking_rect);
     let mut escape_consumed = false;
     let mut any_pending = false;
     egui::CentralPanel::default()
@@ -904,40 +1779,27 @@ pub(crate) fn calibration_output_ui(
 
             let empty_active = vec![None; output.seams.len()];
             let empty_hovered = vec![None; output.seams.len()];
-            let pre_inputs = build_inputs(&output.seams, model, &empty_active, &empty_hovered);
-            let pre_layout = layout_output(rect, &pre_inputs);
+            let pre_inputs = build_inputs(
+                &painter,
+                &output.seams,
+                model,
+                &empty_active,
+                &empty_hovered,
+            );
+            let pre_layout = layout_output(rect, &pre_inputs, top_avoid);
 
             let pointer_pos =
                 ui.input(|input| input.pointer.interact_pos().or(input.pointer.hover_pos()));
-            let hover_pos = ui.input(|input| input.pointer.hover_pos());
             let escape_pressed = ui.input(|input| input.key_pressed(egui::Key::Escape));
             let secondary_clicked = ui.input(|input| input.pointer.secondary_clicked());
             let primary_pressed = ui.input(|input| input.pointer.primary_pressed());
             let primary_released = ui.input(|input| input.pointer.primary_released());
-            let over_bar = bar_rect
+            let over_bar = chrome
+                .as_ref()
                 .zip(pointer_pos)
-                .is_some_and(|(bar, pos)| bar.contains(pos));
-
-            let hit = hover_pos.and_then(|pos| {
-                rect.contains(pos)
-                    .then(|| pre_layout.hit_test(rect, pos))
-                    .flatten()
-            });
-            let mut hovered: Vec<Option<CalibrationDrag>> = vec![None; output.seams.len()];
-            if let Some((index, kind)) = hit {
-                if index < hovered.len() {
-                    hovered[index] = Some(drag_kind(kind));
-                }
-            } else if let Some(pos) = hover_pos.filter(|pos| rect.contains(*pos))
-                && let Some((index, _)) = pre_layout
-                    .seams
-                    .iter()
-                    .enumerate()
-                    .find(|(_, seam)| seam.band_rect.expand(4.0).contains(pos))
-                && index < hovered.len()
-            {
-                hovered[index] = Some(CalibrationDrag::Band);
-            }
+                .is_some_and(|(chrome, pos)| chrome.blocking_rect().contains(pos));
+            let hovered =
+                hovered_drag_for(&pre_layout, rect, pointer_pos, over_bar, output.seams.len());
 
             let active_seam = output.seams.iter().position(|seam| {
                 model
@@ -957,7 +1819,9 @@ pub(crate) fn calibration_output_ui(
                 };
                 let mut force_send = false;
                 let mut changed = false;
-                let along = pointer_pos.map(|pos| seek_value(rect, seam.side, pos));
+                let along = pointer_pos
+                    .map(|pos| seek_value(rect, seam.side, pos))
+                    .map(|along| snap_edge_along(along, rect, seam.side));
 
                 if let Some(grabbed) = draft.grabbed {
                     if escape_pressed || secondary_clicked {
@@ -1097,10 +1961,27 @@ pub(crate) fn calibration_output_ui(
                         .and_then(drag_handle_state)
                 })
                 .collect();
-            let final_inputs = build_inputs(&output.seams, model, &active, &hovered);
-            let final_layout = layout_output(rect, &final_inputs);
-            draw_active_rays(&painter, rect, model, output, colors);
-            draw_layout(&painter, &final_layout, &active, &hovered, colors);
+            let final_inputs = build_inputs(&painter, &output.seams, model, &active, &hovered);
+            let final_layout = layout_output(rect, &final_inputs, top_avoid);
+            let wayland_note = wayland_fallback_note(model);
+            let ray_overlay = active_ray_overlay(rect, model, output);
+            let labels: Vec<egui::Rect> = final_layout
+                .handles()
+                .map(|(_, handle)| handle.label_rect)
+                .collect();
+            let hud = GuidanceHud {
+                title: &screen_title(output.output.id),
+                wayland_note,
+                pointer: pointer_pos,
+                rays: ray_overlay.as_ref().map(|overlay| &overlay.rays),
+                dragging: active.iter().any(Option::is_some),
+                labels: &labels,
+            };
+            draw_guidance_hud(&painter, rect, &hud);
+            if let Some(overlay) = &ray_overlay {
+                draw_rays(&painter, rect, overlay, colors);
+            }
+            draw_layout(&painter, rect, &final_layout, &active, &hovered, colors);
 
             if let Some(drag) = active.iter().flatten().next().copied() {
                 let index = active
@@ -1465,6 +2346,17 @@ mod tests {
         );
     }
 
+    fn flatten_shapes(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    flatten_shapes(shape, out);
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+
     fn shape_colors(shape: &egui::Shape, colors: &mut Vec<egui::Color32>) {
         match shape {
             egui::Shape::Rect(rect) => colors.push(rect.fill),
@@ -1478,10 +2370,180 @@ mod tests {
         }
     }
 
+    fn overlay_shapes(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::Shape> {
+        overlay_shapes_with_native_ppp(ctx, screen, model, actions, events, None)
+    }
+
+    fn overlay_shapes_with_native_ppp(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        events: Vec<egui::Event>,
+        native_ppp: Option<f32>,
+    ) -> Vec<egui::Shape> {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        if let Some(ppp) = native_ppp
+            && let Some(viewport) = raw.viewports.get_mut(&egui::ViewportId::ROOT)
+        {
+            viewport.native_pixels_per_point = Some(ppp);
+        }
+        let full = ctx.run(raw, |ctx| {
+            let output = calibration_outputs(model)
+                .into_iter()
+                .next()
+                .expect("overlay output");
+            let _ = calibration_output_ui(ctx, model, actions, &output, false);
+        });
+        let mut shapes = Vec::new();
+        for clipped in &full.shapes {
+            flatten_shapes(&clipped.shape, &mut shapes);
+        }
+        shapes
+    }
+
+    fn bar_chrome(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+    ) -> CalibrationBarChrome {
+        let output = calibration_outputs(model)
+            .into_iter()
+            .next()
+            .expect("overlay output");
+        let mut chrome = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                chrome = calibration_bar(ctx, model, actions, &output);
+            },
+        );
+        chrome.expect("bar chrome")
+    }
+
     #[test]
-    fn active_pointer_draws_rose_ray_core_and_dark_halo() {
+    fn top_action_bar_centers_title_and_buttons_on_one_row() {
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let mut model = model_with_session();
+        sync_calibration_session(&mut model);
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let chrome = bar_chrome(&ctx, screen, &mut model, &actions);
+        for (index, center) in chrome.button_centers_y.iter().enumerate() {
+            assert!(
+                (*center - chrome.title_center_y).abs() <= 0.5,
+                "button {index} center {center} vs title {}",
+                chrome.title_center_y
+            );
+            assert!(
+                (chrome.button_heights[index] - ControlSize::Standard.height()).abs() <= 0.5,
+                "button {index} height {}",
+                chrome.button_heights[index]
+            );
+        }
+        assert!(
+            (chrome.bar_rect.center().x - screen.center().x).abs() <= 1.0,
+            "action bar must stay centered: bar={:?} screen={screen:?}",
+            chrome.bar_rect
+        );
+    }
+
+    #[test]
+    fn notice_and_error_pills_sit_below_the_action_bar() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let mut model = model_with_session();
+        sync_calibration_session(&mut model);
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        model.notice = Some("Copied".to_owned());
+        let chrome = bar_chrome(&ctx, screen, &mut model, &actions);
+        let notice = chrome.notice_rect.expect("notice pill");
+        assert!(notice.top() >= chrome.bar_rect.bottom() + SPACE_2 - 0.01);
+        model.notice = None;
+        model.server.status.calibration_error = Some(limina_ipc::CalibrationErrorView::Unknown);
+        let chrome = bar_chrome(&ctx, screen, &mut model, &actions);
+        let error = chrome.notice_rect.expect("error pill");
+        assert!(error.top() >= chrome.bar_rect.bottom() + SPACE_2 - 0.01);
+    }
+
+    #[test]
+    fn single_screen_wayland_fallback_note_is_hidden() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let mut model = model_with_session();
+        sync_calibration_session(&mut model);
+        model.calibration.fallback_applied = true;
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let chrome = bar_chrome(&ctx, screen, &mut model, &actions);
+        assert!(!chrome.wayland_note_visible);
+        let shapes = overlay_shapes(&ctx, screen, &mut model, &actions, Vec::new());
+        let note = t(Key::LayoutCalibrationWaylandFallback);
+        assert!(
+            !shapes.iter().any(
+                |shape| matches!(shape, egui::Shape::Text(text) if text.galley.text().contains(note))
+            ),
+            "single-screen fallback must not show the multi-output note"
+        );
+        model
+            .server
+            .status
+            .layout
+            .as_mut()
+            .unwrap()
+            .outputs
+            .push(output(1, 1000, 1000, 600));
+        let chrome = bar_chrome(&ctx, screen, &mut model, &actions);
+        assert!(chrome.wayland_note_visible);
+    }
+
+    #[test]
+    fn action_bar_excludes_underlying_handle_hover() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let inputs = [SeamLayoutInput {
+            side: limina_proto::Side::Right,
+            start: 0.0,
+            end: 1.0,
+            label_start: "R-Top",
+            label_end: "R-Bottom",
+            label_start_size: None,
+            label_end_size: None,
+            active: None,
+            hovered: None,
+        }];
+        let layout = layout_output(screen, &inputs, None);
+        let handle_pos = layout.seams[0].start_handle.hit_rect.center();
+        assert!(
+            hovered_drag_for(&layout, screen, Some(handle_pos), false, 1)[0].is_some(),
+            "handle normally highlights"
+        );
+        assert!(
+            hovered_drag_for(&layout, screen, Some(handle_pos), true, 1)[0].is_none(),
+            "hovering the action bar must suppress handle highlight"
+        );
+    }
+
+    #[test]
+    fn active_pointer_draws_pixel_snapped_laser_without_opaque_halo() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let ppp = 1.25_f32;
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let mut model = model_with_session();
         let local = limina_proto::PeerId([1; 16]);
@@ -1500,23 +2562,342 @@ mod tests {
         });
         sync_calibration_session(&mut model);
         let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
-        let output = calibration_outputs(&model).into_iter().next().unwrap();
-        let full = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ctx| {
-                let _ = calibration_output_ui(ctx, &mut model, &actions, &output, false);
-            },
+        let shapes = overlay_shapes_with_native_ppp(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            Vec::new(),
+            Some(ppp),
         );
-        let mut colors = Vec::new();
-        for clipped in &full.shapes {
-            shape_colors(&clipped.shape, &mut colors);
-        }
         let palette = calibration_colors();
+        let mut colors = Vec::new();
+        for shape in &shapes {
+            shape_colors(shape, &mut colors);
+        }
         assert!(colors.contains(&palette.ray_core));
-        assert!(colors.contains(&palette.ray_halo));
+        assert!(
+            !colors.contains(&egui::Color32::BLACK),
+            "laser ray must never use an opaque black halo"
+        );
+        let expected_x = snap_to_pixel_center(400.0, ppp);
+        let expected_y = snap_to_pixel_center(300.0, ppp);
+        let core_lines: Vec<[egui::Pos2; 2]> = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == palette.ray_core => {
+                    Some(*points)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            core_lines
+                .iter()
+                .any(|points| (points[0].y - points[1].y).abs() < 0.01 && points[0].y == expected_y),
+            "horizontal ray must snap to pixel centers: expected_y={expected_y} ppp={ppp} core={core_lines:?}"
+        );
+        assert!(
+            core_lines
+                .iter()
+                .any(|points| (points[0].x - points[1].x).abs() < 0.01 && points[0].x == expected_x),
+            "vertical ray must snap to pixel centers"
+        );
+        assert!(core_lines.len() >= 8, "expected ray segments and gap ticks");
+        let glow_rgb = palette.ray_glow.to_srgba_unmultiplied();
+        assert!(
+            shapes.iter().any(|shape| match shape {
+                egui::Shape::LineSegment { stroke, .. } => {
+                    let [r, g, b, _] = stroke.color.to_srgba_unmultiplied();
+                    u8::abs_diff(r, glow_rgb[0]) <= 2
+                        && u8::abs_diff(g, glow_rgb[1]) <= 2
+                        && u8::abs_diff(b, glow_rgb[2]) <= 2
+                }
+                _ => false,
+            }),
+            "laser glow must reuse the ray_glow token color"
+        );
+    }
+
+    #[test]
+    fn hud_draws_before_rays_and_fades_on_proximity_or_ray_crossing() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut model = model_with_session();
+        let local = limina_proto::PeerId([1; 16]);
+        model
+            .server
+            .status
+            .calibration_session
+            .as_mut()
+            .unwrap()
+            .pointer = Some(limina_ipc::CalibrationPointerView {
+            peer: peer_hex(local),
+            output: 0,
+            x_norm: 125,
+            y_norm: 167,
+            seq: 1,
+        });
+        sync_calibration_session(&mut model);
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let shapes = overlay_shapes(&ctx, screen, &mut model, &actions, Vec::new());
+        let palette = calibration_colors();
+        let hud_hint = tr("Adjust crossable range", "调整可跨越范围");
+        let background_color = with_alpha(palette.background, 150);
+        let background_index = shapes
+            .iter()
+            .position(
+                |shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == background_color),
+            )
+            .expect("overlay background");
+        let hud_index = shapes
+            .iter()
+            .position(|shape| {
+                matches!(shape, egui::Shape::Text(text) if text.galley.text().contains(hud_hint))
+            })
+            .expect("guidance hud text");
+        let ray_index = shapes
+            .iter()
+            .position(|shape| {
+                matches!(shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == palette.ray_core)
+            })
+            .expect("ray core");
+        assert!(
+            background_index < hud_index && hud_index < ray_index,
+            "order must be background ({background_index}) < hud ({hud_index}) < rays ({ray_index})"
+        );
+        assert!(
+            shapes.iter().any(
+                |shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "0%")
+            ),
+            "corner handles must show the vertex badge"
+        );
+        assert!(
+            shapes.iter().any(
+                |shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "100%")
+            ),
+            "corner handles must show the vertex badge"
+        );
+
+        let HudPresentation::Full(card) = hud_presentation(screen, &[], false) else {
+            panic!("expected full hud on desktop screen");
+        };
+        assert_eq!(
+            hud_opacity(screen, card, Some(card.center()), None, false),
+            HUD_FADE_OPACITY
+        );
+        assert_eq!(
+            hud_opacity(
+                screen,
+                card,
+                Some(egui::pos2(
+                    card.left() - HUD_POINTER_MARGIN + 1.0,
+                    card.center().y
+                )),
+                None,
+                false
+            ),
+            HUD_FADE_OPACITY
+        );
+        assert_eq!(
+            hud_opacity(screen, card, Some(egui::pos2(20.0, 20.0)), None, false),
+            1.0
+        );
+        let crossing_ray = limina_layout::ScreenRays {
+            horizontal: vec![500],
+            vertical: Vec::new(),
+        };
+        assert_eq!(
+            hud_opacity(screen, card, None, Some(&crossing_ray), false),
+            HUD_FADE_OPACITY
+        );
+        assert_eq!(
+            hud_opacity(screen, card, None, None, true),
+            HUD_FADE_OPACITY
+        );
+        let small_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        assert!(matches!(
+            hud_presentation(small_screen, &[], false),
+            HudPresentation::Compact(_)
+        ));
+        let tiny_screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 220.0));
+        assert_eq!(
+            hud_presentation(tiny_screen, &[], false),
+            HudPresentation::Hidden
+        );
+        assert!(matches!(
+            hud_presentation(screen, &[card], false),
+            HudPresentation::Compact(_) | HudPresentation::Hidden
+        ));
+
+        let mut remote_model = model_with_session();
+        remote_model
+            .server
+            .status
+            .calibration_session
+            .as_mut()
+            .unwrap()
+            .pointer = Some(limina_ipc::CalibrationPointerView {
+            peer: peer_hex(limina_proto::PeerId([2; 16])),
+            output: 0,
+            x_norm: 200,
+            y_norm: 500,
+            seq: 1,
+        });
+        sync_calibration_session(&mut remote_model);
+        let output = calibration_outputs(&remote_model)
+            .into_iter()
+            .next()
+            .unwrap();
+        let remote_overlay = active_ray_overlay(screen, &remote_model, &output)
+            .expect("remote pointer produces rays");
+        assert!(remote_overlay.cursor.is_none());
+        assert!(remote_overlay.rays.horizontal.contains(&500));
+        assert_eq!(
+            hud_opacity(
+                screen,
+                card,
+                Some(egui::pos2(20.0, 20.0)),
+                Some(&remote_overlay.rays),
+                false
+            ),
+            HUD_FADE_OPACITY,
+            "remote laser rays crossing the hud must fade it"
+        );
+    }
+
+    #[test]
+    fn selected_fill_and_band_highlight_on_hover_and_drag() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut model = model_with_session();
+        let mut ranged = session_draft(&model);
+        ranged.u0 = 250;
+        ranged.u1 = 750;
+        model
+            .server
+            .status
+            .calibration_session
+            .as_mut()
+            .unwrap()
+            .drafts[0] = ranged;
+        sync_calibration_session(&mut model);
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let palette = calibration_colors();
+        let (base, _) = seam_palette(palette, limina_proto::Side::Right, 0);
+        let normal_fill = selected_fill_color(palette, base, false, false);
+        let hover_fill = selected_fill_color(palette, base, false, true);
+        let active_fill = selected_fill_color(palette, base, true, true);
+
+        let shapes = overlay_shapes(&ctx, screen, &mut model, &actions, Vec::new());
+        let mut colors = Vec::new();
+        for shape in &shapes {
+            shape_colors(shape, &mut colors);
+        }
+        assert!(
+            colors.contains(&normal_fill),
+            "selected_fill must paint the selected range"
+        );
+        assert!(!colors.contains(&hover_fill));
+
+        let band_pos = egui::pos2(797.0, 300.0);
+        let shapes = overlay_shapes(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(band_pos)],
+        );
+        let mut hover_colors = Vec::new();
+        for shape in &shapes {
+            shape_colors(shape, &mut hover_colors);
+        }
+        assert!(
+            hover_colors.contains(&hover_fill),
+            "hovering the selected range must brighten selected_fill"
+        );
+
+        let shapes = overlay_shapes(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![
+                egui::Event::PointerMoved(band_pos),
+                pointer_button(band_pos, true),
+            ],
+        );
+        let mut active_colors = Vec::new();
+        for shape in &shapes {
+            shape_colors(shape, &mut active_colors);
+        }
+        assert!(
+            active_colors.contains(&active_fill),
+            "dragging the selected range must highlight selected_fill"
+        );
+    }
+
+    #[test]
+    fn drag_snaps_to_edge_vertices() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        assert_eq!(
+            snap_edge_along(0.006, screen, limina_proto::Side::Right),
+            0.0
+        );
+        assert_eq!(
+            snap_edge_along(0.994, screen, limina_proto::Side::Right),
+            1.0
+        );
+        assert_eq!(snap_edge_along(0.1, screen, limina_proto::Side::Right), 0.1);
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut model = model_with_session();
+        sync_calibration_session(&mut model);
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let start_pos = egui::pos2(770.0, 10.0);
+        let near_top = egui::pos2(770.0, 2.0);
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(start_pos)],
+        );
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![pointer_button(start_pos, true)],
+        );
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(egui::pos2(772.0, 300.0))],
+        );
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(near_top)],
+        );
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![pointer_button(near_top, false)],
+        );
+        let draft = model.calibration.drafts.get(&seam()).unwrap();
+        assert_eq!(draft.start, 0.0, "near-edge drag must dock to 0%");
+        let last = drain_last_draft(&mut received).expect("draft action");
+        assert_eq!(last.0, 0);
+        assert_eq!(last.1, 1000);
     }
 
     fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
