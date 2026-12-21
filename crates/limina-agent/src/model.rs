@@ -376,6 +376,14 @@ pub(crate) struct DismissedConnectionIssue {
     pub(crate) fingerprint: ConnectionIssueFingerprint,
 }
 
+/// Selected role tab in the independent shortcut editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutSettingsTab {
+    Emergency,
+    Suppress,
+    Blocked,
+}
+
 #[derive(Debug, Clone)]
 pub struct Model {
     pub server: ServerState,
@@ -434,6 +442,19 @@ pub struct Model {
     /// True while the shell owns a separate fixed-size shortcut editor
     /// window; the main modal then avoids painting a duplicate editor.
     pub shortcut_child_active: bool,
+    /// True while the independent shortcut editor session is open. The shell
+    /// creates its dedicated window whenever the display is large enough,
+    /// otherwise the main window renders the fallback editor.
+    pub shortcuts_window_open: bool,
+    /// Selected role tab of the shortcut editor.
+    pub shortcuts_tab: ShortcutSettingsTab,
+    /// Receiver shortcut draft snapshot restored when the editor is cancelled.
+    pub shortcut_snapshot: Option<ReceiverSettings>,
+    /// Selected ignored-shortcut row while the Blocked tab is active.
+    pub shortcut_blocked_row: Option<usize>,
+    /// Whether the shell can host the independent shortcut window on the
+    /// current display. The UI falls back to a modal/compact editor when false.
+    pub shortcut_window_available: bool,
     /// Shortcut draft captured when the virtual keyboard opens; Cancel or a
     /// tab switch restores it, Confirm discards it.
     pub(crate) shortcut_edit_backup: Option<ReceiverSettings>,
@@ -454,9 +475,9 @@ pub(crate) fn pretty_key(name: &str) -> String {
     let super_modifier = |left: bool| {
         let prefix = if left { "L" } else { "R" };
         if cfg!(windows) {
-            format!("{prefix}-Win")
+            format!("{prefix}Win")
         } else {
-            format!("{prefix}-Super")
+            format!("{prefix}Super")
         }
     };
     match lower.as_str() {
@@ -1345,6 +1366,11 @@ impl Default for Model {
             shortcut_text_focused: false,
             raw_shortcut_events: Vec::new(),
             shortcut_child_active: false,
+            shortcuts_window_open: false,
+            shortcuts_tab: ShortcutSettingsTab::Emergency,
+            shortcut_snapshot: None,
+            shortcut_blocked_row: None,
+            shortcut_window_available: false,
             shortcut_edit_backup: None,
             topology_reset_generation: 0,
             topology_reset_network: None,
@@ -4514,8 +4540,8 @@ mod tests {
     }
     #[test]
     fn pretty_key_formats_media_numpad_and_side_modifiers() {
-        let super_left = if cfg!(windows) { "L-Win" } else { "L-Super" };
-        let super_right = if cfg!(windows) { "R-Win" } else { "R-Super" };
+        let super_left = if cfg!(windows) { "LWin" } else { "LSuper" };
+        let super_right = if cfg!(windows) { "RWin" } else { "RSuper" };
         assert_eq!(pretty_key("lsuper"), super_left);
         assert_eq!(pretty_key("rsuper"), super_right);
         assert_eq!(pretty_key("LCtrl"), "LCtrl");
