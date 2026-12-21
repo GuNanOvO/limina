@@ -13,7 +13,9 @@ pub struct NetworkState {
     local: PeerId,
     local_name: String,
     topology: Option<Topology>,
-    removed_members: std::collections::HashSet<PeerId>,
+    /// Tombstone peers in removal order (oldest first). The bounded tail is
+    /// kept so eviction drops the earliest removals rather than peer-id order.
+    removed_members: Vec<PeerId>,
 }
 
 impl NetworkState {
@@ -27,7 +29,7 @@ impl NetworkState {
         };
         let removed_members = store
             .active_record()
-            .map(|record| record.removed_members.iter().copied().collect())
+            .map(|record| record.removed_members.clone())
             .unwrap_or_default();
         Ok(Self {
             store,
@@ -51,7 +53,25 @@ impl NetworkState {
     }
 
     pub fn removed_members(&self) -> std::collections::HashSet<PeerId> {
-        self.removed_members.clone()
+        self.removed_members.iter().copied().collect()
+    }
+
+    /// Tombstones in removal order, bounded to the newest entries.
+    pub fn removed_members_ordered(&self) -> Vec<PeerId> {
+        let skip = self
+            .removed_members
+            .len()
+            .saturating_sub(limina_mesh::MAX_NETWORK_TOMBSTONES);
+        self.removed_members.iter().skip(skip).copied().collect()
+    }
+
+    fn record_removed_member(&mut self, peer: PeerId) -> bool {
+        if self.removed_members.contains(&peer) {
+            false
+        } else {
+            self.removed_members.push(peer);
+            true
+        }
     }
 
     /// Persist the current network record set (used after a failed
@@ -71,7 +91,7 @@ impl NetworkState {
         &mut self,
         peer: PeerId,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if !self.removed_members.insert(peer) {
+        if !self.record_removed_member(peer) {
             return Ok(());
         }
         self.persist_removed_members()
@@ -79,7 +99,9 @@ impl NetworkState {
 
     pub fn clear_removed_member(&mut self, peer: PeerId) -> Result<(), Box<dyn std::error::Error>> {
         let _lock = self.lock_state()?;
-        if self.removed_members.remove(&peer) {
+        let before = self.removed_members.len();
+        self.removed_members.retain(|item| *item != peer);
+        if self.removed_members.len() != before {
             self.persist_removed_members()?;
         }
         Ok(())
@@ -92,11 +114,14 @@ impl NetworkState {
         let Some(mut record) = self.store.get(&id).cloned() else {
             return Ok(());
         };
-        let mut removed: Vec<PeerId> = self.removed_members.iter().copied().collect();
-        removed.sort_by_key(|peer| peer.0);
-        removed.truncate(limina_mesh::MAX_NETWORK_TOMBSTONES);
-        self.removed_members = removed.iter().copied().collect();
-        record.removed_members = removed;
+        let excess = self
+            .removed_members
+            .len()
+            .saturating_sub(limina_mesh::MAX_NETWORK_TOMBSTONES);
+        if excess > 0 {
+            self.removed_members.drain(..excess);
+        }
+        record.removed_members = self.removed_members.clone();
         self.store.upsert(record)?;
         Ok(())
     }
@@ -132,7 +157,7 @@ impl NetworkState {
             self.removed_members = self
                 .store
                 .get(&id)
-                .map(|record| record.removed_members.iter().copied().collect())
+                .map(|record| record.removed_members.clone())
                 .unwrap_or_default();
             self.persist_topology()?;
         }
@@ -176,7 +201,7 @@ impl NetworkState {
         self.removed_members = self
             .store
             .get(id)
-            .map(|record| record.removed_members.iter().copied().collect())
+            .map(|record| record.removed_members.clone())
             .unwrap_or_default();
         self.persist_topology()?;
         Ok(())
@@ -231,7 +256,7 @@ impl NetworkState {
                 .topology
                 .map(Topology::from_announcement)
                 .transpose()?;
-            self.removed_members = stored.removed_members.iter().copied().collect();
+            self.removed_members = stored.removed_members.clone();
             return Ok(true);
         }
         Ok(false)
@@ -596,7 +621,9 @@ impl NetworkState {
         name: &str,
     ) -> Result<Option<TopologyAnnounce>, Box<dyn std::error::Error>> {
         let _lock = self.lock_state()?;
-        let was_removed = self.removed_members.remove(&peer);
+        let before = self.removed_members.len();
+        self.removed_members.retain(|item| *item != peer);
+        let was_removed = self.removed_members.len() != before;
         let local = self.local;
         let changed = {
             let Some(topology) = self.topology.as_mut() else {
@@ -631,7 +658,7 @@ impl NetworkState {
         let local = self.local;
         let changed = {
             let Some(topology) = self.topology.as_mut() else {
-                if self.removed_members.insert(peer) {
+                if self.record_removed_member(peer) {
                     self.persist_removed_members()?;
                     self.bump_membership()?;
                 }
@@ -647,12 +674,12 @@ impl NetworkState {
         };
         if let Some(announcement) = changed.as_ref() {
             if !announcement.nodes.iter().any(|node| node.peer == peer) {
-                self.removed_members.insert(peer);
+                self.record_removed_member(peer);
             }
             self.persist_removed_members()?;
             self.bump_membership()?;
             self.persist_topology()?;
-        } else if self.removed_members.insert(peer) {
+        } else if self.record_removed_member(peer) {
             // A store-only member (for example a stale membership without a
             // topology node) still needs a durable tombstone and an epoch bump
             // so the removal can propagate to peers.
@@ -1166,6 +1193,36 @@ mod tests {
         assert_eq!(stored.membership_epoch, 5);
         assert_eq!(stored.removed_members, vec![removed]);
         assert_eq!(stored.topology.as_ref(), Some(&old_topology));
+    }
+
+    #[test]
+    fn tombstone_eviction_keeps_newest_removals_not_smallest_peer_ids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([255; 16]);
+        let mut store = NetworkStore::load(dir.path().join("networks.toml")).expect("load");
+        let mut record = NetworkRecord::new("home", "home").expect("record");
+        let oldest: Vec<PeerId> = (0..limina_mesh::MAX_NETWORK_TOMBSTONES)
+            .map(|byte| PeerId([byte as u8; 16]))
+            .collect();
+        record.removed_members = oldest.clone();
+        store.upsert(record).expect("seed network");
+        store.set_active(Some("home".to_owned())).expect("activate");
+        let mut state = NetworkState::load(store, local).expect("state");
+        let newest = PeerId([200; 16]);
+        state
+            .remember_removed_member(newest)
+            .expect("persist newest tombstone");
+        let stored = state.store().get("home").expect("record");
+        assert_eq!(
+            stored.removed_members.len(),
+            limina_mesh::MAX_NETWORK_TOMBSTONES
+        );
+        assert!(!stored.removed_members.contains(&oldest[0]));
+        assert_eq!(stored.removed_members.first().copied(), Some(oldest[1]));
+        assert_eq!(stored.removed_members.last().copied(), Some(newest));
+        let ordered = state.removed_members_ordered();
+        assert_eq!(ordered, stored.removed_members);
+        assert!(state.removed_members().contains(&newest));
     }
 
     #[test]

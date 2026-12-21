@@ -980,7 +980,7 @@ fn enqueue_capture_event(
     true
 }
 
-const RELATIVE_COALESCE_WINDOW: Duration = Duration::from_millis(3);
+const RELATIVE_COALESCE_WINDOW: Duration = Duration::from_millis(1);
 
 #[derive(Debug, Default)]
 struct RelativeCoalescer {

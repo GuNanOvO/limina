@@ -161,7 +161,6 @@ impl NetworkRuntimeState {
             .collect()
     }
 }
-
 pub(crate) fn hex_decode(text: &str) -> Option<Vec<u8>> {
     limina_proto::decode_hex(text)
 }
@@ -261,9 +260,7 @@ pub(crate) fn build_snapshot(
         .store()
         .get(&network)
         .map(|record| record.name.clone());
-    let mut removed_members: Vec<PeerId> = state.removed_members().into_iter().collect();
-    removed_members.sort_by_key(|peer| peer.0);
-    removed_members.truncate(limina_mesh::MAX_NETWORK_TOMBSTONES);
+    let removed_members = state.removed_members_ordered();
     tracing::info!(%network, members=members.len(), tombstones=removed_members.len(), "network snapshot built");
     Some(MeshMessage::NetworkSnapshot {
         network,

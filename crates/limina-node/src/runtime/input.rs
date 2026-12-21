@@ -959,11 +959,8 @@ impl Runtime {
                 .elapsed()
                 .as_millis()
                 .min(u128::from(u32::MAX)) as u32;
-            self.input_telemetry
-                .rtt
-                .entry(peer)
-                .or_default()
-                .sample(f64::from(elapsed_ms));
+            // Application acknowledgement latency is diagnostic only. Link
+            // RTT and timeout estimation come exclusively from mesh Ping/Pong.
             self.input_telemetry.latency.push_back(elapsed_ms);
             if self.input_telemetry.latency.len() > 256 {
                 self.input_telemetry.latency.pop_front();
@@ -2025,7 +2022,7 @@ impl Runtime {
     pub(super) async fn on_pointer(
         &mut self,
         peer: PeerId,
-        network: String,
+        network: &str,
         epoch: u32,
         pointer_seq: u64,
         events: Vec<InputEvent>,
@@ -2036,7 +2033,7 @@ impl Runtime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active()
-            == Some(network.as_str());
+            == Some(network);
         if !active_matches || !self.network.connected.contains(&peer) {
             return;
         }

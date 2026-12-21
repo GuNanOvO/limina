@@ -45,6 +45,9 @@ const DIB_HEADER_MIN_BYTES: usize = 40;
 const DIB_BI_RGB: u32 = 0;
 
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Mirror the Linux bridge's 1 ms inter-chunk yield so a large paste cannot
+/// flood the control pipe in a tight loop.
+const CLIPBOARD_CHUNK_PACING: Duration = Duration::from_millis(1);
 #[cfg(windows)]
 const SUBSCRIBE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(windows)]
@@ -1607,6 +1610,9 @@ async fn send_local_messages_tracked(
                 )),
                 offer_sent,
             });
+        }
+        if matches!(message, ClipboardMessage::Chunk(_)) {
+            tokio::time::sleep(CLIPBOARD_CHUNK_PACING).await;
         }
     }
     Ok(())

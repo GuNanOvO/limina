@@ -4,9 +4,8 @@
 //! only replace its own side range. Every node keeps a complete draft table
 //! for local overlay rendering; the session opener relays owner edits and is
 //! the only node that commits, resets, or cancels the session.
-
+use super::calibration_state::{CalibrationState, DraftFrame};
 use super::*;
-
 use limina_ipc::{
     CalibrationErrorView, CalibrationPointerView, CalibrationSeamDraftView, CalibrationSessionView,
 };
@@ -17,8 +16,6 @@ use limina_mesh::{
     CalibrationCloseAction, CalibrationCloseError, CalibrationClosePhase, CalibrationSessionId,
 };
 
-use super::calibration_state::{CalibrationState, DraftFrame};
-
 #[derive(Debug, Default)]
 pub(super) struct CalibrationCoordinator {
     dragging: Option<u64>,
@@ -28,21 +25,21 @@ pub(super) struct CalibrationCoordinator {
     pointer: Option<CalibrationPointerView>,
     pointer_order: u64,
     pointer_seq: HashMap<PeerId, u64>,
-    pending_local_pointer: Option<CalibrationPointerView>,
-    deferred_pointer: Option<CalibrationPointerView>,
+    pub(super) pending_local_pointer: Option<CalibrationPointerView>,
+    pub(super) pending_local_pointer_at: Option<Instant>,
+    pub(super) deferred_pointer: Option<CalibrationPointerView>,
     pending_revision: Option<u64>,
 }
-
 impl CalibrationCoordinator {
     fn reset_pointer(&mut self) {
         self.pointer = None;
         self.pointer_order = 0;
         self.pointer_seq.clear();
         self.pending_local_pointer = None;
+        self.pending_local_pointer_at = None;
         self.deferred_pointer = None;
     }
 }
-
 pub(super) struct LocalDraft {
     pub session: u64,
     pub seam: SeamKey,
@@ -50,14 +47,12 @@ pub(super) struct LocalDraft {
     pub end: u16,
     pub revision: u64,
 }
-
 pub(super) struct LocalPointer {
     pub session: u64,
     pub output: u16,
     pub x_norm: u16,
     pub y_norm: u16,
 }
-
 pub(super) struct GlobalDraft {
     pub peer: PeerId,
     pub network: String,
@@ -71,7 +66,6 @@ pub(super) struct GlobalDraft {
     pub v1: u16,
     pub active: bool,
 }
-
 impl CalibrationCoordinator {
     pub(super) fn session_opened_by(&self) -> Option<PeerId> {
         self.global.session().map(|session| session.id.opened_by)
@@ -91,7 +85,6 @@ impl CalibrationCoordinator {
         self.dragging.is_some()
     }
 }
-
 fn active_network(runtime: &Runtime) -> String {
     runtime
         .network
@@ -102,11 +95,9 @@ fn active_network(runtime: &Runtime) -> String {
         .unwrap_or_default()
         .to_owned()
 }
-
 fn session_order(id: &CalibrationSessionId) -> (u64, u64, [u8; 16]) {
     (id.boot, id.counter, id.opened_by.0)
 }
-
 fn seam_sort_key(seam: &SeamKey) -> (u128, u16, u8, u128, u16, u8) {
     let end_key = |end: SeamEnd| {
         (
@@ -124,7 +115,6 @@ fn seam_sort_key(seam: &SeamKey) -> (u128, u16, u8, u128, u16, u8) {
     let second = end_key(seam.second);
     (first.0, first.1, first.2, second.0, second.1, second.2)
 }
-
 fn error_view(err: CalibrationCloseError) -> CalibrationErrorView {
     match err {
         CalibrationCloseError::Conflict => CalibrationErrorView::Conflict,
@@ -135,7 +125,6 @@ fn error_view(err: CalibrationCloseError) -> CalibrationErrorView {
         CalibrationCloseError::NotOwner => CalibrationErrorView::NotOwner,
     }
 }
-
 fn output_announce(runtime: &Runtime, end: SeamEnd) -> Option<OutputAnnounce> {
     if end.peer == runtime.local {
         runtime
@@ -160,7 +149,6 @@ fn output_announce(runtime: &Runtime, end: SeamEnd) -> Option<OutputAnnounce> {
             })
     }
 }
-
 fn output_known(runtime: &Runtime, peer: PeerId, output: u16) -> bool {
     if peer == runtime.local {
         runtime
@@ -179,7 +167,6 @@ fn output_known(runtime: &Runtime, peer: PeerId, output: u16) -> bool {
             .is_some_and(|(_, outputs)| outputs.iter().any(|candidate| candidate.id == output))
     }
 }
-
 fn side_min_units(runtime: &Runtime, end: SeamEnd) -> Option<u16> {
     let output = output_announce(runtime, end)?;
     let extent = match end.side {
@@ -192,7 +179,6 @@ fn side_min_units(runtime: &Runtime, end: SeamEnd) -> Option<u16> {
     let min_px = (extent * 0.1).max(80.0).min(extent);
     Some(((min_px * 1000.0) / extent).ceil().clamp(1.0, 1000.0) as u16)
 }
-
 fn draft_range_valid(
     runtime: &Runtime,
     seam: &SeamKey,
@@ -215,7 +201,6 @@ fn draft_range_valid(
     };
     end - start >= min_units
 }
-
 fn current_saved_calibrations(runtime: &Runtime, network: &str) -> Vec<SeamCalibration> {
     let calibrations: Vec<SeamCalibration> = runtime
         .network
@@ -245,7 +230,6 @@ fn current_saved_calibrations(runtime: &Runtime, network: &str) -> Vec<SeamCalib
         })
         .collect()
 }
-
 async fn broadcast_calibration_snapshot(runtime: &mut Runtime, wire: CalibrationSessionId) {
     let network = active_network(runtime);
     let drafts: Vec<(SeamKey, super::calibration_state::Draft)> = runtime
@@ -262,7 +246,7 @@ async fn broadcast_calibration_snapshot(runtime: &mut Runtime, wire: Calibration
                 .broadcast(MeshMessage::CalibrationDraft {
                     network: network.clone(),
                     session: wire,
-                    seq: 1,
+                    seq: 0,
                     owner,
                     seam: seam.clone(),
                     u0: draft.first.start,
@@ -276,12 +260,31 @@ async fn broadcast_calibration_snapshot(runtime: &mut Runtime, wire: Calibration
     }
 }
 
+fn expire_pending_local_pointer(runtime: &mut Runtime) {
+    if runtime
+        .calibration
+        .pending_local_pointer_at
+        .is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
+    {
+        runtime.calibration.pending_local_pointer = None;
+        runtime.calibration.pending_local_pointer_at = None;
+        if let Some(deferred) = runtime.calibration.deferred_pointer.take()
+            && deferred.seq > runtime.calibration.pointer_order
+        {
+            runtime.calibration.pointer_order = deferred.seq;
+            runtime.calibration.pointer = Some(deferred);
+            runtime.publish_calibration_status();
+        }
+    }
+}
+
 fn apply_pointer_broadcast(
     runtime: &mut Runtime,
     view: CalibrationPointerView,
     active: bool,
     local: PeerId,
 ) {
+    expire_pending_local_pointer(runtime);
     let local_hex = hex(&local.0);
     if let Some(pending) = runtime.calibration.pending_local_pointer.as_ref() {
         if view.peer.eq_ignore_ascii_case(&local_hex) {
@@ -290,6 +293,7 @@ fn apply_pointer_broadcast(
                 && pending.y_norm == view.y_norm;
             if matches_pending && view.seq > runtime.calibration.pointer_order {
                 runtime.calibration.pending_local_pointer = None;
+                runtime.calibration.pending_local_pointer_at = None;
                 runtime.calibration.pointer_order = view.seq;
                 runtime.calibration.pointer = active.then_some(view);
                 runtime.publish_calibration_status();
@@ -483,7 +487,7 @@ impl Runtime {
             end,
             revision,
         } = local;
-        if session == 0 || start >= end || end > 1000 {
+        if session == 0 || start >= end || end > 1000 || revision == 0 {
             return;
         }
         if !draft_range_valid(self, &seam, self.local, start, end) {
@@ -583,6 +587,7 @@ impl Runtime {
             self.calibration.pointer = Some(view);
         } else {
             self.calibration.pending_local_pointer = Some(view.clone());
+            self.calibration.pending_local_pointer_at = Some(Instant::now());
             self.calibration.pointer = Some(view);
         }
         self.publish_calibration_status();
@@ -756,7 +761,7 @@ impl Runtime {
         if !local_is_opener && peer != opener {
             return;
         }
-        if !local_is_opener && owner == self.local {
+        if !local_is_opener && owner == self.local && seq != 0 {
             // Our own endpoint is locally authoritative; an opener-forwarded
             // mirror must never rewrite or exhaust our local side revision.
             return;

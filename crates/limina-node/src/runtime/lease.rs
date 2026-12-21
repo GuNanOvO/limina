@@ -935,7 +935,6 @@ impl Runtime {
         )
         .await;
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn on_lease_claim_with_policy(
         &mut self,
@@ -1149,7 +1148,6 @@ impl Runtime {
         tracing::info!(target: "limina_node::runtime", peer = %hex(&peer.0), epoch, side = ?side, along, to_output, global_x, global_y, aligned, "input lease granted");
         self.refresh_runtime_status();
     }
-
     pub(super) fn on_lease_policy(
         &mut self,
         peer: PeerId,
@@ -1173,8 +1171,13 @@ impl Runtime {
             return;
         }
         self.edge_state.set_inbound_policy(peer, epoch, policy);
+        if let Some(pending) = self.edge_state.pending_remote_push.as_mut()
+            && pending.source == peer
+            && pending.epoch == epoch
+        {
+            pending.push.set_threshold(policy.edge_push_px());
+        }
     }
-
     pub(super) async fn on_lease_ack(
         &mut self,
         peer: PeerId,
@@ -1225,7 +1228,6 @@ impl Runtime {
             .saturating_sub(pending.deadline.saturating_duration_since(Instant::now()));
         self.commit_pending_lease(pending, elapsed).await;
     }
-
     pub(super) async fn on_lease_reject(
         &mut self,
         peer: PeerId,
