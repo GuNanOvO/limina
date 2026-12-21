@@ -1443,6 +1443,38 @@ impl Runtime {
                 }
                 self.on_mesh_message(peer, network, message).await
             }
+            MeshEvent::Rtt {
+                peer,
+                generation: event_generation,
+                srtt_ms,
+                rttvar_ms,
+                loss_hint,
+                ..
+            } => {
+                if event_generation < generation {
+                    return;
+                }
+                self.input_telemetry.mesh_rtt.insert(
+                    peer,
+                    (
+                        srtt_ms.round().clamp(0.0, u32::MAX as f64) as u32,
+                        rttvar_ms.round().clamp(0.0, u32::MAX as f64) as u32,
+                    ),
+                );
+                self.input_telemetry
+                    .rtt
+                    .entry(peer)
+                    .or_default()
+                    .observe_estimate(srtt_ms, rttvar_ms);
+                self.input_telemetry.mesh_loss.insert(
+                    peer,
+                    if loss_hint.is_finite() {
+                        loss_hint.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                );
+            }
             MeshEvent::HandshakeFailed {
                 peer,
                 network,
@@ -2690,7 +2722,9 @@ pub(super) async fn apply_network_snapshot(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .active()
         .map(ToOwned::to_owned);
-    if active.as_deref() != Some(network.as_str()) || !limina_mesh::validate_snapshot(&members) {
+    if active.as_deref() != Some(network.as_str())
+        || !limina_mesh::validate_snapshot_with_tombstones(&members, &incoming_removed_members)
+    {
         tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), active=?active, %network, "snapshot rejected by network/validation");
         record_snapshot_rejection(
             runtime,
@@ -3231,12 +3265,52 @@ impl Runtime {
                 global_x,
                 global_y,
                 aligned,
+                edge_push_px,
+                edge_dwell_ms,
+                corner_deadzone_px,
+                pointer_scale_milli,
             } => {
-                self.on_lease_claim(
-                    peer, target, source, epoch, side, along, to_output, global_x, global_y,
+                self.on_lease_claim_with_policy(
+                    peer,
+                    target,
+                    source,
+                    epoch,
+                    side,
+                    along,
+                    to_output,
+                    global_x,
+                    global_y,
                     aligned,
+                    PointerLeasePolicy {
+                        edge_push_px,
+                        edge_dwell_ms,
+                        corner_deadzone_px,
+                        pointer_scale_milli,
+                    },
                 )
                 .await
+            }
+            MeshMessage::LeasePolicy {
+                target,
+                source,
+                epoch,
+                edge_push_px,
+                edge_dwell_ms,
+                corner_deadzone_px,
+                pointer_scale_milli,
+            } => {
+                self.on_lease_policy(
+                    peer,
+                    target,
+                    source,
+                    epoch,
+                    PointerLeasePolicy {
+                        edge_push_px,
+                        edge_dwell_ms,
+                        corner_deadzone_px,
+                        pointer_scale_milli,
+                    },
+                );
             }
             MeshMessage::LeaseAck {
                 target,
@@ -3447,7 +3521,10 @@ impl Runtime {
                         .await
                 }
             }
-            MeshMessage::Ping | MeshMessage::Hello { .. } | MeshMessage::Reject { .. } => {}
+            MeshMessage::Ping { .. }
+            | MeshMessage::Pong { .. }
+            | MeshMessage::Hello { .. }
+            | MeshMessage::Reject { .. } => {}
         }
         dispatch::enforce_clipboard_gate(self);
     }

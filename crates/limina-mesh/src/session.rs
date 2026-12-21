@@ -46,31 +46,28 @@ struct Session {
     control: mpsc::Sender<MeshMessage>,
     bulk: mpsc::Sender<(u64, MeshMessage)>,
     udp_addr: Option<std::net::SocketAddr>,
-    udp_keys: Option<UdpKeys>,
+    udp_send_cipher: Option<udp::PacketCipher>,
+    udp_recv_cipher: Option<udp::PacketCipher>,
     udp_replay: udp::ReplayWindow,
     stop: oneshot::Sender<StopRequest>,
 }
 
-impl Session {
-    fn udp_send_key(&self) -> Option<[u8; 32]> {
-        self.udp_keys.map(|keys| {
-            if self.outgoing {
-                keys.client_to_server
-            } else {
-                keys.server_to_client
-            }
-        })
-    }
-
-    fn udp_recv_key(&self) -> Option<[u8; 32]> {
-        self.udp_keys.map(|keys| {
-            if self.outgoing {
-                keys.server_to_client
-            } else {
-                keys.client_to_server
-            }
-        })
-    }
+fn udp_ciphers(
+    keys: Option<UdpKeys>,
+    outgoing: bool,
+) -> (Option<udp::PacketCipher>, Option<udp::PacketCipher>) {
+    let Some(keys) = keys else {
+        return (None, None);
+    };
+    let (send_key, recv_key) = if outgoing {
+        (keys.client_to_server, keys.server_to_client)
+    } else {
+        (keys.server_to_client, keys.client_to_server)
+    };
+    (
+        Some(udp::PacketCipher::new(&send_key)),
+        Some(udp::PacketCipher::new(&recv_key)),
+    )
 }
 
 type Sessions = Arc<Mutex<HashMap<PeerId, Session>>>;
@@ -301,6 +298,7 @@ async fn install_session(
     {
         return None;
     }
+    let (udp_send_cipher, udp_recv_cipher) = udp_ciphers(udp_keys, outgoing);
     let (id, replaced) = {
         // Serialize id allocation + insertion with rotate_sessions so a
         // rotation barrier always sees every pre-rotation session.
@@ -328,7 +326,8 @@ async fn install_session(
                 control,
                 bulk,
                 udp_addr,
-                udp_keys,
+                udp_send_cipher,
+                udp_recv_cipher,
                 udp_replay: udp::ReplayWindow::default(),
                 stop,
             },
@@ -606,6 +605,82 @@ where
     }))
 }
 
+struct SessionRtt {
+    srtt_ms: f64,
+    rttvar_ms: f64,
+    samples: u32,
+    next_seq: u64,
+    pending: VecDeque<(u64, Instant)>,
+    pongs_received: u64,
+    pings_lost: u64,
+}
+
+impl Default for SessionRtt {
+    fn default() -> Self {
+        Self {
+            srtt_ms: 0.0,
+            rttvar_ms: 0.0,
+            samples: 0,
+            next_seq: 0,
+            pending: VecDeque::new(),
+            pongs_received: 0,
+            pings_lost: 0,
+        }
+    }
+}
+
+impl SessionRtt {
+    fn begin_ping(&mut self, now: Instant) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.pending.len() >= 8 && self.pending.pop_front().is_some() {
+            self.pings_lost = self.pings_lost.saturating_add(1);
+        }
+        self.pending.push_back((self.next_seq, now));
+        self.next_seq
+    }
+
+    fn loss_hint(&self) -> f64 {
+        let lost = self.pings_lost as f64;
+        let received = self.pongs_received as f64;
+        if lost + received == 0.0 {
+            0.0
+        } else {
+            (lost / (lost + received)).clamp(0.0, 1.0)
+        }
+    }
+
+    fn sample(&mut self, seq: u64, now: Instant) -> Option<(f64, f64)> {
+        let index = self
+            .pending
+            .iter()
+            .position(|(pending_seq, _)| *pending_seq == seq)?;
+        let (_, sent_at) = self.pending.remove(index)?;
+        let rtt = now.saturating_duration_since(sent_at).as_secs_f64() * 1000.0;
+        let rtt = rtt.clamp(0.0, 5_000.0);
+        if self.samples == 0 {
+            self.srtt_ms = rtt;
+            self.rttvar_ms = rtt / 2.0;
+        } else {
+            let delta = (self.srtt_ms - rtt).abs();
+            self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * delta;
+            self.srtt_ms = 0.875 * self.srtt_ms + 0.125 * rtt;
+        }
+        self.samples = self.samples.saturating_add(1);
+        self.pongs_received = self.pongs_received.saturating_add(1);
+        Some((self.srtt_ms, self.rttvar_ms))
+    }
+
+    fn read_timeout(&self) -> Duration {
+        if self.samples == 0 {
+            return Duration::from_secs(6);
+        }
+        let millis = (self.srtt_ms + 4.0 * self.rttvar_ms + 2_000.0)
+            .clamp(3_000.0, 12_000.0)
+            .round() as u64;
+        Duration::from_millis(millis)
+    }
+}
+
 struct WriterContext<'a> {
     peer: PeerId,
     session_id: u64,
@@ -613,6 +688,7 @@ struct WriterContext<'a> {
     clipboard_epoch: &'a AtomicU64,
     sessions: &'a Sessions,
     events: &'a mpsc::Sender<MeshEvent>,
+    rtt: &'a Arc<Mutex<SessionRtt>>,
 }
 
 async fn run_writer<W>(
@@ -667,7 +743,14 @@ async fn run_writer<W>(
                     Some(message) => Ok((message, true)),
                     None => Err(()),
                 },
-                _ = heartbeat.tick() => Ok((MeshMessage::Ping, false)),
+                _ = heartbeat.tick() => {
+                    let seq = ctx
+                        .rtt
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .begin_ping(Instant::now());
+                    Ok((MeshMessage::Ping { seq }, false))
+                }
             } {
                 Ok(value) => value,
                 Err(()) => break,
@@ -829,7 +912,7 @@ where
     // Bulk clipboard traffic must not sit in the control queue ahead of
     // keyboard/button events. It gets its own bounded lane below realtime
     // control and pointer frames.
-    let (bulk_tx, mut bulk_rx) = mpsc::channel::<(u64, MeshMessage)>(1024);
+    let (bulk_tx, mut bulk_rx) = mpsc::channel::<(u64, MeshMessage)>(4096);
     let (stop_tx, mut stop_rx) = oneshot::channel::<StopRequest>();
     let id = install_session(
         local,
@@ -866,6 +949,8 @@ where
     let write_events = events.clone();
     let write_network = network.to_owned();
     let write_clipboard_epoch = clipboard_epoch.clone();
+    let session_rtt = Arc::new(Mutex::new(SessionRtt::default()));
+    let write_rtt = session_rtt.clone();
     let (write_cancel_tx, mut write_cancel_rx) = oneshot::channel();
     let (write_stop_tx, mut write_stop_rx) = oneshot::channel::<()>();
     let mut write_task = tokio::spawn(async move {
@@ -876,6 +961,7 @@ where
             clipboard_epoch: write_clipboard_epoch.as_ref(),
             sessions: &write_sessions,
             events: &write_events,
+            rtt: &write_rtt,
         };
         run_writer(
             writer,
@@ -893,6 +979,10 @@ where
     let mut graceful_stop = false;
     let mut stop_done: Option<oneshot::Sender<()>> = None;
     loop {
+        let read_timeout = session_rtt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read_timeout();
         let read = tokio::select! {
             request = &mut stop_rx => {
                 if let Ok(request) = request {
@@ -905,7 +995,7 @@ where
                 tracing::warn!(peer = %hex(&peer.0), "mesh writer exited; closing read loop");
                 break;
             }
-            read = tokio::time::timeout(Duration::from_secs(6), read_line(&mut reader)) => read,
+            read = tokio::time::timeout(read_timeout, read_line(&mut reader)) => read,
         };
         let line = match read {
             Ok(Ok(Some(line))) => line,
@@ -936,24 +1026,51 @@ where
                 break;
             }
         };
-        if let MeshMessage::Reject {
-            code,
-            message: reason,
-            app_version,
-        } = message
-        {
-            tracing::warn!(peer = %hex(&peer.0), %reason, "mesh peer rejected the session");
-            emit_handshake_failure(&events, Some(peer), network, code, app_version).await;
-            break;
+        match message {
+            MeshMessage::Ping { seq } => {
+                let _ = reject_control.try_send(MeshMessage::Pong { seq });
+                continue;
+            }
+            MeshMessage::Pong { seq } => {
+                let mut rtt = session_rtt
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let measured = rtt
+                    .sample(seq, Instant::now())
+                    .map(|(srtt_ms, rttvar_ms)| (srtt_ms, rttvar_ms, rtt.loss_hint()));
+                drop(rtt);
+                if let Some((srtt_ms, rttvar_ms, loss_hint)) = measured {
+                    let _ = events.try_send(MeshEvent::Rtt {
+                        peer,
+                        network: network.to_owned(),
+                        generation: id,
+                        srtt_ms,
+                        rttvar_ms,
+                        loss_hint,
+                    });
+                }
+                continue;
+            }
+            MeshMessage::Reject {
+                code,
+                message: reason,
+                app_version,
+            } => {
+                tracing::warn!(peer = %hex(&peer.0), %reason, "mesh peer rejected the session");
+                emit_handshake_failure(&events, Some(peer), network, code, app_version).await;
+                break;
+            }
+            message => {
+                let _ = events
+                    .send(MeshEvent::Message {
+                        peer,
+                        network: network.to_owned(),
+                        message,
+                        generation: id,
+                    })
+                    .await;
+            }
         }
-        let _ = events
-            .send(MeshEvent::Message {
-                peer,
-                network: network.to_owned(),
-                message,
-                generation: id,
-            })
-            .await;
     }
     if graceful_stop {
         // Network switches tear down sessions after enqueueing final
@@ -994,62 +1111,28 @@ where
     Ok(StreamOutcome::Completed)
 }
 
-/// First UDP receive phase: lock the current session, copy its identity and
-/// receive key, then decrypt outside the lock.
-fn decrypt_udp_packet(
-    sessions: &Sessions,
-    peer: PeerId,
-    local: PeerId,
-    bytes: &[u8],
-) -> Option<(u64, udp::PointerDatagram)> {
-    let (session_id, recv_key) = {
-        let guard = sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let session = guard.get(&peer)?;
-        (session.id, session.udp_recv_key()?)
-    };
-    let packet = udp::open(&recv_key, bytes)?;
-    if packet.sender != peer.0 || packet.target != local.0 {
-        return None;
-    }
-    Some((session_id, packet))
-}
-
-/// Second UDP receive phase: re-lock, require the same session id that
-/// produced the key, and only then advance that session's replay window.
-fn commit_udp_packet(
-    sessions: &Sessions,
-    peer: PeerId,
-    session_id: u64,
-    packet: udp::PointerDatagram,
-) -> Option<udp::PointerDatagram> {
-    let mut guard = sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let session = guard.get_mut(&peer)?;
-    if session.id != session_id {
-        return None;
-    }
-    if !session.udp_replay.accept(packet.seq) {
-        return None;
-    }
-    Some(packet)
-}
-
-/// Decrypt one UDP pointer datagram against the current session identity and
-/// only then advance that session's replay window. The session id is checked
-/// again after decryption so a packet racing a reconnect can never poison the
-/// replacement session's replay window.
+/// Decrypt one UDP pointer datagram and advance the replay window under a
+/// single session lock. The cached cipher belongs to that exact session, so a
+/// reconnect can never mix keys or poison the replacement replay window.
 fn accept_udp_packet_with_generation(
     sessions: &Sessions,
     peer: PeerId,
     local: PeerId,
     bytes: &[u8],
 ) -> Option<(u64, udp::PointerDatagram)> {
-    let (session_id, packet) = decrypt_udp_packet(sessions, peer, local, bytes)?;
-    let packet = commit_udp_packet(sessions, peer, session_id, packet)?;
-    Some((session_id, packet))
+    let mut guard = sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let session = guard.get_mut(&peer)?;
+    let cipher = session.udp_recv_cipher.as_ref()?;
+    let packet = cipher.open(bytes)?;
+    if packet.sender != peer.0 || packet.target != local.0 {
+        return None;
+    }
+    if !session.udp_replay.accept(packet.seq) {
+        return None;
+    }
+    Some((session.id, packet))
 }
 
 #[cfg(test)]
@@ -1233,7 +1316,7 @@ async fn run_udp_receiver(
     network: Arc<Mutex<String>>,
     local: PeerId,
 ) {
-    let mut buffer = vec![0u8; 64 * 1024];
+    let mut buffer = [0u8; udp::MAX_DATAGRAM];
     let mut error_backoff = INITIAL_ERROR_BACKOFF;
     let mut error_logged: Option<Instant> = None;
     loop {
@@ -1670,6 +1753,7 @@ async fn handle_pointer_command(
     dial_notify: &Notify,
     events: &mpsc::Sender<MeshEvent>,
     network: &Arc<Mutex<String>>,
+    udp_buffer: &mut [u8],
 ) {
     let mesh_events = events;
     // Coalesce contiguous queued pointer batches without crossing a
@@ -1700,23 +1784,30 @@ async fn handle_pointer_command(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&target)
-        .map(|session| (session.id, session.udp_addr, session.udp_send_key()));
-    let Some((session_id, udp_addr, udp_key)) = session else {
+        .map(|session| {
+            let sealed = match (session.udp_addr, session.udp_send_cipher.as_ref()) {
+                (Some(addr), Some(cipher)) => cipher
+                    .seal_into(
+                        local.0,
+                        target.0,
+                        batch.epoch,
+                        batch.seq,
+                        &batch.events,
+                        udp_buffer,
+                    )
+                    .map(|len| (addr, len)),
+                _ => None,
+            };
+            (session.id, sealed)
+        });
+    let Some((session_id, sealed)) = session else {
         return;
     };
     let mut sent = false;
-    if let (Some(addr), Some(key)) = (udp_addr, udp_key) {
-        let packet = udp::PointerDatagram {
-            sender: local.0,
-            target: target.0,
-            epoch: batch.epoch,
-            seq: batch.seq,
-            events: batch.events.clone(),
-        };
-        if let Some(bytes) = udp::seal(&key, &packet) {
-            sent = send_udp_datagram(udp_socket, fallback_v4, fallback_v6, addr, &bytes).await;
-            tracing::trace!(%addr, bytes = bytes.len(), "pointer udp sent");
-        }
+    if let Some((addr, len)) = sealed {
+        let bytes = &udp_buffer[..len];
+        sent = send_udp_datagram(udp_socket, fallback_v4, fallback_v6, addr, bytes).await;
+        tracing::trace!(%addr, bytes = bytes.len(), "pointer udp sent");
     }
     if !sent {
         // This command lane is the serialization point for Input/LeaseRelease.
@@ -1773,6 +1864,7 @@ async fn run_command_loop(
     let mut pending_commands: VecDeque<Command> = VecDeque::new();
     let mut fallback_v4: Option<UdpSocket> = None;
     let mut fallback_v6: Option<UdpSocket> = None;
+    let mut udp_buffer = [0u8; udp::MAX_DATAGRAM];
     loop {
         let command = if let Some(command) = pending_commands.pop_front() {
             Some(command)
@@ -1901,6 +1993,7 @@ async fn run_command_loop(
                     &dial_notify,
                     &events,
                     &network,
+                    &mut udp_buffer,
                 )
                 .await;
             }
@@ -2320,7 +2413,8 @@ mod session_tests {
                 control,
                 bulk,
                 udp_addr: None,
-                udp_keys: None,
+                udp_send_cipher: None,
+                udp_recv_cipher: None,
                 udp_replay: udp::ReplayWindow::default(),
                 stop,
             }
@@ -2342,11 +2436,16 @@ mod session_tests {
         let peer = PeerId([0x11; 16]);
         let local = PeerId([0x22; 16]);
         let key = [0x44u8; 32];
+        let keys = UdpKeys {
+            client_to_server: key,
+            server_to_client: key,
+        };
         let make_session = |id: u64| {
             let (writer, _) = mpsc::channel(1);
             let (control, _) = mpsc::channel(1);
             let (bulk, _) = mpsc::channel(1);
             let (stop, _) = oneshot::channel();
+            let (udp_send_cipher, udp_recv_cipher) = udp_ciphers(Some(keys), true);
             Session {
                 id,
                 outgoing: true,
@@ -2354,10 +2453,8 @@ mod session_tests {
                 control,
                 bulk,
                 udp_addr: None,
-                udp_keys: Some(UdpKeys {
-                    client_to_server: key,
-                    server_to_client: key,
-                }),
+                udp_send_cipher,
+                udp_recv_cipher,
                 udp_replay: udp::ReplayWindow::default(),
                 stop,
             }
@@ -2386,27 +2483,15 @@ mod session_tests {
             ],
         };
         let bytes = udp::seal(&key, &packet).expect("seal");
-        // Decrypt against session 1, then reconnect to session 2 before the
-        // replay update. The delayed packet must not poison session 2's window.
         let (session_id, decoded) =
-            decrypt_udp_packet(&sessions, peer, local, &bytes).expect("decrypt old session");
+            accept_udp_packet_with_generation(&sessions, peer, local, &bytes)
+                .expect("accept old session");
         assert_eq!(session_id, 1);
+        assert_eq!(decoded.seq, 99);
         sessions
             .lock()
             .expect("sessions")
             .insert(peer, make_session(2));
-        assert!(
-            commit_udp_packet(&sessions, peer, session_id, decoded).is_none(),
-            "stale session id must not advance the replacement replay window"
-        );
-        {
-            let mut guard = sessions.lock().expect("sessions");
-            let session = guard.get_mut(&peer).expect("session");
-            assert!(
-                session.udp_replay.accept(packet.seq),
-                "new session replay window must still accept seq 99"
-            );
-        }
         let mut fresh = packet.clone();
         fresh.seq = 100;
         let fresh_bytes = udp::seal(&key, &fresh).expect("seal fresh");
@@ -3841,7 +3926,8 @@ mod session_tests {
                 control,
                 bulk,
                 udp_addr: None,
-                udp_keys: None,
+                udp_send_cipher: None,
+                udp_recv_cipher: None,
                 udp_replay: udp::ReplayWindow::default(),
                 stop,
             },
@@ -4049,6 +4135,7 @@ mod session_tests {
         let dial_notify = Notify::new();
         let (events_tx, mut events_rx) = mpsc::channel(4);
         let network = Arc::new(Mutex::new("net".to_owned()));
+        let mut udp_buffer = [0u8; udp::MAX_DATAGRAM];
         handle_pointer_command(
             stalled,
             InputBatch {
@@ -4070,6 +4157,7 @@ mod session_tests {
             &dial_notify,
             &events_tx,
             &network,
+            &mut udp_buffer,
         )
         .await;
         let request = tokio::time::timeout(Duration::from_secs(1), &mut stalled_stop)
@@ -4095,5 +4183,45 @@ mod session_tests {
         tokio::time::timeout(Duration::from_secs(1), dial_notify.notified())
             .await
             .expect("pointer fallback did not wake dialer");
+    }
+
+    #[test]
+    fn session_rtt_samples_pongs_and_clamps_read_timeout() {
+        let mut rtt = SessionRtt::default();
+        assert_eq!(rtt.read_timeout(), Duration::from_secs(6));
+        let start = Instant::now();
+        let seq = rtt.begin_ping(start);
+        let (srtt, rttvar) = rtt
+            .sample(seq, start + Duration::from_millis(40))
+            .expect("matching pong");
+        assert!((srtt - 40.0).abs() < 0.001);
+        assert!((rttvar - 20.0).abs() < 0.001);
+        assert_eq!(rtt.read_timeout(), Duration::from_secs(3));
+        assert!(rtt.sample(seq, start).is_none(), "duplicate pong ignored");
+        assert_eq!(rtt.loss_hint(), 0.0);
+        let mut lossy = SessionRtt::default();
+        for index in 0..9 {
+            lossy.begin_ping(start + Duration::from_secs(index));
+        }
+        assert!(
+            lossy.loss_hint() > 0.0,
+            "expired pending pings must feed the loss hint"
+        );
+
+        for index in 0..10 {
+            let sent = start + Duration::from_secs(index);
+            let seq = rtt.begin_ping(sent);
+            let latency = if index % 2 == 0 { 400 } else { 100 };
+            rtt.sample(seq, sent + Duration::from_millis(latency))
+                .expect("pong");
+        }
+        let timeout = rtt.read_timeout();
+        assert!(timeout >= Duration::from_secs(3));
+        assert!(timeout <= Duration::from_secs(12));
+        let mut extreme = SessionRtt::default();
+        let sent = Instant::now();
+        let seq = extreme.begin_ping(sent);
+        extreme.sample(seq, sent + Duration::from_secs(60));
+        assert_eq!(extreme.read_timeout(), Duration::from_secs(12));
     }
 }

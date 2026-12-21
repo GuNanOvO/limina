@@ -37,7 +37,7 @@ impl Command {
 
 /// Upper bound for control commands deferred while the command lane is full.
 /// Overflow is dropped with an error instead of growing without limit.
-const DEFERRED_COMMAND_QUEUE: usize = 2048;
+const DEFERRED_COMMAND_QUEUE: usize = 4096;
 
 #[derive(Default)]
 pub(crate) struct DeferredCommands {

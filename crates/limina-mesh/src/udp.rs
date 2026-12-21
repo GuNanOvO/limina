@@ -1,10 +1,10 @@
 //! Authenticated UDP pointer fast path.
-//! Only pointer motion (`EV_REL`) and frame markers (`EV_SYN`) are accepted.
-//! Keys are exported from the authenticated TLS session; keyboard, buttons,
-//! focus, and warp remain on the reliable TCP control stream.
+//! Only continuous pointer motion (`REL_X`/`REL_Y`) and frame markers
+//! (`EV_SYN`) are accepted. Discrete wheel events are reliable control-lane
+//! messages, and keys/buttons/focus/warp remain on the reliable TCP stream.
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use limina_proto::InputEvent;
 
 pub const UDP_PORT: u16 = 7383;
@@ -14,6 +14,12 @@ const HEADER_LEN: usize = 4 + 1 + 16 + 16 + 4 + 8 + 2;
 const TAG_LEN: usize = 16;
 const EVENT_LEN: usize = 8;
 const MAX_EVENTS: usize = 64;
+const MAX_PAYLOAD: usize = MAX_EVENTS * EVENT_LEN;
+/// Largest valid UDP datagram accepted by the fast path.
+pub const MAX_DATAGRAM: usize = HEADER_LEN + MAX_PAYLOAD + TAG_LEN;
+
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PointerDatagram {
@@ -24,42 +30,137 @@ pub struct PointerDatagram {
     pub events: Vec<InputEvent>,
 }
 
+/// Cached AEAD key schedule for one UDP direction. Constructing this when the
+/// TLS session is installed avoids rebuilding the ChaCha20 key schedule for
+/// every pointer datagram.
+pub struct PacketCipher {
+    cipher: ChaCha20Poly1305,
+}
+
+impl PacketCipher {
+    pub fn new(key: &[u8; 32]) -> Self {
+        Self {
+            cipher: ChaCha20Poly1305::new(Key::from_slice(key)),
+        }
+    }
+
+    /// Seal a pointer batch directly into `out` with no intermediate heap
+    /// allocations. Returns the number of bytes written.
+    pub fn seal_into(
+        &self,
+        sender: [u8; 16],
+        target: [u8; 16],
+        epoch: u32,
+        seq: u64,
+        events: &[InputEvent],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        if events.is_empty() || events.len() > MAX_EVENTS || !events.iter().all(is_pointer_event) {
+            return None;
+        }
+        let payload_len = events.len() * EVENT_LEN;
+        let total = HEADER_LEN + payload_len + TAG_LEN;
+        if out.len() < total {
+            return None;
+        }
+        let (header, rest) = out[..total].split_at_mut(HEADER_LEN);
+        let (payload, tag_slot) = rest.split_at_mut(payload_len);
+        header[0..4].copy_from_slice(&MAGIC);
+        header[4] = VERSION;
+        header[5..21].copy_from_slice(&sender);
+        header[21..37].copy_from_slice(&target);
+        header[37..41].copy_from_slice(&epoch.to_be_bytes());
+        header[41..49].copy_from_slice(&seq.to_be_bytes());
+        header[49..51].copy_from_slice(&(events.len() as u16).to_be_bytes());
+        for (slot, event) in payload
+            .as_chunks_mut::<EVENT_LEN>()
+            .0
+            .iter_mut()
+            .zip(events)
+        {
+            slot[0..2].copy_from_slice(&event.kind.to_be_bytes());
+            slot[2..4].copy_from_slice(&event.code.to_be_bytes());
+            slot[4..8].copy_from_slice(&event.value.to_be_bytes());
+        }
+        let nonce = nonce(sender, seq);
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), header, payload)
+            .ok()?;
+        tag_slot.copy_from_slice(&tag);
+        Some(total)
+    }
+
+    /// Authenticate and decode one datagram using the cached key schedule.
+    /// Plaintext is decrypted in a stack buffer; only the delivered event
+    /// vector is allocated.
+    pub fn open(&self, bytes: &[u8]) -> Option<PointerDatagram> {
+        if bytes.len() < HEADER_LEN + TAG_LEN || bytes[..4] != MAGIC || bytes[4] != VERSION {
+            return None;
+        }
+        let mut sender = [0u8; 16];
+        sender.copy_from_slice(&bytes[5..21]);
+        let mut target = [0u8; 16];
+        target.copy_from_slice(&bytes[21..37]);
+        let epoch = u32::from_be_bytes(bytes[37..41].try_into().ok()?);
+        let seq = u64::from_be_bytes(bytes[41..49].try_into().ok()?);
+        let count = u16::from_be_bytes(bytes[49..51].try_into().ok()?) as usize;
+        if count == 0 || count > MAX_EVENTS {
+            return None;
+        }
+        let payload_len = count * EVENT_LEN;
+        let expected = HEADER_LEN + payload_len + TAG_LEN;
+        if bytes.len() != expected {
+            return None;
+        }
+        let mut plaintext = [0u8; MAX_PAYLOAD];
+        plaintext[..payload_len].copy_from_slice(&bytes[HEADER_LEN..HEADER_LEN + payload_len]);
+        let mut tag = Tag::default();
+        tag.copy_from_slice(&bytes[HEADER_LEN + payload_len..]);
+        let nonce = nonce(sender, seq);
+        self.cipher
+            .decrypt_in_place_detached(
+                Nonce::from_slice(&nonce),
+                &bytes[..HEADER_LEN],
+                &mut plaintext[..payload_len],
+                &tag,
+            )
+            .ok()?;
+        let mut events = Vec::with_capacity(count);
+        for chunk in plaintext[..payload_len].as_chunks::<EVENT_LEN>().0 {
+            let event = InputEvent {
+                kind: u16::from_be_bytes(chunk[0..2].try_into().ok()?),
+                code: u16::from_be_bytes(chunk[2..4].try_into().ok()?),
+                value: i32::from_be_bytes(chunk[4..8].try_into().ok()?),
+            };
+            if !is_pointer_event(&event) {
+                return None;
+            }
+            events.push(event);
+        }
+        Some(PointerDatagram {
+            sender,
+            target,
+            epoch,
+            seq,
+            events,
+        })
+    }
+}
+
+#[cfg(test)]
 pub fn seal(key: &[u8; 32], packet: &PointerDatagram) -> Option<Vec<u8>> {
-    if packet.events.is_empty()
-        || packet.events.len() > MAX_EVENTS
-        || !packet.events.iter().all(is_pointer_event)
-    {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(HEADER_LEN + packet.events.len() * EVENT_LEN + TAG_LEN);
-    bytes.extend_from_slice(&MAGIC);
-    bytes.push(VERSION);
-    bytes.extend_from_slice(&packet.sender);
-    bytes.extend_from_slice(&packet.target);
-    bytes.extend_from_slice(&packet.epoch.to_be_bytes());
-    bytes.extend_from_slice(&packet.seq.to_be_bytes());
-    bytes.extend_from_slice(&(packet.events.len() as u16).to_be_bytes());
-    for event in &packet.events {
-        bytes.extend_from_slice(&event.kind.to_be_bytes());
-        bytes.extend_from_slice(&event.code.to_be_bytes());
-        bytes.extend_from_slice(&event.value.to_be_bytes());
-    }
-    let associated = bytes[..HEADER_LEN].to_vec();
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
-    let nonce = nonce(packet.sender, packet.seq);
-    let plaintext = &bytes[HEADER_LEN..];
-    let encrypted = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad: &associated,
-            },
-        )
-        .ok()?;
-    bytes.truncate(HEADER_LEN);
-    bytes.extend_from_slice(&encrypted);
-    Some(bytes)
+    let cipher = PacketCipher::new(key);
+    let mut buffer = [0u8; MAX_DATAGRAM];
+    let len = cipher.seal_into(
+        packet.sender,
+        packet.target,
+        packet.epoch,
+        packet.seq,
+        &packet.events,
+        &mut buffer,
+    )?;
+    Some(buffer[..len].to_vec())
 }
 
 pub fn sender(bytes: &[u8]) -> Option<([u8; 16], [u8; 16])> {
@@ -73,55 +174,9 @@ pub fn sender(bytes: &[u8]) -> Option<([u8; 16], [u8; 16])> {
     Some((sender, target))
 }
 
+#[cfg(test)]
 pub fn open(key: &[u8; 32], bytes: &[u8]) -> Option<PointerDatagram> {
-    if bytes.len() < HEADER_LEN + TAG_LEN || bytes[..4] != MAGIC || bytes[4] != VERSION {
-        return None;
-    }
-    let mut sender = [0u8; 16];
-    sender.copy_from_slice(&bytes[5..21]);
-    let mut target = [0u8; 16];
-    target.copy_from_slice(&bytes[21..37]);
-    let epoch = u32::from_be_bytes(bytes[37..41].try_into().ok()?);
-    let seq = u64::from_be_bytes(bytes[41..49].try_into().ok()?);
-    let count = u16::from_be_bytes(bytes[49..51].try_into().ok()?) as usize;
-    if count == 0 || count > MAX_EVENTS {
-        return None;
-    }
-    let expected = HEADER_LEN + count * EVENT_LEN + TAG_LEN;
-    if bytes.len() != expected {
-        return None;
-    }
-    let associated = &bytes[..HEADER_LEN];
-    let nonce = nonce(sender, seq);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
-    let plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &bytes[HEADER_LEN..],
-                aad: associated,
-            },
-        )
-        .ok()?;
-    let mut events = Vec::with_capacity(count);
-    for chunk in plaintext.as_chunks::<EVENT_LEN>().0 {
-        let event = InputEvent {
-            kind: u16::from_be_bytes(chunk[0..2].try_into().ok()?),
-            code: u16::from_be_bytes(chunk[2..4].try_into().ok()?),
-            value: i32::from_be_bytes(chunk[4..8].try_into().ok()?),
-        };
-        if !is_pointer_event(&event) {
-            return None;
-        }
-        events.push(event);
-    }
-    Some(PointerDatagram {
-        sender,
-        target,
-        epoch,
-        seq,
-        events,
-    })
+    PacketCipher::new(key).open(bytes)
 }
 
 fn nonce(sender: [u8; 16], seq: u64) -> [u8; 12] {
@@ -132,15 +187,17 @@ fn nonce(sender: [u8; 16], seq: u64) -> [u8; 12] {
 }
 
 fn is_pointer_event(event: &InputEvent) -> bool {
-    event.kind == 0 || event.kind == 2
+    event.kind == 0 || (event.kind == 2 && matches!(event.code, REL_X | REL_Y))
 }
 
-/// Replay protection for one peer and TLS session.
+/// Replay protection for one peer and TLS session. A 256-bit sliding window
+/// tolerates four times more out-of-order pointer traffic than the former
+/// 64-bit window.
 #[derive(Debug, Default)]
 pub struct ReplayWindow {
     initialized: bool,
     highest: u64,
-    seen: u64,
+    seen: [u64; 4],
 }
 
 impl ReplayWindow {
@@ -148,28 +205,44 @@ impl ReplayWindow {
         if !self.initialized {
             self.initialized = true;
             self.highest = seq;
-            self.seen = 1;
+            self.seen = [1, 0, 0, 0];
             return true;
         }
         if seq > self.highest {
             let shift = seq - self.highest;
-            self.seen = if shift >= 64 {
-                1
+            if shift >= 256 {
+                self.seen = [0; 4];
             } else {
-                (self.seen << shift) | 1
-            };
+                let word_shift = (shift / 64) as usize;
+                let bit_shift = (shift % 64) as u32;
+                let mut next = [0u64; 4];
+                for (index, word) in self.seen.into_iter().enumerate() {
+                    let destination = index + word_shift;
+                    if destination >= 4 {
+                        continue;
+                    }
+                    next[destination] |= word << bit_shift;
+                    if bit_shift > 0 && destination + 1 < 4 {
+                        next[destination + 1] |= word >> (64 - bit_shift);
+                    }
+                }
+                self.seen = next;
+            }
+            self.seen[0] |= 1;
             self.highest = seq;
             true
         } else {
             let distance = self.highest - seq;
-            if distance >= 64 {
+            if distance >= 256 {
                 return false;
             }
-            let bit = 1u64 << distance;
-            if self.seen & bit != 0 {
+            let word = (distance / 64) as usize;
+            let bit = (distance % 64) as u32;
+            let mask = 1u64 << bit;
+            if self.seen[word] & mask != 0 {
                 return false;
             }
-            self.seen |= bit;
+            self.seen[word] |= mask;
             true
         }
     }
@@ -208,6 +281,26 @@ mod tests {
     }
 
     #[test]
+    fn cached_cipher_seals_into_scratch_without_changing_wire_format() {
+        let key = [9u8; 32];
+        let cipher = PacketCipher::new(&key);
+        let packet = packet();
+        let mut buffer = [0u8; MAX_DATAGRAM];
+        let len = cipher
+            .seal_into(
+                packet.sender,
+                packet.target,
+                packet.epoch,
+                packet.seq,
+                &packet.events,
+                &mut buffer,
+            )
+            .expect("seal_into");
+        assert_eq!(buffer[..len], seal(&key, &packet).expect("seal"));
+        assert_eq!(cipher.open(&buffer[..len]).expect("open"), packet);
+    }
+
+    #[test]
     fn wrong_key_tamper_and_keyboard_are_rejected() {
         let key = [9u8; 32];
         let bytes = seal(&key, &packet()).expect("seal");
@@ -225,6 +318,23 @@ mod tests {
     }
 
     #[test]
+    fn wheel_events_are_reliable_not_pointer_fast_path() {
+        let key = [9u8; 32];
+        for code in [6, 7, 8, 11] {
+            let mut wheel = packet();
+            wheel.events = vec![InputEvent {
+                kind: 2,
+                code,
+                value: 1,
+            }];
+            assert!(
+                seal(&key, &wheel).is_none(),
+                "REL code {code} must use the reliable lane"
+            );
+        }
+    }
+
+    #[test]
     fn replay_window_rejects_duplicates_and_old_packets() {
         let mut replay = ReplayWindow::default();
         assert!(replay.accept(10));
@@ -235,6 +345,29 @@ mod tests {
         assert!(!replay.accept(10));
         assert!(replay.accept(100));
         assert!(!replay.accept(10));
+    }
+
+    #[test]
+    fn replay_window_accepts_two_hundred_reordered_packets() {
+        let mut replay = ReplayWindow::default();
+        assert!(replay.accept(500));
+        for seq in (301..=499).rev() {
+            assert!(replay.accept(seq), "reordered seq {seq} must be accepted");
+        }
+        for seq in 301..=500 {
+            assert!(!replay.accept(seq), "duplicate seq {seq} must be rejected");
+        }
+        assert_eq!(replay.highest, 500);
+    }
+
+    #[test]
+    fn replay_window_boundary_is_256_packets() {
+        let mut replay = ReplayWindow::default();
+        assert!(replay.accept(300));
+        assert!(replay.accept(45), "distance 255 is inside the window");
+        assert!(!replay.accept(44), "distance 256 is outside the window");
+        assert!(replay.accept(556));
+        assert!(!replay.accept(300), "old bit shifted out past 256");
     }
 
     #[test]

@@ -11,30 +11,43 @@ use crate::protocol::{MemberInfo, MeshMessage};
 
 pub(crate) const LINE_LIMIT: usize = 512 * 1024;
 const MAX_NETWORK_MEMBERS: usize = 64;
+/// Removed-member tombstones are shipped in every full snapshot. Keep the
+/// set bounded well below the 512 KiB line limit.
+pub const MAX_NETWORK_TOMBSTONES: usize = 128;
 
 pub(crate) fn coalesce_pointer_events(events: &[InputEvent]) -> Vec<InputEvent> {
-    use std::collections::BTreeMap;
-    let mut relative: BTreeMap<u16, i32> = BTreeMap::new();
+    // The unreliable pointer lane carries only REL_X/REL_Y. Keep the hot path
+    // allocation-free apart from the returned batch itself; preserve any
+    // unexpected event instead of silently dropping it.
+    let (mut dx, mut dy) = (0i32, 0i32);
+    let (mut saw_x, mut saw_y) = (false, false);
     let mut out = Vec::with_capacity(8);
     for event in events {
         match event.kind {
-            2 => {
-                let entry = relative.entry(event.code).or_insert(0);
-                *entry = entry.saturating_add(event.value);
+            2 if event.code == 0 => {
+                saw_x = true;
+                dx = dx.saturating_add(event.value);
+            }
+            2 if event.code == 1 => {
+                saw_y = true;
+                dy = dy.saturating_add(event.value);
             }
             0 => {}
-            _ => {
-                // Pointer batches should be pure REL/SYN, but preserve any
-                // unexpected event rather than silently losing it.
-                out.push(*event);
-            }
+            _ => out.push(*event),
         }
     }
-    for (code, value) in relative {
+    if saw_x {
         out.push(InputEvent {
             kind: 2,
-            code,
-            value,
+            code: 0,
+            value: dx,
+        });
+    }
+    if saw_y {
+        out.push(InputEvent {
+            kind: 2,
+            code: 1,
+            value: dy,
         });
     }
     if !out.is_empty() {
@@ -49,19 +62,23 @@ pub(crate) fn coalesce_pointer_events(events: &[InputEvent]) -> Vec<InputEvent> 
 
 pub(crate) fn reliable_message(message: &MeshMessage) -> bool {
     match message {
-        // Keys/buttons and output geometry must be reliable and ordered with
-        // lease releases; a dropped key-up leaves a stuck key on the target.
-        MeshMessage::Input { .. } | MeshMessage::Outputs { .. } => true,
-        MeshMessage::Ping => false,
+        // Keys/buttons, input acknowledgement, and output geometry must be
+        // reliable and ordered with lease releases; a dropped key-up leaves a
+        // stuck key on the target and a dropped ack falsely trips the watchdog.
+        MeshMessage::Input { .. }
+        | MeshMessage::Outputs { .. }
+        | MeshMessage::InputApplied { .. } => true,
+        MeshMessage::Ping { .. } | MeshMessage::Pong { .. } => false,
         MeshMessage::InputRejected { .. }
         | MeshMessage::LeaseClaim { .. }
+        | MeshMessage::LeasePolicy { .. }
         | MeshMessage::LeaseAck { .. }
         | MeshMessage::LeaseReject { .. }
         | MeshMessage::LeaseRelease { .. }
         | MeshMessage::LeaseReturn { .. }
         | MeshMessage::LeaseHandoff { .. }
         | MeshMessage::LeaseHandoffReject { .. } => true,
-        MeshMessage::InputApplied { .. } | MeshMessage::Heartbeat { .. } => false,
+        MeshMessage::Heartbeat { .. } => false,
         MeshMessage::NetworkClosed { .. }
         | MeshMessage::NetworkMemberPresence { .. }
         | MeshMessage::NetworkMemberLeft { .. }
@@ -80,6 +97,13 @@ pub(crate) fn reliable_message(message: &MeshMessage) -> bool {
 
 pub fn validate_snapshot(members: &[MemberInfo]) -> bool {
     members.len() <= MAX_NETWORK_MEMBERS
+}
+
+pub fn validate_snapshot_with_tombstones(
+    members: &[MemberInfo],
+    removed_members: &[PeerId],
+) -> bool {
+    validate_snapshot(members) && removed_members.len() <= MAX_NETWORK_TOMBSTONES
 }
 
 pub(crate) fn hello(
@@ -255,6 +279,12 @@ mod priority_tests {
             revision: 4,
             outputs: Vec::new(),
         }));
+        assert!(reliable_message(&MeshMessage::InputApplied {
+            target: "00".repeat(16),
+            source: "11".repeat(16),
+            epoch: 1,
+            seq: 3,
+        }));
     }
 
     #[test]
@@ -331,6 +361,16 @@ mod priority_tests {
             handoff_id: 11,
             reason: "not-current-target".to_owned(),
         }));
+    }
+
+    #[test]
+    fn snapshot_tombstones_are_bounded() {
+        let peer = limina_proto::PeerId([0x11; 16]);
+        let at_limit = vec![peer; super::MAX_NETWORK_TOMBSTONES];
+        assert!(super::validate_snapshot_with_tombstones(&[], &at_limit));
+        let mut over = at_limit;
+        over.push(peer);
+        assert!(!super::validate_snapshot_with_tombstones(&[], &over));
     }
 
     #[test]

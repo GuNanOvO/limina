@@ -130,6 +130,28 @@ impl Runtime {
             status.input_latency_samples = u32::try_from(latencies.len()).unwrap_or(u32::MAX);
             status.input_latency_p50_ms = percentile(&latencies, 50);
             status.input_latency_p99_ms = percentile(&latencies, 99);
+            let rtt_peer = self
+                .leases
+                .outbound()
+                .map(|lease| lease.target)
+                .or_else(|| {
+                    (self.focus_state.focus != self.local).then_some(self.focus_state.focus)
+                });
+            let mesh_rtt = rtt_peer.and_then(|peer| {
+                self.input_telemetry
+                    .mesh_rtt
+                    .get(&peer)
+                    .copied()
+                    .or_else(|| {
+                        let estimator = self.input_telemetry.rtt.get(&peer)?;
+                        Some((
+                            estimator.srtt_ms()?.round() as u32,
+                            estimator.rttvar_ms()?.round() as u32,
+                        ))
+                    })
+            });
+            status.mesh_rtt_ms = mesh_rtt.map(|(srtt, _)| srtt);
+            status.mesh_rttvar_ms = mesh_rtt.map(|(_, rttvar)| rttvar);
             status.local_name = Some(self.network.name.clone());
         }
     }
