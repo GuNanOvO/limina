@@ -29,10 +29,17 @@ Physical-hardware verification remains pending; QEMU lifecycle or
 secure-desktop smoke results are not physical-hardware verification.
 Weak-network simulations, coalescing/RTT unit tests, and architecture checks
 run in software only; they do not change any matrix row to hardware-verified.
-The desktop agent UI (light/dark themes, adaptive shortcut dialog, topology card
-clipping, staged pairing/cancel, and responsive status/IPC sync) is implemented
-and covered by unit/layout tests on Linux; live Wayland wheel feel and Windows
-rendering/DPI/scroll behavior remain hardware-unverified. The remote
+The desktop agent UI (light/dark themes with five semantic color roles, unified
+standard-height controls, the independent self-drawn shortcuts window with a
+compact fallback on small displays, topology card clipping, staged pairing and
+cancellation, the reorganized settings page with per-device pointer speed, and
+responsive status/IPC sync) is implemented and covered by unit/layout tests on
+Linux; live Wayland window decoration/focus behavior, wheel feel, and Windows
+rendering/DPI/scroll behavior remain hardware-unverified. The calibration
+overlay refinements (pixel-snapped laser rays, edge-docked vertex handles,
+selected-range fill, and the non-blocking guidance HUD) are covered by
+unit/layout tests; multi-output Wayland still uses the documented single-window
+fallback and live compositor behavior remains unverified. The remote
 edge-suppress toggle hint is an in-window toast in `limina-agent`, not
 guaranteed visible while the agent window is hidden or minimized to the tray.
 The default edge-suppress shortcut is `Ctrl+Alt+Shift+Pause` and can be changed

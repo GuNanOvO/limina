@@ -205,6 +205,9 @@ rmdir /usr/lib/limina 2>/dev/null || true
 rm -f /run/limina/control.sock /run/limina-helper/helper.sock 2>/dev/null || true
 rmdir /run/limina /run/limina-helper 2>/dev/null || true
 
+if [ -d /usr/share/doc/limina ]; then
+    remove_tree /usr/share/doc/limina
+fi
 if [ -d /usr/local/share/doc/limina ]; then
     remove_tree /usr/local/share/doc/limina
 fi

@@ -384,6 +384,8 @@ jobs:
             done < <(find release-staging/manifests -type f -print0)
           fi
           cp packaging/get-limina.sh release-assets/get-limina.sh
+          cp docs/RELEASE-VERIFICATION.md release-assets/RELEASE-VERIFICATION.md
+          test -f "release-assets/RELEASE-VERIFICATION.md"
           test -f "release-assets/limina_${version}_amd64.deb"
           test -f "release-assets/limina-${version}-1.x86_64.rpm"
           test -f "release-assets/limina-${version}-1-x86_64.pkg.tar.zst"
