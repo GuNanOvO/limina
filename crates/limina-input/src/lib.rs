@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use limina_proto::InputEvent as WireEvent;
 use limina_proto::keymap::modifier;
 
+pub mod coalesce;
 pub mod pointer;
 pub mod shortcuts;
 pub mod windows_convert;

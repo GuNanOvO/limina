@@ -58,7 +58,7 @@ pub(crate) struct HelperSession {
     client: HelperClient,
     pub(super) captured: bool,
     pub(super) capture_requested: bool,
-    pub(super) events: Option<mpsc::Receiver<InputEvent>>,
+    pub(super) events: Option<mpsc::Receiver<Vec<InputEvent>>>,
     pub(super) control_events: Option<mpsc::Receiver<HelperEvent>>,
     pending_apply: Vec<InputEvent>,
     deferred_command: Option<HelperCommand>,

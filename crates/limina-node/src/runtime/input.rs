@@ -128,7 +128,7 @@ fn pure_pointer_batch(events: &[InputEvent]) -> bool {
     !events.is_empty()
         && events
             .iter()
-            .all(|event| event.kind == 0 || event.kind == 2)
+            .all(|event| event.kind == 0 || (event.kind == 2 && matches!(event.code, 0 | 1)))
 }
 
 /// Global coordinate where the pointer leaves a local output through
@@ -284,6 +284,7 @@ fn return_warp_entry(
         };
         Some(origin + source_coordinate.round() as i32)
     });
+    let has_calibration = calibrated.is_some();
     let perpendicular = calibrated.unwrap_or(perpendicular);
     let (source_start, source_end) = match source_side {
         Side::Left | Side::Right => (
@@ -295,9 +296,10 @@ fn return_warp_entry(
             source_node_x + source_output.x + i32::from(source_output.width),
         ),
     };
-    let mapped = if aligned {
-        // Aligned topology uses one logical canvas: the crossing coordinate
-        // maps directly onto the source output's edge.
+    let mapped = if aligned || has_calibration {
+        // Aligned topology and explicit seam calibration already express the
+        // crossing in source-global coordinates; only uncalibrated unaligned
+        // topology needs the proportional fallback mapping.
         perpendicular.clamp(source_start, source_end)
     } else {
         target_global
@@ -534,10 +536,92 @@ fn absolute_warp_for(
     crate::helper_bridge::physical_absolute_warp_position(side, along, output_id, &outputs, entry)
 }
 
+fn peer_scale_key<'a>(peer: &[u8; 16], buffer: &'a mut [u8; 32]) -> &'a str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (index, byte) in peer.iter().enumerate() {
+        buffer[index * 2] = HEX[usize::from(byte >> 4)];
+        buffer[index * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+    }
+    std::str::from_utf8(&buffer[..]).unwrap_or("")
+}
+
 impl Runtime {
+    pub(super) fn inbound_policy_for(
+        &self,
+        source: PeerId,
+        epoch: u64,
+    ) -> Option<PointerLeasePolicy> {
+        let now = Self::now_ms();
+        let lease = self.leases.inbound_for(source)?;
+        if lease.epoch != epoch || lease.is_expired(now) {
+            return None;
+        }
+        self.edge_state.inbound_policy(source, epoch)
+    }
+
+    pub(super) fn inbound_policy_for_lease(&self, source: PeerId) -> Option<PointerLeasePolicy> {
+        let lease = self.leases.inbound_for(source)?;
+        self.inbound_policy_for(source, lease.epoch)
+    }
+
+    pub(super) fn operator_pointer_policy(&self, target: PeerId) -> PointerLeasePolicy {
+        let mut key_buffer = [0u8; 32];
+        let key = peer_scale_key(&target.0, &mut key_buffer);
+        let default_milli = (self.settings.pointer_scale * 1000.0)
+            .round()
+            .clamp(200.0, 5000.0) as u16;
+        let pointer_scale_milli = self
+            .settings
+            .peer_pointer_scales
+            .get(key)
+            .copied()
+            .unwrap_or(default_milli)
+            .clamp(200, 5000);
+        PointerLeasePolicy {
+            edge_push_px: Some(self.settings.edge_push_px),
+            edge_dwell_ms: Some(self.settings.edge_dwell_ms),
+            corner_deadzone_px: Some(self.settings.corner_deadzone_px),
+            pointer_scale_milli: Some(pointer_scale_milli),
+        }
+    }
+
+    pub(super) async fn send_lease_policy(&self, target: PeerId, epoch: u64) {
+        let policy = self.operator_pointer_policy(target);
+        self.mesh
+            .send(
+                target,
+                MeshMessage::LeasePolicy {
+                    target: hex(&target.0),
+                    source: hex(&self.local.0),
+                    epoch,
+                    edge_push_px: policy.edge_push_px,
+                    edge_dwell_ms: policy.edge_dwell_ms,
+                    corner_deadzone_px: policy.corner_deadzone_px,
+                    pointer_scale_milli: policy.pointer_scale_milli,
+                },
+            )
+            .await;
+    }
+
     pub(super) fn apply_peer_pointer_scale(&mut self, source: PeerId, events: &mut [InputEvent]) {
-        let key = hex(&source.0);
-        let Some(milli) = self.settings.peer_pointer_scales.get(&key).copied() else {
+        // The active lease carries the source-owned multiplier resolved for
+        // this target. Use it exclusively so receiver-local settings cannot
+        // double-scale the pointer or make source-side changes invisible.
+        let leased_milli = self
+            .inbound_policy_for_lease(source)
+            .map(PointerLeasePolicy::pointer_scale_milli);
+        if let Some(milli) = leased_milli {
+            let scale = f64::from(milli) / 1000.0;
+            let scaler = self.peer_pointer_scalers.entry(source).or_default();
+            if (scaler.scale() - scale).abs() > f64::EPSILON {
+                scaler.set_scale(scale);
+            }
+            scaler.apply(events);
+            return;
+        }
+        let mut key_buffer = [0u8; 32];
+        let key = peer_scale_key(&source.0, &mut key_buffer);
+        let Some(milli) = self.settings.peer_pointer_scales.get(key).copied() else {
             self.pointer_scaler.apply(events);
             return;
         };
@@ -559,6 +643,26 @@ impl Runtime {
         let Some(pending) = self.edge_state.pending_edge.take() else {
             return;
         };
+        let remote = self
+            .edge_state
+            .pending_remote_dwell
+            .take()
+            .filter(|(own_token, _, _)| *own_token == token);
+        if let Some((_, source, epoch)) = remote {
+            let now = Self::now_ms();
+            let still_active = self
+                .leases
+                .inbound_for(source)
+                .is_some_and(|lease| lease.epoch == epoch && !lease.is_expired(now));
+            if !still_active {
+                let _ = pending.reply.send(Reply::coded(
+                    ReplyCode::EdgeDwellCancelled,
+                    "remote edge dwell lease is no longer active",
+                ));
+                self.reset_helper_edge_latch(pending.helper_edge);
+                return;
+            }
+        }
         self.on_edge_command(
             pending.output,
             pending.side,
@@ -590,10 +694,13 @@ impl Runtime {
         self.edge_state.entry_edge = entry;
         self.edge_state.entry_edge_armed = false;
         self.edge_state.entry_edge_source = entry.map(|_| source);
+        self.edge_state.entry_edge_inward_px = 0;
         if let Some(edge) = entry {
             self.edge_state.entry_edges.insert(source, (edge, false));
+            self.edge_state.entry_edges_inward.insert(source, 0);
         } else {
             self.edge_state.entry_edges.remove(&source);
+            self.edge_state.entry_edges_inward.remove(&source);
         }
         let Some(side) = side else {
             self.edge_state.clear_warp_state();
@@ -683,8 +790,9 @@ impl Runtime {
             },
         )
         .await;
+        let warp_timeout = self.peer_ack_timeout(source, WARP_PENDING_TIMEOUT);
         self.edge_state
-            .arm_warp(warp_generation, warp_epoch, queued);
+            .arm_warp(warp_generation, warp_epoch, queued, warp_timeout);
         if queued {
             self.edge_state.warp_source = Some(source);
             self.edge_state.last_warp = Some((Instant::now(), side.to_owned(), warp_generation));
@@ -760,8 +868,9 @@ impl Runtime {
             },
         )
         .await;
+        let warp_timeout = self.peer_ack_timeout(target, WARP_PENDING_TIMEOUT);
         self.edge_state
-            .arm_warp(warp_generation, warp_epoch, queued);
+            .arm_warp(warp_generation, warp_epoch, queued, warp_timeout);
         if queued {
             self.edge_state.warp_source = Some(target);
             self.edge_state.last_warp = Some((Instant::now(), side, warp_generation));
@@ -845,13 +954,17 @@ impl Runtime {
             pending.peer == peer && pending.epoch == epoch && pending.seq <= seq
         });
         if acknowledged && let Some(pending) = self.pending_input_ack.take() {
-            self.input_telemetry.latency.push_back(
-                pending
-                    .sent_at
-                    .elapsed()
-                    .as_millis()
-                    .min(u128::from(u32::MAX)) as u32,
-            );
+            let elapsed_ms = pending
+                .sent_at
+                .elapsed()
+                .as_millis()
+                .min(u128::from(u32::MAX)) as u32;
+            self.input_telemetry
+                .rtt
+                .entry(peer)
+                .or_default()
+                .sample(f64::from(elapsed_ms));
+            self.input_telemetry.latency.push_back(elapsed_ms);
             if self.input_telemetry.latency.len() > 256 {
                 self.input_telemetry.latency.pop_front();
             }
@@ -992,7 +1105,14 @@ impl Runtime {
             // after the initial 80 ms guard has expired.
             self.edge_state.edge_suppressed_until =
                 Some(Instant::now() + Duration::from_millis(80));
-            self.edge_state.refresh_warp_deadline(warp_generation);
+            let timeout = self
+                .edge_state
+                .warp_source
+                .map_or(WARP_PENDING_TIMEOUT, |source| {
+                    self.peer_ack_timeout(source, WARP_PENDING_TIMEOUT)
+                });
+            self.edge_state
+                .refresh_warp_deadline(warp_generation, timeout);
         }
     }
 
@@ -1043,6 +1163,7 @@ impl Runtime {
         if early.is_empty() {
             return;
         }
+        self.apply_peer_pointer_scale(source, &mut early);
         if self.edge_state.warp_pending {
             let room = 2048usize.saturating_sub(self.edge_state.deferred_pointer.len());
             self.edge_state
@@ -1069,7 +1190,16 @@ impl Runtime {
             Side::Left | Side::Right => height,
             Side::Top | Side::Bottom => width,
         });
-        in_corner_deadzone(along, extent, self.settings.corner_deadzone_px)
+        let deadzone_px = if self.remote_pointer_attributed() {
+            self.edge_state
+                .active_inbound_lease_for_edge(&self.leases, Self::now_ms())
+                .and_then(|lease| self.inbound_policy_for(lease.source, lease.epoch))
+                .map(|policy| policy.corner_deadzone_px(self.settings.corner_deadzone_px))
+                .unwrap_or(self.settings.corner_deadzone_px)
+        } else {
+            self.settings.corner_deadzone_px
+        };
+        in_corner_deadzone(along, extent, deadzone_px)
     }
 
     pub(super) async fn on_local_activity(&mut self, key: bool) {
@@ -1077,6 +1207,15 @@ impl Runtime {
             // Pointer activity from a local device overrides remote-edge
             // attribution even when it does not preempt the inbound lease.
             self.last_local_pointer_at = Some(Instant::now());
+            if self.edge_state.pending_remote_push.is_some() {
+                self.cancel_pending_remote_push(Reply::coded(
+                    ReplyCode::EdgeDwellCancelled,
+                    "local pointer activity",
+                ));
+            }
+            if self.edge_state.pending_remote_dwell.is_some() {
+                self.cancel_pending_edge();
+            }
         }
         // A local pointer frame that lands while a remote handoff is waiting
         // for its source is ambiguous: the compositor Edge may have come from
@@ -1139,6 +1278,7 @@ impl Runtime {
     }
 
     pub(super) fn cancel_pending_edge(&mut self) {
+        self.edge_state.pending_remote_dwell = None;
         if let Some(pending) = self.edge_state.pending_edge.take() {
             let _ = pending.reply.send(Reply::coded(
                 ReplyCode::EdgeDwellCancelled,
@@ -1147,6 +1287,10 @@ impl Runtime {
             self.reset_helper_edge_latch(pending.helper_edge);
         }
         self.cancel_pending_push(Reply::coded(
+            ReplyCode::EdgeDwellCancelled,
+            "edge dwell cancelled",
+        ));
+        self.cancel_pending_remote_push(Reply::coded(
             ReplyCode::EdgeDwellCancelled,
             "edge dwell cancelled",
         ));
@@ -1164,6 +1308,10 @@ impl Runtime {
             self.cancel_pending_edge();
         }
         self.cancel_pending_push(Reply::coded(
+            ReplyCode::EdgeDwellCancelled,
+            "pointer left the edge",
+        ));
+        self.cancel_pending_remote_push(Reply::coded(
             ReplyCode::EdgeDwellCancelled,
             "pointer left the edge",
         ));
@@ -1305,7 +1453,30 @@ impl Runtime {
             self.last_remote_pointer_at = Some(Instant::now());
             self.edge_state.last_remote_pointer_source = Some(source);
         }
-        self.observe_inbound_motion(source, &events);
+        let remote_button_pressed_in_batch = events.iter().any(|event| {
+            event.kind == 1 && limina_input::is_button(event.code) && event.value != 0
+        });
+        if remote_button_pressed_in_batch && self.edge_state.pending_remote_push.is_some() {
+            self.cancel_pending_remote_push(Reply::coded(
+                ReplyCode::EdgeSuppressed,
+                "remote mouse button is down",
+            ));
+        }
+        let remote_dwell_matches = self
+            .edge_state
+            .pending_remote_dwell
+            .is_some_and(|(_, owner, own_epoch)| owner == source && own_epoch == lease.epoch);
+        if remote_dwell_matches
+            && (remote_button_pressed_in_batch || events.iter().any(is_pointer_motion))
+        {
+            self.cancel_pending_edge();
+        }
+        if self
+            .observe_remote_push_motion(source, lease.epoch, &events)
+            .await
+        {
+            return;
+        }
         self.leases
             .refresh_inbound(source, lease.epoch, now, LEASE_TTL_MS);
         self.clear_rejection();
@@ -1325,6 +1496,7 @@ impl Runtime {
         }
         let mut events = self.shortcut_filter.filter(source, &events);
         self.apply_peer_pointer_scale(source, &mut events);
+        self.observe_inbound_motion(source, &events);
         if self.edge_state.warp_pending
             && events
                 .iter()
@@ -1349,6 +1521,20 @@ impl Runtime {
             }
             let lock_triggered = lock_chord_trigger(self.inbound_held.get(&source), &events);
             self.observe_inbound_held(source, &events);
+            let remote_buttons_held = self
+                .inbound_held
+                .get(&source)
+                .is_some_and(|held| held.buttons().next().is_some());
+            if remote_buttons_held && self.edge_state.pending_remote_push.is_some() {
+                self.cancel_pending_remote_push(Reply::coded(
+                    ReplyCode::EdgeSuppressed,
+                    "remote mouse button is down",
+                ));
+            }
+            if !remote_buttons_held && self.edge_state.helper_edge_held {
+                self.edge_state.helper_edge_held = false;
+                self.reset_helper_edge_latch(true);
+            }
             let sas_triggered = prepare_remote_sas(self, source);
             let chord_held = self.inbound_held.get(&source).is_some_and(lock_chord_held);
             let send_lock = remote_lock_should_send(
@@ -1404,6 +1590,12 @@ impl Runtime {
         }
     }
 
+    pub(super) async fn on_input_batch(&mut self, events: Vec<InputEvent>) {
+        for event in events {
+            self.on_input_event(event).await;
+        }
+    }
+
     pub(super) async fn on_input_event(&mut self, event: InputEvent) {
         if event.kind == 2 && self.edge_state.pending_edge.is_some() {
             self.cancel_pending_edge();
@@ -1448,6 +1640,8 @@ impl Runtime {
             self.stop_outbound().await;
         }
         if let Some(lease) = outbound {
+            let target = lease.target;
+            let lease_epoch = lease.epoch;
             if suppress::filter_local_events(self, &mut events) {
                 suppress::toggle_remote_target(self).await;
             }
@@ -1480,9 +1674,20 @@ impl Runtime {
                 return;
             }
             self.leases
-                .refresh_outbound(lease.target, lease.epoch, Self::now_ms(), LEASE_TTL_MS);
+                .refresh_outbound(target, lease_epoch, Self::now_ms(), LEASE_TTL_MS);
+            let pointer_only = pointer_only_events(&events);
+            if !pointer_only {
+                // A key, button, or wheel frame flushes accumulated motion
+                // before the discrete event so wire order is preserved with
+                // zero coalescing wait for the discrete input itself.
+                self.flush_outbound_pointer(true, target, lease_epoch).await;
+            }
             if self.input_telemetry.seq_awaiting_session {
                 buffer_rotation_events(self, events);
+                return;
+            }
+            if pointer_only {
+                self.queue_outbound_pointer(target, lease_epoch, &events);
                 return;
             }
             let Some(seq) = next_input_sequence(self) else {
@@ -1492,34 +1697,20 @@ impl Runtime {
                 send_local_helper_batch(self, events).await;
                 return;
             };
-            let pointer_only = pointer_only_events(&events);
-            if !pointer_only && !events.is_empty() {
-                self.note_outbound_input(lease.target, lease.epoch, seq);
+            if !events.is_empty() {
+                self.note_outbound_input(target, lease_epoch, seq);
             }
-            if pointer_only {
-                self.mesh
-                    .send_pointer(
-                        lease.target,
-                        InputBatch {
-                            epoch: lease.epoch as u32,
-                            seq,
-                            events,
-                        },
-                    )
-                    .await;
-            } else {
-                self.mesh
-                    .send(
-                        lease.target,
-                        MeshMessage::Input {
-                            source: hex(&self.local.0),
-                            epoch: lease.epoch as u32,
-                            seq,
-                            events,
-                        },
-                    )
-                    .await;
-            }
+            self.mesh
+                .send(
+                    target,
+                    MeshMessage::Input {
+                        source: hex(&self.local.0),
+                        epoch: lease_epoch as u32,
+                        seq,
+                        events,
+                    },
+                )
+                .await;
             return;
         }
         // Local physical input is never filtered by `blocked_shortcuts`; the
@@ -1531,6 +1722,112 @@ impl Runtime {
         send_local_helper_batch(self, events).await;
     }
 
+    fn queue_outbound_pointer(&mut self, target: PeerId, epoch: u64, events: &[InputEvent]) {
+        if self
+            .input_telemetry
+            .pointer_owner
+            .is_some_and(|(owner_target, owner_epoch)| {
+                owner_target != target || owner_epoch != epoch
+            })
+        {
+            self.input_telemetry.pointer.clear();
+        }
+        let rttvar_ms = self
+            .input_telemetry
+            .rtt
+            .get(&target)
+            .and_then(|estimator| estimator.rttvar_ms())
+            .unwrap_or(0.0);
+        let loss_hint = self
+            .input_telemetry
+            .mesh_loss
+            .get(&target)
+            .copied()
+            .unwrap_or(0.0);
+        self.input_telemetry
+            .pointer
+            .set_link_stats(rttvar_ms, loss_hint);
+        self.input_telemetry.pointer.push(events, Instant::now());
+        self.input_telemetry.pointer_owner = Some((target, epoch));
+    }
+
+    async fn flush_outbound_pointer(&mut self, immediate: bool, target: PeerId, epoch: u64) {
+        let Some((owner_target, owner_epoch)) = self.input_telemetry.pointer_owner else {
+            self.input_telemetry.pointer.clear();
+            return;
+        };
+        if owner_target != target || owner_epoch != epoch {
+            self.input_telemetry.pointer.clear();
+            self.input_telemetry.pointer_owner = None;
+            return;
+        }
+        if !self
+            .outbound_active()
+            .is_some_and(|lease| lease.target == target && lease.epoch == epoch)
+            || !self.network.connected.contains(&target)
+        {
+            self.input_telemetry.pointer.clear();
+            self.input_telemetry.pointer_owner = None;
+            return;
+        }
+        let now = Instant::now();
+        let events = if immediate {
+            self.input_telemetry.pointer.flush_now(now)
+        } else {
+            self.input_telemetry.pointer.due(now)
+        };
+        let Some(events) = events else {
+            if !self.input_telemetry.pointer.has_pending() {
+                self.input_telemetry.pointer_owner = None;
+            }
+            return;
+        };
+        if self.input_telemetry.seq_awaiting_session {
+            buffer_rotation_events(self, events);
+            self.input_telemetry.pointer_owner = None;
+            return;
+        }
+        let Some(seq) = next_input_sequence(self) else {
+            begin_input_sequence_rotation(self).await;
+            buffer_rotation_events(self, events);
+            self.input_telemetry.pointer_owner = None;
+            return;
+        };
+        self.mesh
+            .send_pointer(
+                target,
+                InputBatch {
+                    epoch: epoch as u32,
+                    seq,
+                    events,
+                },
+            )
+            .await;
+        if !self.input_telemetry.pointer.has_pending() {
+            self.input_telemetry.pointer_owner = None;
+        }
+    }
+
+    pub(super) async fn on_pointer_flush(&mut self) {
+        if let Some((target, epoch)) = self.input_telemetry.pointer_owner {
+            self.flush_outbound_pointer(false, target, epoch).await;
+        } else {
+            self.input_telemetry.pointer.clear();
+        }
+    }
+
+    pub(super) fn peer_ack_timeout(&self, peer: PeerId, floor: Duration) -> Duration {
+        let floor_ms = u64::try_from(floor.as_millis()).unwrap_or(u64::MAX);
+        let adaptive = self
+            .input_telemetry
+            .rtt
+            .get(&peer)
+            .map_or(floor_ms, |estimator| {
+                estimator.ack_timeout_ms(50.0, floor_ms, 3_000)
+            });
+        Duration::from_millis(adaptive)
+    }
+
     pub(super) fn note_outbound_input(&mut self, peer: PeerId, epoch: u64, seq: u64) {
         if !self
             .session_state
@@ -1540,12 +1837,32 @@ impl Runtime {
             self.pending_input_ack = None;
             return;
         }
+        // Keep the earliest unacknowledged sequence and its original deadline.
+        // Continuous typing must not push the watchdog deadline forward and
+        // keep a black-holed target alive indefinitely.
+        if self
+            .pending_input_ack
+            .as_ref()
+            .is_some_and(|pending| pending.peer == peer && pending.epoch == epoch)
+        {
+            return;
+        }
         let sent_at = Instant::now();
+        let configured = self.settings.watchdog_timeout_ms;
+        let rtt_ms = self
+            .input_telemetry
+            .rtt
+            .get(&peer)
+            .map_or(configured, |estimator| {
+                estimator
+                    .ack_timeout_ms(50.0, configured, 3_000)
+                    .max(configured)
+            });
         self.pending_input_ack = Some(PendingInputAck {
             peer,
             epoch,
             seq,
-            deadline: sent_at + Duration::from_millis(self.settings.watchdog_timeout_ms),
+            deadline: sent_at + Duration::from_millis(rtt_ms),
             sent_at,
         });
     }
@@ -1672,7 +1989,15 @@ impl Runtime {
             if *armed {
                 return;
             }
-            if entry_motion_arms(*edge, events) {
+            let edge = *edge;
+            let delta = entry_motion_inward(edge, events);
+            let total = self
+                .edge_state
+                .entry_edges_inward
+                .entry(source)
+                .or_default();
+            *total = total.saturating_add(delta).max(0);
+            if *total >= ENTRY_EDGE_ARM_DISTANCE_PX {
                 *armed = true;
                 if self.edge_state.entry_edge_source == Some(source) {
                     self.edge_state.entry_edge_armed = true;
@@ -1686,7 +2011,13 @@ impl Runtime {
         let Some(edge) = self.edge_state.entry_edge else {
             return;
         };
-        if entry_motion_arms(edge, events) {
+        let delta = entry_motion_inward(edge, events);
+        self.edge_state.entry_edge_inward_px = self
+            .edge_state
+            .entry_edge_inward_px
+            .saturating_add(delta)
+            .max(0);
+        if self.edge_state.entry_edge_inward_px >= ENTRY_EDGE_ARM_DISTANCE_PX {
             self.edge_state.entry_edge_armed = true;
         }
     }
@@ -1724,7 +2055,7 @@ impl Runtime {
         if events.len() > 64
             || events
                 .iter()
-                .any(|event| event.kind != 0 && event.kind != 2)
+                .any(|event| !(event.kind == 0 || (event.kind == 2 && matches!(event.code, 0 | 1))))
         {
             self.reject_input(peer, epoch, pointer_seq, RejectReason::InvalidInput)
                 .await;
@@ -1757,6 +2088,12 @@ impl Runtime {
         self.last_remote_pointer_at = Some(Instant::now());
         self.edge_state.last_remote_pointer_source = Some(peer);
         let mut events = events;
+        if self
+            .observe_remote_push_motion(peer, lease.epoch, &events)
+            .await
+        {
+            return;
+        }
         self.apply_peer_pointer_scale(peer, &mut events);
         self.observe_inbound_motion(peer, &events);
         self.leases
