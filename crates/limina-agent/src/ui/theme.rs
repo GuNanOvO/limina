@@ -198,15 +198,20 @@ pub(crate) struct ThemeTokens {
     pub(crate) ink: egui::Color32,
     pub(crate) muted: egui::Color32,
     pub(crate) accent: egui::Color32,
+    pub(crate) accent_hover: egui::Color32,
     pub(crate) accent_dark: egui::Color32,
     pub(crate) accent_soft: egui::Color32,
     pub(crate) selection_bg: egui::Color32,
     pub(crate) on_accent: egui::Color32,
     pub(crate) error: egui::Color32,
     pub(crate) error_soft: egui::Color32,
+    pub(crate) warning: egui::Color32,
+    pub(crate) warning_soft: egui::Color32,
     pub(crate) success: egui::Color32,
+    pub(crate) success_soft: egui::Color32,
     pub(crate) divider: egui::Color32,
     pub(crate) border: egui::Color32,
+    pub(crate) hover_border: egui::Color32,
     pub(crate) dot_grid: egui::Color32,
     pub(crate) scrim: egui::Color32,
     pub(crate) focus_ring: egui::Color32,
@@ -223,24 +228,29 @@ impl ThemeTokens {
         canvas: egui::Color32::from_rgb(250, 251, 253),
         topbar: egui::Color32::from_rgb(255, 255, 255),
         card: egui::Color32::from_rgb(255, 255, 255),
-        hover: egui::Color32::from_rgb(245, 238, 241),
+        hover: egui::Color32::from_rgb(240, 242, 245),
         ink: egui::Color32::from_rgb(17, 17, 17),
         muted: egui::Color32::from_rgb(88, 82, 85),
         accent: egui::Color32::from_rgb(199, 90, 107),
+        accent_hover: egui::Color32::from_rgb(214, 112, 128),
         accent_dark: egui::Color32::from_rgb(158, 53, 71),
         accent_soft: egui::Color32::from_rgb(251, 240, 242),
         selection_bg: egui::Color32::from_rgb(251, 240, 242),
         on_accent: egui::Color32::from_rgb(17, 17, 17),
-        error: egui::Color32::from_rgb(157, 38, 44),
-        error_soft: egui::Color32::from_rgb(250, 235, 235),
+        error: egui::Color32::from_rgb(196, 43, 28),
+        error_soft: egui::Color32::from_rgb(253, 236, 235),
+        warning: egui::Color32::from_rgb(154, 75, 0),
+        warning_soft: egui::Color32::from_rgb(254, 244, 226),
         success: egui::Color32::from_rgb(30, 107, 58),
+        success_soft: egui::Color32::from_rgb(234, 246, 238),
         divider: egui::Color32::from_rgb(224, 227, 232),
         border: egui::Color32::from_black_alpha(20),
+        hover_border: egui::Color32::from_rgb(184, 189, 199),
         dot_grid: egui::Color32::from_black_alpha(20),
         scrim: egui::Color32::from_black_alpha(128),
         focus_ring: egui::Color32::from_rgb(158, 53, 71),
-        disabled_bg: egui::Color32::from_rgb(229, 224, 226),
-        disabled_text: egui::Color32::from_rgb(122, 115, 118),
+        disabled_bg: egui::Color32::from_rgb(232, 230, 233),
+        disabled_text: egui::Color32::from_rgb(102, 97, 100),
         outline_outer: egui::Color32::from_rgb(205, 208, 214),
         outline_inner: egui::Color32::from_rgb(255, 255, 255),
         outline_outer_unfocused: egui::Color32::from_rgb(225, 228, 233),
@@ -250,24 +260,29 @@ impl ThemeTokens {
         canvas: egui::Color32::from_rgb(18, 18, 21),
         topbar: egui::Color32::from_rgb(27, 26, 30),
         card: egui::Color32::from_rgb(36, 34, 39),
-        hover: egui::Color32::from_rgb(47, 41, 44),
+        hover: egui::Color32::from_rgb(45, 44, 50),
         ink: egui::Color32::from_rgb(245, 242, 244),
         muted: egui::Color32::from_rgb(190, 184, 187),
         accent: egui::Color32::from_rgb(231, 144, 160),
+        accent_hover: egui::Color32::from_rgb(242, 169, 182),
         accent_dark: egui::Color32::from_rgb(242, 169, 182),
         accent_soft: egui::Color32::from_rgb(58, 37, 43),
         selection_bg: egui::Color32::from_rgb(58, 37, 43),
         on_accent: egui::Color32::from_rgb(26, 17, 20),
-        error: egui::Color32::from_rgb(255, 154, 154),
-        error_soft: egui::Color32::from_rgb(59, 35, 38),
-        success: egui::Color32::from_rgb(143, 217, 168),
+        error: egui::Color32::from_rgb(255, 123, 107),
+        error_soft: egui::Color32::from_rgb(64, 33, 30),
+        warning: egui::Color32::from_rgb(245, 183, 73),
+        warning_soft: egui::Color32::from_rgb(58, 45, 21),
+        success: egui::Color32::from_rgb(126, 217, 159),
+        success_soft: egui::Color32::from_rgb(29, 51, 38),
         divider: egui::Color32::from_rgb(56, 53, 59),
         border: egui::Color32::from_rgba_premultiplied(26, 26, 26, 26),
+        hover_border: egui::Color32::from_rgb(75, 73, 84),
         dot_grid: egui::Color32::from_rgba_premultiplied(22, 22, 22, 22),
         scrim: egui::Color32::from_black_alpha(180),
         focus_ring: egui::Color32::from_rgb(231, 144, 160),
-        disabled_bg: egui::Color32::from_rgb(51, 45, 48),
-        disabled_text: egui::Color32::from_rgb(138, 131, 134),
+        disabled_bg: egui::Color32::from_rgb(44, 42, 48),
+        disabled_text: egui::Color32::from_rgb(154, 148, 152),
         outline_outer: egui::Color32::from_rgb(46, 44, 49),
         outline_inner: egui::Color32::from_rgb(76, 72, 78),
         outline_outer_unfocused: egui::Color32::from_rgb(26, 25, 29),
@@ -329,6 +344,9 @@ pub(crate) fn muted_tone() -> egui::Color32 {
 pub(crate) fn accent() -> egui::Color32 {
     tokens().accent
 }
+pub(crate) fn accent_hover() -> egui::Color32 {
+    tokens().accent_hover
+}
 pub(crate) fn accent_dark() -> egui::Color32 {
     tokens().accent_dark
 }
@@ -344,14 +362,26 @@ pub(crate) fn error_tone() -> egui::Color32 {
 pub(crate) fn error_soft() -> egui::Color32 {
     tokens().error_soft
 }
+pub(crate) fn warning() -> egui::Color32 {
+    tokens().warning
+}
+pub(crate) fn warning_soft() -> egui::Color32 {
+    tokens().warning_soft
+}
 pub(crate) fn success() -> egui::Color32 {
     tokens().success
+}
+pub(crate) fn success_soft() -> egui::Color32 {
+    tokens().success_soft
 }
 pub(crate) fn divider() -> egui::Color32 {
     tokens().divider
 }
 pub(crate) fn border() -> egui::Color32 {
     tokens().border
+}
+pub(crate) fn hover_border() -> egui::Color32 {
+    tokens().hover_border
 }
 pub(crate) fn scrim() -> egui::Color32 {
     tokens().scrim
@@ -362,6 +392,17 @@ pub(crate) fn dot_grid() -> egui::Color32 {
 pub(crate) fn hover_bg() -> egui::Color32 {
     tokens().hover
 }
+
+/// Title-bar close hover uses a deep vermilion with a white glyph in both
+/// themes so the contrast stays above 5.6:1 even on the lighter surface.
+pub(crate) fn window_close_hover_bg() -> egui::Color32 {
+    egui::Color32::from_rgb(196, 43, 28)
+}
+
+pub(crate) fn on_window_close_hover() -> egui::Color32 {
+    egui::Color32::from_rgb(255, 255, 255)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CalibrationColors {
     pub(crate) background: egui::Color32,
@@ -372,7 +413,7 @@ pub(crate) struct CalibrationColors {
     pub(crate) end: egui::Color32,
     pub(crate) end_hover: egui::Color32,
     pub(crate) ray_core: egui::Color32,
-    pub(crate) ray_halo: egui::Color32,
+    pub(crate) ray_glow: egui::Color32,
     pub(crate) grid: egui::Color32,
     pub(crate) label_bg: egui::Color32,
     pub(crate) label_text: egui::Color32,
@@ -380,6 +421,8 @@ pub(crate) struct CalibrationColors {
 }
 
 impl CalibrationColors {
+    // Low-alpha glow and grid colors store premultiplied bytes because
+    // `Color32::from_rgba_unmultiplied` is not a const constructor in egui.
     pub(crate) const LIGHT: Self = Self {
         background: egui::Color32::from_rgb(228, 232, 238),
         protected: egui::Color32::from_rgb(202, 208, 218),
@@ -389,7 +432,7 @@ impl CalibrationColors {
         end: egui::Color32::from_rgb(180, 83, 9),
         end_hover: egui::Color32::from_rgb(146, 64, 14),
         ray_core: egui::Color32::from_rgb(190, 24, 93),
-        ray_halo: egui::Color32::from_rgb(10, 10, 14),
+        ray_glow: egui::Color32::from_rgba_premultiplied(54, 7, 26, 72),
         grid: egui::Color32::from_black_alpha(24),
         label_bg: egui::Color32::from_rgb(255, 255, 255),
         label_text: egui::Color32::from_rgb(17, 17, 17),
@@ -403,9 +446,9 @@ impl CalibrationColors {
         start_hover: egui::Color32::from_rgb(125, 211, 252),
         end: egui::Color32::from_rgb(251, 191, 36),
         end_hover: egui::Color32::from_rgb(253, 224, 71),
-        ray_core: egui::Color32::from_rgb(255, 92, 158),
-        ray_halo: egui::Color32::from_rgb(6, 6, 8),
-        grid: egui::Color32::from_rgba_premultiplied(255, 255, 255, 22),
+        ray_core: egui::Color32::from_rgb(240, 70, 140),
+        ray_glow: egui::Color32::from_rgba_premultiplied(75, 22, 44, 80),
+        grid: egui::Color32::from_rgba_premultiplied(22, 22, 22, 22),
         label_bg: egui::Color32::from_rgb(36, 34, 39),
         label_text: egui::Color32::from_rgb(245, 242, 244),
         selected_fill: egui::Color32::from_rgb(52, 56, 66),
@@ -821,6 +864,62 @@ pub(crate) fn enforce_modal_focus_trap(ctx: &egui::Context) {
     ctx.memory_mut(|memory| memory.request_focus(target));
 }
 
+fn configure_font_families(fonts: &mut egui::FontDefinitions, has_cjk: bool, has_cjk_bold: bool) {
+    fonts.families.insert(
+        egui::FontFamily::Name(std::sync::Arc::from("phosphor-icons")),
+        vec!["phosphor".to_owned()],
+    );
+    let default_proportional = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let mut proportional = vec!["inter".to_owned(), "phosphor".to_owned()];
+    if has_cjk {
+        proportional.push("cjk".to_owned());
+    }
+    for fallback in default_proportional {
+        if !fallback.starts_with("cjk") && !proportional.contains(&fallback) {
+            proportional.push(fallback);
+        }
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Proportional, proportional);
+
+    let default_mono = fonts
+        .families
+        .get(&egui::FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    let mut monospace = vec!["Hack".to_owned()];
+    if has_cjk {
+        monospace.push("cjk".to_owned());
+    }
+    for fallback in default_mono {
+        if fallback != "Hack" && !fallback.starts_with("cjk") && !monospace.contains(&fallback) {
+            monospace.push(fallback);
+        }
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Monospace, monospace);
+
+    for primary in ["inter-semibold", "inter-display"] {
+        let mut family = vec![primary.to_owned(), "phosphor".to_owned()];
+        if has_cjk_bold {
+            family.push("cjk-bold".to_owned());
+        }
+        if has_cjk {
+            family.push("cjk".to_owned());
+        }
+        fonts.families.insert(
+            egui::FontFamily::Name(std::sync::Arc::from(primary)),
+            family,
+        );
+    }
+}
+
 impl AgentApp {
     /// Install the visual system once, before the first frame.
     pub fn install_style(ctx: &egui::Context) {
@@ -862,62 +961,7 @@ impl AgentApp {
         if let Some(data) = fonts.font_data.get_mut("phosphor") {
             Arc::make_mut(data).tweak.y_offset_factor = 0.1;
         }
-        fonts.families.insert(
-            egui::FontFamily::Name(std::sync::Arc::from("inter-semibold")),
-            vec!["inter-semibold".to_owned(), "phosphor".to_owned()],
-        );
-        fonts.families.insert(
-            egui::FontFamily::Name(std::sync::Arc::from("inter-display")),
-            vec!["inter-display".to_owned(), "phosphor".to_owned()],
-        );
-        fonts.families.insert(
-            egui::FontFamily::Name(std::sync::Arc::from("phosphor-icons")),
-            vec!["phosphor".to_owned()],
-        );
-        let emoji_fallbacks: Vec<String> = fonts
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .into_iter()
-            .flatten()
-            .filter(|name| *name == "NotoEmoji-Regular" || *name == "emoji-icon-font")
-            .cloned()
-            .collect();
-        let mut proportional = vec!["inter".to_owned(), "phosphor".to_owned()];
-        if cjk.is_some() {
-            proportional.push("cjk".to_owned());
-        }
-        proportional.extend(emoji_fallbacks);
-        fonts
-            .families
-            .insert(egui::FontFamily::Proportional, proportional);
-        let mono_base: Vec<String> = fonts
-            .families
-            .get(&egui::FontFamily::Monospace)
-            .into_iter()
-            .flatten()
-            .filter(|name| name.as_str() != "Ubuntu-Light" && !name.starts_with("cjk"))
-            .cloned()
-            .collect();
-        let mut monospace = mono_base;
-        if cjk.is_some() {
-            monospace.push("cjk".to_owned());
-        }
-        fonts
-            .families
-            .insert(egui::FontFamily::Monospace, monospace);
-        for name in ["inter-semibold", "inter-display"] {
-            if let Some(family) = fonts
-                .families
-                .get_mut(&egui::FontFamily::Name(std::sync::Arc::from(name)))
-            {
-                if cjk_bold.is_some() {
-                    family.push("cjk-bold".to_owned());
-                }
-                if cjk.is_some() {
-                    family.push("cjk".to_owned());
-                }
-            }
-        }
+        configure_font_families(&mut fonts, cjk.is_some(), cjk_bold.is_some());
         ctx.set_fonts(fonts);
 
         ctx.set_visuals(Self::visuals());
@@ -985,7 +1029,7 @@ impl AgentApp {
         visuals.selection.bg_fill = tok.selection_bg;
         visuals.selection.stroke = egui::Stroke::new(1.0_f32, tok.ink);
         visuals.hyperlink_color = tok.accent_dark;
-        visuals.warn_fg_color = tok.accent_dark;
+        visuals.warn_fg_color = tok.warning;
         visuals.error_fg_color = tok.error;
         visuals.window_corner_radius = egui::CornerRadius::same(CORNER_RADIUS);
         visuals.menu_corner_radius = egui::CornerRadius::same(CORNER_RADIUS);
@@ -1011,10 +1055,10 @@ impl AgentApp {
         visuals.widgets.inactive.fg_stroke = egui::Stroke::new(HAIRLINE, tok.ink);
         visuals.widgets.hovered.bg_fill = tok.hover;
         visuals.widgets.hovered.weak_bg_fill = tok.hover;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(HAIRLINE, tok.accent);
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(HAIRLINE, tok.hover_border);
         visuals.widgets.hovered.fg_stroke = egui::Stroke::new(HAIRLINE, tok.ink);
-        visuals.widgets.active.bg_fill = tok.accent_soft;
-        visuals.widgets.active.weak_bg_fill = tok.accent_soft;
+        visuals.widgets.active.bg_fill = tok.hover;
+        visuals.widgets.active.weak_bg_fill = tok.hover;
         visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, tok.focus_ring);
         visuals.widgets.active.fg_stroke = egui::Stroke::new(HAIRLINE, tok.ink);
         visuals.widgets.open.bg_fill = tok.hover;
@@ -1171,6 +1215,33 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
+    fn color_hue(color: egui::Color32) -> f32 {
+        let r = f32::from(color.r()) / 255.0;
+        let g = f32::from(color.g()) / 255.0;
+        let b = f32::from(color.b()) / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        if delta <= f32::EPSILON {
+            return 0.0;
+        }
+        let hue = if max == r {
+            60.0 * (((g - b) / delta) % 6.0)
+        } else if max == g {
+            60.0 * ((b - r) / delta + 2.0)
+        } else {
+            60.0 * ((r - g) / delta + 4.0)
+        };
+        if hue < 0.0 { hue + 360.0 } else { hue }
+    }
+
+    fn color_distance(first: egui::Color32, second: egui::Color32) -> f32 {
+        let dr = f32::from(first.r()) - f32::from(second.r());
+        let dg = f32::from(first.g()) - f32::from(second.g());
+        let db = f32::from(first.b()) - f32::from(second.b());
+        (dr * dr + dg * dg + db * db).sqrt()
+    }
+
     #[test]
     fn light_and_dark_tokens_meet_wcag_aa_contrast() {
         for tokens in [ThemeTokens::LIGHT, ThemeTokens::DARK] {
@@ -1180,6 +1251,7 @@ mod tests {
                     tokens.muted,
                     tokens.accent_dark,
                     tokens.error,
+                    tokens.warning,
                     tokens.success,
                 ] {
                     assert!(
@@ -1201,6 +1273,46 @@ mod tests {
                 "on-accent label is {:.2}:1",
                 contrast_ratio(tokens.on_accent, tokens.accent)
             );
+            assert!(
+                contrast_ratio(tokens.on_accent, tokens.accent_hover) >= 4.5,
+                "on-accent hover label is {:.2}:1",
+                contrast_ratio(tokens.on_accent, tokens.accent_hover)
+            );
+            assert!(
+                contrast_ratio(tokens.disabled_text, tokens.disabled_bg) >= 4.5,
+                "disabled label is {:.2}:1",
+                contrast_ratio(tokens.disabled_text, tokens.disabled_bg)
+            );
+            assert!(
+                contrast_ratio(tokens.warning, tokens.warning_soft) >= 4.5,
+                "warning text on warning surface is {:.2}:1",
+                contrast_ratio(tokens.warning, tokens.warning_soft)
+            );
+            assert!(
+                contrast_ratio(tokens.success, tokens.success_soft) >= 4.5,
+                "success text on success surface is {:.2}:1",
+                contrast_ratio(tokens.success, tokens.success_soft)
+            );
+            for (accent_tone, error_tone) in [
+                (tokens.accent, tokens.error),
+                (tokens.accent_dark, tokens.error),
+            ] {
+                let distance = color_distance(accent_tone, error_tone);
+                assert!(
+                    distance >= 40.0,
+                    "accent {accent_tone:?} and danger {error_tone:?} are too close: {distance:.1}"
+                );
+                let mut hue_delta = (color_hue(accent_tone) - color_hue(error_tone)).abs();
+                if hue_delta > 180.0 {
+                    hue_delta = 360.0 - hue_delta;
+                }
+                assert!(
+                    hue_delta >= 10.0,
+                    "accent hue {} and danger hue {} collide: {hue_delta:.1} degrees",
+                    color_hue(accent_tone),
+                    color_hue(error_tone)
+                );
+            }
             assert!(
                 contrast_ratio(tokens.focus_ring, tokens.accent_soft) >= 3.0,
                 "focus ring on selected surface is {:.2}:1",
@@ -1250,11 +1362,73 @@ mod tests {
                     contrast_ratio(foreground, colors.protected)
                 );
             }
+            for wallpaper in [egui::Color32::WHITE, egui::Color32::BLACK] {
+                assert!(
+                    contrast_ratio(colors.ray_core, wallpaper) >= 3.0,
+                    "laser core {colors:?} on wallpaper {wallpaper:?} is {:.2}:1",
+                    contrast_ratio(colors.ray_core, wallpaper)
+                );
+            }
+            assert_ne!(colors.ray_core, colors.ray_glow);
+            let [_, _, _, glow_alpha] = colors.ray_glow.to_srgba_unmultiplied();
             assert!(
-                contrast_ratio(colors.ray_core, colors.ray_halo) >= 3.0,
-                "ray core must remain distinct from its halo"
+                (1..=160).contains(&glow_alpha),
+                "laser glow alpha must stay translucent: {glow_alpha}"
+            );
+            let [grid_r, grid_g, grid_b, grid_a] = colors.grid.to_array();
+            assert!(
+                grid_r <= grid_a && grid_g <= grid_a && grid_b <= grid_a,
+                "grid must remain valid unmultiplied color: {grid_r}/{grid_g}/{grid_b}/{grid_a}"
             );
         }
+    }
+
+    #[test]
+    fn bold_cjk_families_and_proportional_cjk_precede_ubuntu() {
+        let mut fonts = egui::FontDefinitions::default();
+        configure_font_families(&mut fonts, true, true);
+        for family in [semibold_family(), display_family()] {
+            let chain = fonts
+                .families
+                .get(&family)
+                .unwrap_or_else(|| panic!("missing family {family:?}"));
+            let bold = chain
+                .iter()
+                .position(|name| name == "cjk-bold")
+                .expect("bold CJK fallback");
+            let regular = chain
+                .iter()
+                .position(|name| name == "cjk")
+                .expect("regular CJK fallback");
+            assert!(
+                bold < regular,
+                "{family:?} should prefer the bold CJK face: {chain:?}"
+            );
+        }
+        let proportional = fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .expect("proportional family");
+        let cjk = proportional
+            .iter()
+            .position(|name| name == "cjk")
+            .expect("proportional CJK fallback");
+        let ubuntu = proportional
+            .iter()
+            .position(|name| name == "Ubuntu-Light")
+            .expect("Ubuntu fallback remains last-resort");
+        assert!(
+            cjk < ubuntu,
+            "CJK must win over Ubuntu-Light for Chinese glyphs: {proportional:?}"
+        );
+        let monospace = fonts
+            .families
+            .get(&egui::FontFamily::Monospace)
+            .expect("monospace family");
+        assert!(
+            monospace.iter().any(|name| name == "cjk"),
+            "monospace needs a CJK fallback: {monospace:?}"
+        );
     }
 
     #[test]
@@ -1270,6 +1444,7 @@ mod tests {
             assert!(tokens.border.a() > 0);
         }
         let visuals = AgentApp::visuals();
+        assert_eq!(visuals.warn_fg_color, ThemeTokens::LIGHT.warning);
         assert_eq!(visuals.selection.bg_fill, ThemeTokens::LIGHT.selection_bg);
         assert_eq!(visuals.selection.stroke.color, ThemeTokens::LIGHT.ink);
         assert_eq!(visuals.window_shadow, egui::Shadow::NONE);

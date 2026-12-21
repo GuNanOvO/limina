@@ -6,6 +6,7 @@ use crate::i18n::{self, Key, t};
 use crate::model::{Action, Model};
 
 use super::super::AgentApp;
+use super::super::icons::{self, Glyph};
 use super::super::theme::*;
 
 fn brand_texture(ctx: &egui::Context) -> egui::TextureHandle {
@@ -37,21 +38,21 @@ pub(crate) fn about_view(
         ui.horizontal(|ui| {
             let texture = brand_texture(ui.ctx());
             ui.image((texture.id(), egui::vec2(64.0, 64.0)));
-            ui.add_space(8.0);
+            ui.add_space(SPACE_2);
             ui.vertical(|ui| {
-                ui.label(type_text(TypeRole::PageTitle, t(Key::AppTitle)));
+                ui.label(type_text(TypeRole::SectionTitle, t(Key::AppTitle)));
                 ui.label(body(t(Key::AboutDescription)));
-                ui.add_space(4.0);
+                ui.add_space(SPACE_1);
                 ui.label(secondary(i18n::format(
                     Key::AboutVersion,
                     &[("version", VERSION)],
                 )));
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(SPACE_2);
         if AgentApp::secondary_button_width_enabled(
             ui,
-            t(Key::AboutCopyVersion),
+            icons::with_text(Glyph::Copy, t(Key::AboutCopyVersion)),
             ControlWidth::Wide,
             true,
         )
@@ -62,12 +63,12 @@ pub(crate) fn about_view(
         }
     });
 
-    ui.add_space(12.0);
+    ui.add_space(SPACE_3);
     let check = model.update_check.clone();
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(label(t(Key::AboutUpdateTitle)));
-        ui.add_space(8.0);
+        ui.add_space(SPACE_2);
         match &check {
             crate::update::UpdateCheckState::Idle => {}
             crate::update::UpdateCheckState::Checking => {
@@ -88,12 +89,12 @@ pub(crate) fn about_view(
                     BODY_SIZE,
                 ));
                 if !notes.trim().is_empty() {
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_2);
                     ui.label(label(t(Key::AboutUpdateNotes)));
                     egui::Frame::new()
                         .fill(canvas())
                         .stroke(egui::Stroke::new(1.0_f32, border()))
-                        .inner_margin(egui::Margin::same(8))
+                        .inner_margin(egui::Margin::same(SPACE_2 as i8))
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
                                 .max_height(150.0)
@@ -105,10 +106,10 @@ pub(crate) fn about_view(
                                 });
                         });
                 }
-                ui.add_space(8.0);
+                ui.add_space(SPACE_2);
                 if AgentApp::primary_button_width_enabled(
                     ui,
-                    t(Key::AboutOpenDownload),
+                    icons::with_text(Glyph::Download, t(Key::AboutOpenDownload)),
                     ControlWidth::Wide,
                     true,
                 )
@@ -125,11 +126,11 @@ pub(crate) fn about_view(
                 );
             }
         }
-        ui.add_space(8.0);
+        ui.add_space(SPACE_2);
         let checking = matches!(check, crate::update::UpdateCheckState::Checking);
         if AgentApp::secondary_button_width_enabled(
             ui,
-            t(Key::AboutCheckUpdate),
+            icons::with_text(Glyph::Refresh, t(Key::AboutCheckUpdate)),
             ControlWidth::Wide,
             !checking,
         )
@@ -139,23 +140,23 @@ pub(crate) fn about_view(
         }
     });
 
-    ui.add_space(12.0);
+    ui.add_space(SPACE_3);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(label(t(Key::AboutLicenseTitle)));
-        ui.add_space(4.0);
+        ui.add_space(SPACE_1);
         ui.label(body(t(Key::AboutLicenseDetail)));
     });
 
-    ui.add_space(12.0);
+    ui.add_space(SPACE_3);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(label(t(Key::AboutDiagnosticsTitle)));
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
+        ui.add_space(SPACE_2);
+        AgentApp::aligned_row_wrapped(ui, ControlSize::Standard.height(), |ui| {
             if AgentApp::secondary_button_width_enabled(
                 ui,
-                t(Key::AboutOpenDiagnostics),
+                icons::with_text(Glyph::Wrench, t(Key::AboutOpenDiagnostics)),
                 ControlWidth::Wide,
                 true,
             )
@@ -168,7 +169,7 @@ pub(crate) fn about_view(
             }
             if AgentApp::secondary_button_width_enabled(
                 ui,
-                t(Key::AboutOpenLogFolder),
+                icons::with_text(Glyph::FolderOpen, t(Key::AboutOpenLogFolder)),
                 ControlWidth::Wide,
                 true,
             )
@@ -188,11 +189,11 @@ pub(crate) fn about_view(
         });
     });
 
-    ui.add_space(12.0);
+    ui.add_space(SPACE_3);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(label(t(Key::AboutCreditsTitle)));
-        ui.add_space(4.0);
+        ui.add_space(SPACE_1);
         ui.label(body(t(Key::AboutCredits)));
     });
 }
@@ -204,7 +205,7 @@ mod tests {
     fn collect_text_centers(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
         match shape {
             egui::Shape::Text(text) => texts.push((
-                text.galley.text().to_owned(),
+                icons::strip_label(text.galley.text()).to_owned(),
                 text.pos + text.galley.size() / 2.0,
             )),
             egui::Shape::Vec(shapes) => {

@@ -211,8 +211,8 @@ fn draw_progress_bar(ui: &mut egui::Ui, progress: f32) {
 
 impl AgentApp {
     fn pairing_back(ui: &mut egui::Ui, actions: &UnboundedSender<Action>) {
-        ui.horizontal(|ui| {
-            if Self::ghost_button(ui, icons::with_text(Glyph::ArrowLeft, t(Key::CommonBack)))
+        AgentApp::aligned_row(ui, ControlSize::Standard.height(), |ui| {
+            if Self::standard_button(ui, icons::with_text(Glyph::ArrowLeft, t(Key::CommonBack)))
                 .clicked()
             {
                 let _ = actions.send(Action::PairingBack);
@@ -242,19 +242,22 @@ impl AgentApp {
         model: &mut Model,
         actions: &UnboundedSender<Action>,
     ) {
+        ui.add_space(SPACE_5);
         Self::pairing_back(ui, actions);
-        ui.add_space(18.0);
+        ui.add_space(SPACE_4);
         ui.label(type_text(TypeRole::PageTitle, t(Key::PairingTitle)));
-        ui.add_space(6.0);
-        ui.label(body(t(Key::PairingDescription)));
+        ui.add_space(SPACE_2);
+        prose(ui, TypeRole::Body, t(Key::PairingDescription));
         if model.public_network {
-            ui.add_space(12.0);
+            ui.add_space(SPACE_3);
             AgentApp::public_network_warning(ui, model, actions);
         }
-        ui.add_space(18.0);
-        if Self::prominent_button(
+        ui.add_space(SPACE_5);
+        if Self::primary_button_width_enabled(
             ui,
             icons::with_text(Glyph::Monitor, t(Key::PairingShowCodeHere)),
+            ControlWidth::Fill,
+            true,
         )
         .clicked()
         {
@@ -278,19 +281,20 @@ impl AgentApp {
         model: &mut Model,
         actions: &UnboundedSender<Action>,
     ) {
+        ui.add_space(SPACE_5);
         Self::pairing_back(ui, actions);
-        ui.add_space(18.0);
+        ui.add_space(SPACE_4);
         let (title, new_network) = invite_context(model);
         ui.label(type_text(TypeRole::PageTitle, &title));
         if new_network {
-            ui.add_space(6.0);
-            ui.label(body(t(Key::PairingNewNetworkHint)));
+            ui.add_space(SPACE_2);
+            prose(ui, TypeRole::Body, t(Key::PairingNewNetworkHint));
         }
         if model.public_network {
-            ui.add_space(12.0);
+            ui.add_space(SPACE_3);
             AgentApp::public_network_warning(ui, model, actions);
         }
-        ui.add_space(14.0);
+        ui.add_space(SPACE_4);
 
         let mut expired_state = model.pairing_expired;
         if let Some(pairing) = model.pairing.clone() {
@@ -322,7 +326,7 @@ impl AgentApp {
                                 .size(BODY_SIZE)
                                 .color(on_accent()),
                         );
-                        ui.add_space(10.0);
+                        ui.add_space(SPACE_2);
                         ui.scope(|ui| {
                             ui.style_mut().interaction.selectable_labels = true;
                             ui.add(
@@ -333,12 +337,12 @@ impl AgentApp {
                                 .selectable(true),
                             );
                         });
-                        ui.add_space(10.0);
+                        ui.add_space(SPACE_2);
                         if let Some(progress) =
                             pairing_code_progress(pairing.expires_at_unix_ms, now_ms)
                         {
                             draw_progress_bar(ui, progress);
-                            ui.add_space(6.0);
+                            ui.add_space(SPACE_1);
                         }
                         if let Some(seconds) =
                             pairing_code_remaining_seconds(pairing.expires_at_unix_ms, now_ms)
@@ -352,7 +356,7 @@ impl AgentApp {
                                 .color(on_accent()),
                             );
                         }
-                        ui.add_space(8.0);
+                        ui.add_space(SPACE_2);
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
@@ -373,11 +377,11 @@ impl AgentApp {
             expired_state = true;
         }
 
-        ui.add_space(14.0);
-        ui.horizontal_wrapped(|ui| {
-            let width = if expired_state { 200.0 } else { 160.0 };
+        ui.add_space(SPACE_4);
+        AgentApp::aligned_row_wrapped(ui, ControlSize::Standard.height(), |ui| {
+            let width = ControlWidth::Wide;
             let clicked = if expired_state {
-                Self::primary_button_enabled(
+                Self::primary_button_width_enabled(
                     ui,
                     icons::with_text(Glyph::Refresh, t(Key::PairingRegenerate)),
                     width,
@@ -385,7 +389,7 @@ impl AgentApp {
                 )
                 .clicked()
             } else {
-                Self::secondary_button_enabled(
+                Self::secondary_button_width_enabled(
                     ui,
                     icons::with_text(Glyph::Refresh, t(Key::PairingRegenerate)),
                     width,
@@ -401,7 +405,7 @@ impl AgentApp {
             }
         });
         if !model.busy {
-            ui.add_space(14.0);
+            ui.add_space(SPACE_3);
             if Self::ghost_button(
                 ui,
                 icons::with_text(Glyph::ArrowRight, t(Key::PairingEnterCodeLink)),
@@ -414,21 +418,22 @@ impl AgentApp {
     }
 
     fn pairing_join_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
+        ui.add_space(SPACE_5);
         Self::pairing_back(ui, actions);
-        ui.add_space(18.0);
+        ui.add_space(SPACE_4);
         ui.label(type_text(TypeRole::PageTitle, t(Key::PairingPairDevice)));
-        ui.add_space(6.0);
-        ui.label(body(t(Key::PairingDeviceDescription)));
+        ui.add_space(SPACE_2);
+        prose(ui, TypeRole::Body, t(Key::PairingDeviceDescription));
         if model.public_network {
-            ui.add_space(12.0);
+            ui.add_space(SPACE_3);
             AgentApp::public_network_warning(ui, model, actions);
         }
-        ui.add_space(14.0);
+        ui.add_space(SPACE_4);
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(secondary(t(Key::PairingSearching)));
         });
-        ui.add_space(8.0);
+        ui.add_space(SPACE_2);
 
         if model.discovered.is_empty() {
             if model.discovery_completed {
@@ -460,7 +465,7 @@ impl AgentApp {
         }
 
         if let Some(target) = selected_target_display(model) {
-            ui.add_space(10.0);
+            ui.add_space(SPACE_3);
             match target {
                 TargetDisplay::Existing { name, current } => {
                     ui.label(semibold(
@@ -480,29 +485,24 @@ impl AgentApp {
             }
         }
 
-        ui.add_space(14.0);
+        ui.add_space(SPACE_4);
         ui.label(label(t(Key::PairingCode)));
-        ui.add_space(4.0);
-        egui::Frame::new()
-            .fill(canvas())
-            .stroke(egui::Stroke::new(1.0_f32, border()))
-            .corner_radius(CORNER_RADIUS)
-            .inner_margin(egui::Margin::symmetric(10, 7))
-            .show(ui, |ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut model.code)
-                        .hint_text(egui::RichText::new("1234 5678").color(muted_tone()))
-                        .char_limit(12)
-                        .font(TypeRole::Mono.font_id())
-                        .frame(false)
-                        .desired_width(f32::INFINITY),
-                );
-                if response.changed() {
-                    model.code.retain(|ch| ch.is_ascii_digit());
-                    model.code.truncate(8);
-                }
-            });
-        ui.add_space(12.0);
+        ui.add_space(SPACE_1);
+        let code_width = ui.available_width();
+        let response = AgentApp::styled_input(
+            ui,
+            egui::Id::new("pairing-code-input"),
+            &mut model.code,
+            code_width,
+            Some("1234 5678"),
+            Some(TypeRole::Mono.font_id()),
+            12,
+        );
+        if response.changed() {
+            model.code.retain(|ch| ch.is_ascii_digit());
+            model.code.truncate(8);
+        }
+        ui.add_space(SPACE_3);
         let normalized_address = normalize_pairing_address(&model.address);
         let requirement = pairing_requirement(&normalized_address, &model.code, model.busy);
         let ready = requirement.is_none();
@@ -512,10 +512,11 @@ impl AgentApp {
             PairingStage::Connecting => Some(Key::PairingStageConnecting),
             PairingStage::None => model.busy.then_some(Key::PairingStageConnecting),
         };
-        ui.horizontal_wrapped(|ui| {
-            if Self::prominent_button_enabled(
+        AgentApp::aligned_row_wrapped(ui, ControlSize::Standard.height(), |ui| {
+            if Self::primary_button_width_enabled(
                 ui,
                 icons::with_text(Glyph::ArrowRight, t(Key::PairingConnect)),
+                ControlWidth::Wide,
                 ready,
             )
             .clicked()
@@ -528,10 +529,11 @@ impl AgentApp {
                 });
             }
             if model.busy {
-                if Self::secondary_button(
+                if Self::secondary_button_width_enabled(
                     ui,
                     icons::with_text(Glyph::Close, t(Key::CommonCancel)),
-                    100.0,
+                    ControlWidth::Wide,
+                    true,
                 )
                 .clicked()
                 {
@@ -541,42 +543,38 @@ impl AgentApp {
             }
         });
         if let Some(stage_key) = stage_key {
-            ui.add_space(4.0);
+            ui.add_space(SPACE_1);
             ui.label(secondary(t(stage_key)));
         }
         if let Some(requirement) = requirement {
-            ui.add_space(4.0);
+            ui.add_space(SPACE_1);
             ui.label(secondary(t(pairing_requirement_key(requirement))));
         }
 
-        ui.add_space(16.0);
+        ui.add_space(SPACE_4);
         egui::CollapsingHeader::new(semibold(t(Key::PairingManualConnect), BODY_SIZE))
             .icon(icons::collapsing_icon)
             .default_open(false)
             .show(ui, |ui| {
                 ui.label(label(t(Key::PairingAddress)));
-                ui.add_space(4.0);
-                egui::Frame::new()
-                    .fill(canvas())
-                    .stroke(egui::Stroke::new(1.0_f32, border()))
-                    .corner_radius(CORNER_RADIUS)
-                    .inner_margin(egui::Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        let response = ui.add(
-                            egui::TextEdit::singleline(&mut model.address)
-                                .id(egui::Id::new("pairing-manual-address"))
-                                .hint_text(egui::RichText::new("host").color(muted_tone()))
-                                .frame(false)
-                                .desired_width(f32::INFINITY),
-                        );
-                        if response.changed() {
-                            model.pairing_auto_address = None;
-                        }
-                    });
+                ui.add_space(SPACE_1);
+                let address_width = ui.available_width();
+                let response = AgentApp::styled_input(
+                    ui,
+                    egui::Id::new("pairing-manual-address"),
+                    &mut model.address,
+                    address_width,
+                    Some(t(Key::PairingAddressPlaceholder)),
+                    None,
+                    128,
+                );
+                if response.changed() {
+                    model.pairing_auto_address = None;
+                }
                 ui.label(secondary(t(Key::PairingManualAddressHint)));
             });
         if !model.busy {
-            ui.add_space(12.0);
+            ui.add_space(SPACE_3);
             if Self::ghost_button(
                 ui,
                 icons::with_text(Glyph::Monitor, t(Key::PairingShowCodeHere)),

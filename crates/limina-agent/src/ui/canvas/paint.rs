@@ -144,13 +144,7 @@ pub(super) fn paint_nodes(
             painter.rect_filled(
                 output_rect,
                 1.0,
-                if dimmed {
-                    disabled_bg()
-                } else if active {
-                    accent_soft()
-                } else {
-                    card_bg()
-                },
+                if dimmed { disabled_bg() } else { card_bg() },
             );
             painter.rect_stroke(
                 output_rect,
