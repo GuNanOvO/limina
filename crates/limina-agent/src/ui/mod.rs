@@ -16,11 +16,34 @@ use crate::settings::Settings;
 
 use theme::{CONTENT_MAX_WIDTH, TypeRole, canvas, divider, scrim, type_text};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ShortcutSettingsTab {
-    Emergency,
-    Suppress,
-    Blocked,
+/// Keep egui's per-context visuals in sync with the shared design tokens.
+///
+/// The theme tokens are process-wide, but each top-level window owns a
+/// separate `egui::Context` with its own `Visuals`. `AgentApp::apply_theme`
+/// only repaints visuals when the global theme value changes, so a second
+/// window would otherwise keep stale visuals after a light/dark switch. Track
+/// the applied theme per context and briefly force the change detection when
+/// another context already updated the global value.
+pub(crate) fn apply_theme_for_context(
+    ctx: &egui::Context,
+    preference: crate::settings::ThemePreference,
+    system_dark: bool,
+) {
+    let resolved = theme::resolve_theme(preference, system_dark);
+    let applied_id = egui::Id::new("limina-context-applied-theme");
+    let previous = ctx.data(|data| data.get_temp::<theme::ResolvedTheme>(applied_id));
+    if previous == Some(resolved) && theme::active_theme() == resolved {
+        return;
+    }
+    if theme::active_theme() == resolved && previous != Some(resolved) {
+        let opposite = match resolved {
+            theme::ResolvedTheme::Light => theme::ResolvedTheme::Dark,
+            theme::ResolvedTheme::Dark => theme::ResolvedTheme::Light,
+        };
+        theme::set_active_theme(opposite);
+    }
+    let _ = AgentApp::apply_theme(ctx, preference, system_dark);
+    ctx.data_mut(|data| data.insert_temp(applied_id, resolved));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,14 +70,10 @@ pub struct AgentApp {
     was_visible: bool,
     native_wayland: bool,
     focused: bool,
-    shortcuts_modal_open: bool,
-    shortcuts_tab: ShortcutSettingsTab,
-    shortcut_snapshot: Option<ReceiverSettings>,
     toasts: Vec<Toast>,
     last_error: Option<String>,
     last_notice: Option<String>,
     last_edge_suppress_notice: Option<u64>,
-    last_view: View,
 }
 
 pub(crate) fn canvas_clear_color() -> [f32; 4] {
@@ -75,7 +94,6 @@ impl AgentApp {
         initially_visible: bool,
         native_wayland: bool,
     ) -> Self {
-        let last_view = model.lock().map(|model| model.view).unwrap_or(View::Status);
         Self {
             model,
             actions,
@@ -86,14 +104,10 @@ impl AgentApp {
             was_visible: initially_visible,
             native_wayland,
             focused: false,
-            shortcuts_modal_open: false,
-            shortcuts_tab: ShortcutSettingsTab::Emergency,
-            shortcut_snapshot: None,
             toasts: Vec::new(),
             last_error: None,
             last_notice: None,
             last_edge_suppress_notice: None,
-            last_view,
         }
     }
 
@@ -246,21 +260,6 @@ impl AgentApp {
         }
     }
 
-    fn close_shortcuts_modal(&mut self, ctx: &egui::Context, model: &mut Model) {
-        let was_open = self.shortcuts_modal_open || self.shortcut_snapshot.is_some();
-        self.shortcuts_modal_open = false;
-        self.shortcut_snapshot = None;
-        model.shortcut_capture = None;
-        model.emergency_capture = None;
-        if let Ok(mut shared) = self.model.lock() {
-            shared.shortcut_capture = None;
-            shared.emergency_capture = None;
-        }
-        if was_open {
-            theme::reset_initial_focus(ctx, "shortcut-settings-modal");
-        }
-    }
-
     fn paint_topbar_edge(ctx: &egui::Context, rect: egui::Rect) {
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Middle,
@@ -275,7 +274,7 @@ impl AgentApp {
         );
     }
 
-    fn paint_window_frame(ctx: &egui::Context, focused: bool) {
+    pub(crate) fn paint_window_frame(ctx: &egui::Context, focused: bool) {
         let rect = ctx.screen_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
@@ -638,6 +637,31 @@ pub(crate) fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) 
         &after.shortcut_edit_backup,
     );
     merge_changed(
+        &mut real.shortcuts_window_open,
+        &before.shortcuts_window_open,
+        &after.shortcuts_window_open,
+    );
+    merge_changed(
+        &mut real.shortcuts_tab,
+        &before.shortcuts_tab,
+        &after.shortcuts_tab,
+    );
+    merge_changed(
+        &mut real.shortcut_snapshot,
+        &before.shortcut_snapshot,
+        &after.shortcut_snapshot,
+    );
+    merge_changed(
+        &mut real.shortcut_blocked_row,
+        &before.shortcut_blocked_row,
+        &after.shortcut_blocked_row,
+    );
+    merge_changed(
+        &mut real.shortcut_window_available,
+        &before.shortcut_window_available,
+        &after.shortcut_window_available,
+    );
+    merge_changed(
         &mut real.topology_reset_generation,
         &before.topology_reset_generation,
         &after.topology_reset_generation,
@@ -683,7 +707,7 @@ impl AgentApp {
         crate::platform::store_shortcut_modifier_mask(ctx, modifier_mask);
         theme::begin_modal_frame(ctx);
         self.focused = focused;
-        Self::apply_theme(ctx, settings.theme, system_dark);
+        apply_theme_for_context(ctx, settings.theme, system_dark);
         let model_arc = Arc::clone(&self.model);
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -750,11 +774,18 @@ impl AgentApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
         }
-        if model.view != self.last_view {
-            self.last_view = model.view;
-            self.close_shortcuts_modal(ctx, &mut model);
-        } else if self.shortcuts_modal_open && model.view != View::Settings {
-            self.close_shortcuts_modal(ctx, &mut model);
+        if model.shortcuts_window_open
+            && (model.calibration_active()
+                || !model.visible
+                || model.quit_confirm
+                || self.close_prompt)
+        {
+            views::settings::shortcuts::cancel_shortcut_window(&mut model);
+            if let Ok(mut real) = model_arc.lock()
+                && real.shortcuts_window_open
+            {
+                views::settings::shortcuts::cancel_shortcut_window(&mut real);
+            }
         }
         if model.view != View::Layout
             && model.calibration.opened_locally
@@ -904,16 +935,28 @@ impl AgentApp {
                                         &mut model,
                                         &self.actions,
                                     ),
-                                    View::Settings => Self::settings_view(
-                                        ui,
-                                        &mut model,
-                                        settings,
-                                        &self.actions,
-                                        ctx,
-                                        system_dark,
-                                        &mut self.shortcuts_modal_open,
-                                        &mut self.shortcut_snapshot,
-                                    ),
+                                    View::Settings => {
+                                        let was_open = model.shortcuts_window_open;
+                                        let mut shortcuts_open = model.shortcuts_window_open;
+                                        let mut shortcut_snapshot = model.shortcut_snapshot.clone();
+                                        Self::settings_view(
+                                            ui,
+                                            &mut model,
+                                            settings,
+                                            &self.actions,
+                                            ctx,
+                                            system_dark,
+                                            &mut shortcuts_open,
+                                            &mut shortcut_snapshot,
+                                        );
+                                        model.shortcuts_window_open = shortcuts_open;
+                                        model.shortcut_snapshot = shortcut_snapshot;
+                                        if model.shortcuts_window_open && !was_open {
+                                            views::settings::shortcuts::prepare_shortcut_session(
+                                                &mut model,
+                                            );
+                                        }
+                                    }
                                     View::About => views::about::about_view(
                                         ui,
                                         &mut model,
@@ -945,14 +988,7 @@ impl AgentApp {
             &mut model,
             &self.actions,
         );
-        views::settings::shortcuts::shortcut_settings_modal(
-            ctx,
-            &mut model,
-            &self.actions,
-            &mut self.shortcuts_modal_open,
-            &mut self.shortcuts_tab,
-            &mut self.shortcut_snapshot,
-        );
+        views::settings::shortcuts::shortcut_settings_modal(ctx, &mut model, &self.actions);
         if self.quitting {
             let width = (ctx.screen_rect().width() - 32.0).clamp(240.0, 300.0);
             egui::Modal::new(egui::Id::new("quitting-modal"))
@@ -1305,10 +1341,12 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_modal_resets_when_the_page_changes() {
+    fn shortcut_session_survives_page_changes_and_closes_when_hidden() {
         let model = Arc::new(Mutex::new(Model {
             visible: true,
             view: View::Settings,
+            shortcuts_window_open: true,
+            shortcut_snapshot: Some(ReceiverSettings::default()),
             ..Default::default()
         }));
         let (actions, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -1319,8 +1357,6 @@ mod tests {
             true,
             false,
         );
-        app.shortcuts_modal_open = true;
-        app.shortcut_snapshot = Some(ReceiverSettings::default());
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
         let mut settings = Settings::default();
@@ -1335,18 +1371,38 @@ mod tests {
         let _ = ctx.run(input.clone(), |ctx| {
             app.update_with_focus(ctx, &mut settings, 0, true, false);
         });
-        assert!(app.shortcuts_modal_open, "modal stays open on Settings");
+        assert!(
+            model
+                .lock()
+                .map(|model| model.shortcuts_window_open)
+                .unwrap_or(false),
+            "shortcut session stays open on Settings"
+        );
         if let Ok(mut model) = model.lock() {
             model.view = View::Layout;
+        }
+        let _ = ctx.run(input.clone(), |ctx| {
+            app.update_with_focus(ctx, &mut settings, 0, true, false);
+        });
+        assert!(
+            model
+                .lock()
+                .map(|model| model.shortcuts_window_open)
+                .unwrap_or(false),
+            "switching main tabs must not close the independent shortcut window"
+        );
+        if let Ok(mut model) = model.lock() {
+            model.visible = false;
         }
         let _ = ctx.run(input, |ctx| {
             app.update_with_focus(ctx, &mut settings, 0, true, false);
         });
+        let model = model.lock().expect("model");
         assert!(
-            !app.shortcuts_modal_open,
-            "page change (including tray-driven view changes) must close the modal"
+            !model.shortcuts_window_open,
+            "hiding the main window must close and clean up the shortcut session"
         );
-        assert!(app.shortcut_snapshot.is_none());
+        assert!(model.shortcut_snapshot.is_none());
     }
 
     #[test]

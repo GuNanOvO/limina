@@ -118,8 +118,9 @@ impl EdgePush {
         } else if outward < 0 {
             let pullback = outward.saturating_neg();
             self.pullback_px = self.pullback_px.saturating_add(pullback);
+            let charged = self.accumulated_px > 0;
             self.accumulated_px = self.accumulated_px.saturating_add(outward).max(0);
-            if self.pullback_px >= PULLBACK_CANCEL_PX || self.accumulated_px == 0 {
+            if self.pullback_px >= PULLBACK_CANCEL_PX || (charged && self.accumulated_px == 0) {
                 self.accumulated_px = 0;
                 self.withdrew = true;
             }
@@ -203,6 +204,22 @@ mod tests {
         assert!(push.accumulated_px() > 20);
         assert!(!push.idle_expired(at(199)));
         assert!(push.motion(60, 0, at(200)));
+    }
+
+    #[test]
+    fn zero_charge_inward_jitter_does_not_withdraw() {
+        let mut push = EdgePush::begin(Side::Right, 60, 0, at(0));
+        assert!(!push.motion(-1, 0, at(1)));
+        assert!(
+            !push.withdrew(),
+            "a first -1 count is sensor jitter, not a pullback"
+        );
+        assert!(!push.motion(-2, 0, at(2)));
+        assert!(!push.withdrew());
+        assert!(!push.motion(30, 0, at(3)));
+        assert_eq!(push.accumulated_px(), 30);
+        assert!(!push.motion(-1, 0, at(4)));
+        assert!(!push.withdrew());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::model::{Action, ConfirmKind, Model};
 
 use super::super::AgentApp;
 use super::super::icons::{self, Glyph};
-use super::super::modals::danger_button;
+use super::super::modals::danger_button_width;
 use super::super::theme::*;
 use super::layout::network_name_control;
 
@@ -17,17 +17,17 @@ pub(crate) fn networks_view(
     ui.add_space(SPACE_5);
     ui.label(type_text(TypeRole::PageTitle, t(Key::NetworksTitle)));
     ui.add_space(SPACE_2);
-    if AgentApp::primary_button_enabled(
+    if AgentApp::primary_button_width_enabled(
         ui,
         icons::with_text(Glyph::Add, t(Key::CommonNewNetwork)),
-        150.0,
+        ControlWidth::Wide,
         !model.busy,
     )
     .clicked()
     {
         let _ = actions.send(Action::NetworkCreate);
     }
-    ui.add_space(14.0);
+    ui.add_space(SPACE_3);
     let networks: Vec<_> = model
         .server
         .status
@@ -43,7 +43,7 @@ pub(crate) fn networks_view(
                 TypeRole::SectionTitle,
                 t(Key::NetworksEmptyTitle),
             ));
-            ui.add_space(4.0);
+            ui.add_space(SPACE_1);
             ui.label(body(t(Key::NetworksEmptyDetail)));
         });
         return;
@@ -59,8 +59,8 @@ pub(crate) fn networks_view(
         AgentApp::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             network_name_control(ui, model, &network, actions, Key::StatusNetwork);
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.add_space(SPACE_2);
+            AgentApp::metadata_row(ui, |ui| {
                 ui.label(semibold(state, SECONDARY_SIZE));
                 let count = network.member_count().to_string();
                 ui.label(secondary(i18n::format(
@@ -68,14 +68,14 @@ pub(crate) fn networks_view(
                     &[("count", count.as_str())],
                 )));
             });
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
+            ui.add_space(SPACE_3);
+            AgentApp::aligned_row_wrapped(ui, ControlSize::Standard.height(), |ui| {
                 if !is_active {
                     let enabled = !model.busy;
-                    if AgentApp::secondary_button_enabled(
+                    if AgentApp::secondary_button_width_enabled(
                         ui,
-                        t(Key::NetworksSwitch),
-                        138.0,
+                        icons::with_text(Glyph::Networks, t(Key::NetworksSwitch)),
+                        ControlWidth::Regular,
                         enabled,
                     )
                     .clicked()
@@ -83,10 +83,10 @@ pub(crate) fn networks_view(
                         let _ = actions.send(Action::NetworkActivate(network.id.clone()));
                     }
                 }
-                if danger_button(
+                if danger_button_width(
                     ui,
                     icons::with_text(Glyph::SignOut, t(Key::CommonLeaveNetwork)),
-                    130.0,
+                    ControlWidth::Regular,
                 )
                 .clicked()
                 {
@@ -105,9 +105,9 @@ pub(crate) fn networks_view(
                         },
                     );
                 }
-                if crate::ui::modals::danger_button_width(
+                if danger_button_width(
                     ui,
-                    t(Key::CommonCloseNetwork),
+                    icons::with_text(Glyph::Trash, t(Key::CommonCloseNetwork)),
                     ControlWidth::Regular,
                 )
                 .clicked()
@@ -119,7 +119,7 @@ pub(crate) fn networks_view(
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(SPACE_3);
     }
 }
 
@@ -180,17 +180,30 @@ mod tests {
                 });
             },
         );
-        let text = output
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        fn collect_raw(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_raw(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut raw = Vec::new();
+        for clipped in &output.shapes {
+            collect_raw(&clipped.shape, &mut raw);
+        }
+        let text = raw.join("\n");
         assert!(text.contains("Home"));
         assert!(text.contains("Office"));
         assert!(text.contains(t(Key::CommonNewNetwork)));
+        assert!(
+            raw.iter().any(|text| {
+                text.contains(Glyph::Trash.ch()) && text.contains(t(Key::CommonCloseNetwork))
+            }),
+            "close network action should carry the Trash glyph: {raw:?}"
+        );
     }
 }

@@ -4,32 +4,26 @@
 //! range it owns; the other endpoint's latest revision is preserved. Drafts
 //! are transient, bounded, and never persisted directly. Saving converts the
 //! combined table to `SeamCalibration` entries in the topology.
-
-use std::collections::{HashMap, VecDeque};
-
 use limina_mesh::CalibrationSessionId as SessionId;
 use limina_proto::{PeerId, SeamCalibration, SeamEnd, SeamKey, TopologyEdge};
-
+use std::collections::{HashMap, VecDeque};
 /// Hard ceiling for the live table. The per-topology ceiling is derived from
 /// the current edge count and is usually much smaller.
 pub(super) const MAX_DRAFT_ENTRIES: usize = 4096;
 const MAX_CLOSED_SESSIONS: usize = 256;
 pub(super) const RANGE_MIN: u16 = 0;
 pub(super) const RANGE_MAX: u16 = 1000;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Session {
     pub network: String,
     pub id: SessionId,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SideRange {
     pub start: u16,
     pub end: u16,
     pub revision: u64,
 }
-
 impl Default for SideRange {
     fn default() -> Self {
         Self {
@@ -39,13 +33,11 @@ impl Default for SideRange {
         }
     }
 }
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Draft {
     pub first: SideRange,
     pub second: SideRange,
 }
-
 /// Compatibility helper for callers that need the full four-value view.
 impl Draft {
     #[cfg(test)]
@@ -58,7 +50,6 @@ impl Draft {
         )
     }
 }
-
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DraftFrame<'a> {
     pub network: &'a str,
@@ -70,7 +61,6 @@ pub(super) struct DraftFrame<'a> {
     pub revision: u64,
     pub active: bool,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CalibrationStateError {
     SessionActive,
@@ -84,14 +74,12 @@ pub(super) enum CalibrationStateError {
     TableFull,
     StaleRevision,
 }
-
 #[derive(Debug, Default)]
 pub(super) struct CalibrationState {
     session: Option<Session>,
     drafts: HashMap<SeamKey, Draft>,
     closed: VecDeque<SessionId>,
 }
-
 impl CalibrationState {
     pub(super) fn session(&self) -> Option<&Session> {
         self.session.as_ref()
@@ -232,6 +220,7 @@ impl CalibrationState {
 
     /// Apply one owner-scoped edit. Only the owner's own endpoint range is
     /// replaced; the sibling endpoint range and revision stay untouched.
+    /// Revision-zero seed snapshots preserve revision 0.
     pub(super) fn apply_draft(
         &mut self,
         frame: DraftFrame<'_>,
@@ -269,16 +258,23 @@ impl CalibrationState {
         if start >= end || end > RANGE_MAX {
             return Err(CalibrationStateError::InvalidRange);
         }
-        let current_revision = match self.drafts.get(seam) {
+        let existing = self.drafts.get(seam);
+        let current_revision = match existing {
             Some(existing) if owner == seam.first.peer => Some(existing.first.revision),
             Some(existing) => Some(existing.second.revision),
             None => None,
         };
-        if let Some(current) = current_revision {
-            if revision <= current {
-                return Err(CalibrationStateError::StaleRevision);
+        let accepted = current_revision.is_none_or(|current| {
+            if revision == 0 {
+                current == 0
+            } else {
+                revision > current
             }
-        } else if self.drafts.len() >= Self::table_limit(edges.len()) {
+        });
+        if !accepted {
+            return Err(CalibrationStateError::StaleRevision);
+        }
+        if existing.is_none() && self.drafts.len() >= Self::table_limit(edges.len()) {
             return Err(CalibrationStateError::TableFull);
         }
         let draft = self.drafts.entry(seam.clone()).or_default();
@@ -289,7 +285,11 @@ impl CalibrationState {
         };
         side.start = start;
         side.end = end;
-        side.revision = revision;
+        side.revision = if revision == 0 {
+            side.revision
+        } else {
+            revision
+        };
         Ok(Some(*draft))
     }
 
@@ -516,6 +516,28 @@ mod tests {
         assert!(
             (draft.second.end - draft.second.start) as f64 / 1000.0 * 768.0 >= 80.0,
             "both sides must preserve the pixel minimum: {draft:?}"
+        );
+    }
+
+    #[test]
+    fn seed_snapshot_updates_ranges_without_blocking_the_first_edit() {
+        let mut state = active_state();
+        state
+            .apply_draft(frame(&seam(), peer(1), 120, 880, 0), &edges())
+            .expect("seed snapshot applies at revision zero");
+        let seeded = state.draft(&seam()).expect("seeded draft");
+        assert_eq!(seeded.full_range(), (120, 880, 0, 1000));
+        assert_eq!(seeded.first.revision, 0);
+        state
+            .apply_draft(frame(&seam(), peer(1), 200, 800, 1), &edges())
+            .expect("first real edit at revision 1 must succeed");
+        let edited = state.draft(&seam()).expect("edited draft");
+        assert_eq!(edited.full_range(), (200, 800, 0, 1000));
+        assert_eq!(edited.first.revision, 1);
+        assert_eq!(
+            state.apply_draft(frame(&seam(), peer(1), 0, 1000, 0), &edges()),
+            Err(CalibrationStateError::StaleRevision),
+            "a late seed must not overwrite a real edit"
         );
     }
 

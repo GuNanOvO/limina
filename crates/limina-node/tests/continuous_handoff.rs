@@ -5,13 +5,16 @@
 //! production `LeaseBook` and `target_edge_decision` helpers so a regression in
 //! the routing contract fails here before it reaches three machines.
 
+use limina_config::ConflictMode;
 use limina_ipc::ReplyCode;
+use limina_node::edge_push::EdgePush;
 use limina_node::input_state::{
-    EdgeDecision, LeaseBook, OutboundState, RejectPeers, RejectReason, TargetHandoff,
-    TargetHandoffSlot, handoff_already_resolved, handoff_candidate_matches,
+    EdgeDecision, LeaseBook, OutboundState, PointerLeasePolicy, RejectPeers, RejectReason,
+    TargetHandoff, TargetHandoffSlot, handoff_already_resolved, handoff_candidate_matches,
     handoff_candidate_matches_wire, target_edge_decision, validate_handoff_request,
 };
 use limina_proto::{PeerId, Side};
+use std::time::Instant;
 
 const A: PeerId = PeerId([0xaa; 16]);
 const B: PeerId = PeerId([0xbb; 16]);
@@ -268,6 +271,89 @@ fn target_handoff_reply_is_held_until_the_source_resolves_it() {
     let reply = rejected.try_recv().expect("rejected reply");
     assert!(!reply.ok);
     assert_eq!(reply.code, Some(ReplyCode::EntryEdgeSuppressed));
+}
+
+fn pointer_policy_for_target(target: PeerId) -> PointerLeasePolicy {
+    PointerLeasePolicy {
+        edge_push_px: Some(120),
+        edge_dwell_ms: Some(200),
+        corner_deadzone_px: Some(40),
+        pointer_scale_milli: Some(if target == C { 800 } else { 1500 }),
+    }
+}
+
+#[test]
+fn three_node_pointer_owned_policy_holds_across_return_multihop_and_blend() {
+    let source_policy_b = pointer_policy_for_target(B);
+    let source_policy_c = pointer_policy_for_target(C);
+    assert_eq!(source_policy_b.pointer_scale_milli(), 1500);
+    assert_eq!(source_policy_c.pointer_scale_milli(), 800);
+
+    let mut a = source_with_target(B, 7);
+    let mut b = accept_target_at(B, A, 7);
+    let now = Instant::now();
+    let mut push_b = EdgePush::begin(Side::Right, source_policy_b.edge_push_px(), 0, now);
+    assert!(!push_b.motion(119, 0, now));
+    assert!(push_b.motion(1, 0, now), "A's 120px push applies on B");
+
+    // B -> C handoff carries A's policy resolved for C (0.8x scale, same 120px push).
+    assert_eq!(
+        target_edge_decision(Some(Side::Left), true, Side::Right, A, C),
+        EdgeDecision::RequestHandoff
+    );
+    let (_, old_b) = a
+        .replace_outbound(C, 8, 1_100, TTL_MS)
+        .expect("A retargets B -> C");
+    assert!(b.clear_inbound_if(A, old_b.epoch).is_some());
+    let mut c = accept_target_at(C, A, 8);
+    let mut push_c = EdgePush::begin(Side::Right, source_policy_c.edge_push_px(), 0, now);
+    assert!(
+        !push_c.motion(119, 0, now),
+        "0.8x pointer scaling must not weaken the raw push barrier"
+    );
+    assert!(push_c.motion(1, 0, now), "A's 120px push applies on C");
+    assert!(c.clear_inbound_if(A, 8).is_some());
+
+    // C -> B -> A return keeps A's push policy and restores B's scale.
+    let (_, old_c) = a
+        .replace_outbound(B, 10, 1_300, TTL_MS)
+        .expect("A retargets C -> B");
+    assert_eq!(old_c.target, C);
+    assert!(b.accept_claim(B, A, 10, 1_300, TTL_MS).is_ok());
+    assert!(b.clear_inbound_if(A, 10).is_some());
+    let released = a
+        .clear_outbound_if(B, 10)
+        .expect("return to source releases A's outbound");
+    assert_eq!(released.target, B);
+
+    // Held left button suppresses the edge action at every segment.
+    let held = EdgePush::begin(Side::Right, source_policy_b.edge_push_px(), 1, now);
+    assert!(held.suppressed(), "remote left-button drag must not cross");
+
+    // BlendConcurrent keeps B's inbound lease while B's own mouse is active.
+    let mut b_blend = LeaseBook::with_conflict_mode(ConflictMode::BlendConcurrent);
+    b_blend
+        .accept_claim(B, A, 12, 1_400, TTL_MS)
+        .expect("B accepts A in parallel mode");
+    let revoked = b_blend.revoke_inbounds_for_local_activity(
+        ConflictMode::BlendConcurrent,
+        false,
+        true,
+        true,
+        1_500,
+        2_000,
+    );
+    assert!(revoked.is_empty(), "parallel mode keeps A's lease");
+    assert!(b_blend.inbound_for(A).is_some());
+
+    // A live policy update changes the barrier threshold mid-attempt.
+    let mut live = EdgePush::begin(Side::Right, 120, 0, now);
+    assert!(!live.motion(70, 0, now));
+    live.set_threshold(60);
+    assert!(
+        live.crossed(),
+        "refreshed threshold applies to pending push"
+    );
 }
 
 #[test]

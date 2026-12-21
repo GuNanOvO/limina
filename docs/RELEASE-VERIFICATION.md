@@ -51,7 +51,7 @@ Verify each downloaded asset, including Windows ZIP/MSI files, packages, and
 `get-limina.sh`:
 
 ```sh
-for asset in limina_* limina-* get-limina.sh SHA256SUMS.txt SHA256SUMS; do
+for asset in limina_* limina-* get-limina.sh RELEASE-VERIFICATION.md SHA256SUMS.txt SHA256SUMS; do
   [ -f "$asset" ] || continue
   gh attestation verify "$asset" --repo GuNanOvO/limina
 done
@@ -83,6 +83,7 @@ The release contains these files (plus signed/unsigned Windows naming):
 - `limina-<version>-windows-x86_64.zip` and `.msi` (signed releases), or
   `limina-<version>-windows-x86_64-unsigned.zip` and `.msi` (unsigned builds)
 - `get-limina.sh`
+- `RELEASE-VERIFICATION.md` (this guide)
 - `SHA256SUMS.txt` and `SHA256SUMS`
 
 If a downloaded file is missing, has an unexpected name, or fails either check,

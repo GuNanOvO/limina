@@ -198,53 +198,108 @@ pub struct ReplayWindow {
     initialized: bool,
     highest: u64,
     seen: [u64; 4],
+    /// Number of sequence positions represented in `seen`, ending at
+    /// `highest`. Capped at 256; shorter while the stream is young.
+    span: u32,
 }
 
 impl ReplayWindow {
+    fn mark(&mut self, distance: u64) {
+        if distance >= 256 {
+            return;
+        }
+        let word = (distance / 64) as usize;
+        let bit = (distance % 64) as u32;
+        self.seen[word] |= 1u64 << bit;
+        self.span = self.span.max((distance + 1).min(256) as u32);
+    }
+
+    fn advance(&mut self, seq: u64) {
+        let shift = seq - self.highest;
+        if shift >= 256 {
+            self.seen = [1, 0, 0, 0];
+            self.span = 1;
+        } else {
+            let word_shift = (shift / 64) as usize;
+            let bit_shift = (shift % 64) as u32;
+            let mut next = [0u64; 4];
+            for (index, word) in self.seen.into_iter().enumerate() {
+                let destination = index + word_shift;
+                if destination >= 4 {
+                    continue;
+                }
+                next[destination] |= word << bit_shift;
+                if bit_shift > 0 && destination + 1 < 4 {
+                    next[destination + 1] |= word >> (64 - bit_shift);
+                }
+            }
+            self.seen = next;
+            self.seen[0] |= 1;
+            self.span = (self.span + shift as u32).min(256);
+        }
+        self.highest = seq;
+    }
+
+    /// Validate and record one authenticated pointer datagram sequence number.
     pub fn accept(&mut self, seq: u64) -> bool {
         if !self.initialized {
             self.initialized = true;
             self.highest = seq;
             self.seen = [1, 0, 0, 0];
+            self.span = 1;
             return true;
         }
         if seq > self.highest {
-            let shift = seq - self.highest;
-            if shift >= 256 {
-                self.seen = [0; 4];
-            } else {
-                let word_shift = (shift / 64) as usize;
-                let bit_shift = (shift % 64) as u32;
-                let mut next = [0u64; 4];
-                for (index, word) in self.seen.into_iter().enumerate() {
-                    let destination = index + word_shift;
-                    if destination >= 4 {
-                        continue;
-                    }
-                    next[destination] |= word << bit_shift;
-                    if bit_shift > 0 && destination + 1 < 4 {
-                        next[destination + 1] |= word >> (64 - bit_shift);
-                    }
-                }
-                self.seen = next;
-            }
-            self.seen[0] |= 1;
-            self.highest = seq;
-            true
-        } else {
-            let distance = self.highest - seq;
-            if distance >= 256 {
-                return false;
-            }
-            let word = (distance / 64) as usize;
-            let bit = (distance % 64) as u32;
-            let mask = 1u64 << bit;
-            if self.seen[word] & mask != 0 {
-                return false;
-            }
-            self.seen[word] |= mask;
-            true
+            self.advance(seq);
+            return true;
         }
+        let distance = self.highest - seq;
+        if distance >= 256 {
+            return false;
+        }
+        let word = (distance / 64) as usize;
+        let mask = 1u64 << (distance % 64) as u32;
+        if self.seen[word] & mask != 0 {
+            return false;
+        }
+        self.mark(distance);
+        true
+    }
+
+    /// Record a reliable input sequence number in the same loss window. The
+    /// pointer and reliable input lanes share one monotonic source sequence.
+    pub fn observe(&mut self, seq: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest = seq;
+            self.seen = [1, 0, 0, 0];
+            self.span = 1;
+            return;
+        }
+        if seq > self.highest {
+            self.advance(seq);
+            return;
+        }
+        self.mark(self.highest - seq);
+    }
+
+    /// Missing-sequence ratio over the sliding window, with reordered packets
+    /// inside the window counted as received once they arrive.
+    pub fn loss_hint(&self) -> f64 {
+        if !self.initialized || self.span == 0 {
+            return 0.0;
+        }
+        let full = (self.span / 64) as usize;
+        let remainder = self.span % 64;
+        let mut received = self.seen[..full]
+            .iter()
+            .map(|word| word.count_ones())
+            .sum::<u32>();
+        if remainder > 0 {
+            let mask = (1u64 << remainder) - 1;
+            received += (self.seen[full] & mask).count_ones();
+        }
+        1.0 - f64::from(received) / f64::from(self.span)
     }
 }
 
@@ -358,6 +413,23 @@ mod tests {
             assert!(!replay.accept(seq), "duplicate seq {seq} must be rejected");
         }
         assert_eq!(replay.highest, 500);
+    }
+
+    #[test]
+    fn replay_window_reports_gap_loss_and_recovers_after_reordering() {
+        let mut replay = ReplayWindow::default();
+        assert!(replay.accept(10));
+        assert_eq!(replay.loss_hint(), 0.0);
+        assert!(replay.accept(13));
+        let lossy = replay.loss_hint();
+        assert!(lossy > 0.0, "missing 11/12 must report loss: {lossy}");
+        assert!(replay.accept(12));
+        assert!(replay.accept(11));
+        assert_eq!(replay.loss_hint(), 0.0, "reordered packets clear the gap");
+        replay.observe(15);
+        assert!(replay.loss_hint() > 0.0);
+        replay.observe(14);
+        assert_eq!(replay.loss_hint(), 0.0);
     }
 
     #[test]

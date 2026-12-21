@@ -1430,7 +1430,7 @@ impl Runtime {
                 if event_generation < generation {
                     return;
                 }
-                self.on_pointer(peer, network, epoch, seq, events).await
+                self.on_pointer(peer, &network, epoch, seq, events).await
             }
             MeshEvent::Message {
                 peer,

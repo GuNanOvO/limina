@@ -62,7 +62,7 @@ pub(crate) mod shortcuts_inhibitor {
         zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
         zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
     };
-    use winit::window::Window;
+    use winit::window::{Window, WindowId};
 
     struct WaylandState;
 
@@ -152,6 +152,7 @@ pub(crate) mod shortcuts_inhibitor {
     /// Wayland keyboard-shortcuts inhibitor sharing winit's display/surface.
     pub(crate) struct ShortcutsInhibitor {
         active: Option<ActiveInhibitor>,
+        target: Option<WindowId>,
         disabled: bool,
     }
 
@@ -159,6 +160,7 @@ pub(crate) mod shortcuts_inhibitor {
         pub(crate) fn new() -> Self {
             Self {
                 active: None,
+                target: None,
                 disabled: false,
             }
         }
@@ -168,12 +170,22 @@ pub(crate) mod shortcuts_inhibitor {
                 self.release();
                 return;
             }
+            let window_id = window.id();
+            if self.target != Some(window_id) {
+                // Never keep an inhibitor bound to a different surface.
+                self.release();
+            }
             if self.active.is_some() || self.disabled {
                 return;
             }
             match ActiveInhibitor::create(window) {
-                Ok(Some(inhibitor)) => self.active = Some(inhibitor),
-                Ok(None) => self.disabled = true,
+                Ok(Some(inhibitor)) => {
+                    self.active = Some(inhibitor);
+                    self.target = Some(window_id);
+                }
+                Ok(None) => {
+                    self.disabled = true;
+                }
                 Err(err) => {
                     self.disabled = true;
                     tracing::warn!(%err, "Wayland keyboard shortcut inhibitor unavailable");
@@ -186,6 +198,7 @@ pub(crate) mod shortcuts_inhibitor {
                 active.inhibitor.destroy();
                 let _ = active.connection.flush();
             }
+            self.target = None;
         }
     }
 

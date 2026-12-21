@@ -117,9 +117,9 @@ fn pointer_only_events(events: &[InputEvent]) -> bool {
             event.kind == 0 || (event.kind == 2 && matches!(event.code, REL_X | REL_Y))
         })
 }
-
 fn wake_is_hot_status(wake: &Wake) -> bool {
     match wake {
+        Wake::PointerFlush => true,
         Wake::Input(Some(events)) => pointer_only_events(events),
         Wake::Mesh(Some(MeshEvent::Pointer { .. }))
         | Wake::Control(Some(Event::LocalActivity { .. })) => true,
@@ -4468,6 +4468,95 @@ mod runtime_event_tests {
         }
     }
 
+    async fn three_connected_nodes(name: &str) -> (TestNode, TestNode, TestNode, String) {
+        let mut reservations = Vec::new();
+        for _ in 0..3 {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
+            reservations.push(listener.local_addr().expect("loopback address"));
+        }
+        let addrs: Vec<String> = reservations.iter().map(ToString::to_string).collect();
+        drop(reservations);
+        let network = format!("network-{name}");
+        let mut a_node = test_node_with_network(None, &network, &addrs[0]).await;
+        let mut b_node = test_node_with_network(None, &network, &addrs[1]).await;
+        let mut c_node = test_node_with_network(None, &network, &addrs[2]).await;
+        for node in [&mut a_node, &mut b_node, &mut c_node] {
+            assert_eq!(join_network(&mut node.runtime, name), network);
+            allow_session(&mut node.runtime);
+        }
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        let c = c_node.runtime.local;
+        let a_cert = a_node.runtime.network.identity.tls().cert_der().to_vec();
+        let b_cert = b_node.runtime.network.identity.tls().cert_der().to_vec();
+        let c_cert = c_node.runtime.network.identity.tls().cert_der().to_vec();
+        a_node.runtime.network.name = "node-a".to_owned();
+        b_node.runtime.network.name = "node-b".to_owned();
+        c_node.runtime.network.name = "node-c".to_owned();
+        add_member_peer(
+            &mut a_node.runtime,
+            &network,
+            b,
+            b_cert,
+            &addrs[1],
+            "node-b",
+        );
+        add_member_peer(
+            &mut a_node.runtime,
+            &network,
+            c,
+            c_cert,
+            &addrs[2],
+            "node-c",
+        );
+        add_member_peer(
+            &mut b_node.runtime,
+            &network,
+            a,
+            a_cert.clone(),
+            &addrs[0],
+            "node-a",
+        );
+        add_member_peer(
+            &mut c_node.runtime,
+            &network,
+            a,
+            a_cert,
+            &addrs[0],
+            "node-a",
+        );
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            pump_mesh_events(&mut [
+                &mut a_node.runtime,
+                &mut b_node.runtime,
+                &mut c_node.runtime,
+            ])
+            .await;
+            let connected = a_node.runtime.network.connected.contains(&b)
+                && a_node.runtime.network.connected.contains(&c)
+                && b_node.runtime.network.connected.contains(&a)
+                && c_node.runtime.network.connected.contains(&a);
+            if connected {
+                break;
+            }
+            assert!(Instant::now() < deadline, "three-node connect timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let settle = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < settle {
+            pump_mesh_events(&mut [
+                &mut a_node.runtime,
+                &mut b_node.runtime,
+                &mut c_node.runtime,
+            ])
+            .await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (a_node, b_node, c_node, network)
+    }
+
     #[tokio::test]
     async fn discovery_announcement_tracks_active_network_and_device_name() {
         let mut node = test_node(None).await;
@@ -7904,7 +7993,7 @@ mod runtime_event_tests {
             .expect("A claim");
         runtime.network.connected.insert(peer_c);
         runtime
-            .on_pointer(peer_c, network, 7, 1, vec![rel_event(0, 3)])
+            .on_pointer(peer_c, &network, 7, 1, vec![rel_event(0, 3)])
             .await;
         assert!(runtime.last_input_reject.is_none());
         assert_eq!(runtime.edge_state.early_pointer.len(), 1);
@@ -9620,7 +9709,7 @@ mod runtime_event_tests {
             .expect("inbound lease");
         for seq in 1..=1000u64 {
             runtime
-                .on_pointer(peer, network_id.clone(), 7, seq, vec![rel_event(0, 1)])
+                .on_pointer(peer, &network_id, 7, seq, vec![rel_event(0, 1)])
                 .await;
         }
         assert!(
@@ -9703,6 +9792,7 @@ mod runtime_event_tests {
 
     #[test]
     fn pointer_input_messages_are_classified_as_hot_status_wakes() {
+        assert!(wake_is_hot_status(&Wake::PointerFlush));
         let peer = PeerId([0xd4; 16]);
         let wake = Wake::Mesh(Some(MeshEvent::Message {
             peer,
@@ -9763,7 +9853,10 @@ mod runtime_event_tests {
         let FakeHelper { handle, .. } = fake_helper();
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
+        let publisher = tokio::spawn(runtime.shared_status.clone().run());
         let before = runtime.shared_status.snapshot_count();
+        let mut last = Some(Instant::now());
+        assert!(wake_is_hot_status(&Wake::PointerFlush));
         for _ in 0..1000 {
             runtime
                 .on_input_event(InputEvent {
@@ -9786,12 +9879,16 @@ mod runtime_event_tests {
                     value: 0,
                 })
                 .await;
+            runtime
+                .maybe_refresh_runtime_status(&mut last, wake_is_hot_status(&Wake::PointerFlush));
         }
+        tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(
             runtime.shared_status.snapshot_count(),
             before,
-            "pure pointer input frames must not snapshot or deep-copy status"
+            "pointer frames and PointerFlush wakes must not snapshot status"
         );
+        publisher.abort();
     }
 
     #[tokio::test]
@@ -10131,6 +10228,10 @@ mod runtime_event_tests {
         assert_eq!(status.input_latency_samples, 1);
         assert!(status.input_latency_p50_ms.is_some());
         assert!(status.input_latency_p99_ms.is_some());
+        assert!(
+            !runtime.input_telemetry.rtt.contains_key(&target),
+            "application ack latency must not feed the network RTT estimator"
+        );
     }
 
     #[tokio::test]
@@ -13919,7 +14020,9 @@ mod runtime_event_tests {
             helper_edge: true,
         });
         runtime.edge_state.push_tracking_armed = true;
-        runtime.on_local_pointer_delta(-4, 0).await;
+        runtime.on_local_pointer_delta(30, 0).await;
+        assert!(runtime.edge_state.pending_push.is_some());
+        runtime.on_local_pointer_delta(-12, 0).await;
         let reply = reply_rx.await.expect("cancelled reply");
         assert_eq!(reply.code, Some(ReplyCode::EdgeDwellCancelled));
         assert!(runtime.edge_state.pending_push.is_none());
@@ -14487,6 +14590,620 @@ mod runtime_event_tests {
         );
         assert!(runtime.edge_state.pending_remote_push.is_none());
         assert!(reply_rx.await.is_ok(), "held edge reply must be answered");
+    }
+
+    #[tokio::test]
+    async fn calibration_three_nodes_sync_seed_first_edit_and_close() {
+        let (mut a_node, mut b_node, mut c_node, network) =
+            three_connected_nodes("cal-three").await;
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        let c = c_node.runtime.local;
+        let seam_ab = limina_layout::SeamKey::new(
+            limina_layout::SeamEnd {
+                peer: a,
+                output: 0,
+                side: Side::Right,
+            },
+            limina_layout::SeamEnd {
+                peer: b,
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        let mut topology = limina_layout::Topology::empty(a, "node-a");
+        topology.upsert_node(b, "node-b").expect("b node");
+        topology.upsert_node(c, "node-c").expect("c node");
+        topology.set_position(a, b, 1920, 0).expect("b position");
+        topology.set_position(a, c, 3840, 0).expect("c position");
+        topology.set_edge(a, a, Side::Right, b).expect("a-b");
+        topology.set_edge(a, b, Side::Right, c).expect("b-c");
+        let shared = topology.announcement();
+        for node in [&mut a_node, &mut b_node, &mut c_node] {
+            node.runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state")
+                .replace_topology(shared.clone())
+                .expect("shared topology");
+        }
+        let first = limina_proto::OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000,
+            scale_milli: 1000,
+            seat: "seat-a".to_owned(),
+        };
+        let second = limina_proto::OutputAnnounce {
+            id: 0,
+            x: 1000,
+            y: 0,
+            width: 1000,
+            height: 1000,
+            scale_milli: 1000,
+            seat: "seat-b".to_owned(),
+        };
+        let b_first = seam_ab.first.peer == b;
+        let geometry = if b_first {
+            limina_layout::GeometryFingerprint::new(network.clone(), &second, &first)
+        } else {
+            limina_layout::GeometryFingerprint::new(network.clone(), &first, &second)
+        };
+        let (u0, u1, v0, v1) = if b_first {
+            (250.0, 750.0, 100.0, 900.0)
+        } else {
+            (100.0, 900.0, 250.0, 750.0)
+        };
+        let saved = limina_layout::SeamCalibration::new(seam_ab.clone(), geometry, u0, u1, v0, v1)
+            .expect("saved calibration");
+        a_node
+            .runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout")
+            .set(vec![first.clone()], Vec::new())
+            .expect("a outputs");
+        a_node
+            .runtime
+            .network
+            .peer_outputs
+            .insert(b, (1, vec![second.clone()]));
+        let mut a_topology = topology.clone();
+        let a_announce = a_topology
+            .set_calibration(a, saved)
+            .expect("saved alignment");
+        a_node
+            .runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .replace_topology(a_announce)
+            .expect("a topology");
+        dispatch::on_control_event(&mut a_node.runtime, Event::CalibrationOpen { session: 7 })
+            .await;
+        let draft = |runtime: &Runtime, seam: &limina_layout::SeamKey| {
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .calibration_session
+                .as_ref()
+                .and_then(|session| {
+                    session
+                        .drafts
+                        .iter()
+                        .find(|draft| &draft.seam_key == seam)
+                        .map(|draft| (draft.u0, draft.u1, draft.v0, draft.v1, draft.seq))
+                })
+        };
+        let seeded = if b_first {
+            (250, 750, 100, 900, 0)
+        } else {
+            (100, 900, 250, 750, 0)
+        };
+        let edited_ab = if b_first {
+            (200, 800, 100, 900, 0)
+        } else {
+            (100, 900, 200, 800, 0)
+        };
+        let edited_bc = if b_first {
+            (200, 800, 100, 900, 1)
+        } else {
+            (100, 900, 200, 800, 1)
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            pump_mesh_events(&mut [
+                &mut a_node.runtime,
+                &mut b_node.runtime,
+                &mut c_node.runtime,
+            ])
+            .await;
+            let applied = draft(&a_node.runtime, &seam_ab) == Some(seeded)
+                && draft(&b_node.runtime, &seam_ab) == Some(seeded)
+                && draft(&c_node.runtime, &seam_ab) == Some(seeded);
+            if applied {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "seed snapshot did not apply with revision 0: a={:?} b={:?} c={:?}",
+                draft(&a_node.runtime, &seam_ab),
+                draft(&b_node.runtime, &seam_ab),
+                draft(&c_node.runtime, &seam_ab)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        dispatch::on_control_event(
+            &mut b_node.runtime,
+            Event::CalibrationDraft {
+                session: 7,
+                seam: seam_ab.clone(),
+                start: 200,
+                end: 800,
+                revision: 1,
+            },
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            pump_mesh_events(&mut [
+                &mut a_node.runtime,
+                &mut b_node.runtime,
+                &mut c_node.runtime,
+            ])
+            .await;
+            let edited = draft(&a_node.runtime, &seam_ab) == Some(edited_ab)
+                && draft(&b_node.runtime, &seam_ab) == Some(edited_bc)
+                && draft(&c_node.runtime, &seam_ab) == Some(edited_bc);
+            if edited {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "first revision=1 edit did not sync: a={:?} b={:?} c={:?}",
+                draft(&a_node.runtime, &seam_ab),
+                draft(&b_node.runtime, &seam_ab),
+                draft(&c_node.runtime, &seam_ab)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        dispatch::on_control_event(
+            &mut c_node.runtime,
+            Event::CalibrationAction {
+                session: 7,
+                action: "cancel".to_owned(),
+            },
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            pump_mesh_events(&mut [
+                &mut a_node.runtime,
+                &mut b_node.runtime,
+                &mut c_node.runtime,
+            ])
+            .await;
+            let closed = [&a_node.runtime, &b_node.runtime, &c_node.runtime]
+                .into_iter()
+                .all(|runtime| runtime.calibration.session_opened_by().is_none());
+            if closed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "calibration close did not converge"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_local_pointer_timeout_releases_deferred_pointer() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let network = create_active_network(runtime, "cal-pointer-timeout");
+        let opener = PeerId([0x66; 16]);
+        let session = limina_mesh::CalibrationSessionId {
+            opened_by: opener,
+            boot: 1,
+            counter: 31,
+        };
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout")
+            .set(
+                vec![limina_proto::OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                    seat: "seat0".to_owned(),
+                }],
+                Vec::new(),
+            )
+            .expect("layout outputs");
+        runtime.network.peer_outputs.insert(
+            opener,
+            (
+                1,
+                vec![limina_proto::OutputAnnounce {
+                    id: 0,
+                    x: 1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                    seat: "seat1".to_owned(),
+                }],
+            ),
+        );
+        runtime
+            .on_global_open(opener, network.clone(), session)
+            .await;
+        runtime
+            .on_calibration_pointer(calibration::LocalPointer {
+                session: 31,
+                output: 0,
+                x_norm: 10,
+                y_norm: 20,
+            })
+            .await;
+        runtime
+            .on_global_pointer(opener, network.clone(), session, opener, 2, 0, 30, 40, true)
+            .await;
+        assert!(runtime.calibration.deferred_pointer.is_some());
+        runtime.calibration.pending_local_pointer_at =
+            Some(Instant::now() - Duration::from_millis(600));
+        runtime
+            .on_global_pointer(opener, network, session, opener, 2, 0, 90, 90, true)
+            .await;
+        assert!(runtime.calibration.pending_local_pointer.is_none());
+        let pointer = runtime
+            .shared_status
+            .lock()
+            .expect("status")
+            .calibration_session
+            .as_ref()
+            .and_then(|session| session.pointer.clone())
+            .expect("recovered pointer");
+        assert_eq!((pointer.x_norm, pointer.y_norm, pointer.seq), (30, 40, 2));
+    }
+
+    #[tokio::test]
+    async fn lease_policy_refreshes_pending_remote_push_threshold() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let source = PeerId([0x9a; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 7, now, LEASE_TTL_MS)
+            .expect("inbound lease");
+        runtime.edge_state.set_inbound_policy(
+            source,
+            7,
+            PointerLeasePolicy {
+                edge_push_px: Some(120),
+                ..PointerLeasePolicy::default()
+            },
+        );
+        let (reply, _reply_rx) = oneshot::channel();
+        runtime.edge_state.pending_remote_push = Some(PendingRemotePush {
+            output: 0,
+            side: Side::Right,
+            along: 500,
+            position: None,
+            reply,
+            push: EdgePush::begin(Side::Right, 120, 0, Instant::now()),
+            source,
+            epoch: 7,
+            helper_edge: false,
+        });
+        let rel = |value| InputEvent {
+            kind: 2,
+            code: 0,
+            value,
+        };
+        assert!(
+            !runtime
+                .observe_remote_push_motion(source, 7, &[rel(70)])
+                .await
+        );
+        runtime.on_lease_policy(
+            source,
+            hex(&runtime.local.0),
+            hex(&source.0),
+            7,
+            PointerLeasePolicy {
+                edge_push_px: Some(60),
+                ..PointerLeasePolicy::default()
+            },
+        );
+        let pending = runtime
+            .edge_state
+            .pending_remote_push
+            .as_ref()
+            .expect("pending push");
+        assert_eq!(pending.push.threshold_px(), 60);
+        assert!(pending.push.crossed());
+    }
+
+    #[tokio::test]
+    async fn blend_non_attributed_helper_edge_does_not_hold_latch() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .create_active("blend-edge")
+            .expect("active network");
+        let source = PeerId([0x9b; 16]);
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        runtime.network.connected.insert(source);
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: source,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_edge_command(0, Side::Right, 500, None, reply_tx, true, false, true)
+            .await;
+        let reply = reply_rx.await.expect("edge reply");
+        assert_eq!(reply.code, Some(ReplyCode::EntryEdgeSuppressed));
+        assert!(
+            !runtime.edge_state.helper_edge_held,
+            "parallel mode local edges must not retain the helper latch"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_held_button_suppresses_edge_action() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let source = PeerId([0x9c; 16]);
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        let mut held = HeldInput::default();
+        held.observe(&InputEvent {
+            kind: 1,
+            code: 272,
+            value: 1,
+        });
+        runtime.inbound_held.insert(source, held);
+        runtime.last_remote_pointer_at = Some(Instant::now());
+        runtime.edge_state.entry_edge = Some(Side::Left);
+        runtime.edge_state.entry_edge_armed = false;
+        runtime.edge_state.entry_edge_source = Some(source);
+        runtime.network.connected.insert(source);
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: source,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        runtime.network.peer_outputs.insert(
+            source,
+            (
+                1,
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 1000,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-remote".to_owned(),
+                }],
+            ),
+        );
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_edge_command(0, Side::Right, 500, None, reply_tx, true, false, true)
+            .await;
+        let reply = reply_rx.await.expect("edge reply");
+        assert_eq!(reply.code, Some(ReplyCode::EdgeSuppressed));
+        assert_eq!(reply.message, "remote mouse button is down");
+        assert!(runtime.edge_state.helper_edge_held);
+    }
+
+    #[tokio::test]
+    async fn mesh_rtt_events_update_status_and_pointer_window() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let peer = PeerId([0x9d; 16]);
+        manual_ready(runtime, peer);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .begin_outbound(peer, 7, now, LEASE_TTL_MS)
+            .expect("outbound lease");
+        runtime
+            .leases
+            .activate_outbound(peer, 7, now, LEASE_TTL_MS)
+            .expect("active lease");
+        runtime
+            .on_mesh_event(MeshEvent::Rtt {
+                peer,
+                network: "manual-network".to_owned(),
+                generation: 0,
+                srtt_ms: 40.0,
+                rttvar_ms: 10.0,
+                loss_hint: 0.05,
+            })
+            .await;
+        runtime.refresh_runtime_status();
+        let status = runtime.shared_status.lock().expect("status");
+        assert_eq!(status.mesh_rtt_ms, Some(40));
+        assert_eq!(status.mesh_rttvar_ms, Some(10));
+        drop(status);
+        runtime
+            .on_input_event(InputEvent {
+                kind: 2,
+                code: 0,
+                value: 1,
+            })
+            .await;
+        runtime
+            .on_input_event(InputEvent {
+                kind: 0,
+                code: 0,
+                value: 0,
+            })
+            .await;
+        assert!(
+            runtime.input_telemetry.pointer.window_ms() > limina_input::coalesce::COALESCE_MIN_MS,
+            "measured loss must widen the coalescing window"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_event_dispatch_routes_representative_events() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        dispatch::on_control_event(
+            runtime,
+            Event::SetEdgeSuppress {
+                suppressed: true,
+                reply: reply_tx,
+            },
+        )
+        .await;
+        assert!(reply_rx.await.expect("suppress reply").ok);
+        assert!(runtime.edge_state.suppress.active());
+        let metrics = limina_ipc::HelperMetrics {
+            open_fds: Some(9),
+            open_handles: None,
+            collected_at_ms: 7,
+        };
+        dispatch::on_control_event(runtime, Event::HelperMetrics(metrics.clone())).await;
+        assert_eq!(
+            runtime.shared_status.lock().expect("status").helper_metrics,
+            Some(metrics)
+        );
+    }
+
+    #[tokio::test]
+    async fn frozen_three_node_tcp_reader_does_not_block_healthy_peer() {
+        let (a_node, mut b_node, _c_node, _network) = three_connected_nodes("frozen-tcp").await;
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        let c = _c_node.runtime.local;
+        let mesh = a_node.runtime.mesh.clone();
+        let payload: Vec<InputEvent> = (0..2048).map(|_| rel_event(0, 1)).collect();
+        for seq in 1..=512u64 {
+            mesh.send(
+                c,
+                MeshMessage::Input {
+                    source: hex(&a.0),
+                    epoch: 3,
+                    seq,
+                    events: payload.clone(),
+                },
+            )
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        mesh.send(
+            b,
+            MeshMessage::Input {
+                source: hex(&a.0),
+                epoch: 3,
+                seq: 10_000,
+                events: vec![InputEvent {
+                    kind: 1,
+                    code: 30,
+                    value: 1,
+                }],
+            },
+        )
+        .await;
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match b_node.runtime.mesh_rx.recv().await {
+                    Some(MeshEvent::Message {
+                        message:
+                            MeshMessage::Input {
+                                seq: 10_000,
+                                events,
+                                ..
+                            },
+                        ..
+                    }) => return events,
+                    Some(_) => {}
+                    None => panic!("mesh event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("healthy peer input blocked by frozen peer");
+        assert_eq!(received[0].code, 30);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "healthy A->B forwarding stalled behind frozen C: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

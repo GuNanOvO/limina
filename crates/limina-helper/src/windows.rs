@@ -37,9 +37,10 @@ const LOCAL_POINTER_ACTIVITY_INTERVAL: Duration = Duration::from_millis(40);
 /// Maximum number of capture events carried by one `WireMessage::Events`.
 const INPUT_BATCH_LIMIT: usize = 64;
 /// Time window for coalescing raw relative mouse motion before it reaches the
-/// node. Keys, buttons, wheels, and absolute positioning bypass this window
-/// and flush pending motion first so physical ordering is preserved.
-const POINTER_COALESCE_WINDOW: Duration = Duration::from_millis(2);
+/// node. This is only a 1000 Hz IPC flood guard; the runtime applies the
+/// adaptive coalescing model. Keys, buttons, wheels, and absolute positioning
+/// bypass this window and flush pending motion first so ordering is preserved.
+const POINTER_COALESCE_WINDOW: Duration = Duration::from_millis(1);
 /// A stalled control pipe must never hold injection or process teardown
 /// indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);

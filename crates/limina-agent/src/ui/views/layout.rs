@@ -14,7 +14,6 @@ use super::super::canvas::{
     topology_canvas_with_reset,
 };
 use super::super::icons::{self, Glyph};
-use super::super::modals::danger_button;
 use super::super::theme::*;
 use super::status::{device_name_control, peer_error_label, pending_indicator};
 
@@ -134,56 +133,21 @@ fn draw_legend_swatch(ui: &mut egui::Ui, solid: bool) {
 }
 
 fn layout_legend(ui: &mut egui::Ui) {
-    ui.horizontal_wrapped(|ui| {
+    AgentApp::metadata_row(ui, |ui| {
         for (key, solid) in legend_entries() {
             draw_legend_swatch(ui, solid);
-            ui.add_space(5.0);
+            ui.add_space(SPACE_1);
             ui.label(secondary(t(key)));
-            ui.add_space(12.0);
+            ui.add_space(SPACE_3);
         }
     });
 }
 
 fn copy_id_button(ui: &mut egui::Ui, id: &str) -> bool {
-    let (_, rect) = ui.allocate_space(egui::vec2(24.0, 24.0));
-    let response = ui.interact(
-        rect,
-        egui::Id::new(("copy-id-button", id)),
-        egui::Sense::click(),
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t(Key::CommonCopyId))
-    });
-    let hovered = response.hovered() || response.has_focus();
-    let border = if hovered { accent() } else { border() };
-    let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        RECT_RADIUS,
-        if hovered { accent_soft() } else { card_bg() },
-    );
-    painter.rect_stroke(
-        rect,
-        RECT_RADIUS,
-        egui::Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
-    if response.has_focus() {
-        painter.rect_stroke(
-            rect.expand(2.0),
-            RECT_RADIUS,
-            egui::Stroke::new(2.0_f32, focus_ring()),
-            egui::StrokeKind::Inside,
-        );
-    }
-    icons::paint(
-        painter,
-        rect.center(),
-        Glyph::Copy,
-        icons::SMALL,
-        if hovered { accent_dark() } else { muted_tone() },
-    );
-    response.on_hover_text(t(Key::CommonCopyId)).clicked()
+    ui.push_id(("copy-id-button", id), |ui| {
+        AgentApp::icon_button(ui, Glyph::Copy, t(Key::CommonCopyId)).clicked()
+    })
+    .inner
 }
 
 fn apply_copy_id(ctx: &egui::Context, model: &mut Model, id: &str) {
@@ -204,8 +168,8 @@ fn single_device_card(
             TypeRole::SectionTitle,
             t(Key::LayoutOnlyThisDevice),
         ));
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
+        ui.add_space(SPACE_2);
+        AgentApp::aligned_row(ui, ControlSize::Compact.height(), |ui| {
             ui.label(label(t(Key::CommonThisNode)));
             if copy_id_button(ui, &full_id) {
                 *copied_id = Some(full_id.clone());
@@ -329,7 +293,7 @@ pub(crate) fn network_name_control(
         let mut submit = false;
         let mut cancel = false;
         let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
+        AgentApp::aligned_row_wrapped(ui, ControlSize::Standard.height(), |ui| {
             ui.label(label(t(label_key)));
             let response = AgentApp::rename_input(
                 ui,
@@ -345,17 +309,23 @@ pub(crate) fn network_name_control(
                 submit = true;
             }
             if !model.busy
-                && AgentApp::primary_button(
+                && AgentApp::primary_button_width_enabled(
                     ui,
                     icons::with_text(Glyph::Check, t(Key::CommonSave)),
-                    72.0,
+                    ControlWidth::Narrow,
+                    true,
                 )
                 .clicked()
             {
                 submit = true;
             }
-            if AgentApp::ghost_button(ui, icons::with_text(Glyph::Close, t(Key::CommonCancel)))
-                .clicked()
+            if AgentApp::secondary_button_width_enabled(
+                ui,
+                icons::with_text(Glyph::Close, t(Key::CommonCancel)),
+                ControlWidth::Narrow,
+                true,
+            )
+            .clicked()
             {
                 cancel = true;
             }
@@ -462,26 +432,25 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     ui.label(type_text(TypeRole::PageTitle, t(Key::LayoutTitle)));
     ui.add_space(SPACE_2);
     let Some(active) = model.server.status.active_network.clone() else {
-        card_frame()
-            .inner_margin(egui::Margin::same(SPACE_5 as i8))
-            .show(ui, |ui| {
-                ui.label(type_text(
-                    TypeRole::SectionTitle,
-                    t(Key::LayoutNoActiveNetwork),
-                ));
-                ui.add_space(4.0);
-                ui.label(body(t(Key::LayoutNoActiveNetworkDetail)));
-                ui.add_space(12.0);
-                if AgentApp::primary_button(
-                    ui,
-                    icons::with_text(Glyph::ArrowRight, t(Key::NetworksTitle)),
-                    160.0,
-                )
-                .clicked()
-                {
-                    let _ = actions.send(Action::ShowNetworks);
-                }
-            });
+        AgentApp::card().show(ui, |ui| {
+            ui.label(type_text(
+                TypeRole::SectionTitle,
+                t(Key::LayoutNoActiveNetwork),
+            ));
+            ui.add_space(SPACE_1);
+            ui.label(body(t(Key::LayoutNoActiveNetworkDetail)));
+            ui.add_space(SPACE_3);
+            if AgentApp::primary_button_width_enabled(
+                ui,
+                icons::with_text(Glyph::ArrowRight, t(Key::NetworksTitle)),
+                ControlWidth::Wide,
+                true,
+            )
+            .clicked()
+            {
+                let _ = actions.send(Action::ShowNetworks);
+            }
+        });
         return;
     };
     let Some(network) = model
@@ -499,20 +468,20 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         network_name_control(ui, model, &network, actions, Key::LayoutActiveNetwork);
-        ui.add_space(8.0);
+        ui.add_space(SPACE_2);
         device_name_control(ui, model, actions);
-        ui.add_space(6.0);
+        ui.add_space(SPACE_2);
         let count = network.member_count().to_string();
         ui.label(secondary(i18n::format(
             Key::CommonMembers,
             &[("count", count.as_str())],
         )));
         let reconnect_enabled = action_enabled(model, &Action::Reconnect);
-        ui.horizontal_wrapped(|ui| {
-            if AgentApp::secondary_button_enabled(
+        AgentApp::aligned_row_wrapped(ui, ControlSize::Standard.height(), |ui| {
+            if AgentApp::secondary_button_width_enabled(
                 ui,
                 icons::with_text(Glyph::Refresh, t(Key::CommonReconnect)),
-                100.0,
+                ControlWidth::Regular,
                 reconnect_enabled,
             )
             .clicked()
@@ -524,12 +493,13 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             }
         });
     });
-    ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        if AgentApp::secondary_button(
+    ui.add_space(SPACE_2);
+    AgentApp::aligned_row_wrapped(ui, ControlSize::Standard.height(), |ui| {
+        if AgentApp::secondary_button_width_enabled(
             ui,
             icons::with_text(Glyph::Add, t(Key::CommonAddDevice)),
-            130.0,
+            ControlWidth::Regular,
+            true,
         )
         .clicked()
         {
@@ -537,10 +507,10 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         }
         if model.server.status.presence == "away" {
             let enabled = action_enabled(model, &Action::ResumeNetwork);
-            if AgentApp::secondary_button_enabled(
+            if AgentApp::secondary_button_width_enabled(
                 ui,
                 icons::with_text(Glyph::Play, t(Key::StatusResumeNetwork)),
-                124.0,
+                ControlWidth::Regular,
                 enabled,
             )
             .clicked()
@@ -552,10 +522,10 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             }
         } else {
             let enabled = action_enabled(model, &Action::Away);
-            if AgentApp::secondary_button_enabled(
+            if AgentApp::secondary_button_width_enabled(
                 ui,
                 icons::with_text(Glyph::Pause, t(Key::StatusAway)),
-                118.0,
+                ControlWidth::Regular,
                 enabled,
             )
             .clicked()
@@ -573,10 +543,10 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 pending_indicator(ui);
             }
         }
-        if danger_button(
+        if AgentApp::danger_button_width(
             ui,
             icons::with_text(Glyph::SignOut, t(Key::CommonLeaveNetwork)),
-            130.0,
+            ControlWidth::Regular,
         )
         .clicked()
         {
@@ -592,9 +562,9 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 }
             });
         }
-        if crate::ui::modals::danger_button_width(
+        if AgentApp::danger_button_width(
             ui,
-            t(Key::CommonCloseNetwork),
+            icons::with_text(Glyph::Trash, t(Key::CommonCloseNetwork)),
             ControlWidth::Regular,
         )
         .clicked()
@@ -605,9 +575,9 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             });
         }
     });
-    ui.add_space(14.0);
+    ui.add_space(SPACE_4);
     ui.label(label(t(Key::LayoutDevices)));
-    ui.add_space(6.0);
+    ui.add_space(SPACE_2);
     let Some(announce) = model.server.status.topology.clone() else {
         ui.label(body(t(Key::LayoutTopologyUnavailable)));
         return;
@@ -650,7 +620,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     } else {
         if nodes.len() >= 2 {
             layout_legend(ui);
-            ui.add_space(6.0);
+            ui.add_space(SPACE_2);
         }
         let reset_network = model.topology_reset_network.clone();
         let reset_target = reset_network
@@ -670,6 +640,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             actions,
             &mut model.error,
         );
+        ui.add_space(SPACE_2);
         calibration_panel(
             ui,
             &topology,
@@ -683,7 +654,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             actions,
             model.server.status.calibration_session.is_some(),
         );
-        ui.add_space(10.0);
+        ui.add_space(SPACE_3);
         for node in &nodes {
             let is_local = local == Some(node.peer);
             let connected = (is_local
@@ -697,35 +668,44 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             let available = node.presence == limina_proto::NodePresence::Active;
             let full_id = peer_hex(node.peer);
             let frame = card_frame()
-                .fill(if !available {
-                    disabled_bg()
-                } else if is_local {
-                    accent_soft()
-                } else {
-                    card_bg()
-                })
+                .fill(if !available { disabled_bg() } else { card_bg() })
                 .stroke(egui::Stroke::new(
                     if is_local { 1.5_f32 } else { 1.0_f32 },
                     if is_local { accent() } else { border() },
                 ))
-                .inner_margin(egui::Margin::same(14));
+                .inner_margin(egui::Margin::same(SPACE_4 as i8));
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
+                AgentApp::aligned_row(ui, ControlSize::Standard.height(), |ui| {
                     let name = names.label(&full_id);
                     ui.label(semibold(name, DEVICE_NAME_SIZE));
-                    if copy_id_button(ui, &full_id) {
-                        copied_id = Some(full_id.clone());
-                    }
-                    if is_local {
-                        ui.label(label(t(Key::CommonThisNode)));
-                    }
                     let status = if connected {
                         t(Key::CommonOnline)
                     } else {
                         t(Key::CommonOffline)
                     };
-                    ui.label(secondary(status));
+                    if connected {
+                        egui::Frame::new()
+                            .fill(success_soft())
+                            .corner_radius(RECT_RADIUS)
+                            .inner_margin(egui::Margin::symmetric(SPACE_1 as i8, 0))
+                            .show(ui, |ui| {
+                                ui.label(type_text(TypeRole::Caption, status).color(success()));
+                            });
+                    } else {
+                        ui.label(type_text(TypeRole::Caption, status).color(muted_tone()));
+                    }
+                    if is_local {
+                        ui.label(
+                            type_text(TypeRole::Caption, t(Key::CommonThisNode))
+                                .color(accent_dark()),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if copy_id_button(ui, &full_id) {
+                            copied_id = Some(full_id.clone());
+                        }
+                    });
                 });
                 if !is_local
                     && let Some(error) = model
@@ -735,10 +715,10 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         .as_ref()
                         .filter(|error| error.peer_id.as_deref() == Some(full_id.as_str()))
                 {
-                    ui.add_space(4.0);
+                    ui.add_space(SPACE_1);
                     ui.label(secondary(peer_error_label(error)).color(error_tone()));
                 }
-                ui.add_space(6.0);
+                ui.add_space(SPACE_2);
                 let available = ui.available_width();
                 let compact = available < 560.0;
                 let mut side_combo = |ui: &mut egui::Ui, side: limina_proto::Side, width: f32| {
@@ -784,16 +764,16 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         limina_proto::Side::Top,
                         limina_proto::Side::Bottom,
                     ] {
-                        ui.horizontal(|ui| {
+                        AgentApp::aligned_row(ui, ControlSize::Standard.height(), |ui| {
                             ui.label(label(t(side_display(side))));
-                            let width = (ui.available_width() - 8.0).max(120.0);
+                            let width = (ui.available_width() - SPACE_2).max(120.0);
                             side_combo(ui, side, width);
                         });
                     }
                 } else {
                     egui::Grid::new(("device-sides", node.peer.0))
                         .num_columns(4)
-                        .spacing(egui::vec2(8.0, 8.0))
+                        .spacing(egui::vec2(SPACE_2, SPACE_2))
                         .show(ui, |ui| {
                             for pair in [
                                 [limina_proto::Side::Left, limina_proto::Side::Right],
@@ -801,18 +781,18 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                             ] {
                                 for side in pair {
                                     ui.label(label(t(side_display(side))));
-                                    side_combo(ui, side, 175.0);
+                                    side_combo(ui, side, 160.0);
                                 }
                                 ui.end_row();
                             }
                         });
                 }
                 if connected || is_local {
-                    ui.add_space(8.0);
-                    if AgentApp::secondary_button_enabled(
+                    ui.add_space(SPACE_2);
+                    if AgentApp::secondary_button_width_enabled(
                         ui,
-                        t(Key::LayoutIdentifyScreen),
-                        150.0,
+                        icons::with_text(Glyph::Monitor, t(Key::LayoutIdentifyScreen)),
+                        ControlWidth::Wide,
                         connected || is_local,
                     )
                     .clicked()
@@ -834,16 +814,16 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         .map(|lease| lease.target.as_str()),
                     &full_id,
                 ) {
-                    ui.add_space(8.0);
-                    let label = if matches!(action, Action::ReleaseTarget) {
-                        t(Key::CommonReturnLocal)
+                    ui.add_space(SPACE_2);
+                    let (label, icon) = if matches!(action, Action::ReleaseTarget) {
+                        (t(Key::CommonReturnLocal), Glyph::ArrowLeft)
                     } else {
-                        t(Key::CommonControlDevice)
+                        (t(Key::CommonControlDevice), Glyph::ArrowRight)
                     };
                     let enabled = action_enabled(model, &action);
                     if AgentApp::secondary_button_width_enabled(
                         ui,
-                        label,
+                        icons::with_text(icon, label),
                         ControlWidth::Wide,
                         enabled,
                     )
@@ -856,11 +836,11 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                     }
                 }
                 if !is_local {
-                    ui.add_space(6.0);
-                    if danger_button(
+                    ui.add_space(SPACE_2);
+                    if AgentApp::danger_button_width(
                         ui,
                         icons::with_text(Glyph::Trash, t(Key::CommonRemoveFromNetwork)),
-                        150.0,
+                        ControlWidth::Wide,
                     )
                     .clicked()
                     {
@@ -873,7 +853,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                     }
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(SPACE_2);
         }
     }
 
@@ -1093,10 +1073,10 @@ fn calibration_panel(
     );
     if !session_active
         && calibration.session == 0
-        && AgentApp::secondary_button_enabled(
+        && AgentApp::secondary_button_width_enabled(
             ui,
             icons::with_text(Glyph::Crosshair, t(Key::LayoutCalibrate)),
-            170.0,
+            ControlWidth::Wide,
             !edges.is_empty(),
         )
         .clicked()
@@ -1324,10 +1304,22 @@ mod tests {
             let _ = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
         }
         let id = peer_hex(limina_proto::PeerId([1; 16]));
-        let response = ctx
-            .read_response(egui::Id::new(("copy-id-button", id.as_str())))
+        let last = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        fn find_copy_glyph(shape: &egui::Shape) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains(Glyph::Copy.ch()) => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(find_copy_glyph),
+                _ => None,
+            }
+        }
+        let copy_center = last
+            .shapes
+            .iter()
+            .find_map(|clipped| find_copy_glyph(&clipped.shape))
             .expect("copy button should be rendered and hit-testable");
-        let output = click_at(&ctx, screen, &mut model, &actions, response.rect.center());
+        let output = click_at(&ctx, screen, &mut model, &actions, copy_center);
         assert!(
             output.platform_output.commands.iter().any(
                 |command| matches!(command, egui::OutputCommand::CopyText(text) if text == &id)
@@ -1413,6 +1405,31 @@ mod tests {
         assert!(
             texts.iter().any(|text| rename.contains(&text.as_str())),
             "single-device rename path missing: {texts:?}"
+        );
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        fn collect_raw(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_raw(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut raw = Vec::new();
+        for clipped in &output.shapes {
+            collect_raw(&clipped.shape, &mut raw);
+        }
+        assert!(
+            raw.iter().any(|text| {
+                text.contains(Glyph::Trash.ch()) && text.contains(t(Key::CommonCloseNetwork))
+            }),
+            "close network action should carry the Trash glyph: {raw:?}"
         );
     }
 
@@ -1693,8 +1710,8 @@ mod tests {
             "network name should share the label/rename row: label={label:?} name={name:?} rename={rename:?}"
         );
         assert!(
-            label.x < name.x && name.x < rename.x,
-            "network row order should be label, name, rename: label={label:?} name={name:?} rename={rename:?}"
+            name.x < label.x && label.x < rename.x,
+            "network row order should be name, status, rename: name={name:?} label={label:?} rename={rename:?}"
         );
     }
 

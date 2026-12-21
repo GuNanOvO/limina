@@ -82,6 +82,10 @@ const HANDSHAKE_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// and membership frames must not grow without limit; a full lane disconnects
 /// only the stalled peer instead of blocking the global command loop.
 const CONTROL_QUEUE: usize = 256;
+/// Inter-chunk pacing for the low-priority clipboard lane. One 4 KiB chunk
+/// per turn plus a short yield keeps a large paste from filling kernel send
+/// buffers ahead of interactive control frames on slow links.
+const BULK_WRITE_PACING: Duration = Duration::from_millis(1);
 /// Bounded mesh command lane. `MeshHandle` uses non-blocking sends and
 /// forwards control commands asynchronously through a bounded deferred queue
 /// when the lane is full.
@@ -605,6 +609,8 @@ where
     }))
 }
 
+const PING_LATE_TIMEOUT: Duration = Duration::from_secs(1);
+
 struct SessionRtt {
     srtt_ms: f64,
     rttvar_ms: f64,
@@ -640,7 +646,16 @@ impl SessionRtt {
     }
 
     fn loss_hint(&self) -> f64 {
-        let lost = self.pings_lost as f64;
+        self.loss_hint_at(Instant::now())
+    }
+
+    fn loss_hint_at(&self, now: Instant) -> f64 {
+        let late = self
+            .pending
+            .iter()
+            .filter(|(_, sent_at)| now.saturating_duration_since(*sent_at) >= PING_LATE_TIMEOUT)
+            .count() as f64;
+        let lost = self.pings_lost as f64 + late;
         let received = self.pongs_received as f64;
         if lost + received == 0.0 {
             0.0
@@ -655,7 +670,13 @@ impl SessionRtt {
             .iter()
             .position(|(pending_seq, _)| *pending_seq == seq)?;
         let (_, sent_at) = self.pending.remove(index)?;
-        let rtt = now.saturating_duration_since(sent_at).as_secs_f64() * 1000.0;
+        let elapsed = now.saturating_duration_since(sent_at);
+        if elapsed >= PING_LATE_TIMEOUT {
+            self.pings_lost = self.pings_lost.saturating_add(1);
+        } else {
+            self.pongs_received = self.pongs_received.saturating_add(1);
+        }
+        let rtt = elapsed.as_secs_f64() * 1000.0;
         let rtt = rtt.clamp(0.0, 5_000.0);
         if self.samples == 0 {
             self.srtt_ms = rtt;
@@ -666,7 +687,6 @@ impl SessionRtt {
             self.srtt_ms = 0.875 * self.srtt_ms + 0.125 * rtt;
         }
         self.samples = self.samples.saturating_add(1);
-        self.pongs_received = self.pongs_received.saturating_add(1);
         Some((self.srtt_ms, self.rttvar_ms))
     }
 
@@ -779,16 +799,10 @@ async fn run_writer<W>(
                     Err(mpsc::error::TryRecvError::Disconnected) => break,
                 }
             }
-        } else if control_rx.is_empty() && rx.is_empty() {
-            // Low-priority idle: take at most one extra clipboard chunk so
-            // a large paste still makes progress without a bulk bursts
-            // blocking the next keyboard frame.
-            if let Ok((epoch, message)) = bulk_rx.try_recv()
-                && epoch == ctx.clipboard_epoch.load(Ordering::SeqCst)
-            {
-                batch.push(message);
-            }
         }
+        // A bulk round carries exactly one 4 KiB clipboard chunk. Control and
+        // input lanes are always selected before the next chunk, bounding the
+        // bytes a slow peer can pin ahead of interactive traffic.
         let (bytes, consumed) = encode_batch(&batch, LINE_LIMIT);
         if consumed < batch.len() {
             let tail: Vec<MeshMessage> = batch.drain(consumed..).collect();
@@ -813,6 +827,9 @@ async fn run_writer<W>(
             Ok::<(), std::io::Error>(())
         }
         .await;
+        if result.is_ok() && bulk_only {
+            tokio::time::sleep(BULK_WRITE_PACING).await;
+        }
         if let Err(err) = result {
             tracing::warn!(peer = %hex(&peer.0), %err, "mesh write failed");
             let removed = {
@@ -1026,18 +1043,38 @@ where
                 break;
             }
         };
+        if let MeshMessage::Input { seq, .. } = &message {
+            let mut guard = sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(session) = guard.get_mut(&peer)
+                && session.id == id
+            {
+                session.udp_replay.observe(*seq);
+            }
+        }
         match message {
             MeshMessage::Ping { seq } => {
                 let _ = reject_control.try_send(MeshMessage::Pong { seq });
                 continue;
             }
             MeshMessage::Pong { seq } => {
+                let now = Instant::now();
+                let udp_loss = {
+                    let guard = sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard
+                        .get(&peer)
+                        .filter(|session| session.id == id)
+                        .map_or(0.0, |session| session.udp_replay.loss_hint())
+                };
                 let mut rtt = session_rtt
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let measured = rtt
-                    .sample(seq, Instant::now())
-                    .map(|(srtt_ms, rttvar_ms)| (srtt_ms, rttvar_ms, rtt.loss_hint()));
+                let measured = rtt.sample(seq, now).map(|(srtt_ms, rttvar_ms)| {
+                    (srtt_ms, rttvar_ms, rtt.loss_hint().max(udp_loss))
+                });
                 drop(rtt);
                 if let Some((srtt_ms, rttvar_ms, loss_hint)) = measured {
                     let _ = events.try_send(MeshEvent::Rtt {
@@ -1314,11 +1351,14 @@ async fn run_udp_receiver(
     sessions: Sessions,
     events: mpsc::Sender<MeshEvent>,
     network: Arc<Mutex<String>>,
+    network_generation: Arc<AtomicU64>,
     local: PeerId,
 ) {
     let mut buffer = [0u8; udp::MAX_DATAGRAM];
     let mut error_backoff = INITIAL_ERROR_BACKOFF;
     let mut error_logged: Option<Instant> = None;
+    let mut cached_generation = u64::MAX;
+    let mut cached_network: Arc<str> = Arc::from("");
     loop {
         let (len, _from) = match socket.recv_from(&mut buffer).await {
             Ok(value) => {
@@ -1352,14 +1392,20 @@ async fn run_udp_receiver(
             continue;
         };
         tracing::trace!(peer=%hex(&sender), seq = packet.seq, count = packet.events.len(), "pointer udp received");
-        let network_name = network
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let network_gen = network_generation.load(Ordering::Acquire);
+        if network_gen != cached_generation {
+            cached_network = Arc::from(
+                network
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_str(),
+            );
+            cached_generation = network_gen;
+        }
         let _ = events
             .send(MeshEvent::Pointer {
                 peer,
-                network: network_name,
+                network: cached_network.clone(),
                 epoch: packet.epoch,
                 seq: packet.seq,
                 events: packet.events,
@@ -1855,6 +1901,7 @@ async fn run_command_loop(
     sessions: Sessions,
     events: mpsc::Sender<MeshEvent>,
     network: Arc<Mutex<String>>,
+    network_generation: Arc<AtomicU64>,
     clipboard_epoch: Arc<AtomicU64>,
     handshake_backoff: Arc<Mutex<HandshakeBackoff>>,
     udp_socket: Option<Arc<UdpSocket>>,
@@ -2044,6 +2091,7 @@ async fn run_command_loop(
                 *network
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+                network_generation.fetch_add(1, Ordering::Release);
                 handshake_backoff
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2121,12 +2169,14 @@ pub async fn start(
     let in_flight: Arc<Mutex<HashSet<PeerId>>> = Arc::new(Mutex::new(HashSet::new()));
     let handshake_backoff = Arc::new(Mutex::new(HandshakeBackoff::default()));
     let (commands, command_rx) = mpsc::channel::<Command>(COMMAND_QUEUE);
+    let network_generation = Arc::new(AtomicU64::new(0));
     if let Some(socket) = udp_socket.clone() {
         tokio::spawn(run_udp_receiver(
             socket,
             sessions.clone(),
             events.clone(),
             network.clone(),
+            network_generation.clone(),
             local,
         ));
     }
@@ -2184,6 +2234,7 @@ pub async fn start(
         sessions,
         events,
         network,
+        network_generation,
         clipboard_epoch,
         handshake_backoff,
         udp_socket,
@@ -3784,8 +3835,8 @@ mod session_tests {
         }
         assert!(saw_input && saw_release);
         assert!(
-            clipboard_before_control <= 2,
-            "bulk clipboard starved control: {clipboard_before_control} chunks ahead"
+            clipboard_before_control <= 1,
+            "bulk clipboard must write at most one chunk per round before control: {clipboard_before_control}"
         );
         assert!(
             start.elapsed() < Duration::from_secs(2),
@@ -3947,6 +3998,7 @@ mod session_tests {
         let (commands, command_rx) = mpsc::channel(16);
         let (events_tx, events) = mpsc::channel(16);
         let network = Arc::new(Mutex::new("net".to_owned()));
+        let network_generation = Arc::new(AtomicU64::new(0));
         let clipboard_epoch = Arc::new(AtomicU64::new(0));
         let handshake_backoff = Arc::new(Mutex::new(HandshakeBackoff::default()));
         let dial_notify = Arc::new(Notify::new());
@@ -3955,6 +4007,7 @@ mod session_tests {
             sessions.clone(),
             events_tx,
             network,
+            network_generation,
             clipboard_epoch,
             handshake_backoff,
             None,
@@ -4183,6 +4236,21 @@ mod session_tests {
         tokio::time::timeout(Duration::from_secs(1), dial_notify.notified())
             .await
             .expect("pointer fallback did not wake dialer");
+    }
+
+    #[test]
+    fn session_rtt_marks_short_late_pings_as_loss() {
+        let start = Instant::now();
+        let mut rtt = SessionRtt::default();
+        let first = rtt.begin_ping(start);
+        rtt.sample(first, start + Duration::from_millis(10))
+            .expect("pong");
+        let late = rtt.begin_ping(start + Duration::from_millis(100));
+        assert_eq!(rtt.loss_hint_at(start + Duration::from_millis(500)), 0.0);
+        assert!(rtt.loss_hint_at(start + Duration::from_millis(1_200)) > 0.0);
+        rtt.sample(late, start + Duration::from_millis(1_200))
+            .expect("late pong still updates RTT");
+        assert!(rtt.loss_hint_at(start + Duration::from_millis(1_300)) > 0.0);
     }
 
     #[test]

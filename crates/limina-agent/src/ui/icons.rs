@@ -34,11 +34,16 @@ pub(crate) enum Glyph {
     CaretDown,
     CaretUp,
     CaretRight,
+    Keyboard,
+    Mouse,
+    Palette,
+    Download,
+    FolderOpen,
 }
 
 impl Glyph {
     pub(crate) fn from_ch(ch: char) -> Option<Self> {
-        const ALL: [Glyph; 24] = [
+        const ALL: [Glyph; 29] = [
             Glyph::Status,
             Glyph::Layout,
             Glyph::Networks,
@@ -63,6 +68,11 @@ impl Glyph {
             Glyph::CaretDown,
             Glyph::CaretUp,
             Glyph::CaretRight,
+            Glyph::Keyboard,
+            Glyph::Mouse,
+            Glyph::Palette,
+            Glyph::Download,
+            Glyph::FolderOpen,
         ];
         ALL.into_iter().find(|glyph| glyph.ch().starts_with(ch))
     }
@@ -94,6 +104,11 @@ impl Glyph {
             Self::CaretDown => p::CARET_DOWN,
             Self::CaretUp => p::CARET_UP,
             Self::CaretRight => p::CARET_RIGHT,
+            Self::Keyboard => p::KEYBOARD,
+            Self::Mouse => p::MOUSE,
+            Self::Palette => p::PALETTE,
+            Self::Download => p::DOWNLOAD,
+            Self::FolderOpen => p::FOLDER_OPEN,
         }
     }
 }

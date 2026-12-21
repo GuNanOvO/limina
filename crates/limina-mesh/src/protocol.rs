@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 
 use limina_proto::{
     ClipboardMessage, InputEvent, LastPeerError, OutputAnnounce, PeerErrorCode, PeerId, SeamKey,
@@ -358,7 +359,7 @@ pub enum MeshEvent {
     },
     Pointer {
         peer: PeerId,
-        network: String,
+        network: Arc<str>,
         epoch: u32,
         seq: u64,
         events: Vec<InputEvent>,

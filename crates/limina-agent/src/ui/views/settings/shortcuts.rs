@@ -1,43 +1,44 @@
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
 use crate::model::{
-    Action, Model, ReceiverSettings, ShortcutCapture, ShortcutRow, View, pretty_key,
+    Action, Model, ReceiverSettings, ShortcutCapture, ShortcutRow, ShortcutSettingsTab, pretty_key,
     shortcut_row_errors_with_emergency,
 };
+use crate::ui::AgentApp;
+use crate::ui::icons::{self, Glyph};
 use crate::ui::theme::*;
-use crate::ui::{AgentApp, ShortcutSettingsTab};
 
-pub(crate) const KEY_UNIT: f32 = 38.0;
+pub(crate) const KEY_UNIT: f32 = 41.0;
 const KEY_GAP: f32 = 2.0;
+const STANDARD_KEYBOARD_UNITS: f32 = 23.0;
+const MIN_MODULAR_UNIT: f32 = 28.0;
 const MAX_KEYS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PickerTier {
-    /// Spacious 960×480-style panel showing the full 104-key board.
+    /// Spacious independent window showing the full 104-key board.
     DedicatedWindow,
-    /// Main-window modal with horizontal scrolling and jump anchors.
+    /// Horizontal scrolling layout for narrower fallback editors.
     ModalScroll,
     /// Narrow fallback split into physical function blocks.
     ModularTabs,
 }
 
-/// Select the adaptive keyboard presentation from the usable width and
-/// platform multi-window support. Wayland compositors fall back to scrolling.
-pub(crate) fn select_picker_tier(available_width: f32, wayland: bool) -> PickerTier {
+/// Select the adaptive keyboard presentation from the usable width.
+/// Platform-specific gating lives in the shell capability state instead of
+/// sniffing environment variables here.
+pub(crate) fn select_picker_tier(available_width: f32) -> PickerTier {
     if available_width < 560.0 {
         PickerTier::ModularTabs
-    } else if !wayland && available_width >= 920.0 {
+    } else if available_width >= STANDARD_KEYBOARD_UNITS * 40.0 {
         PickerTier::DedicatedWindow
     } else {
         PickerTier::ModalScroll
     }
-}
-
-fn wayland_environment() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_none()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +52,7 @@ pub(crate) enum KeyBlock {
 #[derive(Debug)]
 pub(crate) struct VirtualKey {
     pub(crate) name: &'static str,
-    label: String,
+    pub(crate) legend: &'static str,
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) width: f32,
@@ -63,13 +64,129 @@ impl VirtualKey {
     fn new(name: &'static str, x: f32, y: f32, width: f32, height: f32, block: KeyBlock) -> Self {
         Self {
             name,
-            label: pretty_key(name),
+            legend: keycap_legend(name),
             x,
             y,
             width,
             height,
             block,
         }
+    }
+}
+
+const LETTER_LEGENDS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const DIGIT_LEGENDS: &str = "0123456789";
+
+/// Compact single-line legend painted inside a physical keycap. Full readable
+/// names (including side and numpad prefixes) stay in [`pretty_key`] for
+/// previews and tooltips.
+pub(crate) fn keycap_legend(name: &str) -> &'static str {
+    let lower = name.trim().to_ascii_lowercase();
+    let super_legend = |left: bool| if left { "LWin" } else { "RWin" };
+    match lower.as_str() {
+        "ctrl" | "control" | "lctrl" | "leftctrl" | "leftcontrol" => "LCtrl",
+        "rctrl" | "rightctrl" | "rightcontrol" => "RCtrl",
+        "shift" | "lshift" | "leftshift" => "LShift",
+        "rshift" | "rightshift" => "RShift",
+        "alt" | "option" | "lalt" | "leftalt" => "LAlt",
+        "ralt" | "rightalt" => "RAlt",
+        "super" | "meta" | "leftmeta" | "leftsuper" | "command" | "cmd" | "win" | "lsuper"
+        | "lwin" => super_legend(true),
+        "rsuper" | "rightmeta" | "rightsuper" | "rwin" => super_legend(false),
+        "esc" | "escape" => "Esc",
+        "tab" => "Tab",
+        "capslock" | "caps" => "Caps",
+        "backspace" => "Bksp",
+        "enter" | "return" => "Enter",
+        "space" => "Space",
+        "printscreen" | "print" | "sysrq" => "Prt",
+        "scrolllock" => "Scr",
+        "pause" => "Pau",
+        "insert" | "ins" => "Ins",
+        "delete" | "del" => "Del",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" | "pgup" => "PgUp",
+        "pagedown" | "pgdn" => "PgDn",
+        "up" => "↑",
+        "down" => "↓",
+        "left" => "←",
+        "right" => "→",
+        "menu" => "Menu",
+        "numlock" => "Num",
+        "kp0" => "0",
+        "kp1" => "1",
+        "kp2" => "2",
+        "kp3" => "3",
+        "kp4" => "4",
+        "kp5" => "5",
+        "kp6" => "6",
+        "kp7" => "7",
+        "kp8" => "8",
+        "kp9" => "9",
+        "kpasterisk" => "*",
+        "kpslash" => "/",
+        "kpminus" => "-",
+        "kpplus" => "+",
+        "kpdot" => ".",
+        "kpenter" => "Ent",
+        "kpequal" => "=",
+        "mute" => "Mute",
+        "volumedown" => "Vol-",
+        "volumeup" => "Vol+",
+        "playpause" => "Play",
+        "stopcd" => "Stop",
+        "prevsong" | "previoustrack" => "Prev",
+        "nextsong" | "nexttrack" => "Next",
+        "leftbrace" | "[" => "[",
+        "rightbrace" | "]" => "]",
+        "backslash" | "\\" => "\\",
+        "semicolon" | ";" => ";",
+        "apostrophe" | "'" => "'",
+        "grave" | "backtick" | "`" => "`",
+        "comma" | "," => ",",
+        "period" | "dot" | "." => ".",
+        "slash" | "/" => "/",
+        "minus" => "-",
+        "equal" => "=",
+        "102nd" | "iso102" => "<>",
+        "f1" => "F1",
+        "f2" => "F2",
+        "f3" => "F3",
+        "f4" => "F4",
+        "f5" => "F5",
+        "f6" => "F6",
+        "f7" => "F7",
+        "f8" => "F8",
+        "f9" => "F9",
+        "f10" => "F10",
+        "f11" => "F11",
+        "f12" => "F12",
+        "f13" => "F13",
+        "f14" => "F14",
+        "f15" => "F15",
+        "f16" => "F16",
+        "f17" => "F17",
+        "f18" => "F18",
+        "f19" => "F19",
+        "f20" => "F20",
+        "f21" => "F21",
+        "f22" => "F22",
+        "f23" => "F23",
+        "f24" => "F24",
+        other if other.len() == 1 => {
+            let byte = other.as_bytes()[0];
+            if byte.is_ascii_lowercase() {
+                let index = usize::from(byte - b'a');
+                &LETTER_LEGENDS[index..index + 1]
+            } else if byte.is_ascii_digit() {
+                let index = usize::from(byte - b'0');
+                &DIGIT_LEGENDS[index..index + 1]
+            } else {
+                "?"
+            }
+        }
+        _ => "?",
     }
 }
 
@@ -233,70 +350,56 @@ fn build_standard_layout() -> Vec<VirtualKey> {
         ],
         KeyBlock::Main,
     );
-    // Navigation/system cluster (13 keys).
+    // Navigation/system cluster (13 keys) aligned to a true ANSI 104 layout.
     let nav_x = 15.5;
-    for (row_index, names) in [
-        ["printscreen", "scrolllock", "pause"],
-        ["insert", "home", "pageup"],
-        ["delete", "end", "pagedown"],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (column, name) in names.into_iter().enumerate() {
-            push_key(
-                &mut keys,
-                name,
-                nav_x + column as f32,
-                row_index as f32,
-                1.0,
-                1.0,
-                KeyBlock::Navigation,
-            );
-        }
-    }
+    let mut x = nav_x;
+    row(
+        &mut keys,
+        0.0,
+        &mut x,
+        &[("printscreen", 1.0), ("scrolllock", 1.0), ("pause", 1.0)],
+        KeyBlock::Navigation,
+    );
+    let mut x = nav_x;
+    row(
+        &mut keys,
+        1.0,
+        &mut x,
+        &[("insert", 1.0), ("home", 1.0), ("pageup", 1.0)],
+        KeyBlock::Navigation,
+    );
+    let mut x = nav_x;
+    row(
+        &mut keys,
+        2.0,
+        &mut x,
+        &[("delete", 1.0), ("end", 1.0), ("pagedown", 1.0)],
+        KeyBlock::Navigation,
+    );
     push_key(
         &mut keys,
         "up",
         nav_x + 1.0,
-        3.0,
-        1.0,
-        1.0,
-        KeyBlock::Navigation,
-    );
-    push_key(
-        &mut keys,
-        "left",
-        nav_x,
         4.0,
         1.0,
         1.0,
         KeyBlock::Navigation,
     );
-    push_key(
+    let mut x = nav_x;
+    row(
         &mut keys,
-        "down",
-        nav_x + 1.0,
-        4.0,
-        1.0,
-        1.0,
+        5.0,
+        &mut x,
+        &[("left", 1.0), ("down", 1.0), ("right", 1.0)],
         KeyBlock::Navigation,
     );
-    push_key(
-        &mut keys,
-        "right",
-        nav_x + 2.0,
-        4.0,
-        1.0,
-        1.0,
-        KeyBlock::Navigation,
-    );
-    // Real 4×5 numpad cluster (17 keys including NumLock).
+    // Keypad cluster (17 keys): NumLock starts on the typing row, bottom
+    // aligns with the main space row at y = 5 (bottom edge y = 6).
     let kp_x = 19.0;
     let mut x = kp_x;
     row(
         &mut keys,
-        0.0,
+        1.0,
         &mut x,
         &[
             ("numlock", 1.0),
@@ -317,7 +420,7 @@ fn build_standard_layout() -> Vec<VirtualKey> {
         let mut x = kp_x;
         row(
             &mut keys,
-            1.0 + row_index as f32,
+            2.0 + row_index as f32,
             &mut x,
             &names.map(|name| (name, 1.0)),
             KeyBlock::Keypad,
@@ -327,7 +430,7 @@ fn build_standard_layout() -> Vec<VirtualKey> {
         &mut keys,
         "kpplus",
         kp_x + 3.0,
-        1.0,
+        2.0,
         1.0,
         2.0,
         KeyBlock::Keypad,
@@ -336,17 +439,17 @@ fn build_standard_layout() -> Vec<VirtualKey> {
         &mut keys,
         "kpenter",
         kp_x + 3.0,
-        3.0,
+        4.0,
         1.0,
         2.0,
         KeyBlock::Keypad,
     );
-    push_key(&mut keys, "kp0", kp_x, 4.0, 2.0, 1.0, KeyBlock::Keypad);
+    push_key(&mut keys, "kp0", kp_x, 5.0, 2.0, 1.0, KeyBlock::Keypad);
     push_key(
         &mut keys,
         "kpdot",
         kp_x + 2.0,
-        4.0,
+        5.0,
         1.0,
         1.0,
         KeyBlock::Keypad,
@@ -363,13 +466,13 @@ fn build_auxiliary_layout() -> Vec<VirtualKey> {
         0.0,
         &mut x,
         &[
-            ("mute", 1.0),
-            ("volumedown", 1.0),
-            ("volumeup", 1.0),
-            ("prevsong", 1.0),
-            ("playpause", 1.0),
-            ("nextsong", 1.0),
-            ("stopcd", 1.0),
+            ("mute", 1.5),
+            ("volumedown", 1.5),
+            ("volumeup", 1.5),
+            ("playpause", 1.75),
+            ("stopcd", 1.5),
+            ("prevsong", 1.5),
+            ("nextsong", 1.5),
         ],
         KeyBlock::Media,
     );
@@ -530,6 +633,7 @@ fn open_capture_state(model: &mut Model, target: ShortcutTarget, tokens: Vec<Str
     }
 }
 
+#[cfg(test)]
 fn start_capture(model: &mut Model, target: ShortcutTarget) {
     if model.shortcut_edit_backup.is_some()
         || model.shortcut_capture.is_some()
@@ -542,6 +646,7 @@ fn start_capture(model: &mut Model, target: ShortcutTarget) {
     open_capture_state(model, target, tokens);
 }
 
+#[cfg(test)]
 fn begin_add_blocked_row(model: &mut Model) -> usize {
     if model.shortcut_edit_backup.is_some()
         || model.shortcut_capture.is_some()
@@ -572,24 +677,182 @@ fn reset_capture_runtime(model: &mut Model) {
 fn close_capture(model: &mut Model) {
     reset_capture_runtime(model);
     if let Some(backup) = model.shortcut_edit_backup.take() {
-        let restore = |target: &mut ReceiverSettings| {
-            target.blocked_shortcuts = backup.blocked_shortcuts.clone();
-            target.emergency_shortcut = backup.emergency_shortcut.clone();
-            target.edge_suppress_shortcut = backup.edge_suppress_shortcut.clone();
-            target.emergency_single_key = backup.emergency_single_key;
-            target.emergency_trigger_mode = backup.emergency_trigger_mode.clone();
-            target.emergency_tap_count = backup.emergency_tap_count;
-            target.emergency_hold_ms = backup.emergency_hold_ms;
-            target.emergency_double_tap_ms = backup.emergency_double_tap_ms;
-            target.emergency_allow_inactive = backup.emergency_allow_inactive;
-        };
-        restore(&mut model.draft.receiver);
+        restore_shortcut_fields(&mut model.draft.receiver, &backup);
     }
 }
 
-fn commit_capture(model: &mut Model) {
+/// Start a fresh shortcut editing session from the settings page. The caller
+/// may already have captured a draft snapshot; otherwise one is taken now.
+pub(crate) fn prepare_shortcut_session(model: &mut Model) {
+    if model.shortcut_snapshot.is_none() {
+        model.shortcut_snapshot = Some(model.draft.receiver.clone());
+    }
     reset_capture_runtime(model);
     model.shortcut_edit_backup = None;
+    model.shortcuts_tab = ShortcutSettingsTab::Emergency;
+    let blocked_len = model.draft.receiver.blocked_shortcuts.len();
+    model.shortcut_blocked_row = (blocked_len > 0).then_some(0);
+    model.shortcuts_window_open = true;
+}
+
+/// Cancel the shortcut editor session and restore the pre-edit draft.
+pub(crate) fn cancel_shortcut_window(model: &mut Model) {
+    reset_capture_runtime(model);
+    model.shortcut_edit_backup = None;
+    if let Some(snapshot) = model.shortcut_snapshot.take() {
+        restore_shortcut_fields(&mut model.draft.receiver, &snapshot);
+    }
+    model.shortcuts_window_open = false;
+    model.shortcut_blocked_row = None;
+}
+
+fn reset_shortcut_window(model: &mut Model, actions: &UnboundedSender<Action>) {
+    reset_capture_runtime(model);
+    model.shortcut_edit_backup = None;
+    let defaults = ReceiverSettings::default();
+    restore_shortcut_fields(&mut model.draft.receiver, &defaults);
+    if let Ok(mut patch) = model.draft.receiver.emergency_patch() {
+        patch.blocked_shortcuts = Some(Vec::new());
+        let _ = actions.send(Action::UpdateSettings(patch));
+    }
+    model.shortcut_snapshot = None;
+    model.shortcut_blocked_row = None;
+    model.shortcuts_window_open = false;
+}
+
+fn save_shortcut_window(model: &mut Model, actions: &UnboundedSender<Action>) -> bool {
+    let validation = shortcut_validation(model);
+    if !validation.can_save() {
+        return false;
+    }
+    let Ok(mut patch) = model.draft.receiver.emergency_patch() else {
+        return false;
+    };
+    patch.blocked_shortcuts = Some(
+        model
+            .draft
+            .receiver
+            .blocked_shortcuts
+            .iter()
+            .map(ShortcutRow::chord)
+            .collect(),
+    );
+    reset_capture_runtime(model);
+    model.shortcut_edit_backup = None;
+    let _ = actions.send(Action::UpdateSettings(patch));
+    model.shortcut_snapshot = None;
+    model.shortcut_blocked_row = None;
+    model.shortcuts_window_open = false;
+    true
+}
+
+fn switch_shortcut_tab(model: &mut Model, tab: ShortcutSettingsTab) {
+    if model.shortcuts_tab == tab {
+        return;
+    }
+    reset_capture_runtime(model);
+    if model.shortcut_snapshot.is_some() {
+        model.shortcut_edit_backup = None;
+    }
+    model.shortcuts_tab = tab;
+    if tab == ShortcutSettingsTab::Blocked {
+        let len = model.draft.receiver.blocked_shortcuts.len();
+        model.shortcut_blocked_row = if len == 0 {
+            None
+        } else {
+            Some(
+                model
+                    .shortcut_blocked_row
+                    .filter(|&row| row < len)
+                    .unwrap_or(0),
+            )
+        };
+    }
+}
+
+fn select_blocked_row(model: &mut Model, row: usize) {
+    if row >= model.draft.receiver.blocked_shortcuts.len() {
+        return;
+    }
+    if model.shortcut_blocked_row != Some(row) {
+        reset_capture_runtime(model);
+        model.shortcut_blocked_row = Some(row);
+    }
+}
+
+fn add_blocked_row(model: &mut Model) {
+    reset_capture_runtime(model);
+    let row = model.draft.receiver.blocked_shortcuts.len();
+    model
+        .draft
+        .receiver
+        .blocked_shortcuts
+        .push(ShortcutRow::from_chord(""));
+    model.shortcut_blocked_row = Some(row);
+    if model.shortcut_snapshot.is_some() {
+        model.shortcut_edit_backup = None;
+    }
+}
+
+fn remove_blocked_row(model: &mut Model, row: usize) {
+    if model.shortcut_edit_backup.is_some() {
+        close_capture(model);
+    } else {
+        reset_capture_runtime(model);
+    }
+    if row < model.draft.receiver.blocked_shortcuts.len() {
+        model.draft.receiver.blocked_shortcuts.remove(row);
+    }
+    let len = model.draft.receiver.blocked_shortcuts.len();
+    model.shortcut_blocked_row = if len == 0 {
+        None
+    } else {
+        Some(row.min(len - 1))
+    };
+}
+
+fn ensure_session_capture(model: &mut Model) -> Option<ShortcutTarget> {
+    let target = match model.shortcuts_tab {
+        ShortcutSettingsTab::Emergency => ShortcutTarget::Emergency,
+        ShortcutSettingsTab::Suppress => ShortcutTarget::Suppress,
+        ShortcutSettingsTab::Blocked => {
+            let len = model.draft.receiver.blocked_shortcuts.len();
+            if len == 0 {
+                model.shortcut_blocked_row = None;
+                return None;
+            }
+            let row = model
+                .shortcut_blocked_row
+                .filter(|&row| row < len)
+                .unwrap_or(0);
+            model.shortcut_blocked_row = Some(row);
+            ShortcutTarget::Blocked(row)
+        }
+    };
+    if active_target(model) != Some(target) {
+        reset_capture_runtime(model);
+        let tokens = target_tokens(model, target);
+        open_capture_state(model, target, tokens);
+    }
+    Some(target)
+}
+
+fn take_capture(model: &mut Model, target: ShortcutTarget) -> Option<ShortcutCapture> {
+    match target {
+        ShortcutTarget::Emergency | ShortcutTarget::Suppress => model.emergency_capture.take(),
+        ShortcutTarget::Blocked(_) => model.shortcut_capture.take(),
+    }
+}
+
+fn store_capture(model: &mut Model, target: ShortcutTarget, capture: ShortcutCapture) {
+    match target {
+        ShortcutTarget::Emergency | ShortcutTarget::Suppress => {
+            model.emergency_capture = Some(capture);
+        }
+        ShortcutTarget::Blocked(_) => {
+            model.shortcut_capture = Some(capture);
+        }
+    }
 }
 
 fn candidate_error(model: &Model, target: ShortcutTarget) -> Option<String> {
@@ -623,20 +886,15 @@ fn candidate_error(model: &Model, target: ShortcutTarget) -> Option<String> {
     }
 }
 
-fn chord_caption(tokens: &[String]) -> String {
-    if tokens.is_empty() {
-        "…".to_owned()
-    } else {
-        tokens
-            .iter()
-            .map(|token| pretty_key(token))
-            .collect::<Vec<_>>()
-            .join(" + ")
-    }
-}
-
 fn pressed_storage_id() -> egui::Id {
     egui::Id::new("shortcut-virtual-pressed-keys")
+}
+
+fn pressed_keys(ctx: &egui::Context) -> Vec<String> {
+    ctx.data(|data| {
+        data.get_temp::<Vec<String>>(pressed_storage_id())
+            .unwrap_or_default()
+    })
 }
 
 fn drain_raw_keys(model: &mut Model, capture: &mut ShortcutCapture, ctx: &egui::Context) -> bool {
@@ -648,10 +906,7 @@ fn drain_raw_keys(model: &mut Model, capture: &mut ShortcutCapture, ctx: &egui::
     if events.is_empty() {
         return false;
     }
-    let mut pressed: Vec<String> = ctx.data(|data| {
-        data.get_temp::<Vec<String>>(pressed_storage_id())
-            .unwrap_or_default()
-    });
+    let mut pressed: Vec<String> = pressed_keys(ctx);
     let mut changed = false;
     for (raw_name, down) in events {
         let name = canonical_token(&raw_name);
@@ -682,6 +937,13 @@ fn drain_raw_keys(model: &mut Model, capture: &mut ShortcutCapture, ctx: &egui::
     changed
 }
 
+fn keycap_font() -> egui::FontId {
+    egui::FontId::new(
+        TypeRole::Caption.spec().size,
+        egui::FontFamily::Proportional,
+    )
+}
+
 fn draw_keycap(
     ui: &mut egui::Ui,
     key: &VirtualKey,
@@ -699,11 +961,14 @@ fn draw_keycap(
         ),
     );
     let reserved = is_reserved_key(key.name);
-    let response = if reserved {
-        ui.allocate_rect(rect, egui::Sense::hover())
+    let sense = if reserved {
+        egui::Sense::hover()
     } else {
-        ui.allocate_rect(rect, egui::Sense::click())
+        egui::Sense::click()
     };
+    let response = ui
+        .interact(rect, ui.id().with(("vk", key.name)), sense)
+        .on_hover_text(pretty_key(key.name));
     let hovered = !reserved && response.hovered();
     let (fill, stroke_color, stroke_width, text_color) = if reserved {
         (disabled_bg(), border(), 1.0_f32, disabled_text())
@@ -712,7 +977,7 @@ fn draw_keycap(
     } else if pressed {
         (card_bg(), accent_dark(), 2.0_f32, ink())
     } else if hovered {
-        (hover_bg(), accent_dark(), 1.0_f32, ink())
+        (hover_bg(), muted_tone(), 1.0_f32, ink())
     } else {
         (card_bg(), border(), 1.0_f32, ink())
     };
@@ -724,24 +989,30 @@ fn draw_keycap(
         egui::Stroke::new(stroke_width, stroke_color),
         egui::StrokeKind::Inside,
     );
-    let font = egui::FontId::new(
-        TypeRole::Caption.spec().size,
-        egui::FontFamily::Proportional,
-    );
-    let galley = painter.layout(key.label.clone(), font, text_color, rect.width() - 4.0);
+    let font = keycap_font();
+    let text_width = (rect.width() - 6.0).max(0.0);
+    let text_height = (rect.height() - 2.0).max(0.0);
+    let mut galley = painter.layout_no_wrap(key.legend.to_owned(), font.clone(), text_color);
+    if text_width > 0.0
+        && text_height > 0.0
+        && (galley.size().x > text_width || galley.size().y > text_height)
+    {
+        let scale = (text_width / galley.size().x.max(0.01))
+            .min(text_height / galley.size().y.max(0.01))
+            .clamp(0.0, 1.0);
+        let size = (font.size * scale).clamp(11.5, font.size);
+        galley = painter.layout_no_wrap(
+            key.legend.to_owned(),
+            egui::FontId::new(size, egui::FontFamily::Proportional),
+            text_color,
+        );
+    }
     let text_pos = rect.center() - galley.size() * 0.5;
     painter.galley(text_pos, galley, text_color);
     response.clicked()
 }
 
-fn draw_keyboard(
-    ui: &mut egui::Ui,
-    keys: &[VirtualKey],
-    unit: f32,
-    selected: &[String],
-    pressed: &[String],
-    filter_block: Option<KeyBlock>,
-) -> Option<&'static str> {
+fn keys_bounds(keys: &[VirtualKey], filter_block: Option<KeyBlock>) -> Option<(f32, f32, f32)> {
     let mut min_x = f32::INFINITY;
     let mut max_x = 0.0_f32;
     let mut max_y = 0.0_f32;
@@ -755,11 +1026,24 @@ fn draw_keyboard(
         max_x = max_x.max(key.x + key.width);
         max_y = max_y.max(key.y + key.height);
     }
-    if !any {
-        return None;
-    }
-    let width = (max_x - min_x) * unit;
-    let height = max_y * unit;
+    any.then_some((min_x, max_x - min_x, max_y))
+}
+
+type KeyboardOutcome = (Option<&'static str>, egui::Rect);
+
+fn draw_keyboard(
+    ui: &mut egui::Ui,
+    keys: &[VirtualKey],
+    unit: f32,
+    selected: &[String],
+    pressed: &[String],
+    filter_block: Option<KeyBlock>,
+) -> KeyboardOutcome {
+    let Some((min_x, width_units, height_units)) = keys_bounds(keys, filter_block) else {
+        return (None, egui::Rect::NOTHING);
+    };
+    let width = width_units * unit;
+    let height = height_units * unit;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let origin = rect.min - egui::vec2(min_x * unit, 0.0);
     let mut clicked = None;
@@ -777,7 +1061,51 @@ fn draw_keyboard(
             clicked = Some(key.name);
         }
     }
-    clicked
+    (clicked, rect)
+}
+
+fn draw_auxiliary_section(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    unit: f32,
+    selected: &[String],
+    pressed: &[String],
+    horizontal_scroll: bool,
+) -> (Option<&'static str>, egui::Rect) {
+    ui.add_space(SPACE_2);
+    let mut clicked = None;
+    let response =
+        egui::CollapsingHeader::new(type_text(TypeRole::Caption, t(Key::SettingsShortcutAux)))
+            .icon(icons::collapsing_icon)
+            .id_salt((id_salt, "aux-keys"))
+            .default_open(false)
+            .show(ui, |ui| {
+                if horizontal_scroll {
+                    egui::ScrollArea::horizontal()
+                        .id_salt((id_salt, "aux-keys-scroll"))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let (key_clicked, _) = draw_keyboard(
+                                ui,
+                                auxiliary_keyboard(),
+                                unit,
+                                selected,
+                                pressed,
+                                None,
+                            );
+                            if key_clicked.is_some() {
+                                clicked = key_clicked;
+                            }
+                        });
+                } else {
+                    let (key_clicked, _) =
+                        draw_keyboard(ui, auxiliary_keyboard(), unit, selected, pressed, None);
+                    if key_clicked.is_some() {
+                        clicked = key_clicked;
+                    }
+                }
+            });
+    (clicked, response.header_response.rect)
 }
 
 fn apply_key_click(capture: &mut ShortcutCapture, name: &str) {
@@ -796,22 +1124,389 @@ fn apply_key_click(capture: &mut ShortcutCapture, name: &str) {
     }
 }
 
+fn draw_keycap_pill(ui: &mut egui::Ui, text: &str, interactive: bool) -> egui::Response {
+    let font = egui::FontId::new(TypeRole::Caption.spec().size, semibold_family());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, ink());
+    let padding = egui::vec2(SPACE_2, 4.0);
+    let size = galley.size() + padding * 2.0;
+    let sense = if interactive {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hovered = interactive && response.hovered();
+    let stroke_color = if hovered { error_tone() } else { accent() };
+    let fill = if hovered { hover_bg() } else { card_bg() };
+    ui.painter().rect(
+        rect,
+        CORNER_RADIUS,
+        fill,
+        egui::Stroke::new(1.0_f32, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = rect.center() - galley.size() * 0.5;
+    ui.painter()
+        .galley(text_pos, galley, if hovered { error_tone() } else { ink() });
+    if interactive {
+        response.on_hover_text(t(Key::SettingsShortcutRemove))
+    } else {
+        response
+    }
+}
+
+fn paint_recording_status(ui: &mut egui::Ui, recording: bool, text: &str) {
+    if recording {
+        let time = ui.input(|input| input.time);
+        let phase = ((time * 4.0).sin() * 0.5 + 0.5) as f32;
+        let (dot_rect, dot_response) =
+            ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        let _ = dot_response.on_hover_text(t(Key::SettingsShortcutCaptured));
+        let center = dot_rect.center();
+        ui.painter().circle_filled(center, 4.0, accent());
+        let color = accent();
+        ui.painter().circle_stroke(
+            center,
+            4.0 + 2.5 * phase,
+            egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgba_unmultiplied(
+                    color.r(),
+                    color.g(),
+                    color.b(),
+                    ((1.0 - phase) * 180.0) as u8,
+                ),
+            ),
+        );
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+    ui.label(
+        egui::RichText::new(text)
+            .family(semibold_family())
+            .size(LABEL_SIZE)
+            .color(if recording { accent() } else { ink() }),
+    );
+}
+
+fn preview_status_text(recording: bool) -> &'static str {
+    if recording {
+        t(Key::SettingsShortcutRecordingTitle)
+    } else {
+        t(Key::SettingsShortcutCurrentTitle)
+    }
+}
+
+fn draw_preview_card(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    target: ShortcutTarget,
+    capture: &mut ShortcutCapture,
+    initial_error: Option<&String>,
+    recording: bool,
+) -> bool {
+    let mut changed = false;
+    let border_color = if initial_error.is_some() {
+        error_tone()
+    } else if recording {
+        accent()
+    } else {
+        border()
+    };
+    let stroke_width = if initial_error.is_some() || recording {
+        2.0_f32
+    } else {
+        1.0_f32
+    };
+    let wide = ui.available_width() >= 620.0;
+    egui::Frame::new()
+        .fill(canvas())
+        .stroke(egui::Stroke::new(stroke_width, border_color))
+        .corner_radius(CORNER_RADIUS)
+        .inner_margin(egui::Margin::same(SPACE_3 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let status_text = preview_status_text(recording);
+            if wide {
+                ui.horizontal(|ui| {
+                    paint_recording_status(ui, recording, status_text);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if capture.captured.is_empty() {
+                            ui.label(type_text(
+                                TypeRole::BodyMuted,
+                                t(Key::SettingsShortcutNoSelection),
+                            ));
+                        } else {
+                            let mut remove_index = None;
+                            for (index, token) in capture.captured.iter().enumerate().rev() {
+                                let label = pretty_key(token);
+                                if draw_keycap_pill(ui, &label, true).clicked() {
+                                    remove_index = Some(index);
+                                }
+                            }
+                            if let Some(index) = remove_index {
+                                capture.captured.remove(index);
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    paint_recording_status(ui, recording, status_text);
+                    if capture.captured.is_empty() {
+                        ui.label(type_text(
+                            TypeRole::BodyMuted,
+                            t(Key::SettingsShortcutNoSelection),
+                        ));
+                    } else {
+                        let mut remove_index = None;
+                        for (index, token) in capture.captured.iter().enumerate() {
+                            let label = pretty_key(token);
+                            if draw_keycap_pill(ui, &label, true).clicked() {
+                                remove_index = Some(index);
+                            }
+                        }
+                        if let Some(index) = remove_index {
+                            capture.captured.remove(index);
+                            changed = true;
+                        }
+                    }
+                });
+            }
+            ui.add_space(SPACE_2);
+            ui.horizontal_wrapped(|ui| {
+                let recording_label = if recording {
+                    icons::with_text(Glyph::Pause, t(Key::SettingsShortcutRecordStop))
+                } else {
+                    icons::with_text(Glyph::Play, t(Key::SettingsShortcutRecordStart))
+                };
+                if AgentApp::primary_button_width_enabled(
+                    ui,
+                    recording_label,
+                    ControlWidth::Wide,
+                    true,
+                )
+                .clicked()
+                {
+                    model.shortcut_recording = !model.shortcut_recording;
+                    model.raw_shortcut_events.clear();
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(pressed_storage_id(), Vec::<String>::new());
+                    });
+                    if model.shortcut_recording {
+                        model.shortcut_text_focused = false;
+                    }
+                }
+                if AgentApp::secondary_button_width_enabled(
+                    ui,
+                    t(Key::SettingsShortcutClear),
+                    ControlWidth::Regular,
+                    true,
+                )
+                .clicked()
+                {
+                    capture.captured.clear();
+                    changed = true;
+                }
+                if AgentApp::secondary_button_width_enabled(
+                    ui,
+                    t(Key::SettingsShortcutRestoreItem),
+                    ControlWidth::Wide,
+                    true,
+                )
+                .clicked()
+                {
+                    capture.captured = target.default_tokens();
+                    changed = true;
+                }
+            });
+            if changed {
+                apply_target_tokens(model, target, &capture.captured);
+            }
+            if let Some(error) = candidate_error(model, target) {
+                ui.add_space(SPACE_1);
+                ui.label(type_text(TypeRole::Caption, error).color(error_tone()));
+            } else if let Some(error) = initial_error {
+                ui.add_space(SPACE_1);
+                ui.label(type_text(TypeRole::Caption, error).color(error_tone()));
+            }
+            if capture.captured.len() >= MAX_KEYS {
+                ui.add_space(SPACE_1);
+                ui.label(
+                    type_text(TypeRole::Caption, t(Key::SettingsShortcutMaxKeys))
+                        .color(error_tone()),
+                );
+            }
+        });
+    changed
+}
+
+fn draw_keyboard_section(ui: &mut egui::Ui, capture: &mut ShortcutCapture, id_salt: &str) -> bool {
+    let mut changed = false;
+    let pressed = pressed_keys(ui.ctx());
+    let available = ui.available_width();
+    match select_picker_tier(available) {
+        PickerTier::DedicatedWindow => {
+            let unit = (available / STANDARD_KEYBOARD_UNITS).clamp(32.0, KEY_UNIT);
+            let (key_clicked, _) = draw_keyboard(
+                ui,
+                standard_keyboard(),
+                unit,
+                &capture.captured,
+                &pressed,
+                None,
+            );
+            if let Some(name) = key_clicked {
+                apply_key_click(capture, name);
+                changed = true;
+            }
+            let (clicked, _) =
+                draw_auxiliary_section(ui, id_salt, unit, &capture.captured, &pressed, false);
+            if let Some(name) = clicked {
+                apply_key_click(capture, name);
+                changed = true;
+            }
+        }
+        PickerTier::ModalScroll => {
+            let mut jump: Option<f32> = None;
+            ui.horizontal_wrapped(|ui| {
+                for (label_key, units) in [
+                    (Key::SettingsShortcutKeyboardMain, 0.0_f32),
+                    (Key::SettingsShortcutKeyboardNav, 15.5),
+                    (Key::SettingsShortcutKeyboardKeypad, 19.0),
+                ] {
+                    if AgentApp::compact_button(ui, t(label_key)).clicked() {
+                        jump = Some(units * KEY_UNIT);
+                    }
+                }
+            });
+            let mut scroll = egui::ScrollArea::horizontal()
+                .id_salt((id_salt, "scroll"))
+                .auto_shrink([false, false]);
+            if let Some(offset) = jump {
+                scroll = scroll.horizontal_scroll_offset(offset);
+            }
+            scroll.show(ui, |ui| {
+                let (key_clicked, _) = draw_keyboard(
+                    ui,
+                    standard_keyboard(),
+                    KEY_UNIT,
+                    &capture.captured,
+                    &pressed,
+                    None,
+                );
+                if let Some(name) = key_clicked {
+                    apply_key_click(capture, name);
+                    changed = true;
+                }
+            });
+            let (clicked, _) =
+                draw_auxiliary_section(ui, id_salt, KEY_UNIT, &capture.captured, &pressed, true);
+            if let Some(name) = clicked {
+                apply_key_click(capture, name);
+                changed = true;
+            }
+        }
+        PickerTier::ModularTabs => {
+            let block_id = egui::Id::new((id_salt, "keyboard-block"));
+            let mut block = ui.ctx().data(|data| {
+                data.get_temp::<KeyBlock>(block_id)
+                    .unwrap_or(KeyBlock::Main)
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (candidate, label_key) in [
+                    (KeyBlock::Main, Key::SettingsShortcutKeyboardMain),
+                    (KeyBlock::Navigation, Key::SettingsShortcutKeyboardNav),
+                    (KeyBlock::Keypad, Key::SettingsShortcutKeyboardKeypad),
+                    (KeyBlock::Media, Key::SettingsShortcutKeyboardMedia),
+                ] {
+                    if AgentApp::choice(ui, block == candidate, t(label_key)).clicked() {
+                        block = candidate;
+                    }
+                }
+            });
+            ui.ctx().data_mut(|data| data.insert_temp(block_id, block));
+            ui.add_space(SPACE_2);
+            if block == KeyBlock::Media {
+                egui::ScrollArea::horizontal()
+                    .id_salt((id_salt, "aux-block-scroll"))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let (key_clicked, _) = draw_keyboard(
+                            ui,
+                            auxiliary_keyboard(),
+                            KEY_UNIT,
+                            &capture.captured,
+                            &pressed,
+                            None,
+                        );
+                        if let Some(name) = key_clicked {
+                            apply_key_click(capture, name);
+                            changed = true;
+                        }
+                    });
+            } else {
+                let filter = Some(block);
+                let width_units = keys_bounds(standard_keyboard(), filter)
+                    .map(|(_, width, _)| width)
+                    .unwrap_or(1.0);
+                let available = ui.available_width();
+                let fitted = available / width_units.max(1.0);
+                let unit = if fitted >= MIN_MODULAR_UNIT {
+                    fitted.min(KEY_UNIT)
+                } else {
+                    MIN_MODULAR_UNIT
+                };
+                if unit * width_units <= available + 0.5 {
+                    let (key_clicked, _) = draw_keyboard(
+                        ui,
+                        standard_keyboard(),
+                        unit,
+                        &capture.captured,
+                        &pressed,
+                        filter,
+                    );
+                    if let Some(name) = key_clicked {
+                        apply_key_click(capture, name);
+                        changed = true;
+                    }
+                } else {
+                    egui::ScrollArea::horizontal()
+                        .id_salt((id_salt, "block-scroll"))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let (key_clicked, _) = draw_keyboard(
+                                ui,
+                                standard_keyboard(),
+                                unit,
+                                &capture.captured,
+                                &pressed,
+                                filter,
+                            );
+                            if let Some(name) = key_clicked {
+                                apply_key_click(capture, name);
+                                changed = true;
+                            }
+                        });
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn edit_capture(
     ui: &mut egui::Ui,
     model: &mut Model,
     target: ShortcutTarget,
     capture: &mut ShortcutCapture,
     id_salt: &str,
-) -> Option<bool> {
-    // Returns Some(confirmed) when editing finished, None while open.
+) {
     let raw_changed = drain_raw_keys(model, capture, ui.ctx());
     if raw_changed {
         apply_target_tokens(model, target, &capture.captured);
     }
-    let pressed_before: Vec<String> = ui.ctx().data(|data| {
-        data.get_temp::<Vec<String>>(pressed_storage_id())
-            .unwrap_or_default()
-    });
+    let pressed_before = pressed_keys(ui.ctx());
     let window_focused = ui
         .ctx()
         .input(|input| input.viewport().focused != Some(false));
@@ -819,492 +1514,222 @@ fn edit_capture(
         ui.ctx()
             .data_mut(|data| data.insert_temp(pressed_storage_id(), Vec::<String>::new()));
     }
-    let mut confirmed = false;
-    let mut cancel = false;
-    let error = candidate_error(model, target);
-    let mut changed = false;
-    egui::Frame::new()
-        .fill(canvas())
-        .stroke(egui::Stroke::new(1.0_f32, border()))
-        .corner_radius(CORNER_RADIUS)
-        .inner_margin(egui::Margin::same(SPACE_3 as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(label(t(Key::SettingsShortcutCaptured)));
-                if capture.captured.is_empty() {
-                    ui.label(type_text(
-                        TypeRole::BodyMuted,
-                        t(Key::SettingsShortcutNoSelection),
-                    ));
-                } else {
-                    for token in &capture.captured {
-                        egui::Frame::new()
-                            .fill(card_bg())
-                            .stroke(egui::Stroke::new(1.0_f32, accent()))
-                            .corner_radius(CORNER_RADIUS)
-                            .inner_margin(egui::Margin::symmetric(SPACE_2 as i8, 3))
-                            .show(ui, |ui| {
-                                ui.label(type_text(TypeRole::Body, pretty_key(token)));
-                            });
-                    }
-                }
-            });
-            if capture.captured.len() >= MAX_KEYS {
-                ui.label(
-                    type_text(TypeRole::Caption, t(Key::SettingsShortcutMaxKeys))
-                        .color(error_tone()),
-                );
-            }
-            ui.horizontal_wrapped(|ui| {
-                if AgentApp::compact_button(ui, t(Key::SettingsShortcutClear)).clicked() {
-                    capture.captured.clear();
-                    changed = true;
-                }
-                if AgentApp::compact_button(ui, t(Key::SettingsShortcutsReset)).clicked() {
-                    capture.captured = target.default_tokens();
-                    changed = true;
-                }
-                let recording_text = if model.shortcut_recording {
-                    t(Key::SettingsShortcutRecordStop)
-                } else {
-                    t(Key::SettingsShortcutRecordStart)
-                };
-                if AgentApp::compact_button(ui, recording_text).clicked() {
-                    model.shortcut_recording = !model.shortcut_recording;
-                    model.raw_shortcut_events.clear();
-                    if !model.shortcut_recording {
-                        ui.ctx().data_mut(|data| {
-                            data.insert_temp(pressed_storage_id(), Vec::<String>::new());
-                        });
-                    }
-                }
-                let can_confirm = !capture.captured.is_empty() && error.is_none();
-                if AgentApp::primary_button_width_enabled(
-                    ui,
-                    t(Key::SettingsShortcutConfirm),
-                    ControlWidth::Wide,
-                    can_confirm,
-                )
-                .clicked()
-                {
-                    confirmed = true;
-                }
-                if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
-                    cancel = true;
-                }
-            });
-            if let Some(error) = error.as_ref() {
-                ui.label(type_text(TypeRole::Caption, error).color(error_tone()));
-            }
-            ui.add_space(SPACE_2);
-            let available = ui.available_width();
-            let child_window = ui.ctx().data(|data| {
-                data.get_temp::<bool>(egui::Id::new("limina-shortcut-child-window"))
-                    .unwrap_or(false)
-            });
-            let tier = if child_window && available >= 23.0 * KEY_UNIT {
-                PickerTier::DedicatedWindow
-            } else {
-                select_picker_tier(available, wayland_environment())
-            };
-            let pressed = ui.ctx().data(|data| {
-                data.get_temp::<Vec<String>>(pressed_storage_id())
-                    .unwrap_or_default()
-            });
-            let full_unit = if available >= 23.0 * KEY_UNIT {
-                KEY_UNIT
-            } else {
-                available / 23.0
-            };
-            match tier {
-                PickerTier::DedicatedWindow => {
-                    if let Some(name) = draw_keyboard(
-                        ui,
-                        standard_keyboard(),
-                        full_unit.max(30.0),
-                        &capture.captured,
-                        &pressed,
-                        None,
-                    ) {
-                        apply_key_click(capture, name);
-                        changed = true;
-                    }
-                    ui.add_space(SPACE_2);
-                    egui::CollapsingHeader::new(type_text(
-                        TypeRole::Caption,
-                        t(Key::SettingsShortcutAux),
-                    ))
-                    .id_salt((id_salt, "aux-keys"))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        if let Some(name) = draw_keyboard(
-                            ui,
-                            auxiliary_keyboard(),
-                            KEY_UNIT,
-                            &capture.captured,
-                            &pressed,
-                            None,
-                        ) {
-                            apply_key_click(capture, name);
-                            changed = true;
-                        }
-                    });
-                }
-                PickerTier::ModalScroll => {
-                    let mut jump: Option<f32> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for (label_key, units) in [
-                            (Key::SettingsShortcutKeyboardMain, 0.0_f32),
-                            (Key::SettingsShortcutKeyboardNav, 15.0),
-                            (Key::SettingsShortcutKeyboardKeypad, 18.5),
-                        ] {
-                            if AgentApp::compact_button(ui, t(label_key)).clicked() {
-                                jump = Some(units * KEY_UNIT);
-                            }
-                        }
-                    });
-                    let mut scroll = egui::ScrollArea::horizontal().id_salt((id_salt, "scroll"));
-                    if let Some(offset) = jump {
-                        scroll = scroll.horizontal_scroll_offset(offset);
-                    }
-                    scroll.show(ui, |ui| {
-                        if let Some(name) = draw_keyboard(
-                            ui,
-                            standard_keyboard(),
-                            KEY_UNIT,
-                            &capture.captured,
-                            &pressed,
-                            None,
-                        ) {
-                            apply_key_click(capture, name);
-                            changed = true;
-                        }
-                    });
-                    ui.add_space(SPACE_2);
-                    egui::CollapsingHeader::new(type_text(
-                        TypeRole::Caption,
-                        t(Key::SettingsShortcutAux),
-                    ))
-                    .id_salt((id_salt, "aux-keys"))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        if let Some(name) = draw_keyboard(
-                            ui,
-                            auxiliary_keyboard(),
-                            KEY_UNIT,
-                            &capture.captured,
-                            &pressed,
-                            None,
-                        ) {
-                            apply_key_click(capture, name);
-                            changed = true;
-                        }
-                    });
-                }
-                PickerTier::ModularTabs => {
-                    let block_id = egui::Id::new((id_salt, "keyboard-block"));
-                    let mut block = ui.ctx().data(|data| {
-                        data.get_temp::<KeyBlock>(block_id)
-                            .unwrap_or(KeyBlock::Main)
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        for (candidate, label_key) in [
-                            (KeyBlock::Main, Key::SettingsShortcutKeyboardMain),
-                            (KeyBlock::Navigation, Key::SettingsShortcutKeyboardNav),
-                            (KeyBlock::Keypad, Key::SettingsShortcutKeyboardKeypad),
-                            (KeyBlock::Media, Key::SettingsShortcutKeyboardMedia),
-                        ] {
-                            if AgentApp::choice(ui, block == candidate, t(label_key)).clicked() {
-                                block = candidate;
-                            }
-                        }
-                    });
-                    ui.ctx().data_mut(|data| data.insert_temp(block_id, block));
-                    ui.add_space(SPACE_2);
-                    let keys: &[VirtualKey] = if block == KeyBlock::Media {
-                        auxiliary_keyboard()
-                    } else {
-                        standard_keyboard()
-                    };
-                    let visible: Vec<&VirtualKey> =
-                        keys.iter().filter(|key| key.block == block).collect();
-                    let min_x = visible
-                        .iter()
-                        .map(|key| key.x)
-                        .fold(f32::INFINITY, f32::min);
-                    let max_x = visible
-                        .iter()
-                        .map(|key| key.x + key.width)
-                        .fold(0.0_f32, f32::max);
-                    let width_units = max_x - min_x;
-                    let unit = (ui.available_width() / width_units.max(1.0)).clamp(26.0, KEY_UNIT);
-                    if let Some(name) =
-                        draw_keyboard(ui, keys, unit, &capture.captured, &pressed, Some(block))
-                    {
-                        apply_key_click(capture, name);
-                        changed = true;
-                    }
-                }
-            }
-        });
+    let initial_error = candidate_error(model, target);
+    let recording = model.shortcut_recording;
+    let changed = draw_preview_card(
+        ui,
+        model,
+        target,
+        capture,
+        initial_error.as_ref(),
+        recording,
+    );
     if changed {
         apply_target_tokens(model, target, &capture.captured);
     }
-    if confirmed || cancel {
-        if confirmed && !cancel {
-            commit_capture(model);
-        } else {
-            close_capture(model);
-        }
-        return Some(confirmed && !cancel);
+    ui.add_space(SPACE_3);
+    if draw_keyboard_section(ui, capture, id_salt) {
+        apply_target_tokens(model, target, &capture.captured);
     }
-    None
 }
 
-fn render_active_capture_impl(
-    ui: &mut egui::Ui,
-    model: &mut Model,
-    expected: Option<ShortcutTarget>,
-    child_window: bool,
-) {
-    let Some(target) = active_target(model) else {
-        return;
-    };
-    if expected.is_some_and(|expected| expected != target) {
-        return;
+fn shortcut_editor_tabs(ui: &mut egui::Ui, model: &mut Model) -> Option<egui::Id> {
+    let mut first = None;
+    ui.horizontal_wrapped(|ui| {
+        for (tab, label_key) in [
+            (
+                ShortcutSettingsTab::Emergency,
+                Key::SettingsShortcutsTabEmergency,
+            ),
+            (
+                ShortcutSettingsTab::Suppress,
+                Key::SettingsShortcutsTabSuppress,
+            ),
+            (
+                ShortcutSettingsTab::Blocked,
+                Key::SettingsShortcutsTabBlocked,
+            ),
+        ] {
+            let response = AgentApp::choice(ui, model.shortcuts_tab == tab, t(label_key));
+            if first.is_none() {
+                first = Some(response.id);
+            }
+            if response.clicked() {
+                switch_shortcut_tab(model, tab);
+            }
+        }
+    });
+    first
+}
+
+fn shortcut_tab_options(ui: &mut egui::Ui, model: &mut Model) -> bool {
+    let mut text_focused = false;
+    match model.shortcuts_tab {
+        ShortcutSettingsTab::Emergency => {
+            let mut mode = model.draft.receiver.emergency_trigger_mode.clone();
+            AgentApp::setting_row(ui, t(Key::SettingsEmergencyTriggerMode), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (value, text) in [
+                        ("press", t(Key::SettingsEmergencyModePress)),
+                        ("hold", t(Key::SettingsEmergencyModeHold)),
+                        ("multi_tap", t(Key::SettingsEmergencyModeMultiTap)),
+                    ] {
+                        if AgentApp::choice(ui, mode == value, text).clicked() {
+                            mode = value.to_owned();
+                        }
+                    }
+                });
+            });
+            model.draft.receiver.emergency_trigger_mode = mode;
+            match model.draft.receiver.emergency_trigger_mode.as_str() {
+                "hold" => {
+                    AgentApp::setting_row(ui, t(Key::SettingsEmergencyHoldMs), |ui| {
+                        let response = ui.add(
+                            egui::DragValue::new(&mut model.draft.receiver.emergency_hold_ms)
+                                .range(300..=3000)
+                                .speed(50.0)
+                                .suffix(" ms"),
+                        );
+                        if response.has_focus() {
+                            text_focused = true;
+                        }
+                    });
+                }
+                "multi_tap" => {
+                    AgentApp::setting_row(ui, t(Key::SettingsEmergencyTapCount), |ui| {
+                        let response = ui.add(
+                            egui::DragValue::new(&mut model.draft.receiver.emergency_tap_count)
+                                .range(2..=5),
+                        );
+                        if response.has_focus() {
+                            text_focused = true;
+                        }
+                    });
+                    AgentApp::setting_row(ui, t(Key::SettingsEmergencyDoubleTapMs), |ui| {
+                        let response = ui.add(
+                            egui::DragValue::new(&mut model.draft.receiver.emergency_double_tap_ms)
+                                .range(100..=1000)
+                                .speed(25.0)
+                                .suffix(" ms"),
+                        );
+                        if response.has_focus() {
+                            text_focused = true;
+                        }
+                    });
+                }
+                _ => {}
+            }
+            AgentApp::checkbox(
+                ui,
+                &mut model.draft.receiver.emergency_allow_inactive,
+                t(Key::SettingsEmergencyAllowInactive),
+            );
+        }
+        ShortcutSettingsTab::Suppress => {
+            ui.add(
+                egui::Label::new(type_text(
+                    TypeRole::BodyMuted,
+                    t(Key::SettingsEdgeSuppressShortcutHint),
+                ))
+                .wrap(),
+            );
+        }
+        ShortcutSettingsTab::Blocked => {
+            let count = model.draft.receiver.blocked_shortcuts.len();
+            let active_row = model.shortcut_blocked_row;
+            let mut edit_row: Option<usize> = None;
+            let mut remove_row: Option<usize> = None;
+            for row in 0..count {
+                let tokens = target_tokens(model, ShortcutTarget::Blocked(row));
+                let highlighted = active_row == Some(row);
+                egui::Frame::new()
+                    .fill(if highlighted {
+                        accent_soft()
+                    } else {
+                        card_bg()
+                    })
+                    .stroke(egui::Stroke::new(
+                        if highlighted { 2.0_f32 } else { 1.0_f32 },
+                        if highlighted { accent() } else { border() },
+                    ))
+                    .corner_radius(CORNER_RADIUS)
+                    .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            if tokens.is_empty() {
+                                ui.label(type_text(
+                                    TypeRole::BodyMuted,
+                                    t(Key::SettingsShortcutNoSelection),
+                                ));
+                            } else {
+                                for token in &tokens {
+                                    let label = pretty_key(token);
+                                    if draw_keycap_pill(ui, &label, true).clicked() {
+                                        edit_row = Some(row);
+                                    }
+                                }
+                            }
+                            if AgentApp::icon_button(
+                                ui,
+                                Glyph::Wrench,
+                                t(Key::SettingsShortcutsEdit),
+                            )
+                            .clicked()
+                            {
+                                edit_row = Some(row);
+                            }
+                            if AgentApp::icon_button(
+                                ui,
+                                Glyph::Trash,
+                                t(Key::SettingsShortcutRemove),
+                            )
+                            .clicked()
+                            {
+                                remove_row = Some(row);
+                            }
+                        });
+                    });
+                ui.add_space(SPACE_1);
+            }
+            if let Some(row) = remove_row {
+                remove_blocked_row(model, row);
+            } else if let Some(row) = edit_row {
+                select_blocked_row(model, row);
+            }
+            if AgentApp::secondary_button_width_enabled(
+                ui,
+                icons::with_text(Glyph::Add, t(Key::SettingsShortcutAdd)),
+                ControlWidth::Wide,
+                true,
+            )
+            .clicked()
+            {
+                add_blocked_row(model);
+            }
+        }
     }
-    if model.shortcut_child_active && !child_window {
+    text_focused
+}
+
+fn shortcut_editor_body(ui: &mut egui::Ui, model: &mut Model, id_salt: &str) {
+    shortcut_editor_tabs(ui, model);
+    ui.add_space(SPACE_3);
+    let text_focused = shortcut_tab_options(ui, model);
+    model.shortcut_text_focused = text_focused;
+    ui.add_space(SPACE_3);
+    let Some(target) = ensure_session_capture(model) else {
         ui.label(type_text(
             TypeRole::BodyMuted,
-            t(Key::SettingsShortcutChildWindow),
+            t(Key::SettingsShortcutNoSelection),
         ));
         return;
-    }
-    let mut capture = match target {
-        ShortcutTarget::Emergency | ShortcutTarget::Suppress => {
-            let Some(capture) = model.emergency_capture.take() else {
-                return;
-            };
-            capture
-        }
-        ShortcutTarget::Blocked(_) => {
-            let Some(capture) = model.shortcut_capture.take() else {
-                return;
-            };
-            capture
-        }
     };
-    let id_salt = if child_window {
-        "shortcut-child-keyboard"
-    } else {
-        "shortcut-virtual-keyboard"
+    let Some(mut capture) = take_capture(model, target) else {
+        return;
     };
-    let finished = edit_capture(ui, model, target, &mut capture, id_salt);
-    if finished.is_none() {
-        match target {
-            ShortcutTarget::Emergency | ShortcutTarget::Suppress => {
-                model.emergency_capture = Some(capture);
-            }
-            ShortcutTarget::Blocked(_) => {
-                model.shortcut_capture = Some(capture);
-            }
-        }
-    }
-}
-
-fn render_active_capture(ui: &mut egui::Ui, model: &mut Model, expected: Option<ShortcutTarget>) {
-    render_active_capture_impl(ui, model, expected, false);
-}
-
-/// Cancel the active shortcut edit and restore the pre-edit draft. Used when
-/// the shell closes the dedicated shortcut window.
-pub(crate) fn cancel_shortcut_capture(model: &mut Model) {
-    close_capture(model);
-}
-
-/// Paint the dedicated 960×480 shortcut editor window. This is the tier-1
-/// path; the main-window modal falls back here only when no separate native
-/// window is available.
-pub(crate) fn shortcut_child_editor(ctx: &egui::Context, model: &mut Model) {
-    let child_key = egui::Id::new("limina-shortcut-child-window");
-    ctx.data_mut(|data| data.insert_temp(child_key, true));
-    egui::CentralPanel::default()
-        .frame(
-            egui::Frame::NONE
-                .fill(canvas())
-                .inner_margin(egui::Margin::same(SPACE_4 as i8)),
-        )
-        .show(ctx, |ui| {
-            if active_target(model).is_none() {
-                ui.label(type_text(
-                    TypeRole::BodyMuted,
-                    t(Key::SettingsShortcutChildWindow),
-                ));
-                return;
-            }
-            let content_width = ui.available_width();
-            ui.vertical(|ui| {
-                ui.set_width(content_width);
-                render_active_capture_impl(ui, model, None, true);
-            });
-        });
-}
-
-fn shortcut_modal_tab_emergency(ui: &mut egui::Ui, model: &mut Model) {
-    ui.label(label(t(Key::SettingsEmergencyFocus)));
-    ui.add_space(SPACE_1);
-    let tokens = target_tokens(model, ShortcutTarget::Emergency);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(type_text(TypeRole::Body, chord_caption(&tokens)));
-        if AgentApp::compact_button(ui, t(Key::SettingsShortcutsEdit)).clicked() {
-            start_capture(model, ShortcutTarget::Emergency);
-        }
-    });
-    ui.add_space(SPACE_2);
-    let mut mode = model.draft.receiver.emergency_trigger_mode.clone();
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label(t(Key::SettingsEmergencyTriggerMode)));
-        for (value, text) in [
-            ("press", t(Key::SettingsEmergencyModePress)),
-            ("hold", t(Key::SettingsEmergencyModeHold)),
-            ("multi_tap", t(Key::SettingsEmergencyModeMultiTap)),
-        ] {
-            if AgentApp::choice(ui, mode == value, text).clicked() {
-                mode = value.to_owned();
-            }
-        }
-    });
-    model.draft.receiver.emergency_trigger_mode = mode;
-    match model.draft.receiver.emergency_trigger_mode.as_str() {
-        "hold" => {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(label(t(Key::SettingsEmergencyHoldMs)));
-                ui.add(
-                    egui::DragValue::new(&mut model.draft.receiver.emergency_hold_ms)
-                        .range(300..=3000)
-                        .speed(50.0)
-                        .suffix(" ms"),
-                );
-            });
-        }
-        "multi_tap" => {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(label(t(Key::SettingsEmergencyTapCount)));
-                ui.add(
-                    egui::DragValue::new(&mut model.draft.receiver.emergency_tap_count)
-                        .range(2..=5),
-                );
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(label(t(Key::SettingsEmergencyDoubleTapMs)));
-                ui.add(
-                    egui::DragValue::new(&mut model.draft.receiver.emergency_double_tap_ms)
-                        .range(100..=1000)
-                        .speed(25.0)
-                        .suffix(" ms"),
-                );
-            });
-        }
-        _ => {}
-    }
-    AgentApp::checkbox(
-        ui,
-        &mut model.draft.receiver.emergency_allow_inactive,
-        t(Key::SettingsEmergencyAllowInactive),
-    );
-    ui.add_space(SPACE_2);
-    render_active_capture(ui, model, Some(ShortcutTarget::Emergency));
-}
-
-fn shortcut_modal_tab_suppress(ui: &mut egui::Ui, model: &mut Model) {
-    ui.label(label(t(Key::SettingsEdgeSuppressShortcut)));
-    ui.add_space(SPACE_1);
-    ui.label(type_text(
-        TypeRole::BodyMuted,
-        t(Key::SettingsEdgeSuppressShortcutHint),
-    ));
-    ui.add_space(SPACE_2);
-    let tokens = target_tokens(model, ShortcutTarget::Suppress);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(type_text(TypeRole::Body, chord_caption(&tokens)));
-        if AgentApp::compact_button(ui, t(Key::SettingsShortcutsEdit)).clicked() {
-            start_capture(model, ShortcutTarget::Suppress);
-        }
-    });
-    ui.add_space(SPACE_2);
-    render_active_capture(ui, model, Some(ShortcutTarget::Suppress));
-}
-
-fn shortcut_modal_tab_blocked(ui: &mut egui::Ui, model: &mut Model) {
-    ui.label(label(t(Key::SettingsBlockedShortcuts)));
-    ui.add_space(SPACE_2);
-    let active_row = model.shortcut_capture.as_ref().map(|capture| capture.row);
-    let count = model.draft.receiver.blocked_shortcuts.len();
-    let mut edit_row: Option<usize> = None;
-    let mut remove_row: Option<usize> = None;
-    for row in 0..count {
-        let tokens = target_tokens(model, ShortcutTarget::Blocked(row));
-        let highlighted = active_row == Some(row);
-        let mut frame = egui::Frame::new()
-            .fill(if highlighted {
-                accent_soft()
-            } else {
-                card_bg()
-            })
-            .stroke(egui::Stroke::new(
-                if highlighted { 2.0_f32 } else { 1.0_f32 },
-                if highlighted { accent() } else { border() },
-            ))
-            .corner_radius(CORNER_RADIUS)
-            .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8));
-        if highlighted {
-            frame = frame.stroke(egui::Stroke::new(2.0_f32, accent()));
-        }
-        frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(type_text(TypeRole::Body, chord_caption(&tokens)));
-                if AgentApp::compact_button(ui, t(Key::SettingsShortcutsEdit)).clicked() {
-                    edit_row = Some(row);
-                }
-                if AgentApp::compact_button(ui, t(Key::SettingsShortcutRemove)).clicked() {
-                    remove_row = Some(row);
-                }
-            });
-        });
-        ui.add_space(SPACE_1);
-    }
-    if let Some(row) = remove_row {
-        if active_row.is_some() || model.shortcut_edit_backup.is_some() {
-            close_capture(model);
-        }
-        if row < model.draft.receiver.blocked_shortcuts.len() {
-            model.draft.receiver.blocked_shortcuts.remove(row);
-        }
-    }
-    if let Some(row) = edit_row {
-        start_capture(model, ShortcutTarget::Blocked(row));
-    }
-    if AgentApp::compact_button(ui, t(Key::SettingsShortcutAdd)).clicked() {
-        begin_add_blocked_row(model);
-    }
-    ui.add_space(SPACE_2);
-    render_active_capture(ui, model, None);
-}
-
-const SHORTCUT_MODAL_OUTER_MARGIN: f32 = 12.0;
-const SHORTCUT_MODAL_FRAME_MARGIN: f32 = 14.0;
-const SHORTCUT_FOOTER_ERROR_CUSHION: f32 = 24.0;
-const SHORTCUT_FOOTER_BUTTON_HEIGHT: f32 = ControlSize::Standard.height();
-
-fn shortcut_modal_inner_height(screen_height: f32) -> f32 {
-    (screen_height - 2.0 * SHORTCUT_MODAL_OUTER_MARGIN - 2.0 * SHORTCUT_MODAL_FRAME_MARGIN)
-        .max(160.0)
-}
-
-fn shortcut_modal_body_height(screen_height: f32, header_height: f32, footer_height: f32) -> f32 {
-    (shortcut_modal_inner_height(screen_height) - header_height - footer_height).max(160.0)
+    edit_capture(ui, model, target, &mut capture, id_salt);
+    store_capture(model, target, capture);
 }
 
 struct ShortcutValidation {
@@ -1329,12 +1754,8 @@ impl ShortcutValidation {
         messages
     }
 
-    fn can_save(&self, model: &Model) -> bool {
-        self.emergency_error.is_none()
-            && self.suppress_error.is_none()
-            && self.blocked_ok
-            && model.shortcut_capture.is_none()
-            && model.emergency_capture.is_none()
+    fn can_save(&self) -> bool {
+        self.emergency_error.is_none() && self.suppress_error.is_none() && self.blocked_ok
     }
 }
 
@@ -1372,87 +1793,255 @@ fn restore_shortcut_fields(target: &mut ReceiverSettings, source: &ReceiverSetti
     target.emergency_allow_inactive = source.emergency_allow_inactive;
 }
 
-fn shortcut_footer_buttons_height(ui: &egui::Ui, width: f32) -> f32 {
-    let text_width = |text: &str| {
-        ui.painter()
-            .layout_no_wrap(
-                text.to_owned(),
-                egui::FontId::new(BODY_SIZE, semibold_family()),
-                ink(),
-            )
-            .size()
-            .x
-    };
-    let reset = ControlWidth::Wide
-        .resolve(width)
-        .max(text_width(t(Key::SettingsShortcutsReset)));
-    let save = ControlWidth::Wide
-        .resolve(width)
-        .max(text_width(t(Key::SettingsShortcutSave)));
-    let cancel = ControlWidth::Regular
-        .resolve(width)
-        .max(text_width(t(Key::CommonCancel)) + 28.0);
-    let mut rows = 1usize;
-    let mut used = 0.0_f32;
-    for width_value in [reset, save, cancel] {
-        if used > 0.0 && used + 8.0 + width_value > width {
-            rows += 1;
-            used = width_value;
-        } else {
-            if used > 0.0 {
-                used += 8.0;
+#[derive(Default)]
+struct ShortcutFooterAction {
+    reset: bool,
+    cancel: bool,
+    save: bool,
+    cancel_id: Option<egui::Id>,
+}
+
+fn shortcut_footer(ui: &mut egui::Ui, model: &Model) -> ShortcutFooterAction {
+    let validation = shortcut_validation(model);
+    let messages = validation.messages();
+    if !messages.is_empty() {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for error in &messages {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(*error)
+                            .size(SECONDARY_SIZE)
+                            .color(error_tone()),
+                    )
+                    .wrap(),
+                );
             }
-            used += width_value;
-        }
+        });
+        ui.add_space(SPACE_1);
     }
-    rows as f32 * SHORTCUT_FOOTER_BUTTON_HEIGHT + (rows.saturating_sub(1) as f32) * 10.0
-}
-
-fn measure_shortcut_errors_height(
-    painter: &egui::Painter,
-    messages: &[&str],
-    max_width: f32,
-) -> f32 {
-    let font = egui::FontId::proportional(SECONDARY_SIZE);
-    let mut total = 0.0;
-    for (index, message) in messages.iter().enumerate() {
-        let galley = painter.layout((*message).to_owned(), font.clone(), error_tone(), max_width);
-        total += galley.size().y;
-        if index > 0 {
-            total += 4.0;
-        }
+    let can_save = validation.can_save();
+    let mut action = ShortcutFooterAction::default();
+    let available = ui.available_width();
+    let reset_button = |ui: &mut egui::Ui| {
+        AgentApp::secondary_button_width_enabled(
+            ui,
+            t(Key::SettingsShortcutsReset),
+            ControlWidth::Wide,
+            true,
+        )
+    };
+    let cancel_button = |ui: &mut egui::Ui| {
+        AgentApp::secondary_button_width_enabled(
+            ui,
+            t(Key::CommonCancel),
+            ControlWidth::Regular,
+            true,
+        )
+    };
+    let save_button = |ui: &mut egui::Ui| {
+        AgentApp::primary_button_width_enabled(
+            ui,
+            t(Key::SettingsShortcutSave),
+            ControlWidth::Wide,
+            can_save,
+        )
+        .on_hover_text(t(Key::SettingsShortcutConfirm))
+    };
+    if available < 470.0 {
+        ui.horizontal_wrapped(|ui| {
+            if reset_button(ui).clicked() {
+                action.reset = true;
+            }
+            let cancel = cancel_button(ui);
+            action.cancel_id = Some(cancel.id);
+            if cancel.clicked() {
+                action.cancel = true;
+            }
+            if save_button(ui).clicked() {
+                action.save = true;
+            }
+        });
+    } else {
+        ui.horizontal(|ui| {
+            if reset_button(ui).clicked() {
+                action.reset = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if save_button(ui).clicked() {
+                    action.save = true;
+                }
+                let cancel = cancel_button(ui);
+                action.cancel_id = Some(cancel.id);
+                if cancel.clicked() {
+                    action.cancel = true;
+                }
+            });
+        });
     }
-    total
+    action
 }
 
-fn modal_choice(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
-    AgentApp::choice(ui, selected, text)
+fn apply_shortcut_footer_action(
+    model: &mut Model,
+    actions: &UnboundedSender<Action>,
+    action: ShortcutFooterAction,
+) {
+    if action.reset {
+        reset_shortcut_window(model, actions);
+    } else if action.cancel {
+        cancel_shortcut_window(model);
+    } else if action.save {
+        let _ = save_shortcut_window(model, actions);
+    }
 }
 
+fn shortcut_title_bar(ui: &mut egui::Ui, ctx: &egui::Context, model: &mut Model) {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 36.0),
+        egui::Sense::click_and_drag(),
+    );
+    ui.painter().rect_filled(rect, 0.0, topbar());
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 4.0, rect.center().y - 7.0),
+            egui::vec2(2.0, 14.0),
+        ),
+        1.0,
+        accent(),
+    );
+    let title = format!("Limina · {}", t(Key::SettingsShortcutsModalTitle));
+    let galley = ui.painter().layout_no_wrap(
+        title,
+        egui::FontId::new(LABEL_SIZE, semibold_family()),
+        ink(),
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        ink(),
+    );
+    if response.drag_started() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    let _ = response.on_hover_text(t(Key::SettingsShortcutChildWindow));
+    let button = 36.0;
+    let close_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - button, rect.top()),
+        egui::vec2(button, button),
+    );
+    let close = ui.interact(
+        close_rect,
+        egui::Id::new("shortcut-window-close"),
+        egui::Sense::click(),
+    );
+    close.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t(Key::TitleWindowClose))
+    });
+    let active = close.hovered() || close.has_focus();
+    if active {
+        ui.painter()
+            .rect_filled(close_rect, RECT_RADIUS, window_close_hover_bg());
+    }
+    paint_focus_ring(ui, &close);
+    let stroke = if active {
+        egui::Stroke::new(1.5_f32, on_window_close_hover())
+    } else {
+        egui::Stroke::new(1.5_f32, ink())
+    };
+    let center = close_rect.center();
+    ui.painter().line_segment(
+        [
+            egui::pos2(center.x - 5.0, center.y - 5.0),
+            egui::pos2(center.x + 5.0, center.y + 5.0),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(center.x + 5.0, center.y - 5.0),
+            egui::pos2(center.x - 5.0, center.y + 5.0),
+        ],
+        stroke,
+    );
+    if close.clicked()
+        || (close.has_focus()
+            && ui.input(|input| {
+                input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+            }))
+    {
+        cancel_shortcut_window(model);
+    }
+}
+
+/// Paint the independent shortcut editor window. The window uses a self-drawn
+/// title bar and footer so every platform gets the same decoration-free chrome.
+pub(crate) fn shortcut_child_editor(
+    ctx: &egui::Context,
+    model: &mut Model,
+    actions: &UnboundedSender<Action>,
+    modifier_mask: u8,
+    focused: bool,
+) {
+    crate::platform::store_shortcut_modifier_mask(ctx, modifier_mask);
+    egui::TopBottomPanel::top("shortcut-window-titlebar")
+        .exact_height(36.0)
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(topbar())
+                .inner_margin(egui::Margin::same(0)),
+        )
+        .show(ctx, |ui| shortcut_title_bar(ui, ctx, model));
+    let footer = egui::TopBottomPanel::bottom("shortcut-window-footer")
+        .show_separator_line(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(canvas())
+                .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_3 as i8)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(ui.available_width());
+            shortcut_footer(ui, model)
+        });
+    apply_shortcut_footer_action(model, actions, footer.inner);
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(canvas())
+                .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_3 as i8)),
+        )
+        .show(ctx, |ui| {
+            if !model.shortcuts_window_open {
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("shortcut-child-body")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    shortcut_editor_body(ui, model, "shortcut-child-editor");
+                });
+        });
+    AgentApp::paint_window_frame(ctx, focused);
+}
+
+/// Fallback editor shown inside the main window only when the shell cannot
+/// create the independent shortcut window or the display is too small.
 pub(crate) fn shortcut_settings_modal(
     ctx: &egui::Context,
     model: &mut Model,
     actions: &UnboundedSender<Action>,
-    open: &mut bool,
-    tab: &mut ShortcutSettingsTab,
-    snapshot: &mut Option<ReceiverSettings>,
 ) {
     use crate::ui::theme::{reset_initial_focus, set_modal_focus_trap};
-    if !*open {
-        snapshot.take();
-        close_capture(model);
-        reset_initial_focus(ctx, "shortcut-settings-modal");
-        return;
-    }
-    if model.view != View::Settings {
-        *open = false;
-        snapshot.take();
-        close_capture(model);
-        reset_initial_focus(ctx, "shortcut-settings-modal");
+    if !model.shortcuts_window_open
+        || model.shortcut_child_active
+        || model.shortcut_window_available
+    {
         return;
     }
     let available_width = (ctx.screen_rect().width() - 72.0).max(200.0);
-    let tier = select_picker_tier(available_width, wayland_environment());
+    let tier = select_picker_tier(available_width);
     let desired = if tier == PickerTier::DedicatedWindow {
         980.0
     } else {
@@ -1460,183 +2049,48 @@ pub(crate) fn shortcut_settings_modal(
     };
     let width = modal_content_width(ctx, desired);
     let screen_height = ctx.screen_rect().height();
-    let mut cancel = false;
-    let mut save = false;
-    let mut reset = false;
     let mut first_focus = None;
-    let mut last_focus = None;
+    let mut action = ShortcutFooterAction::default();
     let modal = egui::Modal::new(egui::Id::new("shortcut-settings-modal"))
-        .backdrop_color(theme_scrim())
+        .backdrop_color(scrim())
         .frame(modal_frame().inner_margin(egui::Margin::symmetric(16, 14)))
         .show(ctx, |ui| {
             ui.set_width(width);
-            let header_top = ui.cursor().top();
             ui.label(type_text(
                 TypeRole::ModalTitle,
                 t(Key::SettingsShortcutsModalTitle),
             ));
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let emergency_tab = modal_choice(
-                    ui,
-                    *tab == ShortcutSettingsTab::Emergency,
-                    t(Key::SettingsShortcutsTabEmergency),
-                );
-                first_focus = Some(emergency_tab.id);
-                if emergency_tab.clicked() {
-                    *tab = ShortcutSettingsTab::Emergency;
-                    close_capture(model);
-                }
-                if modal_choice(
-                    ui,
-                    *tab == ShortcutSettingsTab::Suppress,
-                    t(Key::SettingsShortcutsTabSuppress),
-                )
-                .clicked()
-                {
-                    *tab = ShortcutSettingsTab::Suppress;
-                    close_capture(model);
-                }
-                if modal_choice(
-                    ui,
-                    *tab == ShortcutSettingsTab::Blocked,
-                    t(Key::SettingsShortcutsTabBlocked),
-                )
-                .clicked()
-                {
-                    *tab = ShortcutSettingsTab::Blocked;
-                    close_capture(model);
-                }
-            });
-            ui.add_space(6.0);
-            let header_height = ui.cursor().top() - header_top;
-            let reserve_validation = shortcut_validation(model);
-            let reserve_messages = reserve_validation.messages();
-            let error_height =
-                measure_shortcut_errors_height(ui.painter(), &reserve_messages, width)
-                    + SHORTCUT_FOOTER_ERROR_CUSHION;
-            let buttons_height = shortcut_footer_buttons_height(ui, width);
-            let footer_height = error_height + 8.0 + buttons_height;
-            let body_max_height =
-                shortcut_modal_body_height(screen_height, header_height, footer_height);
+            ui.add_space(SPACE_2);
+            first_focus = shortcut_editor_tabs(ui, model);
+            ui.add_space(SPACE_2);
+            let body_max_height = (screen_height - 200.0).max(160.0);
             egui::ScrollArea::vertical()
                 .id_salt("shortcut-modal-body")
                 .max_height(body_max_height)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.set_width((width - 4.0).max(200.0));
-                    match *tab {
-                        ShortcutSettingsTab::Emergency => shortcut_modal_tab_emergency(ui, model),
-                        ShortcutSettingsTab::Suppress => shortcut_modal_tab_suppress(ui, model),
-                        ShortcutSettingsTab::Blocked => shortcut_modal_tab_blocked(ui, model),
-                    }
+                    ui.set_width(ui.available_width());
+                    shortcut_editor_body(ui, model, "shortcut-modal-editor");
                 });
-            let validation = shortcut_validation(model);
-            let messages = validation.messages();
-            if !messages.is_empty() {
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    for error in &messages {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(*error)
-                                    .size(SECONDARY_SIZE)
-                                    .color(error_tone()),
-                            )
-                            .wrap(),
-                        );
-                    }
-                });
-            }
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if AgentApp::secondary_button_width_enabled(
-                    ui,
-                    t(Key::SettingsShortcutsReset),
-                    ControlWidth::Wide,
-                    true,
-                )
-                .clicked()
-                {
-                    reset = true;
-                }
-                let can_save = validation.can_save(model);
-                if AgentApp::primary_button_width_enabled(
-                    ui,
-                    t(Key::SettingsShortcutSave),
-                    ControlWidth::Wide,
-                    can_save,
-                )
-                .clicked()
-                {
-                    save = true;
-                }
-                let cancel_button = AgentApp::secondary_button_width_enabled(
-                    ui,
-                    t(Key::CommonCancel),
-                    ControlWidth::Regular,
-                    true,
-                );
-                last_focus = Some(cancel_button.id);
-                if cancel_button.clicked() {
-                    cancel = true;
-                }
-            });
+            ui.add_space(SPACE_2);
+            action = shortcut_footer(ui, model);
         });
-    if let (Some(first), Some(last)) = (first_focus, last_focus) {
+    if let (Some(first), Some(last)) = (first_focus, action.cancel_id) {
         set_modal_focus_trap(ctx, modal.response.layer_id, first, last);
     }
-    let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
-    if escape && active_target(model).is_some() {
-        close_capture(model);
-    } else if modal.should_close() || escape {
-        cancel = true;
+    if modal.should_close() || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        action.cancel = true;
     }
-    if reset {
-        close_capture(model);
-        let defaults = ReceiverSettings::default();
-        restore_shortcut_fields(&mut model.draft.receiver, &defaults);
-        if let Ok(mut patch) = model.draft.receiver.emergency_patch() {
-            patch.blocked_shortcuts = Some(Vec::new());
-            let _ = actions.send(Action::UpdateSettings(patch));
-        }
-        snapshot.take();
-        *open = false;
-        reset_initial_focus(ctx, "shortcut-settings-modal");
-        return;
-    }
-    if cancel {
-        close_capture(model);
-        if let Some(restore) = snapshot.take() {
-            restore_shortcut_fields(&mut model.draft.receiver, &restore);
-        }
-        *open = false;
+    if action.reset || action.cancel || action.save {
+        apply_shortcut_footer_action(model, actions, action);
         reset_initial_focus(ctx, "shortcut-settings-modal");
     }
-    if save && let Ok(mut patch) = model.draft.receiver.emergency_patch() {
-        let blocked = model
-            .draft
-            .receiver
-            .blocked_shortcuts
-            .iter()
-            .map(ShortcutRow::chord)
-            .collect();
-        patch.blocked_shortcuts = Some(blocked);
-        close_capture(model);
-        let _ = actions.send(Action::UpdateSettings(patch));
-        snapshot.take();
-        *open = false;
-        reset_initial_focus(ctx, "shortcut-settings-modal");
-    }
-}
-
-fn theme_scrim() -> egui::Color32 {
-    scrim()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::View;
 
     fn overlaps(a: &VirtualKey, b: &VirtualKey) -> bool {
         let ax = a.x;
@@ -1648,6 +2102,12 @@ mod tests {
         let bw = b.width - KEY_GAP / KEY_UNIT;
         let bh = b.height - KEY_GAP / KEY_UNIT;
         ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+    }
+
+    fn key<'a>(keys: &'a [VirtualKey], name: &str) -> &'a VirtualKey {
+        keys.iter()
+            .find(|key| key.name == name)
+            .unwrap_or_else(|| panic!("missing key {name}"))
     }
 
     #[test]
@@ -1680,6 +2140,57 @@ mod tests {
     }
 
     #[test]
+    fn standard_keyboard_matches_true_ansi_104_layout() {
+        let keys = standard_keyboard();
+        for name in ["grave", "tab", "capslock", "lshift", "lctrl"] {
+            assert!(key(keys, name).y >= 1.0 && key(keys, name).y <= 5.0);
+        }
+        assert_eq!(key(keys, "esc").y, 0.0);
+        assert_eq!(key(keys, "f12").y, 0.0);
+        for name in ["printscreen", "scrolllock", "pause"] {
+            assert_eq!(key(keys, name).y, 0.0, "{name}");
+        }
+        for name in ["insert", "home", "pageup"] {
+            assert_eq!(key(keys, name).y, 1.0, "{name}");
+        }
+        for name in ["delete", "end", "pagedown"] {
+            assert_eq!(key(keys, name).y, 2.0, "{name}");
+        }
+        assert_eq!(key(keys, "up").y, 4.0);
+        for name in ["left", "down", "right"] {
+            assert_eq!(key(keys, name).y, 5.0, "{name}");
+        }
+        assert_eq!(key(keys, "numlock").y, 1.0);
+        assert_eq!(key(keys, "kp7").y, 2.0);
+        assert_eq!(key(keys, "kp4").y, 3.0);
+        assert_eq!(key(keys, "kp1").y, 4.0);
+        assert_eq!(key(keys, "kpplus").y, 2.0);
+        assert_eq!(key(keys, "kpplus").height, 2.0);
+        assert_eq!(key(keys, "kpenter").y, 4.0);
+        assert_eq!(key(keys, "kpenter").height, 2.0);
+        assert_eq!(key(keys, "kp0").y, 5.0);
+        assert_eq!(key(keys, "kpdot").y, 5.0);
+        let main_bottom = keys
+            .iter()
+            .filter(|key| key.block == KeyBlock::Main)
+            .map(|key| key.y + key.height)
+            .fold(0.0_f32, f32::max);
+        let nav_bottom = keys
+            .iter()
+            .filter(|key| key.block == KeyBlock::Navigation)
+            .map(|key| key.y + key.height)
+            .fold(0.0_f32, f32::max);
+        let keypad_bottom = keys
+            .iter()
+            .filter(|key| key.block == KeyBlock::Keypad)
+            .map(|key| key.y + key.height)
+            .fold(0.0_f32, f32::max);
+        assert_eq!(main_bottom, 6.0);
+        assert_eq!(nav_bottom, 6.0);
+        assert_eq!(keypad_bottom, 6.0);
+    }
+
+    #[test]
     fn auxiliary_keyboard_covers_media_and_f13_to_f24() {
         let keys = auxiliary_keyboard();
         assert_eq!(keys.len(), 19);
@@ -1695,19 +2206,57 @@ mod tests {
         for required in ["mute", "volumedown", "volumeup", "playpause", "f13", "f24"] {
             assert!(keys.iter().any(|key| key.name == required), "{required}");
         }
+        for name in [
+            "mute",
+            "volumedown",
+            "volumeup",
+            "playpause",
+            "stopcd",
+            "prevsong",
+            "nextsong",
+        ] {
+            let width = key(keys, name).width;
+            assert!(
+                (1.5..=2.0).contains(&width),
+                "{name} width {width} should be 1.5–2u"
+            );
+        }
+    }
+
+    #[test]
+    fn keycap_legend_keeps_full_names_separate_and_compact() {
+        assert_eq!(keycap_legend("lctrl"), "LCtrl");
+        assert_eq!(keycap_legend("rctrl"), "RCtrl");
+        assert_eq!(keycap_legend("lshift"), "LShift");
+        assert_eq!(keycap_legend("rshift"), "RShift");
+        assert_eq!(keycap_legend("backspace"), "Bksp");
+        assert_eq!(keycap_legend("enter"), "Enter");
+        assert_eq!(keycap_legend("printscreen"), "Prt");
+        assert_eq!(keycap_legend("scrolllock"), "Scr");
+        assert_eq!(keycap_legend("pause"), "Pau");
+        assert_eq!(keycap_legend("pageup"), "PgUp");
+        assert_eq!(keycap_legend("pagedown"), "PgDn");
+        assert_eq!(keycap_legend("up"), "↑");
+        assert_eq!(keycap_legend("kpenter"), "Ent");
+        assert_eq!(keycap_legend("kp0"), "0");
+        assert_eq!(keycap_legend("playpause"), "Play");
+        assert_eq!(keycap_legend("stopcd"), "Stop");
+        assert_eq!(keycap_legend("lsuper"), "LWin");
+        assert_eq!(keycap_legend("rsuper"), "RWin");
+        assert_eq!(keycap_legend("q"), "Q");
+        assert_eq!(keycap_legend("f12"), "F12");
+        assert_eq!(pretty_key("kpenter"), "Num Enter");
+        assert_eq!(pretty_key("pageup"), "PageUp");
     }
 
     #[test]
     fn adaptive_tier_selection_matches_window_budgets() {
-        assert_eq!(
-            select_picker_tier(1050.0, false),
-            PickerTier::DedicatedWindow
-        );
-        assert_eq!(select_picker_tier(1050.0, true), PickerTier::ModalScroll);
-        assert_eq!(select_picker_tier(700.0, false), PickerTier::ModalScroll);
-        assert_eq!(select_picker_tier(559.0, false), PickerTier::ModularTabs);
-        assert_eq!(select_picker_tier(559.0, true), PickerTier::ModularTabs);
-        assert_eq!(select_picker_tier(560.0, false), PickerTier::ModalScroll);
+        assert_eq!(select_picker_tier(1050.0), PickerTier::DedicatedWindow);
+        assert_eq!(select_picker_tier(920.0), PickerTier::DedicatedWindow);
+        assert_eq!(select_picker_tier(919.0), PickerTier::ModalScroll);
+        assert_eq!(select_picker_tier(700.0), PickerTier::ModalScroll);
+        assert_eq!(select_picker_tier(560.0), PickerTier::ModalScroll);
+        assert_eq!(select_picker_tier(559.0), PickerTier::ModularTabs);
     }
 
     #[test]
@@ -1800,7 +2349,7 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.set_width(960.0);
-                        let _ = edit_capture(
+                        edit_capture(
                             ui,
                             &mut model,
                             ShortcutTarget::Emergency,
@@ -1865,28 +2414,154 @@ mod tests {
     }
 
     #[test]
-    fn child_editor_renders_full_keyboard_without_horizontal_overflow() {
+    fn all_104_and_19_keycaps_render_single_line_inside_bounds() {
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
-        let mut model = Model::default();
-        start_capture(&mut model, ShortcutTarget::Emergency);
+        let mut standard_rect = egui::Rect::NOTHING;
+        let mut auxiliary_rect = egui::Rect::NOTHING;
         let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(960.0, 480.0),
+                    egui::vec2(1200.0, 800.0),
                 )),
                 ..Default::default()
             },
-            |ctx| shortcut_child_editor(ctx, &mut model),
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    standard_rect =
+                        draw_keyboard(ui, standard_keyboard(), KEY_UNIT, &[], &[], None).1;
+                    ui.add_space(SPACE_2);
+                    auxiliary_rect =
+                        draw_keyboard(ui, auxiliary_keyboard(), KEY_UNIT, &[], &[], None).1;
+                });
+            },
         );
-        crate::ui::assert_text_fits_horizontally(&output, "shortcut child 960x480");
+        let mut texts = Vec::new();
+        fn visit(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2, egui::Vec2, usize)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                    text.galley.size(),
+                    text.galley.rows.len(),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            visit(&clipped.shape, &mut texts);
+        }
+        let mut expected = Vec::new();
+        for (keys, keyboard_rect) in [
+            (standard_keyboard(), standard_rect),
+            (auxiliary_keyboard(), auxiliary_rect),
+        ] {
+            for key in keys {
+                let rect = egui::Rect::from_min_size(
+                    keyboard_rect.min + egui::vec2(key.x * KEY_UNIT, key.y * KEY_UNIT),
+                    egui::vec2(
+                        (key.width * KEY_UNIT - KEY_GAP).max(8.0),
+                        (key.height * KEY_UNIT - KEY_GAP).max(8.0),
+                    ),
+                );
+                expected.push((key, rect));
+            }
+        }
+        assert_eq!(expected.len(), 123);
+        for (key, rect) in &expected {
+            let matched = texts.iter().find(|(text, center, _, _)| {
+                text == key.legend && (*center - rect.center()).length() < 2.0
+            });
+            let (_, _, size, rows) = matched.unwrap_or_else(|| {
+                panic!(
+                    "missing keycap text {:?} for {} near {:?}",
+                    key.legend,
+                    key.name,
+                    rect.center()
+                )
+            });
+            assert_eq!(*rows, 1, "{} must render on one line", key.name);
+            assert!(
+                size.x <= rect.width() - 6.0 + 0.01,
+                "{} text width {} exceeds inner width {}",
+                key.name,
+                size.x,
+                rect.width() - 6.0
+            );
+            assert!(
+                size.y <= rect.height() - 2.0 + 0.01,
+                "{} text height {} exceeds inner height {}",
+                key.name,
+                size.y,
+                rect.height() - 2.0
+            );
+        }
+    }
+
+    #[test]
+    fn auxiliary_header_stays_below_keyboard_rect() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut keyboard_bottom = 0.0_f32;
+        let mut header_top = 0.0_f32;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (_, keyboard_rect) =
+                        draw_keyboard(ui, standard_keyboard(), KEY_UNIT, &[], &[], None);
+                    keyboard_bottom = keyboard_rect.bottom();
+                    let (_, header_rect) =
+                        draw_auxiliary_section(ui, "aux-header-test", KEY_UNIT, &[], &[], true);
+                    header_top = header_rect.top();
+                });
+            },
+        );
+        assert!(
+            header_top >= keyboard_bottom,
+            "media header top {header_top} must stay below keyboard bottom {keyboard_bottom}"
+        );
+    }
+
+    #[test]
+    fn child_editor_renders_full_keyboard_without_horizontal_overflow() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = Model {
+            shortcuts_window_open: true,
+            shortcut_snapshot: Some(ReceiverSettings::default()),
+            ..Default::default()
+        };
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 620.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| shortcut_child_editor(ctx, &mut model, &actions, 0, true),
+        );
+        crate::ui::assert_text_fits_horizontally(&output, "shortcut child 960x620");
         assert_eq!(
-            select_picker_tier(928.0, false),
+            select_picker_tier(928.0),
             PickerTier::DedicatedWindow,
             "child content width selects the full 104-key dedicated layout"
         );
-        close_capture(&mut model);
+        cancel_shortcut_window(&mut model);
     }
 
     #[test]
@@ -1901,6 +2576,10 @@ mod tests {
         ] {
             let mut model = Model {
                 view: View::Settings,
+                shortcuts_window_open: true,
+                shortcuts_tab: tab,
+                shortcut_snapshot: Some(ReceiverSettings::default()),
+                shortcut_window_available: false,
                 ..Default::default()
             };
             model
@@ -1908,9 +2587,7 @@ mod tests {
                 .receiver
                 .blocked_shortcuts
                 .push(ShortcutRow::from_chord("LCtrl+LAlt+Q"));
-            let mut open = true;
-            let mut current_tab = tab;
-            let mut snapshot = None;
+            model.shortcut_blocked_row = Some(0);
             let mut output = None;
             for _ in 0..2 {
                 output = Some(ctx.run(
@@ -1922,14 +2599,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        shortcut_settings_modal(
-                            ctx,
-                            &mut model,
-                            &actions,
-                            &mut open,
-                            &mut current_tab,
-                            &mut snapshot,
-                        );
+                        shortcut_settings_modal(ctx, &mut model, &actions);
                     },
                 ));
             }
@@ -2020,5 +2690,25 @@ mod tests {
         close_capture(&mut model);
         assert!(model.emergency_capture.is_none());
         assert!(!model.shortcut_recording);
+    }
+
+    #[test]
+    fn footer_save_rejects_invalid_and_cancel_restores_snapshot() {
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = Model::default();
+        let original = model.draft.receiver.emergency_shortcut.chord();
+        prepare_shortcut_session(&mut model);
+        model.draft.receiver.emergency_shortcut = ShortcutRow::from_chord("");
+        cancel_shortcut_window(&mut model);
+        assert_eq!(model.draft.receiver.emergency_shortcut.chord(), original);
+        assert!(!model.shortcuts_window_open);
+        assert!(model.shortcut_snapshot.is_none());
+
+        prepare_shortcut_session(&mut model);
+        model.draft.receiver.emergency_shortcut = ShortcutRow::from_chord("LCtrl+Q");
+        assert!(save_shortcut_window(&mut model, &actions));
+        assert!(!model.shortcuts_window_open);
+        let action = received.try_recv().expect("UpdateSettings action");
+        assert!(matches!(action, Action::UpdateSettings(_)));
     }
 }

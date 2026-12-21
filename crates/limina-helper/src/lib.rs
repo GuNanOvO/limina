@@ -42,8 +42,9 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 }
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
-/// value rather than interpreting an incompatible request stream. Version 12
-/// widens `InputBatch.seq` to `u64`; version 11 added the remote
+/// value rather than interpreting an incompatible request stream. Version 13
+/// adds `PushTrack`, batched helper event frames, and local pointer samples;
+/// version 12 widens `InputBatch.seq` to `u64`; version 11 added the remote
 /// `LockWorkstation` request; older builds fail exact version negotiation and
 /// must be upgraded with the daemon.
 pub const PROTOCOL_VERSION: &str = "13";

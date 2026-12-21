@@ -2,7 +2,7 @@
 //!
 //! Relative deltas are linear, so coalescing a frame window changes only
 //! latency, never endpoint position. The window and packet rate follow the
-//! link's RTT variance and loss estimate: a clean LAN stays near 2 ms/500 Hz,
+//! link's RTT variance and loss estimate: a clean LAN stays near 1.5 ms/666 Hz,
 //! while a jittery or lossy Wi-Fi link smoothly backs off toward 8 ms/125 Hz.
 //! Key, button, and wheel frames bypass the window and flush motion at once.
 
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use limina_proto::InputEvent;
 
 pub const COALESCE_MIN_MS: f64 = 1.5;
-pub const COALESCE_BASE_MS: f64 = 2.0;
+pub const COALESCE_BASE_MS: f64 = 1.5;
 pub const COALESCE_MAX_MS: f64 = 8.0;
 pub const RATE_MIN_PPS: f64 = 125.0;
 pub const RATE_MAX_PPS: f64 = 666.0;
@@ -270,8 +270,8 @@ mod tests {
         }
         assert_eq!(total, 8000, "coalescing must preserve total motion");
         assert!(
-            (400..=666).contains(&frames),
-            "8000 Hz should pace to roughly 500 Hz, got {frames} frames"
+            (500..=666).contains(&frames),
+            "8000 Hz should pace to 500-666 Hz on a clean link, got {frames} frames"
         );
     }
 
@@ -294,6 +294,15 @@ mod tests {
             (125..=260).contains(&frames),
             "degraded link should drop into the 125-250 Hz range, got {frames}"
         );
+    }
+
+    #[test]
+    fn clean_link_reaches_minimum_window_and_highest_rate() {
+        assert_eq!(adaptive_window_ms(0.0, 0.0), COALESCE_MIN_MS);
+        let mut coalescer = PointerCoalescer::at(Instant::now());
+        coalescer.set_link_stats(0.0, 0.0);
+        assert_eq!(coalescer.window_ms(), COALESCE_MIN_MS);
+        assert_eq!(coalescer.rate_pps(), RATE_MAX_PPS);
     }
 
     #[test]

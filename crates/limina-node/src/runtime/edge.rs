@@ -503,7 +503,6 @@ impl Runtime {
             }));
         }
     }
-
     pub(super) fn cancel_pending_push(&mut self, reply: Reply) {
         let Some(pending) = self.edge_state.pending_push.take() else {
             return;
@@ -543,7 +542,6 @@ impl Runtime {
         let _ = pending.reply.send(reply);
         self.reset_helper_edge_latch(pending.helper_edge);
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn schedule_edge_dwell(
         &mut self,
@@ -1060,7 +1058,8 @@ impl Runtime {
                     ReplyCode::EntryEdgeSuppressed,
                     "edge was not attributed to remote input",
                 ));
-                if helper_edge {
+                if helper_edge && self.conflict_mode != limina_config::ConflictMode::BlendConcurrent
+                {
                     self.edge_state.helper_edge_held = true;
                 }
                 return;
