@@ -25,9 +25,9 @@ use super::wayland::{
     CaptureResult, ClipboardState, DeviceHandle, ExtManager, ManagerHandle, WlrManager,
 };
 
-const REMOTE_QUEUE_CAPACITY: usize = 512;
+const REMOTE_QUEUE_CAPACITY: usize = 4096;
 const CAPTURE_QUEUE_CAPACITY: usize = 4;
-const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
+const OUTBOUND_QUEUE_CAPACITY: usize = 4096;
 const EVENT_TICK: Duration = Duration::from_millis(100);
 pub(super) const READ_POLL: Duration = Duration::from_millis(100);
 const DAEMON_POLL: Duration = Duration::from_millis(250);
