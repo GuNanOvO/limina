@@ -201,10 +201,15 @@ fn entry_edge_arms_only_after_inward_motion() {
     assert_eq!(claim_entry_edge(None), None);
     assert_eq!(claim_entry_edge(Some("nonsense")), None);
 
+    let jitter = InputEvent {
+        kind: 2,
+        code: 0,
+        value: 5,
+    };
     let inward = InputEvent {
         kind: 2,
         code: 0,
-        value: 3,
+        value: 12,
     };
     let outward = InputEvent {
         kind: 2,
@@ -216,6 +221,7 @@ fn entry_edge_arms_only_after_inward_motion() {
         code: 0,
         value: 1,
     };
+    assert!(!entry_motion_arms(Side::Left, &[jitter]));
     assert!(entry_motion_arms(Side::Left, &[inward]));
     assert!(!entry_motion_arms(Side::Left, &[outward, key]));
 }

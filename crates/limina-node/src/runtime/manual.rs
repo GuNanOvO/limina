@@ -129,9 +129,10 @@ impl Runtime {
             epoch,
             side: None,
             cancel_on_edge_cancel: true,
-            deadline: Instant::now() + LEASE_ACK_TIMEOUT,
+            deadline: Instant::now() + self.peer_ack_timeout(target, LEASE_ACK_TIMEOUT),
             reply,
         });
+        let policy = self.operator_pointer_policy(target);
         self.mesh
             .send(
                 target,
@@ -145,6 +146,10 @@ impl Runtime {
                     global_x: 0,
                     global_y: 0,
                     aligned: false,
+                    edge_push_px: policy.edge_push_px,
+                    edge_dwell_ms: policy.edge_dwell_ms,
+                    corner_deadzone_px: policy.corner_deadzone_px,
+                    pointer_scale_milli: policy.pointer_scale_milli,
                 },
             )
             .await;

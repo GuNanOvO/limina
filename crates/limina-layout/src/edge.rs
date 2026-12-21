@@ -86,20 +86,27 @@ pub fn map_overlap_position(
     target: &OutputAnnounce,
     target_position: i32,
 ) -> Option<i32> {
-    let (overlap_start, overlap_end) = perpendicular_overlap(source, source_side, target)?;
+    perpendicular_overlap(source, source_side, target)?;
     let (source_start, source_end) = match source_side {
         Side::Left | Side::Right => (source.y, source.y + i32::from(source.height)),
         Side::Top | Side::Bottom => (source.x, source.x + i32::from(source.width)),
     };
-    let source_overlap_start = overlap_start.max(source_start);
-    let source_overlap_end = overlap_end.min(source_end);
-    if source_overlap_end <= source_overlap_start {
+    let (target_start, target_end) = match source_side {
+        Side::Left | Side::Right => (target.y, target.y + i32::from(target.height)),
+        Side::Top | Side::Bottom => (target.x, target.x + i32::from(target.width)),
+    };
+    let source_span = i64::from(source_end - source_start);
+    let target_span = i64::from(target_end - target_start);
+    if source_span <= 0 || target_span <= 0 {
         return None;
     }
-    let target_position = target_position.clamp(overlap_start, overlap_end);
-    let target_span = i64::from(overlap_end - overlap_start);
-    let source_span = i64::from(source_overlap_end - source_overlap_start);
-    let offset = i64::from(target_position - overlap_start);
-    let mapped = i64::from(source_overlap_start) + offset * source_span / target_span;
+    // Unaligned crossings use proportional along-edge mapping over the full
+    // edge extent. Normalizing against the target's full extent makes this
+    // function the exact inverse of the forward `along * extent / 1000` map;
+    // intersecting with the source first degenerated to an identity clamp
+    // whenever both edges shared any overlap.
+    let clamped = target_position.clamp(target_start, target_end);
+    let offset = i64::from(clamped - target_start);
+    let mapped = i64::from(source_start) + (offset * source_span + target_span / 2) / target_span;
     Some(mapped as i32)
 }

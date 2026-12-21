@@ -121,6 +121,8 @@ impl Runtime {
         self.abort_handoff("outbound stopped", false).await;
         self.edge_state.pending_handoff_source = None;
         self.edge_state.handoff.target.reject("outbound stopped");
+        self.input_telemetry.pointer.clear();
+        self.input_telemetry.pointer_owner = None;
         if let Some(lease) = self.leases.clear_outbound() {
             self.mesh
                 .send(
@@ -303,6 +305,10 @@ impl Runtime {
         position: Option<i32>,
         reply: oneshot::Sender<Reply>,
     ) {
+        self.cancel_pending_remote_push(Reply::coded(
+            ReplyCode::EdgeDwellCancelled,
+            "returning to source",
+        ));
         let Some(lease) = self.leases.inbound_for(target) else {
             let _ = reply.send(Reply::coded(
                 ReplyCode::FocusNotLocal,
@@ -582,8 +588,9 @@ impl Runtime {
             next: to,
             next_epoch,
             handoff_id,
-            deadline: Instant::now() + HANDOFF_ACK_TIMEOUT,
+            deadline: Instant::now() + self.peer_ack_timeout(to, HANDOFF_ACK_TIMEOUT),
         });
+        let policy = self.operator_pointer_policy(to);
         self.mesh
             .send(
                 to,
@@ -597,6 +604,10 @@ impl Runtime {
                     global_x,
                     global_y,
                     aligned,
+                    edge_push_px: policy.edge_push_px,
+                    edge_dwell_ms: policy.edge_dwell_ms,
+                    corner_deadzone_px: policy.corner_deadzone_px,
+                    pointer_scale_milli: policy.pointer_scale_milli,
                 },
             )
             .await;
@@ -895,6 +906,7 @@ impl Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(super) async fn on_lease_claim(
         &mut self,
         peer: PeerId,
@@ -908,6 +920,37 @@ impl Runtime {
         global_y: i32,
         aligned: bool,
     ) {
+        self.on_lease_claim_with_policy(
+            peer,
+            target,
+            source,
+            epoch,
+            side,
+            along,
+            to_output,
+            global_x,
+            global_y,
+            aligned,
+            PointerLeasePolicy::default(),
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn on_lease_claim_with_policy(
+        &mut self,
+        peer: PeerId,
+        target: String,
+        source: String,
+        epoch: u64,
+        side: Option<String>,
+        along: u16,
+        to_output: u16,
+        global_x: i32,
+        global_y: i32,
+        aligned: bool,
+        policy: PointerLeasePolicy,
+    ) {
         let Some(target) = parse_peer(&target) else {
             return;
         };
@@ -915,6 +958,21 @@ impl Runtime {
             return;
         };
         if target != self.local || source != peer {
+            return;
+        }
+        if !policy.is_valid() {
+            self.record_rejection(peer, epoch, RejectReason::InvalidInput);
+            self.mesh
+                .send(
+                    peer,
+                    MeshMessage::LeaseReject {
+                        target: hex(&self.local.0),
+                        source: hex(&peer.0),
+                        epoch,
+                        reason: format!("{:?}", RejectReason::InvalidInput),
+                    },
+                )
+                .await;
             return;
         }
         if !self
@@ -1020,6 +1078,7 @@ impl Runtime {
             reject_claim_for_focus_recovery(self, peer, source, epoch).await;
             return;
         }
+        self.edge_state.set_inbound_policy(source, epoch, policy);
         self.clear_rejection();
         if self.session_state.local_capture || self.session_state.helper_release_grace {
             if self.session_state.local_capture {
@@ -1089,6 +1148,31 @@ impl Runtime {
         }
         tracing::info!(target: "limina_node::runtime", peer = %hex(&peer.0), epoch, side = ?side, along, to_output, global_x, global_y, aligned, "input lease granted");
         self.refresh_runtime_status();
+    }
+
+    pub(super) fn on_lease_policy(
+        &mut self,
+        peer: PeerId,
+        target: String,
+        source: String,
+        epoch: u64,
+        policy: PointerLeasePolicy,
+    ) {
+        if parse_peer(&target) != Some(self.local)
+            || parse_peer(&source) != Some(peer)
+            || !policy.is_valid()
+        {
+            return;
+        }
+        let now = Self::now_ms();
+        if self
+            .leases
+            .inbound_for(peer)
+            .is_none_or(|lease| lease.epoch != epoch || lease.is_expired(now))
+        {
+            return;
+        }
+        self.edge_state.set_inbound_policy(peer, epoch, policy);
     }
 
     pub(super) async fn on_lease_ack(
@@ -1231,6 +1315,7 @@ impl Runtime {
             let Some(lease) = self.leases.clear_inbound_if(source, epoch) else {
                 return;
             };
+            self.cancel_remote_edge_pending_for(source, epoch, "inbound lease released");
             if self.edge_state.warp_source == Some(source) {
                 self.edge_state.clear_warp_state();
             }
