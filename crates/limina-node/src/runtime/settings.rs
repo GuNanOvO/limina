@@ -272,6 +272,9 @@ impl Runtime {
         let previous_push_px = self.settings.edge_push_px;
         self.settings = settings.clone();
         self.pointer_scaler = next_scaler;
+        if let Some(lease) = self.leases.outbound() {
+            self.send_lease_policy(lease.target, lease.epoch).await;
+        }
         if settings.edge_push_px != previous_push_px {
             if let Some(pending) = self.edge_state.pending_push.as_mut() {
                 pending.push.set_threshold(settings.edge_push_px);

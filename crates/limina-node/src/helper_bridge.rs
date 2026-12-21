@@ -26,6 +26,8 @@ use session::{Flow, HelperSession, StartFailure};
 const CAPTURE_RELEASE_GRACE: Duration = Duration::from_millis(500);
 const PENDING_INPUT_LIMIT: usize = 8192;
 
+const INPUT_BATCH_LIMIT: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputQueueState {
     Continue,
@@ -33,52 +35,38 @@ enum InputQueueState {
     Closed,
 }
 
-fn queue_input_event(
-    pending: &mut VecDeque<InputEvent>,
-    frame_has_key: &mut bool,
-    input_tx: &mpsc::Sender<InputEvent>,
-    event: InputEvent,
-) -> InputQueueState {
-    use mpsc::error::TrySendError;
-
-    let is_rel = event.kind == limina_input::EV_REL;
-    let is_sync = event.kind == limina_input::EV_SYN;
-    let preserve = if is_sync {
-        let keep = *frame_has_key;
-        *frame_has_key = false;
-        keep
-    } else if is_rel {
-        false
-    } else {
-        *frame_has_key = true;
-        true
-    };
-    if !preserve {
-        if pending.is_empty() {
-            match input_tx.try_send(event) {
-                Ok(()) | Err(TrySendError::Full(_)) => {}
-                Err(TrySendError::Closed(_)) => return InputQueueState::Closed,
-            }
-        }
-        return InputQueueState::Continue;
-    }
-    if pending.is_empty() {
-        match input_tx.try_send(event) {
-            Ok(()) => return InputQueueState::Continue,
-            Err(TrySendError::Full(event)) => {
-                if pending.len() >= PENDING_INPUT_LIMIT {
-                    return InputQueueState::Reconnect;
-                }
-                pending.push_back(event);
-                return InputQueueState::Continue;
-            }
-            Err(TrySendError::Closed(_)) => return InputQueueState::Closed,
-        }
-    }
+fn queue_input_event(pending: &mut VecDeque<InputEvent>, event: InputEvent) -> InputQueueState {
     if pending.len() >= PENDING_INPUT_LIMIT {
         return InputQueueState::Reconnect;
     }
     pending.push_back(event);
+    InputQueueState::Continue
+}
+
+fn take_input_batch(pending: &mut VecDeque<InputEvent>) -> Vec<InputEvent> {
+    let len = pending.len().min(INPUT_BATCH_LIMIT);
+    pending.drain(..len).collect()
+}
+
+fn flush_input_batches(
+    pending: &mut VecDeque<InputEvent>,
+    input_tx: &mpsc::Sender<Vec<InputEvent>>,
+) -> InputQueueState {
+    use mpsc::error::TrySendError;
+
+    while !pending.is_empty() {
+        let batch = take_input_batch(pending);
+        match input_tx.try_send(batch) {
+            Ok(()) => {}
+            Err(TrySendError::Full(batch)) => {
+                for event in batch.into_iter().rev() {
+                    pending.push_front(event);
+                }
+                break;
+            }
+            Err(TrySendError::Closed(_)) => return InputQueueState::Closed,
+        }
+    }
     InputQueueState::Continue
 }
 
@@ -314,20 +302,27 @@ pub(crate) fn inbound_input_allowed(events: &[InputEvent]) -> bool {
 }
 
 pub(crate) fn coalesce_pointer_events(events: Vec<InputEvent>) -> Vec<InputEvent> {
-    use std::collections::BTreeMap;
+    const RELATIVE_SLOTS: usize = 8;
     let mut out = Vec::with_capacity(events.len());
-    let mut relative: BTreeMap<u16, i32> = BTreeMap::new();
-    let flush = |out: &mut Vec<InputEvent>, relative: &mut BTreeMap<u16, i32>| {
-        if relative.is_empty() {
+    let mut relative = [(0u16, 0i32); RELATIVE_SLOTS];
+    let mut relative_len = 0usize;
+    let flush = |out: &mut Vec<InputEvent>,
+                 relative: &mut [(u16, i32); RELATIVE_SLOTS],
+                 relative_len: &mut usize| {
+        if *relative_len == 0 {
             return;
         }
-        for (code, value) in std::mem::take(relative) {
+        // Preserve the previous BTreeMap output order (ascending evdev code)
+        // without allocating a tree node for every frame.
+        relative[..*relative_len].sort_unstable_by_key(|(code, _)| *code);
+        for &(code, value) in &relative[..*relative_len] {
             out.push(InputEvent {
                 kind: 2,
                 code,
                 value,
             });
         }
+        *relative_len = 0;
         out.push(InputEvent {
             kind: 0,
             code: 0,
@@ -337,18 +332,29 @@ pub(crate) fn coalesce_pointer_events(events: Vec<InputEvent>) -> Vec<InputEvent
     for event in events {
         match event.kind {
             2 => {
-                let entry = relative.entry(event.code).or_insert(0);
-                *entry = entry.saturating_add(event.value);
+                if let Some((_, value)) = relative[..relative_len]
+                    .iter_mut()
+                    .find(|(code, _)| *code == event.code)
+                {
+                    *value = value.saturating_add(event.value);
+                } else if relative_len < RELATIVE_SLOTS {
+                    relative[relative_len] = (event.code, event.value);
+                    relative_len += 1;
+                } else {
+                    flush(&mut out, &mut relative, &mut relative_len);
+                    relative[0] = (event.code, event.value);
+                    relative_len = 1;
+                }
             }
-            0 if relative.is_empty() => out.push(event),
+            0 if relative_len == 0 => out.push(event),
             0 => {}
             _ => {
-                flush(&mut out, &mut relative);
+                flush(&mut out, &mut relative, &mut relative_len);
                 out.push(event);
             }
         }
     }
-    flush(&mut out, &mut relative);
+    flush(&mut out, &mut relative, &mut relative_len);
     out
 }
 
@@ -570,7 +576,7 @@ pub(crate) struct HelperLoopConfig {
 }
 
 pub(crate) struct HelperLoopChannels {
-    pub(crate) input_tx: mpsc::Sender<InputEvent>,
+    pub(crate) input_tx: mpsc::Sender<Vec<InputEvent>>,
     pub(crate) commands: mpsc::Receiver<HelperCommand>,
     pub(crate) critical: mpsc::Receiver<HelperCommand>,
     pub(crate) warps: mpsc::Receiver<HelperCommand>,
@@ -585,7 +591,6 @@ struct HelperLoopState {
     config: HelperLoopConfig,
     channels: HelperLoopChannels,
     pending_input: VecDeque<InputEvent>,
-    frame_has_key: bool,
     deferred_command: Option<HelperCommand>,
 }
 
@@ -595,7 +600,6 @@ impl HelperLoopState {
             config,
             channels,
             pending_input: VecDeque::new(),
-            frame_has_key: false,
             deferred_command: None,
         }
     }
@@ -740,7 +744,6 @@ impl HelperLoopState {
             config,
             channels,
             pending_input,
-            frame_has_key,
             ..
         } = self;
         let HelperLoopChannels {
@@ -772,15 +775,13 @@ impl HelperLoopState {
             if deferred.is_none() {
                 deferred = session.take_deferred_command();
             }
-            while let Some(event) = pending_input.pop_front() {
-                match input_tx.try_send(event) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(event)) => {
-                        pending_input.push_front(event);
-                        break;
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => return Flow::Exit,
+            match flush_input_batches(pending_input, input_tx) {
+                InputQueueState::Continue => {}
+                InputQueueState::Reconnect => {
+                    pending_input.clear();
+                    return Flow::Reconnect;
                 }
+                InputQueueState::Closed => return Flow::Exit,
             }
             if session
                 .release_deadline
@@ -791,7 +792,6 @@ impl HelperLoopState {
                     Flow::Continue => {}
                     Flow::Reconnect => {
                         pending_input.clear();
-                        *frame_has_key = false;
                         return Flow::Reconnect;
                     }
                     Flow::Exit => {
@@ -851,9 +851,7 @@ impl HelperLoopState {
                     }
                     permit = input_tx.reserve(), if !pending_input.is_empty() => {
                         let Ok(permit) = permit else { return Flow::Exit; };
-                        if let Some(event) = pending_input.pop_front() {
-                            permit.send(event);
-                        }
+                        permit.send(take_input_batch(pending_input));
                         Flow::Continue
                     }
                     event = async {
@@ -862,19 +860,50 @@ impl HelperLoopState {
                             None => std::future::pending().await,
                         }
                     } => match event {
-                        Some(event) => {
-                            match queue_input_event(
-                                pending_input,
-                                frame_has_key,
-                                input_tx,
-                                event,
-                            ) {
-                                InputQueueState::Continue => Flow::Continue,
-                                InputQueueState::Reconnect => {
-                                    tracing::warn!("local key queue overflow; reconnecting helper");
-                                    Flow::Reconnect
+                        Some(batch) => {
+                            let mut overflow = false;
+                            for event in batch {
+                                if queue_input_event(pending_input, event)
+                                    == InputQueueState::Reconnect
+                                {
+                                    overflow = true;
+                                    break;
                                 }
-                                InputQueueState::Closed => return Flow::Exit,
+                            }
+                            if !overflow
+                                && let Some(events) = session.events.as_mut()
+                            {
+                                while pending_input.len() < INPUT_BATCH_LIMIT {
+                                    match events.try_recv() {
+                                        Ok(next) => {
+                                            for event in next {
+                                                if queue_input_event(pending_input, event)
+                                                    == InputQueueState::Reconnect
+                                                {
+                                                    overflow = true;
+                                                    break;
+                                                }
+                                            }
+                                            if overflow {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            if overflow {
+                                tracing::warn!("local input queue overflow; reconnecting helper");
+                                Flow::Reconnect
+                            } else {
+                                match flush_input_batches(pending_input, input_tx) {
+                                    InputQueueState::Continue => Flow::Continue,
+                                    InputQueueState::Reconnect => {
+                                        tracing::warn!("local input queue overflow; reconnecting helper");
+                                        Flow::Reconnect
+                                    }
+                                    InputQueueState::Closed => return Flow::Exit,
+                                }
                             }
                         }
                         None => Flow::Reconnect,
@@ -914,7 +943,6 @@ impl HelperLoopState {
                 Flow::Continue => {}
                 Flow::Reconnect => {
                     pending_input.clear();
-                    *frame_has_key = false;
                     return Flow::Reconnect;
                 }
                 Flow::Exit => {
@@ -2272,7 +2300,7 @@ mod helper_loop_ordering_tests {
         node_events: mpsc::Receiver<Event>,
         task: tokio::task::JoinHandle<()>,
         server: tokio::task::JoinHandle<()>,
-        _input_rx: mpsc::Receiver<InputEvent>,
+        _input_rx: mpsc::Receiver<Vec<InputEvent>>,
         _dir: tempfile::TempDir,
     }
 
@@ -3519,14 +3547,16 @@ mod helper_loop_ordering_tests {
             }
         }
         assert!(disconnected, "first helper connection must disconnect");
+        let first_batch = input_rx.try_recv().expect("first key batch");
         assert_eq!(
-            input_rx.try_recv().expect("first key event"),
-            InputEvent {
+            first_batch.first().copied(),
+            Some(InputEvent {
                 kind: 1,
                 code: 30,
                 value: 1,
-            }
+            })
         );
+        assert_eq!(first_batch.last().copied(), Some(syn()));
 
         let mut reconnected = false;
         for _ in 0..16 {
@@ -3547,19 +3577,15 @@ mod helper_loop_ordering_tests {
             .expect("input channel closed");
         assert_eq!(
             first_after_reconnect,
-            InputEvent {
-                kind: 1,
-                code: 31,
-                value: 1,
-            },
+            vec![
+                InputEvent {
+                    kind: 1,
+                    code: 31,
+                    value: 1,
+                },
+                syn(),
+            ],
             "stale queued keys/syncs must not replay after reconnect"
-        );
-        assert_eq!(
-            tokio::time::timeout(WAIT, input_rx.recv())
-                .await
-                .expect("reconnected helper sync timed out")
-                .expect("input channel closed"),
-            syn()
         );
         assert!(input_rx.try_recv().is_err());
 
@@ -3681,7 +3707,7 @@ mod helper_loop_ordering_tests {
 
 #[cfg(test)]
 mod input_backlog_tests {
-    use super::{InputQueueState, queue_input_event};
+    use super::{InputQueueState, flush_input_batches, queue_input_event};
     use limina_proto::InputEvent;
     use std::collections::VecDeque;
 
@@ -3692,47 +3718,41 @@ mod input_backlog_tests {
     }
 
     #[tokio::test]
-    async fn pending_queue_keeps_key_sync_order_and_drops_motion_when_full() {
+    async fn pending_queue_preserves_fifo_and_reports_full_channel() {
         let (tx, mut rx) = mpsc::channel(1);
-        let initial = event(0, 0, 0);
-        tx.try_send(initial).expect("fill input channel");
+        let initial = vec![event(0, 0, 0)];
+        tx.try_send(initial.clone()).expect("fill input channel");
         let mut pending = VecDeque::new();
-        let mut frame_has_key = false;
         let down = event(1, 30, 1);
         let sync = event(0, 0, 0);
         let up = event(1, 30, 0);
 
+        for event in [down, event(2, 0, 4), sync, up, sync] {
+            assert_eq!(
+                queue_input_event(&mut pending, event),
+                InputQueueState::Continue
+            );
+        }
         assert_eq!(
-            queue_input_event(&mut pending, &mut frame_has_key, &tx, down),
-            InputQueueState::Continue
-        );
-        assert_eq!(
-            queue_input_event(&mut pending, &mut frame_has_key, &tx, event(2, 0, 4)),
-            InputQueueState::Continue
-        );
-        assert_eq!(
-            queue_input_event(&mut pending, &mut frame_has_key, &tx, sync),
-            InputQueueState::Continue
-        );
-        assert_eq!(
-            queue_input_event(&mut pending, &mut frame_has_key, &tx, up),
-            InputQueueState::Continue
-        );
-        assert_eq!(
-            queue_input_event(&mut pending, &mut frame_has_key, &tx, sync),
-            InputQueueState::Continue
+            flush_input_batches(&mut pending, &tx),
+            InputQueueState::Continue,
+            "a full channel leaves the batch pending instead of dropping it"
         );
         assert_eq!(
             pending.iter().copied().collect::<Vec<_>>(),
-            vec![down, sync, up, sync],
-            "key down/up and their frame syncs must stay FIFO"
+            vec![down, event(2, 0, 4), sync, up, sync],
+            "ordered events must survive a transient full channel"
         );
-        assert_eq!(rx.try_recv().expect("initial event"), initial);
-        while let Some(event) = pending.pop_front() {
-            tx.try_send(event).expect("drain ordered backlog");
-            assert_eq!(rx.try_recv().expect("drained event"), event);
-        }
-        assert!(!frame_has_key);
+        assert_eq!(rx.try_recv().expect("initial batch"), initial);
+        assert_eq!(
+            flush_input_batches(&mut pending, &tx),
+            InputQueueState::Continue
+        );
+        assert!(pending.is_empty());
+        assert_eq!(
+            rx.try_recv().expect("drained batch"),
+            vec![down, event(2, 0, 4), sync, up, sync]
+        );
     }
 }
 

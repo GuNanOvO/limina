@@ -3,8 +3,6 @@
 
 use super::*;
 
-const WARP_PENDING_TIMEOUT: Duration = Duration::from_millis(500);
-
 /// Why an edge command is refused before any route is resolved. Keeping the
 /// policy separate from the stateful command path makes the latch and
 /// suppression boundaries directly testable.
@@ -65,6 +63,9 @@ pub(super) struct EdgeCoordinator {
     pub(super) entry_edge_armed: bool,
     pub(super) entry_edge_source: Option<PeerId>,
     pub(super) entry_edges: HashMap<PeerId, (Side, bool)>,
+    pub(super) entry_edge_inward_px: i32,
+    pub(super) entry_edges_inward: HashMap<PeerId, i32>,
+    pub(super) inbound_policies: HashMap<PeerId, (u64, PointerLeasePolicy)>,
     pub(super) last_remote_pointer_source: Option<PeerId>,
     pub(super) pending_handoff_source: Option<PeerId>,
     pub(super) handoff: HandoffState,
@@ -80,6 +81,8 @@ pub(super) struct EdgeCoordinator {
     pub(super) emergency: Option<EmergencyRouter>,
     pub(super) pending_edge: Option<PendingEdge>,
     pub(super) pending_push: Option<PendingPush>,
+    pub(super) pending_remote_push: Option<PendingRemotePush>,
+    pub(super) pending_remote_dwell: Option<(u64, PeerId, u64)>,
     pub(super) helper_edge_held: bool,
     /// Latest left/right/middle buttons held by a local pointer.
     pub(super) local_buttons: u8,
@@ -100,6 +103,9 @@ impl EdgeCoordinator {
             entry_edge_armed: false,
             entry_edge_source: None,
             entry_edges: HashMap::new(),
+            entry_edge_inward_px: 0,
+            entry_edges_inward: HashMap::new(),
+            inbound_policies: HashMap::new(),
             last_remote_pointer_source: None,
             pending_handoff_source: None,
             handoff: HandoffState::default(),
@@ -115,6 +121,8 @@ impl EdgeCoordinator {
             emergency,
             pending_edge: None,
             pending_push: None,
+            pending_remote_push: None,
+            pending_remote_dwell: None,
             helper_edge_held: false,
             local_buttons: 0,
             local_push_available: false,
@@ -123,12 +131,12 @@ impl EdgeCoordinator {
         }
     }
 
-    pub(super) fn arm_warp(&mut self, token: u32, epoch: u32, queued: bool) {
+    pub(super) fn arm_warp(&mut self, token: u32, epoch: u32, queued: bool, timeout: Duration) {
         self.warp_pending = queued;
         if queued {
             self.warp_generation = Some(token);
             self.warp_epoch = Some(epoch);
-            self.warp_deadline = Some(Instant::now() + WARP_PENDING_TIMEOUT);
+            self.warp_deadline = Some(Instant::now() + timeout);
         } else {
             self.warp_generation = None;
             self.warp_epoch = None;
@@ -138,9 +146,9 @@ impl EdgeCoordinator {
         }
     }
 
-    pub(super) fn refresh_warp_deadline(&mut self, token: u32) {
+    pub(super) fn refresh_warp_deadline(&mut self, token: u32, timeout: Duration) {
         if self.warp_pending && self.warp_generation == Some(token) {
-            self.warp_deadline = Some(Instant::now() + WARP_PENDING_TIMEOUT);
+            self.warp_deadline = Some(Instant::now() + timeout);
         }
     }
 
@@ -204,12 +212,31 @@ impl EdgeCoordinator {
         }
     }
 
+    pub(super) fn set_inbound_policy(
+        &mut self,
+        source: PeerId,
+        epoch: u64,
+        policy: PointerLeasePolicy,
+    ) {
+        self.inbound_policies.insert(source, (epoch, policy));
+    }
+
+    pub(super) fn inbound_policy(&self, source: PeerId, epoch: u64) -> Option<PointerLeasePolicy> {
+        self.inbound_policies
+            .get(&source)
+            .filter(|(stored_epoch, _)| *stored_epoch == epoch)
+            .map(|(_, policy)| *policy)
+    }
+
     pub(super) fn clear_entry_edge_for(&mut self, source: PeerId) {
         self.entry_edges.remove(&source);
+        self.entry_edges_inward.remove(&source);
+        self.inbound_policies.remove(&source);
         if self.entry_edge_source == Some(source) {
             self.entry_edge = None;
             self.entry_edge_armed = false;
             self.entry_edge_source = None;
+            self.entry_edge_inward_px = 0;
         }
     }
 
@@ -242,6 +269,10 @@ impl EdgeCoordinator {
         self.entry_edge_armed = false;
         self.entry_edge_source = None;
         self.entry_edges.clear();
+        self.entry_edge_inward_px = 0;
+        self.entry_edges_inward.clear();
+        self.inbound_policies.clear();
+        self.pending_remote_dwell = None;
         self.pending_handoff_source = None;
         // Any lease/release/handoff change invalidates a pending retarget
         // request on the target side. The held bridge reply must be answered
@@ -482,6 +513,171 @@ impl Runtime {
         self.reset_helper_edge_latch(pending.helper_edge);
     }
 
+    pub(super) fn cancel_remote_edge_pending_for(
+        &mut self,
+        source: PeerId,
+        epoch: u64,
+        reason: &str,
+    ) {
+        if self
+            .edge_state
+            .pending_remote_push
+            .as_ref()
+            .is_some_and(|pending| pending.source == source && pending.epoch == epoch)
+        {
+            self.cancel_pending_remote_push(Reply::coded(ReplyCode::EdgeDwellCancelled, reason));
+        }
+        if self
+            .edge_state
+            .pending_remote_dwell
+            .is_some_and(|(_, own_source, own_epoch)| own_source == source && own_epoch == epoch)
+        {
+            self.cancel_pending_edge();
+        }
+    }
+
+    pub(super) fn cancel_pending_remote_push(&mut self, reply: Reply) {
+        let Some(pending) = self.edge_state.pending_remote_push.take() else {
+            return;
+        };
+        let _ = pending.reply.send(reply);
+        self.reset_helper_edge_latch(pending.helper_edge);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn schedule_edge_dwell(
+        &mut self,
+        output: u16,
+        side: Side,
+        along: u16,
+        position: Option<i32>,
+        reply: oneshot::Sender<Reply>,
+        helper_edge: bool,
+        dwell_ms: u64,
+        remote: Option<(PeerId, u64)>,
+    ) {
+        self.edge_state.edge_token = self.edge_state.edge_token.wrapping_add(1);
+        let token = self.edge_state.edge_token;
+        self.edge_state.pending_remote_dwell = remote.map(|(source, epoch)| (token, source, epoch));
+        if let Some(previous) = self.edge_state.pending_edge.replace(PendingEdge {
+            token,
+            output,
+            side,
+            along,
+            position,
+            reply,
+            helper_edge,
+        }) {
+            let _ = previous.reply.send(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "edge dwell superseded",
+            ));
+        }
+        let tx = self.events_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(dwell_ms)).await;
+            let _ = tx.send(Event::EdgeDwell { token }).await;
+        });
+    }
+
+    /// Feed raw pre-scale remote pointer displacement into the active remote
+    /// push barrier. Returns true when the batch triggered the edge action and
+    /// must not be injected afterwards.
+    pub(super) async fn observe_remote_push_motion(
+        &mut self,
+        source: PeerId,
+        epoch: u64,
+        events: &[InputEvent],
+    ) -> bool {
+        let active = self
+            .edge_state
+            .pending_remote_push
+            .as_ref()
+            .is_some_and(|pending| pending.source == source && pending.epoch == epoch);
+        if !active {
+            return false;
+        }
+        if self
+            .inbound_held
+            .get(&source)
+            .is_some_and(|held| held.buttons().next().is_some())
+        {
+            self.cancel_pending_remote_push(Reply::coded(
+                ReplyCode::EdgeSuppressed,
+                "remote mouse button is down",
+            ));
+            return false;
+        }
+        let now = Instant::now();
+        let Some(pending) = self.edge_state.pending_remote_push.as_mut() else {
+            return false;
+        };
+        let mut crossed = false;
+        for event in events {
+            if event.kind != 2 || !matches!(event.code, 0 | 1) {
+                continue;
+            }
+            let (dx, dy) = if event.code == 0 {
+                (event.value, 0)
+            } else {
+                (0, event.value)
+            };
+            crossed = pending.push.motion(dx, dy, now);
+            if pending.push.withdrew() {
+                break;
+            }
+        }
+        let withdrew = self
+            .edge_state
+            .pending_remote_push
+            .as_ref()
+            .is_some_and(|pending| pending.push.withdrew());
+        if withdrew {
+            self.cancel_pending_remote_push(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "remote pointer moved back from the edge",
+            ));
+            return false;
+        }
+        if !crossed {
+            return false;
+        }
+        let Some(pending) = self.edge_state.pending_remote_push.take() else {
+            return false;
+        };
+        let dwell_ms = self
+            .edge_state
+            .inbound_policy(pending.source, pending.epoch)
+            .unwrap_or_default()
+            .edge_dwell_ms();
+        if dwell_ms > 0 {
+            self.schedule_edge_dwell(
+                pending.output,
+                pending.side,
+                pending.along,
+                pending.position,
+                pending.reply,
+                pending.helper_edge,
+                dwell_ms,
+                Some((pending.source, pending.epoch)),
+            )
+            .await;
+        } else {
+            self.on_edge_command(
+                pending.output,
+                pending.side,
+                pending.along,
+                pending.position,
+                pending.reply,
+                false,
+                true,
+                pending.helper_edge,
+            )
+            .await;
+        }
+        true
+    }
+
     /// Hold a local edge for raw outward displacement. Returns the reply when
     /// the barrier does not apply, so the caller continues normally.
     fn hold_for_edge_push(
@@ -533,10 +729,21 @@ impl Runtime {
     }
 
     pub(super) fn push_deadline(&self) -> Option<Instant> {
-        self.edge_state
+        let local = self
+            .edge_state
             .pending_push
             .as_ref()
-            .map(|pending| pending.push.deadline())
+            .map(|pending| pending.push.deadline());
+        let remote = self
+            .edge_state
+            .pending_remote_push
+            .as_ref()
+            .map(|pending| pending.push.deadline());
+        match (local, remote) {
+            (Some(local), Some(remote)) => Some(local.min(remote)),
+            (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+            (None, None) => None,
+        }
     }
 
     pub(super) fn on_local_pointer_capability(&mut self, available: bool) {
@@ -616,15 +823,26 @@ impl Runtime {
 
     pub(super) fn on_edge_push_timeout(&mut self) {
         let now = Instant::now();
-        let expired = self
+        let local_expired = self
             .edge_state
             .pending_push
             .as_ref()
             .is_some_and(|pending| pending.push.idle_expired(now));
-        if expired {
+        if local_expired {
             self.cancel_pending_push(Reply::coded(
                 ReplyCode::EdgeDwellCancelled,
                 "edge push timed out",
+            ));
+        }
+        let remote_expired = self
+            .edge_state
+            .pending_remote_push
+            .as_ref()
+            .is_some_and(|pending| pending.push.idle_expired(now));
+        if remote_expired {
+            self.cancel_pending_remote_push(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "remote edge push timed out",
             ));
         }
     }
@@ -812,6 +1030,11 @@ impl Runtime {
             for lease in &expired {
                 self.input_telemetry.sas_armed.remove(&lease.source);
                 self.input_telemetry.lock_armed.remove(&lease.source);
+                self.cancel_remote_edge_pending_for(
+                    lease.source,
+                    lease.epoch,
+                    "inbound lease expired",
+                );
                 self.edge_state
                     .cancel_target_handoff_for_lease(lease.source, lease.epoch);
                 self.edge_state.clear_entry_edge_for(lease.source);
@@ -832,8 +1055,79 @@ impl Runtime {
             .edge_state
             .active_inbound_lease_for_edge(&self.leases, now)
         {
+            if !self.remote_pointer_attributed() {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::EntryEdgeSuppressed,
+                    "edge was not attributed to remote input",
+                ));
+                if helper_edge {
+                    self.edge_state.helper_edge_held = true;
+                }
+                return;
+            }
             let (entry_edge, entry_armed) = self.edge_state.entry_edge_for(lease.source);
-            match target_edge_decision(entry_edge, entry_armed, side, lease.source, target) {
+            let decision =
+                target_edge_decision(entry_edge, entry_armed, side, lease.source, target);
+            if decision != EdgeDecision::Suppressed {
+                if self
+                    .inbound_held
+                    .get(&lease.source)
+                    .is_some_and(|held| held.buttons().next().is_some())
+                {
+                    let _ = reply.send(Reply::coded(
+                        ReplyCode::EdgeSuppressed,
+                        "remote mouse button is down",
+                    ));
+                    if helper_edge {
+                        self.edge_state.helper_edge_held = true;
+                    }
+                    return;
+                }
+                let policy = self
+                    .edge_state
+                    .inbound_policy(lease.source, lease.epoch)
+                    .unwrap_or_default();
+                if allow_dwell && !push_ready {
+                    let push_px = policy.edge_push_px();
+                    if push_px > 0 {
+                        if self.edge_state.pending_remote_push.is_some() {
+                            let _ = reply.send(Reply::coded(
+                                ReplyCode::EdgeSuppressed,
+                                "an edge push barrier is already pending",
+                            ));
+                            return;
+                        }
+                        self.edge_state.pending_remote_push = Some(PendingRemotePush {
+                            output,
+                            side,
+                            along,
+                            position,
+                            reply,
+                            push: EdgePush::begin(side, push_px, 0, Instant::now()),
+                            source: lease.source,
+                            epoch: lease.epoch,
+                            helper_edge,
+                        });
+                        return;
+                    }
+                    let dwell_ms = policy.edge_dwell_ms();
+                    if dwell_ms > 0 {
+                        self.schedule_edge_dwell(
+                            output,
+                            side,
+                            along,
+                            position,
+                            reply,
+                            helper_edge,
+                            dwell_ms,
+                            Some((lease.source, lease.epoch)),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+            match decision {
                 EdgeDecision::Suppressed => {
                     let _ = reply.send(Reply::coded(
                         ReplyCode::EntryEdgeSuppressed,
@@ -954,6 +1248,7 @@ impl Runtime {
         if allow_dwell && self.settings.edge_dwell_ms > 0 {
             self.edge_state.edge_token = self.edge_state.edge_token.wrapping_add(1);
             let token = self.edge_state.edge_token;
+            self.edge_state.pending_remote_dwell = None;
             // The reply is held until the dwell actually claims; a cancel or
             // superseding edge answers this exact request non-ok.
             if let Some(previous) = self.edge_state.pending_edge.replace(PendingEdge {
@@ -1079,11 +1374,12 @@ impl Runtime {
             epoch,
             side: Some(side),
             cancel_on_edge_cancel: !allow_dwell || self.settings.edge_dwell_ms > 0,
-            deadline: Instant::now() + LEASE_ACK_TIMEOUT,
+            deadline: Instant::now() + self.peer_ack_timeout(target, LEASE_ACK_TIMEOUT),
             reply,
         };
         self.pending_lease = Some(pending);
         visual::publish(self, limina_ipc::VisualCue::edge_flash(0, output, side));
+        let policy = self.operator_pointer_policy(target);
         self.mesh
             .send(
                 target,
@@ -1097,6 +1393,10 @@ impl Runtime {
                     global_x,
                     global_y,
                     aligned,
+                    edge_push_px: policy.edge_push_px,
+                    edge_dwell_ms: policy.edge_dwell_ms,
+                    corner_deadzone_px: policy.corner_deadzone_px,
+                    pointer_scale_milli: policy.pointer_scale_milli,
                 },
             )
             .await;

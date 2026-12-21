@@ -110,9 +110,7 @@ pub enum MeshMessage {
     },
     /// Explicit user shortcut request to toggle temporary edge switching pause
     /// on the peer currently receiving this node's input.
-    ToggleEdgeSuppress {
-        target: String,
-    },
+    ToggleEdgeSuppress { target: String },
     LeaseClaim {
         target: String,
         source: String,
@@ -129,6 +127,28 @@ pub enum MeshMessage {
         global_y: i32,
         #[serde(default)]
         aligned: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_push_px: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_dwell_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corner_deadzone_px: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pointer_scale_milli: Option<u16>,
+    },
+    /// Live update of the active source's operator-owned pointer policy.
+    LeasePolicy {
+        target: String,
+        source: String,
+        epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_push_px: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edge_dwell_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corner_deadzone_px: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pointer_scale_milli: Option<u16>,
     },
     LeaseAck {
         target: String,
@@ -289,10 +309,15 @@ pub enum MeshMessage {
     },
     /// Chunked clipboard data. Always uses the reliable TCP line channel;
     /// never the UDP pointer fast path.
-    Clipboard {
-        message: ClipboardMessage,
+    Clipboard { message: ClipboardMessage },
+    Ping {
+        #[serde(default)]
+        seq: u64,
     },
-    Ping,
+    Pong {
+        #[serde(default)]
+        seq: u64,
+    },
     /// Best-effort handshake refusal. Written before the peer closes so both
     /// sides can report why a session was refused.
     Reject {
@@ -342,6 +367,15 @@ pub enum MeshEvent {
     /// Every session installed before `generation` has stopped; the input
     /// sequence may safely restart from a fresh TLS/UDP key epoch.
     SessionsRotated { generation: u64 },
+    /// Latest session-level RFC6298 RTT estimate for one peer, in milliseconds.
+    Rtt {
+        peer: PeerId,
+        network: String,
+        generation: u64,
+        srtt_ms: f64,
+        rttvar_ms: f64,
+        loss_hint: f64,
+    },
     /// A version, identity, network, TLS, or fatal framing check failed.
     /// `peer` is absent when TLS failed before the peer authenticated.
     HandshakeFailed {
@@ -489,6 +523,10 @@ mod wire_golden_tests {
                 global_x: 960,
                 global_y: 540,
                 aligned: false,
+                edge_push_px: None,
+                edge_dwell_ms: None,
+                corner_deadzone_px: None,
+                pointer_scale_milli: None,
             },
             concat!(
                 r#"{"cmd":"lease_claim","target":"03030303030303030303030303030303","#,

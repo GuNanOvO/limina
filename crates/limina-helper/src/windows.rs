@@ -36,6 +36,10 @@ use crate::serve::{self, ClientSlot, LineReader, PendingFrames, RequestReader, S
 const LOCAL_POINTER_ACTIVITY_INTERVAL: Duration = Duration::from_millis(40);
 /// Maximum number of capture events carried by one `WireMessage::Events`.
 const INPUT_BATCH_LIMIT: usize = 64;
+/// Time window for coalescing raw relative mouse motion before it reaches the
+/// node. Keys, buttons, wheels, and absolute positioning bypass this window
+/// and flush pending motion first so physical ordering is preserved.
+const POINTER_COALESCE_WINDOW: Duration = Duration::from_millis(2);
 /// A stalled control pipe must never hold injection or process teardown
 /// indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -51,6 +55,10 @@ fn local_pointer_activity_due(last: Option<Instant>, now: Instant) -> bool {
             .checked_duration_since(last)
             .is_none_or(|elapsed| elapsed >= LOCAL_POINTER_ACTIVITY_INTERVAL),
     }
+}
+
+fn is_relative_motion(event: &InputEvent) -> bool {
+    event.kind == 2 && matches!(event.code, 0 | 1)
 }
 
 fn fill_input_batch(receiver: &mut mpsc::Receiver<InputEvent>, pending: &mut VecDeque<InputEvent>) {
@@ -744,6 +752,9 @@ struct WindowsState {
     monitors: Vec<DisplayMonitor>,
     edge_latch: EdgeLatch,
     last_local_pointer_activity: Option<Instant>,
+    pending_motion_dx: i32,
+    pending_motion_dy: i32,
+    pending_motion_deadline: Option<Instant>,
     blocked: bool,
     block_generation: u32,
     display_tick: tokio::time::Interval,
@@ -968,6 +979,35 @@ impl WindowsState {
         }
     }
 
+    async fn flush_pending_motion(&mut self) -> std::io::Result<()> {
+        self.pending_motion_deadline = None;
+        let dx = std::mem::take(&mut self.pending_motion_dx);
+        let dy = std::mem::take(&mut self.pending_motion_dy);
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        if dx != 0 {
+            self.pending_input.push_back(InputEvent {
+                kind: 2,
+                code: 0,
+                value: dx,
+            });
+        }
+        if dy != 0 {
+            self.pending_input.push_back(InputEvent {
+                kind: 2,
+                code: 1,
+                value: dy,
+            });
+        }
+        self.pending_input.push_back(InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        });
+        self.flush_pending_input().await
+    }
+
     async fn flush_pending_input(&mut self) -> std::io::Result<()> {
         let batch_len = self.pending_input.len().min(INPUT_BATCH_LIMIT);
         if batch_len == 0 {
@@ -987,6 +1027,24 @@ impl WindowsState {
     }
 
     async fn forward_input(&mut self, event: InputEvent) -> std::io::Result<()> {
+        if is_relative_motion(&event) {
+            if event.code == 0 {
+                self.pending_motion_dx = self.pending_motion_dx.saturating_add(event.value);
+            } else {
+                self.pending_motion_dy = self.pending_motion_dy.saturating_add(event.value);
+            }
+            self.pending_motion_deadline
+                .get_or_insert_with(|| Instant::now() + POINTER_COALESCE_WINDOW);
+            return Ok(());
+        }
+        // The SYN_REPORT of a coalesced motion frame is synthesized when the
+        // accumulated deltas flush; dropping it here avoids empty frames.
+        if event.kind == 0 && event.code == 0 && self.pending_motion_deadline.is_some() {
+            return Ok(());
+        }
+        // Keys, buttons, wheels, and absolute positioning flush accumulated
+        // motion first so the wire order matches the physical device order.
+        self.flush_pending_motion().await?;
         self.pending_input.push_back(event);
         fill_input_batch(&mut self.events, &mut self.pending_input);
         self.flush_pending_input().await
@@ -1371,6 +1429,13 @@ impl Session for WindowsState {
             self.flush_pending_frames().await?;
             return Ok(Step::Continue);
         }
+        if self
+            .pending_motion_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.flush_pending_motion().await?;
+            return Ok(Step::Continue);
+        }
         if !self.pending_input.is_empty() {
             fill_input_batch(&mut self.events, &mut self.pending_input);
             self.flush_pending_input().await?;
@@ -1427,6 +1492,16 @@ impl Session for WindowsState {
                 // so poll the cursor for the return edge as well.
                 self.queue_cursor_edge();
                 self.flush_pending_frames().await?;
+            }
+            _ = async {
+                match self.pending_motion_deadline {
+                    Some(deadline) => {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }, if self.pending_motion_deadline.is_some() => {
+                self.flush_pending_motion().await?;
             }
             event = self.events.recv() => {
                 match event {
@@ -1591,6 +1666,9 @@ async fn handle_client(
         monitors: current_monitors(),
         edge_latch: EdgeLatch::default(),
         last_local_pointer_activity: None,
+        pending_motion_dx: 0,
+        pending_motion_dy: 0,
+        pending_motion_deadline: None,
         blocked: false,
         block_generation: 0,
         display_tick,

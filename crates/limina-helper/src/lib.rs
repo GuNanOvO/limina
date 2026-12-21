@@ -304,17 +304,10 @@ fn forward_ok(outcome: ForwardOutcome) -> bool {
     }
 }
 
-fn forward_input_event(
-    event_tx: &mpsc::Sender<InputEvent>,
-    pending: &mut VecDeque<InputEvent>,
-    frame_has_key: &mut bool,
-    event: InputEvent,
-) -> ForwardOutcome {
-    use mpsc::error::TrySendError;
-
+fn classify_input_event(event: &InputEvent, frame_has_key: &mut bool) -> bool {
     let is_rel = event.kind == limina_input::EV_REL;
     let is_sync = event.kind == limina_input::EV_SYN;
-    let preserve = if is_sync {
+    if is_sync {
         let keep = *frame_has_key;
         *frame_has_key = false;
         keep
@@ -323,47 +316,78 @@ fn forward_input_event(
     } else {
         *frame_has_key = true;
         true
-    };
-    if !preserve {
-        if pending.is_empty() {
-            match event_tx.try_send(event) {
-                Ok(()) | Err(TrySendError::Full(_)) => {}
-                Err(TrySendError::Closed(_)) => return ForwardOutcome::Closed,
-            }
-        }
-        return ForwardOutcome::Continue;
     }
-    if pending.is_empty() {
-        match event_tx.try_send(event) {
-            Ok(()) => return ForwardOutcome::Continue,
-            Err(TrySendError::Full(event)) => {
-                if pending.len() >= INPUT_PENDING_LIMIT {
-                    return ForwardOutcome::Overflow;
-                }
-                pending.push_back(event);
+}
+
+fn advance_input_frame(events: &[InputEvent], frame_has_key: &mut bool) {
+    for event in events {
+        let _ = classify_input_event(event, frame_has_key);
+    }
+}
+
+fn forward_input_batch(
+    event_tx: &mpsc::Sender<Vec<InputEvent>>,
+    pending: &mut VecDeque<InputEvent>,
+    frame_has_key: &mut bool,
+    events: Vec<InputEvent>,
+) -> ForwardOutcome {
+    use mpsc::error::TrySendError;
+
+    if pending.is_empty() && event_tx.capacity() > 0 {
+        let frame_before = *frame_has_key;
+        let mut frame_after = frame_before;
+        advance_input_frame(&events, &mut frame_after);
+        match event_tx.try_send(events) {
+            Ok(()) => {
+                *frame_has_key = frame_after;
                 return ForwardOutcome::Continue;
+            }
+            Err(TrySendError::Full(events)) => {
+                *frame_has_key = frame_before;
+                return preserve_input_batch(pending, frame_has_key, events);
             }
             Err(TrySendError::Closed(_)) => return ForwardOutcome::Closed,
         }
     }
-    if pending.len() >= INPUT_PENDING_LIMIT {
+    preserve_input_batch(pending, frame_has_key, events)
+}
+
+fn preserve_input_batch(
+    pending: &mut VecDeque<InputEvent>,
+    frame_has_key: &mut bool,
+    events: Vec<InputEvent>,
+) -> ForwardOutcome {
+    let mut kept = Vec::new();
+    for event in events {
+        if classify_input_event(&event, frame_has_key) {
+            kept.push(event);
+        }
+    }
+    if kept.is_empty() {
+        return ForwardOutcome::Continue;
+    }
+    if pending.len().saturating_add(kept.len()) > INPUT_PENDING_LIMIT {
         return ForwardOutcome::Overflow;
     }
-    pending.push_back(event);
+    pending.extend(kept);
     ForwardOutcome::Continue
 }
 
 fn flush_input_pending(
-    event_tx: &mpsc::Sender<InputEvent>,
+    event_tx: &mpsc::Sender<Vec<InputEvent>>,
     pending: &mut VecDeque<InputEvent>,
 ) -> ForwardOutcome {
     use mpsc::error::TrySendError;
 
-    while let Some(event) = pending.pop_front() {
-        match event_tx.try_send(event) {
+    while !pending.is_empty() {
+        let len = pending.len().min(64);
+        let batch: Vec<InputEvent> = pending.drain(..len).collect();
+        match event_tx.try_send(batch) {
             Ok(()) => {}
-            Err(TrySendError::Full(event)) => {
-                pending.push_front(event);
+            Err(TrySendError::Full(batch)) => {
+                for event in batch.into_iter().rev() {
+                    pending.push_front(event);
+                }
                 break;
             }
             Err(TrySendError::Closed(_)) => return ForwardOutcome::Closed,
@@ -453,7 +477,7 @@ pub struct HelperClient {
     writer: ControlWriteHalf,
     replies: mpsc::Receiver<WireMessage>,
     poisoned: bool,
-    events: Option<mpsc::Receiver<InputEvent>>,
+    events: Option<mpsc::Receiver<Vec<InputEvent>>>,
     control: Option<mpsc::Receiver<HelperEvent>>,
     reader: JoinHandle<()>,
 }
@@ -508,7 +532,7 @@ impl HelperClient {
 
     fn from_split(read: limina_ipc::ControlReadHalf, write: ControlWriteHalf) -> io::Result<Self> {
         let (reply_tx, replies) = mpsc::channel(64);
-        let (event_tx, events) = mpsc::channel(1024);
+        let (event_tx, events) = mpsc::channel::<Vec<InputEvent>>(256);
         let (control_tx, control) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         let reader = tokio::spawn(async move {
             struct AbortTask(JoinHandle<()>);
@@ -562,9 +586,9 @@ impl HelperClient {
                     },
                     permit = event_tx.reserve(), if !pending_input.is_empty() => {
                         let Ok(permit) = permit else { break; };
-                        if let Some(event) = pending_input.pop_front() {
-                            permit.send(event);
-                        }
+                        let len = pending_input.len().min(64);
+                        let batch: Vec<InputEvent> = pending_input.drain(..len).collect();
+                        permit.send(batch);
                         continue;
                     }
                     permit = control_tx.reserve(), if !pending_control.is_empty() => {
@@ -586,29 +610,22 @@ impl HelperClient {
                         }
                     }
                     Ok(WireMessage::Event { event }) => {
-                        if !forward_ok(forward_input_event(
+                        if !forward_ok(forward_input_batch(
                             &event_tx,
                             &mut pending_input,
                             &mut frame_has_key,
-                            event,
+                            vec![event],
                         )) {
                             break;
                         }
                     }
                     Ok(WireMessage::Events { events }) => {
-                        let mut open = true;
-                        for event in events {
-                            if !forward_ok(forward_input_event(
-                                &event_tx,
-                                &mut pending_input,
-                                &mut frame_has_key,
-                                event,
-                            )) {
-                                open = false;
-                                break;
-                            }
-                        }
-                        if !open {
+                        if !forward_ok(forward_input_batch(
+                            &event_tx,
+                            &mut pending_input,
+                            &mut frame_has_key,
+                            events,
+                        )) {
                             break;
                         }
                     }
@@ -800,7 +817,7 @@ impl HelperClient {
         })
     }
 
-    pub fn take_events(&mut self) -> Option<mpsc::Receiver<InputEvent>> {
+    pub fn take_events(&mut self) -> Option<mpsc::Receiver<Vec<InputEvent>>> {
         self.events.take()
     }
 
@@ -1348,7 +1365,7 @@ mod client_lifecycle_tests {
 mod control_reserve_tests {
     use super::{
         ForwardOutcome, HelperClient, HelperEvent, INPUT_PENDING_LIMIT, flush_input_pending,
-        forward_input_event,
+        forward_input_batch,
     };
     use limina_proto::InputEvent;
     use std::collections::VecDeque;
@@ -1363,7 +1380,7 @@ mod control_reserve_tests {
             code: 0,
             value: 1,
         };
-        tx.try_send(initial).expect("fill input channel");
+        tx.try_send(vec![initial]).expect("fill input channel");
         let mut pending = VecDeque::new();
         let mut frame_has_key = false;
         let motion = InputEvent {
@@ -1372,7 +1389,7 @@ mod control_reserve_tests {
             value: 5,
         };
         assert_eq!(
-            forward_input_event(&tx, &mut pending, &mut frame_has_key, motion),
+            forward_input_batch(&tx, &mut pending, &mut frame_has_key, vec![motion]),
             ForwardOutcome::Continue
         );
         assert!(pending.is_empty());
@@ -1392,37 +1409,39 @@ mod control_reserve_tests {
             code: 30,
             value: 0,
         };
-        for event in [key_down, sync, key_up, sync] {
-            assert_eq!(
-                forward_input_event(&tx, &mut pending, &mut frame_has_key, event),
-                ForwardOutcome::Continue
-            );
-        }
+        assert_eq!(
+            forward_input_batch(
+                &tx,
+                &mut pending,
+                &mut frame_has_key,
+                vec![key_down, sync, key_up, sync]
+            ),
+            ForwardOutcome::Continue
+        );
         assert_eq!(
             pending.iter().copied().collect::<Vec<_>>(),
             vec![key_down, sync, key_up, sync],
             "key down/up and their frame syncs must stay FIFO"
         );
-        assert_eq!(rx.try_recv().expect("initial event"), initial);
-        let mut received = Vec::new();
-        while !pending.is_empty() {
-            assert_eq!(
-                flush_input_pending(&tx, &mut pending),
-                ForwardOutcome::Continue
-            );
-            received.push(rx.recv().await.expect("queued event"));
-        }
-        assert_eq!(received, vec![key_down, sync, key_up, sync]);
+        assert_eq!(rx.try_recv().expect("initial batch"), vec![initial]);
+        assert_eq!(
+            flush_input_pending(&tx, &mut pending),
+            ForwardOutcome::Continue
+        );
+        assert_eq!(
+            rx.recv().await.expect("queued batch"),
+            vec![key_down, sync, key_up, sync]
+        );
     }
 
     #[test]
     fn preserved_input_queue_overflow_fails_closed() {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(InputEvent {
+        tx.try_send(vec![InputEvent {
             kind: 2,
             code: 0,
             value: 1,
-        })
+        }])
         .expect("fill input channel");
         let mut pending = VecDeque::new();
         let mut frame_has_key = false;
@@ -1433,12 +1452,12 @@ mod control_reserve_tests {
         };
         for _ in 0..INPUT_PENDING_LIMIT {
             assert_eq!(
-                forward_input_event(&tx, &mut pending, &mut frame_has_key, key),
+                forward_input_batch(&tx, &mut pending, &mut frame_has_key, vec![key]),
                 ForwardOutcome::Continue
             );
         }
         assert_eq!(
-            forward_input_event(&tx, &mut pending, &mut frame_has_key, key),
+            forward_input_batch(&tx, &mut pending, &mut frame_has_key, vec![key]),
             ForwardOutcome::Overflow
         );
     }
@@ -1533,11 +1552,11 @@ mod control_reserve_tests {
 
         let mut received = Vec::new();
         while received.len() < 1025 {
-            let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            let batch = tokio::time::timeout(Duration::from_secs(1), events.recv())
                 .await
                 .expect("event timeout")
                 .expect("event channel closed");
-            received.push(event);
+            received.extend(batch);
         }
         let expected = (0..=1024u16)
             .map(|code| InputEvent {

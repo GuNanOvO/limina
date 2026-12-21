@@ -180,6 +180,9 @@ fn print_daemon_status(status: Option<&Status>) {
                 helper.collected_at_ms
             );
         }
+        if let (Some(srtt), Some(rttvar)) = (status.mesh_rtt_ms, status.mesh_rttvar_ms) {
+            println!("mesh session rtt:   srtt {srtt} ms / rttvar {rttvar} ms");
+        }
         if let Some(p50) = status.input_latency_p50_ms {
             let p99 = status
                 .input_latency_p99_ms
@@ -428,6 +431,10 @@ fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
                 "samples": status.input_latency_samples,
                 "scope": "source_to_target_receipt_before_helper_apply",
                 "pointer_included": false,
+            },
+            "mesh_rtt": {
+                "srtt_ms": status.mesh_rtt_ms,
+                "rttvar_ms": status.mesh_rttvar_ms,
             },
             "last_peer_error": status.last_peer_error.as_ref().map(|error| serde_json::json!({
                 "code": error.code,

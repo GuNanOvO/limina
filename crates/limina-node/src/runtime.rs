@@ -20,12 +20,12 @@ use limina_mesh::{LeaseExit, MemberInfo, MeshEvent, MeshHandle, MeshMessage, sta
 use limina_node::focus::{next_generation, project_focus, set_focus, takeover_generation};
 use limina_node::hex;
 use limina_node::input_state::{
-    CaptureIntent, EDGE_ATTRIBUTION_HOLD, EdgeDecision, InboundLease, InputOrigin, LeaseBook,
-    NetworkPresence, OutboundLease, OutboundState, PlatformSession, RejectPeers, RejectReason,
-    TargetHandoff, TargetHandoffSlot, claim_entry_edge, entry_motion_arms,
-    handoff_already_resolved, handoff_candidate_matches, handoff_candidate_matches_wire,
-    is_pointer_motion, lease_epoch_matches_wire, push_handoff_events, remote_pointer_attributed,
-    target_edge_decision, validate_handoff_request,
+    CaptureIntent, EDGE_ATTRIBUTION_HOLD, ENTRY_EDGE_ARM_DISTANCE_PX, EdgeDecision, InboundLease,
+    InputOrigin, LeaseBook, NetworkPresence, OutboundLease, OutboundState, PlatformSession,
+    PointerLeasePolicy, RejectPeers, RejectReason, RttEstimator, TargetHandoff, TargetHandoffSlot,
+    claim_entry_edge, entry_motion_inward, handoff_already_resolved, handoff_candidate_matches,
+    handoff_candidate_matches_wire, is_pointer_motion, lease_epoch_matches_wire,
+    push_handoff_events, remote_pointer_attributed, target_edge_decision, validate_handoff_request,
 };
 use limina_node::network::NetworkState;
 use limina_node::session::{LogindState, SessionGate, remote_lock_input_allowed};
@@ -89,6 +89,7 @@ const HANDOFF_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long a target keeps a handoff request outstanding. The source resolves
 /// it with a commit (release) or a `LeaseHandoffReject` well before this.
 const HANDOFF_PENDING_TTL_MS: u64 = 2_000;
+pub(super) const WARP_PENDING_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(crate) fn valid_outputs(outputs: &[OutputAnnounce]) -> bool {
     outputs.len() <= 16
@@ -109,16 +110,18 @@ pub(crate) fn valid_outputs(outputs: &[OutputAnnounce]) -> bool {
 }
 
 fn pointer_only_events(events: &[InputEvent]) -> bool {
+    const REL_X: u16 = 0;
+    const REL_Y: u16 = 1;
     !events.is_empty()
-        && events
-            .iter()
-            .all(|event| event.kind == 0 || event.kind == 2)
+        && events.iter().all(|event| {
+            event.kind == 0 || (event.kind == 2 && matches!(event.code, REL_X | REL_Y))
+        })
 }
 
 fn wake_is_hot_status(wake: &Wake) -> bool {
     match wake {
-        Wake::Input(Some(_))
-        | Wake::Mesh(Some(MeshEvent::Pointer { .. }))
+        Wake::Input(Some(events)) => pointer_only_events(events),
+        Wake::Mesh(Some(MeshEvent::Pointer { .. }))
         | Wake::Control(Some(Event::LocalActivity { .. })) => true,
         Wake::Mesh(Some(MeshEvent::Message {
             message: MeshMessage::Input { events, .. },
@@ -695,8 +698,8 @@ struct Runtime {
     helper: Option<HelperHandle>,
     events_rx: mpsc::Receiver<Event>,
     mesh_rx: mpsc::Receiver<MeshEvent>,
-    input_rx: mpsc::Receiver<InputEvent>,
-    _input_keepalive: mpsc::Sender<InputEvent>,
+    input_rx: mpsc::Receiver<Vec<InputEvent>>,
+    _input_keepalive: mpsc::Sender<Vec<InputEvent>>,
     focus_state: focus::FocusWatchdogCoordinator,
     seq: u64,
     pending: Vec<InputEvent>,
@@ -765,10 +768,31 @@ struct PendingPush {
     helper_edge: bool,
 }
 
+/// Remote-injected edge push or dwell while the source's pointer is on this
+/// target. Raw pre-scale displacement feeds `push`; the held edge reply is
+/// answered only when the action runs or is cancelled.
+struct PendingRemotePush {
+    output: u16,
+    side: Side,
+    along: u16,
+    position: Option<i32>,
+    reply: oneshot::Sender<Reply>,
+    push: EdgePush,
+    source: PeerId,
+    epoch: u64,
+    helper_edge: bool,
+}
+
 #[derive(Default)]
 struct InputTelemetry {
     last_applied: Option<(PeerId, u64, u64)>,
     latency: VecDeque<u32>,
+    rtt: HashMap<PeerId, RttEstimator>,
+    mesh_rtt: HashMap<PeerId, (u32, u32)>,
+    mesh_loss: HashMap<PeerId, f64>,
+    pointer: limina_input::coalesce::PointerCoalescer,
+    pointer_owner: Option<(PeerId, u64)>,
+    lease_heartbeat_ms: u64,
     service_mode: bool,
     sas_armed: HashSet<PeerId>,
     lock_armed: HashSet<PeerId>,
@@ -819,9 +843,10 @@ enum Wake {
     FocusTick,
     OutputsTick,
     EdgePushTimeout,
+    PointerFlush,
     Control(Option<Event>),
     Mesh(Option<MeshEvent>),
-    Input(Option<InputEvent>),
+    Input(Option<Vec<InputEvent>>),
     HelperRestart(Option<()>),
 }
 
@@ -901,11 +926,13 @@ impl Runtime {
                 return Ok(());
             }
             let push_deadline = self.push_deadline();
+            let pointer_deadline = self.input_telemetry.pointer.deadline();
             let wake = tokio::select! {
                 _ = self.watchdog.tick() => Wake::Watchdog,
                 _ = self.focus_announce.tick() => Wake::FocusTick,
                 _ = self.outputs_announce.tick() => Wake::OutputsTick,
                 _ = wait_until(push_deadline) => Wake::EdgePushTimeout,
+                _ = wait_until(pointer_deadline) => Wake::PointerFlush,
                 event = self.events_rx.recv() => Wake::Control(event),
                 event = self.mesh_rx.recv() => Wake::Mesh(event),
                 event = self.input_rx.recv() => Wake::Input(event),
@@ -925,6 +952,7 @@ impl Runtime {
                 Wake::FocusTick => self.on_focus_tick().await,
                 Wake::OutputsTick => dispatch::on_outputs_tick(self).await,
                 Wake::EdgePushTimeout => self.on_edge_push_timeout(),
+                Wake::PointerFlush => self.on_pointer_flush().await,
                 Wake::Control(None) | Wake::Mesh(None) => break,
                 Wake::Control(Some(event)) => {
                     dispatch::on_control_event(self, event).await;
@@ -936,8 +964,8 @@ impl Runtime {
                     self.on_mesh_event(event).await;
                 }
                 Wake::Input(None) => continue,
-                Wake::Input(Some(event)) => {
-                    self.on_input_event(event).await;
+                Wake::Input(Some(events)) => {
+                    self.on_input_batch(events).await;
                 }
                 Wake::HelperRestart(Some(())) => {
                     self.restart_helper_for_mode_change().await;
@@ -1105,6 +1133,11 @@ impl Runtime {
             for lease in &expired_inbounds {
                 self.input_telemetry.sas_armed.remove(&lease.source);
                 self.input_telemetry.lock_armed.remove(&lease.source);
+                self.cancel_remote_edge_pending_for(
+                    lease.source,
+                    lease.epoch,
+                    "inbound lease expired",
+                );
                 self.edge_state
                     .cancel_target_handoff_for_lease(lease.source, lease.epoch);
                 self.edge_state.clear_entry_edge_for(lease.source);
@@ -1138,7 +1171,10 @@ impl Runtime {
             tracing::warn!("outbound lease expired; returning local input");
             self.stop_outbound().await;
         }
-        if let Some(lease) = self.outbound_active() {
+        if let Some(lease) = self.outbound_active()
+            && now_ms.saturating_sub(self.input_telemetry.lease_heartbeat_ms) >= 2_000
+        {
+            self.input_telemetry.lease_heartbeat_ms = now_ms;
             self.leases
                 .refresh_outbound(lease.target, lease.epoch, now_ms, LEASE_TTL_MS);
             self.mesh
@@ -3397,6 +3433,7 @@ mod runtime_event_tests {
         runtime.edge_state.entry_edge_armed = false;
         runtime.edge_state.entry_edge_source = Some(source);
         runtime.network.connected.insert(source);
+        runtime.last_remote_pointer_at = Some(Instant::now());
         runtime
             .network
             .layout
@@ -9111,9 +9148,10 @@ mod runtime_event_tests {
                 panic!("new return release did not queue a warp");
             };
             let (_, y) = entry.expect("exact entry");
+            let expected = target_y * 1920 / 1440;
             assert!(
-                (y - target_y).abs() <= 2,
-                "step {step}: target y {target_y} landed at {y}"
+                (y - expected).abs() <= 2,
+                "step {step}: target y {target_y} should land near {expected}, got {y}"
             );
         }
     }
@@ -9209,9 +9247,10 @@ mod runtime_event_tests {
                 panic!("offset return release did not queue a warp");
             };
             let (_, y) = entry.expect("exact entry");
+            let expected = target_y - 200;
             assert!(
-                (y - target_y).abs() <= 2,
-                "step {step}: target y {target_y} landed at {y}"
+                (y - expected).abs() <= 2,
+                "step {step}: target y {target_y} should land near {expected}, got {y}"
             );
         }
         let (Some(global_x), Some(global_y)) =
@@ -12133,7 +12172,9 @@ mod runtime_event_tests {
             .expect("active outbound");
         runtime.focus_state.sync_projection(&runtime.leases);
         let generation = runtime.focus_state.generation as u32;
-        runtime.edge_state.arm_warp(generation, generation, true);
+        runtime
+            .edge_state
+            .arm_warp(generation, generation, true, WARP_PENDING_TIMEOUT);
         runtime.edge_state.deferred_pointer.push(rel_event(0, 1));
         runtime
             .edge_state
@@ -12336,7 +12377,9 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         let generation = runtime.focus_state.generation as u32;
-        runtime.edge_state.arm_warp(generation, generation, true);
+        runtime
+            .edge_state
+            .arm_warp(generation, generation, true, WARP_PENDING_TIMEOUT);
         runtime.edge_state.deferred_pointer.push(rel_event(0, 1));
         runtime.edge_state.warp_deadline = Some(Instant::now() - Duration::from_millis(1));
         runtime.on_focus_tick().await;
@@ -14348,5 +14391,129 @@ mod runtime_event_tests {
         }];
         runtime.apply_peer_pointer_scale(other, &mut untouched);
         assert_eq!(untouched[0].value, 10);
+    }
+
+    #[tokio::test]
+    async fn source_owned_pointer_policy_overrides_receiver_scale() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let source = PeerId([0x79; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 7, now, LEASE_TTL_MS)
+            .expect("inbound lease");
+        runtime.edge_state.set_inbound_policy(
+            source,
+            7,
+            PointerLeasePolicy {
+                pointer_scale_milli: Some(500),
+                ..PointerLeasePolicy::default()
+            },
+        );
+        runtime
+            .settings
+            .peer_pointer_scales
+            .insert(hex(&source.0), 2000);
+        let mut events = vec![InputEvent {
+            kind: 2,
+            code: 0,
+            value: 10,
+        }];
+        runtime.apply_peer_pointer_scale(source, &mut events);
+        assert_eq!(events[0].value, 5);
+    }
+
+    #[tokio::test]
+    async fn continuous_typing_preserves_earliest_pending_ack_deadline() {
+        let target = PeerId([0xca; 16]);
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        let reply_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending claim").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        assert!(reply_rx.await.expect("ack reply").ok);
+
+        runtime.note_outbound_input(target, epoch, 1);
+        let first = runtime.pending_input_ack.as_ref().expect("pending ack");
+        let (first_seq, first_deadline) = (first.seq, first.deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        runtime.note_outbound_input(target, epoch, 9);
+        let pending = runtime.pending_input_ack.as_ref().expect("pending ack");
+        assert_eq!(pending.seq, first_seq);
+        assert_eq!(pending.deadline, first_deadline);
+    }
+
+    #[tokio::test]
+    async fn remote_push_tolerates_jitter_and_actions_on_crossing() {
+        let source = PeerId([0x91; 16]);
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.edge_state.pending_remote_push = Some(PendingRemotePush {
+            output: 0,
+            side: Side::Right,
+            along: 500,
+            position: None,
+            reply: reply_tx,
+            push: EdgePush::begin(Side::Right, 60, 0, Instant::now()),
+            source,
+            epoch: 7,
+            helper_edge: false,
+        });
+        let rel = |value| InputEvent {
+            kind: 2,
+            code: 0,
+            value,
+        };
+        assert!(
+            !runtime
+                .observe_remote_push_motion(source, 7, &[rel(30)])
+                .await
+        );
+        assert!(
+            !runtime
+                .observe_remote_push_motion(source, 7, &[rel(-1)])
+                .await
+        );
+        assert!(runtime.edge_state.pending_remote_push.is_some());
+        assert!(
+            runtime
+                .observe_remote_push_motion(source, 7, &[rel(40)])
+                .await
+        );
+        assert!(runtime.edge_state.pending_remote_push.is_none());
+        assert!(reply_rx.await.is_ok(), "held edge reply must be answered");
+    }
+
+    #[test]
+    fn pointer_only_classification_excludes_wheel_events() {
+        let motion = vec![
+            InputEvent {
+                kind: 2,
+                code: 0,
+                value: 1,
+            },
+            InputEvent {
+                kind: 0,
+                code: 0,
+                value: 0,
+            },
+        ];
+        assert!(pointer_only_events(&motion));
+        for code in [6, 7, 8, 11] {
+            let wheel = vec![InputEvent {
+                kind: 2,
+                code,
+                value: 1,
+            }];
+            assert!(
+                !pointer_only_events(&wheel),
+                "REL code {code} must stay on the reliable lane"
+            );
+        }
     }
 }

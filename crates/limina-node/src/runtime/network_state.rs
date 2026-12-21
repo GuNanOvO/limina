@@ -263,7 +263,8 @@ pub(crate) fn build_snapshot(
         .map(|record| record.name.clone());
     let mut removed_members: Vec<PeerId> = state.removed_members().into_iter().collect();
     removed_members.sort_by_key(|peer| peer.0);
-    tracing::info!(%network, members=members.len(), "network snapshot built");
+    removed_members.truncate(limina_mesh::MAX_NETWORK_TOMBSTONES);
+    tracing::info!(%network, members=members.len(), tombstones=removed_members.len(), "network snapshot built");
     Some(MeshMessage::NetworkSnapshot {
         network,
         network_name,

@@ -326,6 +326,8 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         input_latency_p50_ms: None,
         input_latency_p99_ms: None,
         input_latency_samples: 0,
+        mesh_rtt_ms: None,
+        mesh_rttvar_ms: None,
         layout: Some(layout),
         layout_warning: None,
         active_network,
@@ -453,7 +455,7 @@ pub(super) async fn run_inner(
     }
     #[cfg(not(windows))]
     let _ = power_events;
-    let (clipboard_tx, _) = broadcast::channel::<ClipboardMessage>(1024);
+    let (clipboard_tx, _) = broadcast::channel::<ClipboardMessage>(4096);
     let (clipboard_gate_tx, clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
     let mut peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)> = HashMap::new();
     let initial_outputs_revision = 1u64;
@@ -557,7 +559,7 @@ pub(super) async fn run_inner(
     )
     .await?;
 
-    let (input_tx, input_rx) = mpsc::channel::<InputEvent>(1024);
+    let (input_tx, input_rx) = mpsc::channel::<Vec<InputEvent>>(1024);
     let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(1024);
     let (helper_critical_tx, helper_critical_rx) =
         mpsc::channel::<HelperCommand>(crate::helper_bridge::CRITICAL_QUEUE);

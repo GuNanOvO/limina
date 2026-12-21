@@ -15,10 +15,10 @@ mod udp;
 pub use handle::MeshHandle;
 pub use protocol::*;
 pub use session::start;
-pub use stream::validate_snapshot;
+pub use stream::{MAX_NETWORK_TOMBSTONES, validate_snapshot, validate_snapshot_with_tombstones};
 
 pub const MESH_PORT: u16 = 7381;
 pub const POINTER_UDP_PORT: u16 = udp::UDP_PORT;
-pub const MESH_VERSION: u16 = 12;
+pub const MESH_VERSION: u16 = 13;
 /// Package version advertised in the mesh handshake.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

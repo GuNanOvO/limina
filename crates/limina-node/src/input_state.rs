@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use limina_config::ConflictMode;
+use limina_config::{ConflictMode, EDGE_PUSH_LEVELS};
 use limina_ipc::{Reply, ReplyCode};
 use limina_proto::{InputEvent, PeerId, Side};
 use tokio::sync::oneshot;
@@ -49,10 +49,15 @@ pub fn claim_entry_edge(side: Option<&str>) -> Option<Side> {
     side.and_then(Side::parse).map(Side::opposite)
 }
 
-/// Injected motion counts as leaving the entry edge only when it points into
-/// the target. This is the arming half of the anti-bounce rule; it is
-/// deliberately independent of timers.
-pub fn entry_motion_arms(edge: Side, events: &[InputEvent]) -> bool {
+/// Logical distance the pointer must travel into the screen before the entry
+/// edge is considered left. A one-pixel hand jitter after crossing must not
+/// arm the return edge.
+pub const ENTRY_EDGE_ARM_DISTANCE_PX: i32 = 12;
+
+/// Net inward relative displacement along the axis perpendicular to `edge`.
+/// Positive values move away from the entry edge; outward motion reduces the
+/// accumulated distance.
+pub fn entry_motion_inward(edge: Side, events: &[InputEvent]) -> i32 {
     let (axis, sign) = match edge {
         Side::Left => (0u16, 1i32),
         Side::Right => (0, -1),
@@ -61,7 +66,17 @@ pub fn entry_motion_arms(edge: Side, events: &[InputEvent]) -> bool {
     };
     events
         .iter()
-        .any(|event| event.kind == 2 && event.code == axis && event.value.signum() == sign)
+        .filter(|event| event.kind == 2 && event.code == axis)
+        .fold(0i32, |total, event| {
+            total.saturating_add(event.value.saturating_mul(sign))
+        })
+}
+
+/// Injected motion counts as leaving the entry edge only after a deliberate
+/// inward displacement. This is the arming half of the anti-bounce rule; it
+/// is deliberately independent of timers.
+pub fn entry_motion_arms(edge: Side, events: &[InputEvent]) -> bool {
+    entry_motion_inward(edge, events) >= ENTRY_EDGE_ARM_DISTANCE_PX
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +148,111 @@ impl InboundLease {
     }
 }
 
+/// Operator-owned edge and pointer policy carried by a lease. The physical
+/// source resolves the pointer speed for the current target once and sends
+/// raw displacement plus this multiplier, so the same settings follow the
+/// pointer across return and multi-hop handoff paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PointerLeasePolicy {
+    pub edge_push_px: Option<u16>,
+    pub edge_dwell_ms: Option<u64>,
+    pub corner_deadzone_px: Option<u16>,
+    pub pointer_scale_milli: Option<u16>,
+}
+
+impl PointerLeasePolicy {
+    pub fn is_valid(self) -> bool {
+        self.edge_push_px
+            .is_none_or(|value| EDGE_PUSH_LEVELS.contains(&value))
+            && self.edge_dwell_ms.is_none_or(|value| value <= 5_000)
+            && self.corner_deadzone_px.is_none_or(|value| value <= 128)
+            && self
+                .pointer_scale_milli
+                .is_none_or(|value| (200..=5_000).contains(&value))
+    }
+
+    pub fn edge_push_px(self) -> u16 {
+        self.edge_push_px
+            .filter(|value| EDGE_PUSH_LEVELS.contains(value))
+            .unwrap_or(0)
+    }
+
+    pub fn edge_dwell_ms(self) -> u64 {
+        self.edge_dwell_ms.unwrap_or(0).min(5_000)
+    }
+
+    pub fn corner_deadzone_px(self, fallback: u16) -> u16 {
+        self.corner_deadzone_px.unwrap_or(fallback).min(128)
+    }
+
+    pub fn pointer_scale_milli(self) -> u16 {
+        self.pointer_scale_milli.unwrap_or(1000).clamp(200, 5000)
+    }
+}
+
+/// Jacobson-Karels (RFC 6298) round-trip time and jitter estimator.
+/// `sample` takes a millisecond RTT sample; `ack_timeout_ms` applies the
+/// standard `SRTT + 4 * RTTVAR + proc` bound with caller-provided limits.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RttEstimator {
+    srtt_ms: f64,
+    rttvar_ms: f64,
+    samples: u32,
+}
+
+impl RttEstimator {
+    /// Replace the estimate with a measurement already reduced by a session
+    /// Ping/Pong exchange (still using the same RFC6298 state for timeouts).
+    pub fn observe_estimate(&mut self, srtt_ms: f64, rttvar_ms: f64) {
+        if !srtt_ms.is_finite() || !rttvar_ms.is_finite() {
+            return;
+        }
+        self.srtt_ms = srtt_ms.clamp(0.0, 5_000.0);
+        self.rttvar_ms = rttvar_ms.clamp(0.0, 5_000.0);
+        self.samples = self.samples.max(1);
+    }
+
+    pub fn sample(&mut self, rtt_ms: f64) {
+        let rtt = rtt_ms.clamp(0.0, 5_000.0);
+        if self.samples == 0 {
+            self.srtt_ms = rtt;
+            self.rttvar_ms = rtt / 2.0;
+            self.samples = 1;
+            return;
+        }
+        let old_srtt = self.srtt_ms;
+        self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * (old_srtt - rtt).abs();
+        self.srtt_ms = 0.875 * old_srtt + 0.125 * rtt;
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    pub fn samples(&self) -> u32 {
+        self.samples
+    }
+
+    pub fn srtt_ms(&self) -> Option<f64> {
+        (self.samples > 0).then_some(self.srtt_ms)
+    }
+
+    pub fn rttvar_ms(&self) -> Option<f64> {
+        (self.samples > 0).then_some(self.rttvar_ms)
+    }
+
+    pub fn ack_timeout_ms(&self, proc_ms: f64, min_ms: u64, max_ms: u64) -> u64 {
+        if self.samples == 0 {
+            return min_ms;
+        }
+        let raw = (self.srtt_ms + 4.0 * self.rttvar_ms + proc_ms).round();
+        if raw <= min_ms as f64 {
+            min_ms
+        } else if raw >= max_ms as f64 {
+            max_ms
+        } else {
+            raw as u64
+        }
+    }
+}
+
 /// How long injected pointer motion attributes a following edge crossing to
 /// the remote source. Local pointer activity after the injection overrides
 /// the attribution.
@@ -147,7 +267,9 @@ pub const LOCAL_EDGE_QUIET: Duration = Duration::from_millis(300);
 /// hold lets a local `LocalActivity` produced by the same physical motion
 /// arrive first, so the attribution is re-read instead of trusting a stale
 /// injection timestamp.
-pub const EDGE_ATTRIBUTION_HOLD: Duration = Duration::from_millis(40);
+/// One 60 Hz frame is enough for a racing local-activity frame to arrive
+/// without imposing a mandatory 40 ms stall on every A -> B -> C handoff.
+pub const EDGE_ATTRIBUTION_HOLD: Duration = Duration::from_millis(16);
 
 /// True when the most recent pointer activity that reached this node was
 /// remote injection, not a local device. `since_remote`/`since_local` are
@@ -454,6 +576,7 @@ pub fn local_input_preempts_inbound(
 pub struct LeaseBook {
     outbound: Option<OutboundLease>,
     inbounds: Vec<InboundLease>,
+    inbound_tombstones: Vec<(PeerId, u64)>,
     rejection: Option<(PeerId, u64, String)>,
     cooldown_until_ms: Option<u64>,
     conflict_mode: ConflictMode,
@@ -529,7 +652,24 @@ impl LeaseBook {
 
     pub fn reset(&mut self) {
         self.clear_leases();
+        self.inbound_tombstones.clear();
         self.rejection = None;
+    }
+
+    fn record_inbound_tombstone(&mut self, source: PeerId, epoch: u64) {
+        if let Some(index) = self
+            .inbound_tombstones
+            .iter()
+            .position(|(peer, own_epoch)| *peer == source && *own_epoch == epoch)
+        {
+            let entry = self.inbound_tombstones.remove(index);
+            self.inbound_tombstones.push(entry);
+            return;
+        }
+        self.inbound_tombstones.push((source, epoch));
+        if self.inbound_tombstones.len() > 128 {
+            self.inbound_tombstones.remove(0);
+        }
     }
 
     /// Start a new claim. Only one outbound lease may exist per node; a stale
@@ -696,6 +836,13 @@ impl LeaseBook {
         {
             return Err(RejectReason::StaleEpoch);
         }
+        if self
+            .inbound_tombstones
+            .iter()
+            .any(|(peer, tombstone)| *peer == source && epoch <= *tombstone)
+        {
+            return Err(RejectReason::StaleEpoch);
+        }
         if mode == ConflictMode::LocalExclusive
             && self
                 .inbounds
@@ -805,7 +952,9 @@ impl LeaseBook {
             .inbounds
             .iter()
             .position(|lease| lease.source == source && lease.epoch == epoch)?;
-        Some(self.inbounds.remove(index))
+        let lease = self.inbounds.remove(index);
+        self.record_inbound_tombstone(source, epoch);
+        Some(lease)
     }
 
     /// Local physical input always wins on a target in exclusive mode. The
@@ -1962,5 +2111,58 @@ mod tests {
         for (index, reason) in reasons.iter().enumerate() {
             assert!(!reasons[..index].contains(reason));
         }
+    }
+
+    #[test]
+    fn released_inbound_epoch_cannot_be_resurrected_by_a_delayed_claim() {
+        let mut book = LeaseBook::new();
+        assert!(book.accept_claim(B, A, 4, 100, 100).is_ok());
+        assert!(book.clear_inbound_if(A, 4).is_some());
+        assert_eq!(
+            book.accept_claim(B, A, 4, 120, 100),
+            Err(RejectReason::StaleEpoch),
+            "a delayed duplicate of the released epoch must be rejected"
+        );
+        assert_eq!(
+            book.accept_claim(B, A, 3, 130, 100),
+            Err(RejectReason::StaleEpoch)
+        );
+        assert!(
+            book.accept_claim(B, A, 5, 140, 100).is_ok(),
+            "a fresh epoch must still be accepted after release"
+        );
+    }
+
+    #[test]
+    fn rtt_estimator_follows_rfc6298_ewma() {
+        let mut estimator = RttEstimator::default();
+        estimator.sample(100.0);
+        assert_eq!(estimator.srtt_ms(), Some(100.0));
+        assert_eq!(estimator.rttvar_ms(), Some(50.0));
+        estimator.sample(140.0);
+        assert_eq!(estimator.srtt_ms(), Some(105.0));
+        assert_eq!(estimator.rttvar_ms(), Some(47.5));
+        assert_eq!(estimator.samples(), 2);
+    }
+
+    #[test]
+    fn rtt_estimator_ack_timeout_respects_bounds() {
+        let mut estimator = RttEstimator::default();
+        assert_eq!(estimator.ack_timeout_ms(50.0, 450, 3_000), 450);
+        estimator.sample(100.0);
+        assert_eq!(
+            estimator.ack_timeout_ms(50.0, 450, 3_000),
+            450,
+            "low-latency LAN stays at the 450ms floor"
+        );
+        let mut jittery = RttEstimator::default();
+        jittery.sample(100.0);
+        jittery.sample(300.0);
+        let timeout = jittery.ack_timeout_ms(50.0, 450, 3_000);
+        assert!(timeout > 450, "jitter raises the ACK timeout: {timeout}");
+        assert!(timeout <= 3_000);
+        let mut extreme = RttEstimator::default();
+        extreme.sample(5_000.0);
+        assert_eq!(extreme.ack_timeout_ms(50.0, 450, 3_000), 3_000);
     }
 }

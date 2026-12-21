@@ -94,16 +94,25 @@ makes the node available again, but it does not restore a focus target or a
 link; the next real edge crossing creates a new one.
 
 Transport hardening: UDP pointer datagrams use role-separated directional keys
-exported from the TLS session and monotonic `u64` input sequence numbers (the
-session is renegotiated before any wrap/reuse). Replay state is updated only
-after verifying the receiving session id has not changed. Mesh Hello has a
-5-second timeout, TCP keepalive, prompt reader cancellation on writer failure,
-fresh same-direction replacement of stale half-open sessions, and per-peer
-exponential backoff for non-transient handshake failures. Pairing limits
-concurrent handshakes and serializes throttle accounting (malformed frames are
-counted). Clipboard sync is allowed only while the network is active, the
-session is allowed, and neither lock-down nor sleep is set; otherwise in-flight
-transfers are dropped and cleared.
+exported from the TLS session, cached per-session ChaCha20-Poly1305 key
+schedules, and monotonic `u64` input sequence numbers (the session is
+renegotiated before any wrap/reuse). Only continuous `REL_X`/`REL_Y` motion and
+`EV_SYN` use this fast path; wheel events and `InputApplied` use the reliable
+control lane. Replay state is a 256-bit sliding window and is updated under
+the same session lock that decrypts and validates the session generation.
+Mesh Hello has a 5-second timeout, TCP keepalive, prompt reader cancellation on
+writer failure, fresh same-direction replacement of stale half-open sessions,
+and per-peer exponential backoff for non-transient handshake failures. Each
+session samples its own Ping/Pong RTT with an RFC 6298 SRTT/RTTVAR estimator
+and adapts the TCP read timeout between 3 and 12 seconds; the latest estimate
+is exposed in status and `limina diag`. Outbound pointer frames use a
+link-adaptive coalescing window (2 ms base, 1.5–8 ms bounds) with a token
+bucket (125–666 pps), while keys, buttons, and wheel frames flush pending
+motion immediately. Pairing limits concurrent handshakes and serializes
+throttle accounting (malformed frames are counted). Clipboard sync is allowed
+only while the network is active, the session is allowed, and neither
+lock-down nor sleep is set; otherwise in-flight transfers are dropped and
+cleared.
 
 ## Input links and capture
 
@@ -150,7 +159,18 @@ coexist, and multiple accepted sources can operate the target concurrently.
 
 A link returns when the pointer leaves the target through the edge it entered.
 Arriving at that edge is not enough to bounce the pointer back: the pointer
-must first move into the target, then leave through the same edge.
+must first move into the target, then leave through the same edge. The entry
+edge arms only after 12 logical pixels of inward motion, and edge pushing uses
+a leaky integrator with a 12-pixel pullback cancel threshold.
+
+Edge and pointer policy is owned by the physical input source. `LeaseClaim`
+carries optional `edge_push_px`, `edge_dwell_ms`, `corner_deadzone_px`, and
+`pointer_scale_milli`; a `LeasePolicy` control message updates the active
+source's values while a link is active. The target holds the reply while an
+inbound edge push or dwell is pending, checks remote held buttons, feeds raw
+pre-scale displacement into the push barrier, and then applies the lease's
+source-resolved pointer multiplier. Return and multi-hop handoff paths use the
+same source policy instead of the target's local pointer scale.
 
 Focus is a UI and compatibility projection derived from links, not the
 authority that admits input; a focus update alone neither creates nor ends a
@@ -250,7 +270,7 @@ topology value.
    refresh for verified matching certificates while preserving connected direct
    addresses; membership removal propagates through higher membership epochs and
    persisted `removed_members` tombstones, with full snapshots on leave/removal.
-10. `MESH_VERSION` is 10; a peer with another wire version is rejected at the
+10. `MESH_VERSION` is 13; a peer with another wire version is rejected at the
     Hello instead of repeatedly failing on unknown network messages. `Hello`
     carries optional `app_version` and `min_mesh_version` fields. A version,
     network, identity, or
@@ -265,10 +285,10 @@ topology value.
 
 | Local | Peer | Result |
 |---|---|---|
-| Mesh 10 (current) | Mesh 10 (current) | Full session. Both sides exchange app versions and can report structured refusals. |
-| Mesh 10 (current) | Mesh 9 or older | Local side rejects at `Hello` with `version_mismatch`, then sends a best-effort `Reject`. The old side may only log a wire failure because it predates both fields. |
-| Mesh 9 or older | Mesh 10 (current) | The old side rejects the newer `Hello`; the new side records the refusal if it receives `Reject`/`Hello`, otherwise it records no application-level reason. Upgrade both ends for full diagnostics. |
-| Mesh 10 (current) | Mesh 10 with a higher `min_mesh_version` | Rejected as `version_mismatch`; upgrade the local side. |
+| Mesh 13 (current) | Mesh 13 (current) | Full session. Both sides exchange app versions and can report structured refusals. |
+| Mesh 13 (current) | Mesh 12 or older | Local side rejects at `Hello` with `version_mismatch`, then sends a best-effort `Reject`. The old side may only log a wire failure because it predates both fields. |
+| Mesh 12 or older | Mesh 13 (current) | The old side rejects the newer `Hello`; the new side records the refusal if it receives `Reject`/`Hello`, otherwise it records no application-level reason. Upgrade both ends for full diagnostics. |
+| Mesh 13 (current) | Mesh 13 with a higher `min_mesh_version` | Rejected as `version_mismatch`; upgrade the local side. |
 | Any | Wrong network id in `Hello` | Rejected as `network_mismatch`; both upgraded sides display the peer and local versions. |
 | Any | Certificate not pinned/trusted, or TLS handshake failure | Rejected during TLS or immediately after it. A TLS failure cannot carry a `Reject` frame; the local side still records `certificate_mismatch`/`tls_handshake`/`unauthenticated`. |
 | Any | Unknown/invalid frame | Session closes; the receiver records `unknown_frame` and attempts `Reject`. |

@@ -94,6 +94,8 @@ impl NetworkState {
         };
         let mut removed: Vec<PeerId> = self.removed_members.iter().copied().collect();
         removed.sort_by_key(|peer| peer.0);
+        removed.truncate(limina_mesh::MAX_NETWORK_TOMBSTONES);
+        self.removed_members = removed.iter().copied().collect();
         record.removed_members = removed;
         self.store.upsert(record)?;
         Ok(())

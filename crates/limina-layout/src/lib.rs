@@ -275,16 +275,17 @@ mod overlap_tests {
     }
 
     #[test]
-    fn return_mapping_preserves_physical_height_across_portrait_and_ultrawide() {
+    fn return_mapping_inverts_proportional_portrait_ultrawide_scale() {
         let portrait = output(0, 0, 0, 1080, 1920);
         let ultrawide = output(1, 1080, 0, 3440, 1440);
         for step in 0..=20 {
             let target_y = i32::from(step as u16) * 1440 / 20;
+            let expected = target_y * 1920 / 1440;
             let mapped = map_overlap_position(&portrait, Side::Right, &ultrawide, target_y)
                 .expect("portrait/ultrawide overlap");
             assert!(
-                (mapped - target_y).abs() <= 2,
-                "step {step}: target y {target_y} mapped to {mapped}"
+                (mapped - expected).abs() <= 1,
+                "step {step}: target y {target_y} mapped to {mapped}, expected {expected}"
             );
         }
     }
@@ -295,30 +296,30 @@ mod overlap_tests {
         let lower = output(1, 1920, 0, 1920, 1080);
         for step in 0..=20 {
             let target_y = i32::from(step as u16) * 1080 / 20;
-            let expected = target_y.clamp(200, 1080);
+            let expected = 200 + target_y.clamp(0, 1080);
             let mapped = map_overlap_position(&upper, Side::Right, &lower, target_y)
                 .expect("offset screens overlap");
             assert!(
-                (mapped - expected).abs() <= 2,
+                (mapped - expected).abs() <= 1,
                 "step {step}: target y {target_y} mapped to {mapped}, expected {expected}"
             );
         }
         assert_eq!(
             map_overlap_position(&upper, Side::Right, &lower, 2000),
-            Some(1080)
+            Some(1280)
         );
         assert_eq!(
             map_overlap_position(&lower, Side::Left, &upper, -50),
-            Some(200)
+            Some(0)
         );
     }
 
     #[test]
-    fn return_mapping_round_trips_twenty_times_without_drift() {
+    fn return_mapping_round_trips_one_hundred_times_without_drift() {
         let portrait = output(0, 0, 0, 1080, 1920);
         let ultrawide = output(1, 1080, 0, 3440, 1440);
         let mut target_y = 700;
-        for step in 0..20 {
+        for step in 0..100 {
             let source_y = map_overlap_position(&portrait, Side::Right, &ultrawide, target_y)
                 .expect("forward");
             let back =
@@ -337,12 +338,13 @@ mod overlap_tests {
         let upper = output(0, 0, 0, 1920, 1080);
         let lower = output(1, 200, 1080, 1920, 1080);
         for step in 0..=20 {
-            let target_x = 200 + i32::from(step as u16) * 1720 / 20;
+            let target_x = 200 + i32::from(step as u16) * 1920 / 20;
+            let expected = target_x - 200;
             let mapped = map_overlap_position(&upper, Side::Bottom, &lower, target_x)
                 .expect("horizontal overlap");
             assert!(
-                (mapped - target_x).abs() <= 2,
-                "step {step}: target x {target_x} mapped to {mapped}"
+                (mapped - expected).abs() <= 1,
+                "step {step}: target x {target_x} mapped to {mapped}, expected {expected}"
             );
         }
     }

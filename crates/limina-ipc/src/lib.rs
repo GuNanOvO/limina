@@ -742,6 +742,11 @@ pub struct Status {
     pub input_latency_p99_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "u32_is_zero")]
     pub input_latency_samples: u32,
+    /// Latest session-level Ping/Pong SRTT and RTTVAR for the active peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_rtt_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_rttvar_ms: Option<u32>,
     /// Current local edge graph, when one has been loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutAnnounce>,
@@ -1130,6 +1135,8 @@ mod tests {
                 input_latency_p50_ms: None,
                 input_latency_p99_ms: None,
                 input_latency_samples: 0,
+                mesh_rtt_ms: None,
+                mesh_rttvar_ms: None,
                 layout: None,
                 layout_warning: None,
                 active_network: Some("01010101010101010101010101010101".to_owned()),
