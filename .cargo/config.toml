@@ -1,0 +1,5 @@
+[target.x86_64-pc-windows-msvc]
+# Ship self-contained Windows binaries: a clean Windows 10 guest without the
+# VC++ redistributable otherwise fails with STATUS_DLL_NOT_FOUND on
+# VCRUNTIME140.dll / api-ms-win-crt-*.dll.
+rustflags = ["-C", "target-feature=+crt-static"]
