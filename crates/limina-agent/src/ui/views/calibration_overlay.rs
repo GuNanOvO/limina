@@ -6,6 +6,7 @@
 //! broadcasts the full table. Rays are computed by `limina_layout::screen_rays`
 //! from the live pointer and every seam range.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
@@ -239,16 +240,111 @@ fn seam_palette(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CalibrationOutputOverlay {
     pub(crate) output: limina_proto::OutputAnnounce,
     pub(crate) seams: Vec<CalibrationSeamOverlay>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CalibrationSeamOverlay {
     pub(crate) key: limina_layout::SeamKey,
     pub(crate) side: limina_proto::Side,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OverlayFrameState {
+    pub(crate) rect: egui::Rect,
+    pub(crate) pixels_per_point: f32,
+    pub(crate) top_avoid: Option<egui::Rect>,
+    pub(crate) local_drafts: Vec<(limina_layout::SeamKey, f32, f32)>,
+    pub(crate) effective_rays: Option<limina_layout::ScreenRays>,
+    pub(crate) cursor: Option<egui::Pos2>,
+    pub(crate) pointer: Option<egui::Pos2>,
+    pub(crate) active: Vec<Option<CalibrationDrag>>,
+    pub(crate) visual_hovered: Vec<Option<CalibrationDrag>>,
+    pub(crate) bar_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OverlayFingerprint {
+    pub(crate) frame: OverlayFrameState,
+    pub(crate) theme: crate::settings::ThemePreference,
+    pub(crate) system_dark: bool,
+}
+
+const OVERLAY_FRAME_STATE_ID: &str = "limina-calibration-overlay-frame-state";
+
+pub(crate) fn overlay_frame_state(ctx: &egui::Context) -> Option<OverlayFrameState> {
+    ctx.data(|data| data.get_temp::<OverlayFrameState>(egui::Id::new(OVERLAY_FRAME_STATE_ID)))
+}
+
+fn store_overlay_frame_state(ctx: &egui::Context, state: OverlayFrameState) {
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::new(OVERLAY_FRAME_STATE_ID), state);
+    });
+}
+
+fn calibration_bar_notice(model: &Model) -> Option<String> {
+    if let Some(error) = model.server.status.calibration_error {
+        Some(calibration_error_text(error).to_owned())
+    } else {
+        model.notice.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DebugOverlaySnapshot {
+    rect: egui::Rect,
+    ppp: f32,
+    top_avoid: Option<egui::Rect>,
+    seams: Vec<(f32, f32)>,
+    visual_hovered: Vec<Option<CalibrationDrag>>,
+    ray_count: usize,
+}
+
+thread_local! {
+    static DEBUG_OVERLAY_FRAMES: RefCell<HashMap<(u16, u64), DebugOverlaySnapshot>> =
+        RefCell::new(HashMap::new());
+}
+
+fn debug_trace_overlay_frame(session: u64, output_id: u16, state: &OverlayFrameState) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    let snapshot = DebugOverlaySnapshot {
+        rect: state.rect,
+        ppp: state.pixels_per_point,
+        top_avoid: state.top_avoid,
+        seams: state
+            .local_drafts
+            .iter()
+            .map(|(_, start, end)| (*start, *end))
+            .collect(),
+        visual_hovered: state.visual_hovered.clone(),
+        ray_count: state
+            .effective_rays
+            .as_ref()
+            .map_or(0, |rays| rays.horizontal.len() + rays.vertical.len()),
+    };
+    DEBUG_OVERLAY_FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        let key = (output_id, session);
+        let changed = frames.get(&key) != Some(&snapshot);
+        if changed {
+            tracing::debug!(
+                output = output_id,
+                rect = ?snapshot.rect,
+                ppp = snapshot.ppp,
+                top_avoid = ?snapshot.top_avoid,
+                seams = ?snapshot.seams,
+                visual_hovered = ?snapshot.visual_hovered,
+                ray_count = snapshot.ray_count,
+                "calibration overlay frame changed"
+            );
+            frames.insert(key, snapshot);
+        }
+    });
 }
 
 fn parse_peer_id(text: &str) -> Option<limina_proto::PeerId> {
@@ -1631,6 +1727,78 @@ fn active_pointer_layouts(
     (edges, layouts)
 }
 
+fn active_draft_for_output(
+    model: &Model,
+    output_id: u16,
+) -> Option<(limina_proto::Side, &CalibrationSeamDraft)> {
+    let local = parse_peer_id(&model.server.status.local_peer_id)?;
+    model.calibration.drafts.iter().find_map(|(key, draft)| {
+        if draft.drag.is_none() && draft.grabbed.is_none() {
+            return None;
+        }
+        let end = if key.first.peer == local && key.first.output == output_id {
+            key.first
+        } else if key.second.peer == local && key.second.output == output_id {
+            key.second
+        } else {
+            return None;
+        };
+        Some((end.side, draft))
+    })
+}
+
+fn clamp_pointer_to_active_draft(
+    model: &Model,
+    output_id: u16,
+    x_norm: u16,
+    y_norm: u16,
+) -> (u16, u16) {
+    let Some((side, draft)) = active_draft_for_output(model, output_id) else {
+        return (x_norm, y_norm);
+    };
+    let (start, end) = quantize_range(draft.start, draft.end);
+    match side {
+        limina_proto::Side::Left | limina_proto::Side::Right => (x_norm, y_norm.clamp(start, end)),
+        limina_proto::Side::Top | limina_proto::Side::Bottom => (x_norm.clamp(start, end), y_norm),
+    }
+}
+
+fn clamp_pointer_to_session_draft(
+    model: &Model,
+    owner: limina_proto::PeerId,
+    pointer_output: u16,
+    x_norm: u16,
+    y_norm: u16,
+) -> (u16, u16) {
+    let Some(session) = model.server.status.calibration_session.as_ref() else {
+        return (x_norm, y_norm);
+    };
+    for view in &session.drafts {
+        let (side, start, end) =
+            if view.seam_key.first.peer == owner && view.seam_key.first.output == pointer_output {
+                (view.seam_key.first.side, view.u0, view.u1)
+            } else if view.seam_key.second.peer == owner
+                && view.seam_key.second.output == pointer_output
+            {
+                (view.seam_key.second.side, view.v0, view.v1)
+            } else {
+                continue;
+            };
+        if start >= end {
+            return (x_norm, y_norm);
+        }
+        return match side {
+            limina_proto::Side::Left | limina_proto::Side::Right => {
+                (x_norm, y_norm.clamp(start, end))
+            }
+            limina_proto::Side::Top | limina_proto::Side::Bottom => {
+                (x_norm.clamp(start, end), y_norm)
+            }
+        };
+    }
+    (x_norm, y_norm)
+}
+
 fn active_ray_overlay(
     rect: egui::Rect,
     model: &Model,
@@ -1644,11 +1812,18 @@ fn active_ray_overlay(
         .and_then(|session| session.pointer.as_ref())?;
     let owner = parse_peer_id(&pointer.peer)?;
     let local = parse_peer_id(&model.server.status.local_peer_id)?;
+    let (x_norm, y_norm) = if owner == local
+        && active_draft_for_output(model, pointer.output).is_some()
+    {
+        clamp_pointer_to_active_draft(model, pointer.output, pointer.x_norm, pointer.y_norm)
+    } else {
+        clamp_pointer_to_session_draft(model, owner, pointer.output, pointer.x_norm, pointer.y_norm)
+    };
     let active = limina_layout::ActivePointer {
         owner_peer: owner,
         owner_output: pointer.output,
-        x_norm: pointer.x_norm,
-        y_norm: pointer.y_norm,
+        x_norm,
+        y_norm,
     };
     let drafts = effective_ray_drafts(model);
     let (edges, layouts) = active_pointer_layouts(model);
@@ -1657,8 +1832,8 @@ fn active_ray_overlay(
     let owner_here = owner == local && pointer.output == output.output.id;
     let cursor = owner_here.then(|| {
         egui::pos2(
-            rect.left() + rect.width() * f32::from(pointer.x_norm) / 1000.0,
-            rect.top() + rect.height() * f32::from(pointer.y_norm) / 1000.0,
+            rect.left() + rect.width() * f32::from(x_norm) / 1000.0,
+            rect.top() + rect.height() * f32::from(y_norm) / 1000.0,
         )
     });
     Some(ActiveRayOverlay { rays, cursor })
@@ -1701,8 +1876,19 @@ fn report_local_pointer(
     output: &CalibrationOutputOverlay,
     rect: egui::Rect,
     session: u64,
+    paired_with_draft: bool,
 ) {
     if model.server.status.outbound.is_some() {
+        return;
+    }
+    let gesturing = model.calibration.any_gesture();
+    if gesturing
+        && model
+            .calibration
+            .drafts
+            .values()
+            .any(|draft| draft.pending_preview)
+    {
         return;
     }
     let Some(pos) = ui.input(|input| input.pointer.hover_pos()) else {
@@ -1712,15 +1898,16 @@ fn report_local_pointer(
         return;
     }
     let moved = ui.input(|input| input.pointer.delta() != egui::Vec2::ZERO);
-    if !moved {
+    if !moved && !paired_with_draft {
         return;
     }
-    let x_norm = (((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) * 1000.0)
+    let mut x_norm = (((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) * 1000.0)
         .round()
         .clamp(0.0, 1000.0) as u16;
-    let y_norm = (((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0) * 1000.0)
+    let mut y_norm = (((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0) * 1000.0)
         .round()
         .clamp(0.0, 1000.0) as u16;
+    (x_norm, y_norm) = clamp_pointer_to_active_draft(model, output.output.id, x_norm, y_norm);
     let _ = actions.send(Action::CalibrationPointer {
         session,
         output: output.output.id,
@@ -1820,8 +2007,32 @@ pub(crate) fn calibration_output_ui(
                 .as_ref()
                 .zip(pointer_pos)
                 .is_some_and(|(chrome, pos)| chrome.blocking_rect().contains(pos));
-            let hovered =
+            let hit_hovered =
                 hovered_drag_for(&pre_layout, rect, pointer_pos, over_bar, output.seams.len());
+            let local_pointer_moved = ui.input(|input| {
+                input.pointer.delta() != egui::Vec2::ZERO
+                    || input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::PointerMoved(_)))
+            });
+            let local_pointer_owned = parse_peer_id(&model.server.status.local_peer_id)
+                .is_some_and(|local| {
+                    model
+                        .server
+                        .status
+                        .calibration_session
+                        .as_ref()
+                        .and_then(|session| session.pointer.as_ref())
+                        .and_then(|pointer| parse_peer_id(&pointer.peer))
+                        .is_some_and(|peer| peer == local)
+                });
+            let visual_hovered =
+                if local_pointer_moved || model.calibration.any_gesture() || local_pointer_owned {
+                    hit_hovered.clone()
+                } else {
+                    vec![None; output.seams.len()]
+                };
 
             let active_seam = output.seams.iter().position(|seam| {
                 model
@@ -1830,6 +2041,7 @@ pub(crate) fn calibration_output_ui(
                     .is_some_and(|draft| draft.grabbed.is_some() || draft.drag.is_some())
             });
             let mut pointer_consumed = false;
+            let mut draft_sent = false;
             for (index, _seam_layout) in pre_layout.seams.iter().enumerate() {
                 if active_seam.is_some_and(|active| active != index) {
                     continue;
@@ -1938,7 +2150,7 @@ pub(crate) fn calibration_output_ui(
                 } else if primary_pressed
                     && !pointer_consumed
                     && !over_bar
-                    && let Some(drag) = hovered[index]
+                    && let Some(drag) = hit_hovered[index]
                 {
                     match drag {
                         CalibrationDrag::Start | CalibrationDrag::End => {
@@ -1966,6 +2178,7 @@ pub(crate) fn calibration_output_ui(
                 if changed || force_send || draft.pending_preview {
                     if send_draft_update(draft, &seam.key, session_after_bar, actions, force_send) {
                         any_pending = false;
+                        draft_sent = true;
                     }
                     if draft.pending_preview {
                         any_pending = true;
@@ -1983,7 +2196,8 @@ pub(crate) fn calibration_output_ui(
                         .and_then(drag_handle_state)
                 })
                 .collect();
-            let final_inputs = build_inputs(&painter, &output.seams, model, &active, &hovered);
+            let final_inputs =
+                build_inputs(&painter, &output.seams, model, &active, &visual_hovered);
             let final_layout = layout_output(rect, &final_inputs, top_avoid);
             let wayland_note = wayland_fallback_note(model);
             let ray_overlay = active_ray_overlay(rect, model, output);
@@ -2003,7 +2217,14 @@ pub(crate) fn calibration_output_ui(
             if let Some(overlay) = &ray_overlay {
                 draw_rays(&painter, rect, overlay, colors);
             }
-            draw_layout(&painter, rect, &final_layout, &active, &hovered, colors);
+            draw_layout(
+                &painter,
+                rect,
+                &final_layout,
+                &active,
+                &visual_hovered,
+                colors,
+            );
 
             if let Some(drag) = active.iter().flatten().next().copied() {
                 let index = active
@@ -2012,15 +2233,49 @@ pub(crate) fn calibration_output_ui(
                     .unwrap_or(0);
                 let side = output.seams[index].side;
                 ui.ctx().set_cursor_icon(cursor_icon(side));
-            } else if let Some(drag) = hovered.iter().flatten().next().copied() {
+            } else if let Some(drag) = visual_hovered.iter().flatten().next().copied() {
                 let _ = drag;
-                if let Some((index, _)) = hovered.iter().enumerate().find(|(_, h)| h.is_some()) {
+                if let Some((index, _)) =
+                    visual_hovered.iter().enumerate().find(|(_, h)| h.is_some())
+                {
                     ui.ctx()
                         .set_cursor_icon(cursor_icon(output.seams[index].side));
                 }
             }
 
-            report_local_pointer(ui, model, actions, output, rect, session_after_bar);
+            report_local_pointer(
+                ui,
+                model,
+                actions,
+                output,
+                rect,
+                session_after_bar,
+                draft_sent,
+            );
+            let local_drafts = output
+                .seams
+                .iter()
+                .filter_map(|seam| {
+                    model
+                        .calibration
+                        .draft(&seam.key)
+                        .map(|draft| (seam.key.clone(), draft.start, draft.end))
+                })
+                .collect();
+            let frame_state = OverlayFrameState {
+                rect,
+                pixels_per_point: ui.ctx().pixels_per_point(),
+                top_avoid,
+                local_drafts,
+                effective_rays: ray_overlay.as_ref().map(|overlay| overlay.rays.clone()),
+                cursor: ray_overlay.as_ref().and_then(|overlay| overlay.cursor),
+                pointer: pointer_pos,
+                active: active.clone(),
+                visual_hovered: visual_hovered.clone(),
+                bar_notice: calibration_bar_notice(model),
+            };
+            store_overlay_frame_state(ui.ctx(), frame_state.clone());
+            debug_trace_overlay_frame(session_after_bar, output.output.id, &frame_state);
 
             if escape_pressed && !escape_consumed {
                 cancel_calibration(model, actions);
@@ -2054,12 +2309,13 @@ pub(crate) fn calibration_overlay_tick(model: &mut Model, actions: &UnboundedSen
         }
         return;
     };
+    let gesturing = model.calibration.any_gesture();
     let keys: Vec<_> = model.calibration.drafts.keys().cloned().collect();
     for key in keys {
         let Some(draft) = model.calibration.drafts.get_mut(&key) else {
             continue;
         };
-        if draft.pending_preview && draft.last_send.elapsed() >= PREVIEW_INTERVAL {
+        if !gesturing && draft.pending_preview && draft.last_send.elapsed() >= PREVIEW_INTERVAL {
             let _ = send_draft_update(draft, &key, session, actions, false);
         }
     }
@@ -2994,6 +3250,267 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::default(),
         }
+    }
+
+    fn drain_actions(received: &mut tokio::sync::mpsc::UnboundedReceiver<Action>) -> Vec<Action> {
+        let mut actions = Vec::new();
+        while let Ok(action) = received.try_recv() {
+            actions.push(action);
+        }
+        actions
+    }
+
+    #[test]
+    fn remote_pointer_drag_hides_local_hover_but_primary_press_still_grabs() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut model = model_with_session();
+        model
+            .server
+            .status
+            .calibration_session
+            .as_mut()
+            .unwrap()
+            .pointer = Some(limina_ipc::CalibrationPointerView {
+            peer: peer_hex(limina_proto::PeerId([2; 16])),
+            output: 0,
+            x_norm: 500,
+            y_norm: 500,
+            seq: 1,
+        });
+        sync_calibration_session(&mut model);
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let start_pos = egui::pos2(770.0, 10.0);
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(start_pos)],
+        );
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![pointer_button(start_pos, true)],
+        );
+        let state = overlay_frame_state(&ctx).expect("stored frame state");
+        assert!(
+            state.visual_hovered.iter().all(Option::is_none),
+            "remote pointer activity must not drive local hover rendering: {:?}",
+            state.visual_hovered
+        );
+        assert!(
+            model
+                .calibration
+                .drafts
+                .get(&seam())
+                .is_some_and(|draft| draft.grabbed.is_some()),
+            "primary press must still hit and grab the handle"
+        );
+    }
+
+    #[test]
+    fn dragging_pairs_draft_and_pointer_and_clamps_endpoint_pointer() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut model = model_with_session();
+        sync_calibration_session(&mut model);
+        let local = limina_proto::PeerId([1; 16]);
+        let remote = limina_proto::PeerId([2; 16]);
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let start_pos = egui::pos2(770.0, 10.0);
+        let moved1 = egui::pos2(770.0, 120.0);
+        let moved2 = egui::pos2(770.0, 260.0);
+
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(start_pos)],
+        );
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![pointer_button(start_pos, true)],
+        );
+        let _ = drain_actions(&mut received);
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(egui::pos2(700.0, 10.0))],
+        );
+        let perpendicular = drain_actions(&mut received);
+        assert!(
+            perpendicular
+                .iter()
+                .any(|action| matches!(action, Action::CalibrationPointer { .. })),
+            "pointer updates must continue when no draft preview is pending"
+        );
+        model.calibration.drafts.get_mut(&seam()).unwrap().last_send =
+            Instant::now() - PREVIEW_INTERVAL - Duration::from_millis(1);
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(moved1)],
+        );
+        let emitted = drain_actions(&mut received);
+        let draft_index = emitted
+            .iter()
+            .position(|action| matches!(action, Action::CalibrationDraft { .. }))
+            .expect("due drag emits a draft");
+        let pointer_index = emitted
+            .iter()
+            .position(|action| matches!(action, Action::CalibrationPointer { .. }))
+            .expect("paired drag emits a pointer");
+        assert!(draft_index < pointer_index);
+        let (x_norm, y_norm) = emitted
+            .iter()
+            .find_map(|action| match action {
+                Action::CalibrationPointer { x_norm, y_norm, .. } => Some((*x_norm, *y_norm)),
+                _ => None,
+            })
+            .expect("pointer coordinates");
+        let draft = model.calibration.drafts.get(&seam()).unwrap();
+        let (start, end) = quantize_range(draft.start, draft.end);
+        assert!((start..=end).contains(&y_norm));
+        assert_eq!(
+            clamp_pointer_to_active_draft(&model, 0, 500, 0),
+            (500, start)
+        );
+        assert_eq!(
+            clamp_pointer_to_active_draft(&model, 0, 500, 1000),
+            (500, end)
+        );
+        let active = limina_layout::ActivePointer {
+            owner_peer: local,
+            owner_output: 0,
+            x_norm,
+            y_norm,
+        };
+        let ray_drafts = effective_ray_drafts(&model);
+        let (edges, layouts) = active_pointer_layouts(&model);
+        let rays = limina_layout::screen_rays(&edges, &ray_drafts, &layouts, &active, remote, 0);
+        assert!(
+            !rays.horizontal.is_empty(),
+            "paired pointer must stay in range and produce a continuous ray"
+        );
+
+        model.calibration.drafts.get_mut(&seam()).unwrap().last_send =
+            Instant::now() + Duration::from_secs(10);
+        overlay_frame(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(moved2)],
+        );
+        let throttled = drain_actions(&mut received);
+        assert!(
+            model
+                .calibration
+                .drafts
+                .get(&seam())
+                .unwrap()
+                .pending_preview
+        );
+        assert!(
+            throttled
+                .iter()
+                .all(|action| !matches!(action, Action::CalibrationPointer { .. })),
+            "pending preview must not emit a lone pointer: {throttled:?}"
+        );
+
+        model.calibration.drafts.get_mut(&seam()).unwrap().last_send =
+            Instant::now() - PREVIEW_INTERVAL - Duration::from_millis(1);
+        overlay_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        let paired = drain_actions(&mut received);
+        let draft_index = paired
+            .iter()
+            .position(|action| matches!(action, Action::CalibrationDraft { .. }))
+            .expect("pending preview eventually emits a draft");
+        let pointer_index = paired
+            .iter()
+            .position(|action| matches!(action, Action::CalibrationPointer { .. }))
+            .expect("pending preview emits its paired pointer");
+        assert!(draft_index < pointer_index);
+    }
+
+    #[test]
+    fn remote_pointer_is_clamped_to_authoritative_session_draft() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut model = model_with_session();
+        let remote = limina_proto::PeerId([2; 16]);
+        let mut ranged = session_draft(&model);
+        ranged.u0 = 400;
+        ranged.u1 = 600;
+        ranged.v0 = 400;
+        ranged.v1 = 600;
+        let session = model.server.status.calibration_session.as_mut().unwrap();
+        session.drafts[0] = ranged;
+        session.pointer = Some(limina_ipc::CalibrationPointerView {
+            peer: peer_hex(remote),
+            output: 0,
+            x_norm: 500,
+            y_norm: 100,
+            seq: 1,
+        });
+        sync_calibration_session(&mut model);
+        let output = calibration_outputs(&model)
+            .into_iter()
+            .next()
+            .expect("overlay output");
+        let overlay =
+            active_ray_overlay(screen, &model, &output).expect("remote pointer produces rays");
+        assert!(
+            overlay.rays.horizontal.contains(&400),
+            "remote pointer must clamp into the authoritative draft range: {:?}",
+            overlay.rays
+        );
+    }
+
+    #[test]
+    fn overlay_frame_state_tracks_visual_changes() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut model = model_with_session();
+        sync_calibration_session(&mut model);
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        overlay_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        let first = overlay_frame_state(&ctx).expect("first frame state");
+        overlay_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        let second = overlay_frame_state(&ctx).expect("second frame state");
+        assert_eq!(first, second);
+        let fingerprint = OverlayFingerprint {
+            frame: first.clone(),
+            theme: crate::settings::ThemePreference::System,
+            system_dark: false,
+        };
+        assert_eq!(
+            fingerprint,
+            OverlayFingerprint {
+                frame: second,
+                theme: crate::settings::ThemePreference::System,
+                system_dark: false,
+            }
+        );
+        model.notice = Some("changed".to_owned());
+        overlay_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        let third = overlay_frame_state(&ctx).expect("third frame state");
+        assert_ne!(first, third);
     }
 
     fn drain_last_draft(
