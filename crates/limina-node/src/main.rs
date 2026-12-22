@@ -13,6 +13,7 @@ mod audit;
 mod cli;
 mod consts;
 mod control;
+mod edge_position;
 mod events;
 mod helper_bridge;
 mod input_telemetry;

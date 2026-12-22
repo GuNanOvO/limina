@@ -55,7 +55,7 @@ fn suppression_rejection(
     }
 }
 
-pub(super) struct EdgeCoordinator {
+pub(crate) struct EdgeCoordinator {
     /// Transient edge-switching pause state (never persisted, never focus lock).
     pub(super) suppress: suppress::EdgeSuppress,
     pub(super) edge_suppressed_until: Option<Instant>,
@@ -75,13 +75,14 @@ pub(super) struct EdgeCoordinator {
     pub(super) warp_epoch: Option<u32>,
     pub(super) warp_source: Option<PeerId>,
     pub(super) warp_deadline: Option<Instant>,
-    pub(super) handoff_probe: Option<(PeerId, u64, u16, Side)>,
+    pub(crate) handoff_probe: Option<(PeerId, u64, u16, Side)>,
+    pub(crate) handoff_probe_edge: Option<(u16, Side, u16, Option<i32>)>,
     pub(super) deferred_pointer: Vec<InputEvent>,
     pub(super) early_pointer: Vec<(u32, PeerId, Instant, Vec<InputEvent>)>,
     pub(super) emergency: Option<EmergencyRouter>,
-    pub(super) pending_edge: Option<PendingEdge>,
-    pub(super) pending_push: Option<PendingPush>,
-    pub(super) pending_remote_push: Option<PendingRemotePush>,
+    pub(crate) pending_edge: Option<PendingEdge>,
+    pub(crate) pending_push: Option<PendingPush>,
+    pub(crate) pending_remote_push: Option<PendingRemotePush>,
     pub(super) pending_remote_dwell: Option<(u64, PeerId, u64)>,
     pub(super) helper_edge_held: bool,
     /// Latest left/right/middle buttons held by a local pointer.
@@ -116,6 +117,7 @@ impl EdgeCoordinator {
             warp_source: None,
             warp_deadline: None,
             handoff_probe: None,
+            handoff_probe_edge: None,
             deferred_pointer: Vec::new(),
             early_pointer: Vec::new(),
             emergency,
@@ -165,6 +167,7 @@ impl EdgeCoordinator {
         self.clear_warp_state();
         self.early_pointer.clear();
         self.handoff_probe = None;
+        self.handoff_probe_edge = None;
     }
 
     pub(super) fn active_inbound_lease_for_edge(
@@ -1147,6 +1150,7 @@ impl Runtime {
                     }
                     let key = (lease.source, lease.epoch, output, side);
                     self.edge_state.handoff_probe = Some(key);
+                    self.edge_state.handoff_probe_edge = Some((output, side, along, position));
                     // Hold the reply while the same physical motion's
                     // LocalActivity reaches the daemon, then re-check the
                     // attribution, session, target, and connectivity.

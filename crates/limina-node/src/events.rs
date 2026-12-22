@@ -63,6 +63,14 @@ pub(crate) enum Event {
         position: Option<i32>,
         reply: oneshot::Sender<Reply>,
     },
+    /// Updated output-relative cursor coordinate while an edge push or dwell
+    /// is still pending.
+    EdgePosition {
+        output: u16,
+        side: Side,
+        along: u16,
+        position: Option<i32>,
+    },
     /// Windows helper physical outer-edge report. No bridge reply is held.
     /// Candidates are ordered as reported by the helper.
     HelperEdge {

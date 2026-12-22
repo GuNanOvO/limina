@@ -128,6 +128,18 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .on_edge_command_inner(output, side, along, position, reply, true, false)
                 .await
         }
+        Event::EdgePosition {
+            output,
+            side,
+            along,
+            position,
+        } => crate::edge_position::on_edge_position(
+            &mut runtime.edge_state,
+            output,
+            side,
+            along,
+            position,
+        ),
         Event::HelperEdge { candidates } => {
             runtime.on_helper_edge(candidates).await;
         }

@@ -32,6 +32,9 @@ let edgePendingAt = 0;
 let edgeRetryAt = 0;
 let edgeRejectSide = "";
 let edgeRejectStreak = 0;
+let pendingEdgeSide = "";
+let pendingEdgeOutput = -1;
+let pendingEdgePositionKey = "";
 
 function screens() {
     return workspace.screens || [];
@@ -183,6 +186,28 @@ function onCursorChanged() {
         lastApproachSide = "";
     }
     const side = outerSide(screen, point);
+    if (edgePending && side !== "" && side === pendingEdgeSide) {
+        const g = screen.geometry;
+        const outputId = screenIdFor(screen);
+        const x = Math.round(point.x - g.x);
+        const y = Math.round(point.y - g.y);
+        const key = outputId + ":" + side + ":" + x + ":" + y;
+        if (outputId === pendingEdgeOutput && key !== pendingEdgePositionKey) {
+            pendingEdgePositionKey = key;
+            callDBus(
+                SERVICE,
+                PATH,
+                INTERFACE,
+                "EdgePosition",
+                outputId,
+                side,
+                x,
+                y,
+                Math.max(1, Math.round(g.width)),
+                Math.max(1, Math.round(g.height))
+            );
+        }
+    }
     if (side === "") {
         // Re-arm only after the pointer is well clear of every edge. A
         // 1px-inside point is still inside the injected warp's entry zone;
@@ -205,6 +230,9 @@ function onCursorChanged() {
     if (edgePending && now - edgePendingAt > EDGE_PENDING_MS) {
         // A lost/never-called D-Bus callback must not latch the edge forever.
         edgePending = false;
+        pendingEdgeSide = "";
+        pendingEdgeOutput = -1;
+        pendingEdgePositionKey = "";
     }
     if (!edgeArmed || edgePending || side === lastEdgeSide || now < edgeRetryAt) {
         return;
@@ -216,19 +244,30 @@ function onCursorChanged() {
     edgePendingAt = now;
     lastEdgeAt = now;
     const g = screen.geometry;
+    const edgeOutput = screenIdFor(screen);
+    const edgeX = Math.round(point.x - g.x);
+    const edgeY = Math.round(point.y - g.y);
+    const edgeWidth = Math.max(1, Math.round(g.width));
+    const edgeHeight = Math.max(1, Math.round(g.height));
+    pendingEdgeSide = side;
+    pendingEdgeOutput = edgeOutput;
+    pendingEdgePositionKey = edgeOutput + ":" + side + ":" + edgeX + ":" + edgeY;
     callDBus(
         SERVICE,
         PATH,
         INTERFACE,
         "Edge",
-        screenIdFor(screen),
+        edgeOutput,
         side,
-        Math.round(point.x - g.x),
-        Math.round(point.y - g.y),
-        Math.round(g.width),
-        Math.round(g.height),
+        edgeX,
+        edgeY,
+        edgeWidth,
+        edgeHeight,
         function (accepted) {
             edgePending = false;
+            pendingEdgeSide = "";
+            pendingEdgeOutput = -1;
+            pendingEdgePositionKey = "";
             if (accepted) {
                 edgeArmed = false;
                 lastEdgeSide = side;

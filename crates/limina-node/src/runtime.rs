@@ -56,7 +56,7 @@ mod calibration;
 mod calibration_state;
 mod clipboard;
 mod dispatch;
-mod edge;
+pub(crate) mod edge;
 mod focus;
 mod input;
 mod lease;
@@ -707,7 +707,7 @@ struct Runtime {
     watchdog: tokio::time::Interval,
     focus_announce: tokio::time::Interval,
     outputs_announce: tokio::time::Interval,
-    edge_state: edge::EdgeCoordinator,
+    pub(crate) edge_state: edge::EdgeCoordinator,
     inbound_held: HashMap<PeerId, HeldInput>,
     session_state: session_state::SessionGateCoordinator,
     leases: LeaseBook,
@@ -743,23 +743,23 @@ struct Runtime {
     topology_sent: Vec<(PeerId, String, PeerId)>,
 }
 
-struct PendingEdge {
+pub(crate) struct PendingEdge {
     token: u64,
-    output: u16,
-    side: Side,
-    along: u16,
-    position: Option<i32>,
+    pub(crate) output: u16,
+    pub(crate) side: Side,
+    pub(crate) along: u16,
+    pub(crate) position: Option<i32>,
     reply: oneshot::Sender<Reply>,
     helper_edge: bool,
 }
 
 /// One local edge attempt waiting for outward raw displacement. The bridge
 /// reply stays held until the barrier is satisfied, cancelled, or times out.
-struct PendingPush {
-    output: u16,
-    side: Side,
-    along: u16,
-    position: Option<i32>,
+pub(crate) struct PendingPush {
+    pub(crate) output: u16,
+    pub(crate) side: Side,
+    pub(crate) along: u16,
+    pub(crate) position: Option<i32>,
     reply: oneshot::Sender<Reply>,
     push: EdgePush,
     /// True when no client waits on `reply` (the Windows helper edge report).
@@ -771,11 +771,11 @@ struct PendingPush {
 /// Remote-injected edge push or dwell while the source's pointer is on this
 /// target. Raw pre-scale displacement feeds `push`; the held edge reply is
 /// answered only when the action runs or is cancelled.
-struct PendingRemotePush {
-    output: u16,
-    side: Side,
-    along: u16,
-    position: Option<i32>,
+pub(crate) struct PendingRemotePush {
+    pub(crate) output: u16,
+    pub(crate) side: Side,
+    pub(crate) along: u16,
+    pub(crate) position: Option<i32>,
     reply: oneshot::Sender<Reply>,
     push: EdgePush,
     source: PeerId,
@@ -14074,6 +14074,375 @@ mod runtime_event_tests {
             }
         }
         assert!(reset);
+    }
+
+    fn install_push_calibration(
+        runtime: &mut Runtime,
+        target: PeerId,
+        source: OutputAnnounce,
+        remote: OutputAnnounce,
+        range: [f64; 4],
+    ) {
+        let [u0, u1, v0, v1] = range;
+        configure_return_geometry(runtime, target, source.clone(), remote.clone(), 1000, 0);
+        let local = runtime.local;
+        let network_id = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .active()
+            .expect("active network")
+            .to_owned();
+        let seam = limina_layout::SeamKey::new(
+            limina_layout::SeamEnd {
+                peer: local,
+                output: 0,
+                side: Side::Right,
+            },
+            limina_layout::SeamEnd {
+                peer: target,
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        let local_first = seam.first.peer == local;
+        let (first, second) = if local_first {
+            (&source, &remote)
+        } else {
+            (&remote, &source)
+        };
+        let geometry = limina_layout::GeometryFingerprint::new(network_id, first, second);
+        let (u0, u1, v0, v1) = if local_first {
+            (u0, u1, v0, v1)
+        } else {
+            (v0, v1, u0, u1)
+        };
+        let calibration = limina_proto::SeamCalibration::new(seam, geometry, u0, u1, v0, v1)
+            .expect("calibration");
+        let mut topology = limina_layout::Topology::empty(local, "test-node");
+        topology.upsert_node(target, "remote").expect("target node");
+        topology
+            .set_position(local, target, 1000, 0)
+            .expect("target position");
+        let announcement = topology
+            .set_calibration(local, calibration)
+            .expect("calibrated topology");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .replace_topology(announcement)
+            .expect("replace topology");
+    }
+
+    #[tokio::test]
+    async fn local_push_commits_with_the_latest_edge_position_after_calibration() {
+        let local_listen = free_loopback_addr();
+        let mut node = test_node_with_network(None, "push-coordinates", &local_listen).await;
+        let runtime = &mut node.runtime;
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .create_active("push-coordinates")
+            .expect("active network");
+        let RemoteMesh {
+            peer: target,
+            events: mut remote_events,
+            handle: _remote_mesh,
+            _dir: _remote_dir,
+        } = start_remote_mesh(runtime, local_listen, "push-coordinates").await;
+        allow_session(runtime);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.network.connected.insert(target);
+        let source = OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        };
+        let remote = OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        };
+        install_push_calibration(
+            runtime,
+            target,
+            source,
+            remote,
+            [100.0, 900.0, 200.0, 800.0],
+        );
+        let (reply, mut reply_rx) = oneshot::channel();
+        runtime.edge_state.pending_push = Some(PendingPush {
+            output: 0,
+            side: Side::Right,
+            along: 50,
+            position: Some(50),
+            reply,
+            push: EdgePush::begin(Side::Right, 120, 0, Instant::now()),
+            helper_edge: false,
+        });
+        runtime.edge_state.push_tracking_armed = true;
+
+        runtime.on_local_pointer_delta(30, 100).await;
+        crate::edge_position::on_edge_position(
+            &mut runtime.edge_state,
+            0,
+            Side::Right,
+            700,
+            Some(700),
+        );
+        assert_eq!(
+            runtime
+                .edge_state
+                .pending_push
+                .as_ref()
+                .map(|pending| (pending.along, pending.position)),
+            Some((700, Some(700)))
+        );
+        runtime.on_local_pointer_delta(150, 20).await;
+
+        assert!(
+            runtime.pending_lease.is_some(),
+            "the updated 700px coordinate is inside the calibrated range"
+        );
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "the accepted edge keeps its bridge reply until target ack"
+        );
+        let claim = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match remote_events.recv().await {
+                    Some(MeshEvent::Message {
+                        message:
+                            MeshMessage::LeaseClaim {
+                                along, global_y, ..
+                            },
+                        ..
+                    }) => return (along, global_y),
+                    Some(_) => {}
+                    None => panic!("remote mesh channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("lease claim reaches the peer");
+        assert_eq!(
+            claim,
+            (650, 650),
+            "source y=700 maps to target y=650 through the calibration"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_push_rejects_a_final_coordinate_inside_the_protected_interval() {
+        let target = PeerId([0xc2; 16]);
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .create_active("push-protected")
+            .expect("active network");
+        runtime.network.connected.insert(target);
+        let source = OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        };
+        let remote = OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        };
+        install_push_calibration(
+            runtime,
+            target,
+            source,
+            remote,
+            [100.0, 900.0, 200.0, 800.0],
+        );
+        let (reply, reply_rx) = oneshot::channel();
+        runtime.edge_state.pending_push = Some(PendingPush {
+            output: 0,
+            side: Side::Right,
+            along: 700,
+            position: Some(700),
+            reply,
+            push: EdgePush::begin(Side::Right, 120, 0, Instant::now()),
+            helper_edge: false,
+        });
+        runtime.edge_state.push_tracking_armed = true;
+
+        runtime.on_local_pointer_delta(30, 100).await;
+        crate::edge_position::on_edge_position(
+            &mut runtime.edge_state,
+            0,
+            Side::Right,
+            950,
+            Some(950),
+        );
+        runtime.on_local_pointer_delta(150, 20).await;
+
+        assert!(
+            runtime.pending_lease.is_none(),
+            "the final 950px coordinate is protected even though 700px was not"
+        );
+        let reply = reply_rx.await.expect("rejected edge reply");
+        assert_eq!(reply.code, Some(ReplyCode::NoPeerOnEdge));
+    }
+
+    #[tokio::test]
+    async fn local_push_rejects_a_final_coordinate_inside_the_corner_deadzone() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                Vec::new(),
+            )
+            .expect("layout");
+        let (reply, reply_rx) = oneshot::channel();
+        runtime.edge_state.pending_push = Some(PendingPush {
+            output: 0,
+            side: Side::Right,
+            along: 500,
+            position: Some(500),
+            reply,
+            push: EdgePush::begin(Side::Right, 120, 0, Instant::now()),
+            helper_edge: false,
+        });
+        runtime.edge_state.push_tracking_armed = true;
+
+        runtime.on_local_pointer_delta(30, 0).await;
+        crate::edge_position::on_edge_position(
+            &mut runtime.edge_state,
+            0,
+            Side::Right,
+            10,
+            Some(10),
+        );
+        runtime.on_local_pointer_delta(150, 0).await;
+
+        assert!(runtime.pending_lease.is_none());
+        let reply = reply_rx.await.expect("deadzone reply");
+        assert_eq!(reply.code, Some(ReplyCode::EdgeDeadzone));
+    }
+
+    #[tokio::test]
+    async fn edge_position_updates_remote_push_and_dwell_coordinates() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let (dwell_reply, _dwell_rx) = oneshot::channel();
+        runtime.edge_state.pending_edge = Some(PendingEdge {
+            token: 3,
+            output: 0,
+            side: Side::Right,
+            along: 300,
+            position: Some(300),
+            reply: dwell_reply,
+            helper_edge: false,
+        });
+        let source = PeerId([0xa1; 16]);
+        let (remote_reply, _remote_rx) = oneshot::channel();
+        runtime.edge_state.pending_remote_push = Some(PendingRemotePush {
+            output: 0,
+            side: Side::Right,
+            along: 200,
+            position: Some(200),
+            reply: remote_reply,
+            push: EdgePush::begin(Side::Right, 60, 0, Instant::now()),
+            source,
+            epoch: 7,
+            helper_edge: false,
+        });
+
+        crate::edge_position::on_edge_position(
+            &mut runtime.edge_state,
+            0,
+            Side::Left,
+            100,
+            Some(100),
+        );
+        assert_eq!(
+            runtime
+                .edge_state
+                .pending_edge
+                .as_ref()
+                .map(|pending| (pending.along, pending.position)),
+            Some((300, Some(300)))
+        );
+        assert_eq!(
+            runtime
+                .edge_state
+                .pending_remote_push
+                .as_ref()
+                .map(|pending| (pending.along, pending.position)),
+            Some((200, Some(200)))
+        );
+
+        dispatch::on_control_event(
+            runtime,
+            Event::EdgePosition {
+                output: 0,
+                side: Side::Right,
+                along: 750,
+                position: Some(750),
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime
+                .edge_state
+                .pending_edge
+                .as_ref()
+                .map(|pending| (pending.along, pending.position)),
+            Some((750, Some(750)))
+        );
+        assert_eq!(
+            runtime
+                .edge_state
+                .pending_remote_push
+                .as_ref()
+                .map(|pending| (pending.along, pending.position)),
+            Some((750, Some(750)))
+        );
     }
 
     #[tokio::test]

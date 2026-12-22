@@ -981,6 +981,15 @@ impl Runtime {
         if self.edge_state.handoff_probe == Some((source, epoch, output, side)) {
             self.edge_state.handoff_probe = None;
         }
+        let edge = self
+            .edge_state
+            .handoff_probe_edge
+            .take()
+            .filter(|(probe_output, probe_side, _, _)| {
+                *probe_output == output && *probe_side == side
+            })
+            .map(|(_, _, along, position)| EdgePosition { along, position })
+            .unwrap_or(edge);
         if self.edge_state.suppress.active() {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EdgeSuppressed,

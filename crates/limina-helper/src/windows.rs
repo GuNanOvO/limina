@@ -748,6 +748,7 @@ struct WindowsState {
     stopping: bool,
     monitors: Vec<DisplayMonitor>,
     edge_latch: EdgeLatch,
+    last_edge_position: Option<(u16, &'static str, i32, i32)>,
     last_local_pointer_activity: Option<Instant>,
     motion: SynReportCoalescer,
     high_res_timer: Option<HighResTimerGuard>,
@@ -865,6 +866,7 @@ impl WindowsState {
 
     fn reset_edge_latch(&mut self) {
         self.edge_latch.reset();
+        self.last_edge_position = None;
     }
 
     fn note_restored_cursor(&mut self) {
@@ -1059,16 +1061,37 @@ impl WindowsState {
         let edges = display::edges_at(&self.monitors, x, y, 1);
         let key = edge_key(&edges);
         match self.edge_latch.update(key) {
-            EdgeTransition::None => return,
+            EdgeTransition::None => {
+                let Some(edge) = edges.first() else {
+                    self.last_edge_position = None;
+                    return;
+                };
+                let current = (edge.output, edge.side, edge.x, edge.y);
+                if self.last_edge_position != Some(current) {
+                    self.last_edge_position = Some(current);
+                    self.pending_frames.push_back(WireMessage::EdgePosition {
+                        output: edge.output,
+                        side: edge.side.to_owned(),
+                        x: edge.x,
+                        y: edge.y,
+                        width: edge.width,
+                        height: edge.height,
+                    });
+                }
+                return;
+            }
             EdgeTransition::Cancel => {
+                self.last_edge_position = None;
                 self.pending_frames.push_back(WireMessage::EdgeCancel);
                 return;
             }
             EdgeTransition::Enter => {}
         }
         let Some(edge) = edges.first() else {
+            self.last_edge_position = None;
             return;
         };
+        self.last_edge_position = Some((edge.output, edge.side, edge.x, edge.y));
         let extent = match edge.side {
             "left" | "right" => edge.height,
             _ => edge.width,
@@ -1673,6 +1696,7 @@ async fn handle_client(
         stopping: false,
         monitors: current_monitors(),
         edge_latch: EdgeLatch::default(),
+        last_edge_position: None,
         last_local_pointer_activity: None,
         motion: SynReportCoalescer::default(),
         high_res_timer: None,

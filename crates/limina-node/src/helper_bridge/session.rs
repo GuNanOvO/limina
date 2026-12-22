@@ -25,6 +25,53 @@ fn helper_is_blocked(err: &io::Error) -> bool {
         .contains("capture blocked by the Windows integrity boundary")
 }
 
+fn helper_edge_candidate(
+    scales: &HashMap<u16, u16>,
+    output: u16,
+    side: &str,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Option<HelperEdgeCandidate> {
+    let side = match side {
+        "left" => Side::Left,
+        "right" => Side::Right,
+        "top" => Side::Top,
+        "bottom" => Side::Bottom,
+        _ => return None,
+    };
+    let scale = scales.get(&output).copied().unwrap_or(1000);
+    let x = limina_proto::physical_to_logical(x, scale);
+    let y = limina_proto::physical_to_logical(y, scale);
+    let width = limina_proto::physical_to_logical(width, scale);
+    let height = limina_proto::physical_to_logical(height, scale);
+    let extent = match side {
+        Side::Left | Side::Right => height,
+        Side::Top | Side::Bottom => width,
+    };
+    let position = match side {
+        Side::Left | Side::Right => y,
+        Side::Top | Side::Bottom => x,
+    };
+    let along = if extent > 0 {
+        (i64::from(position.max(0)) * 1000 / i64::from(extent)).clamp(0, 1000) as u16
+    } else {
+        0
+    };
+    let position = if extent > 0 {
+        position.clamp(0, extent.saturating_sub(1))
+    } else {
+        0
+    };
+    Some(HelperEdgeCandidate {
+        output,
+        side,
+        along,
+        position,
+    })
+}
+
 /// What the connection loop must do after delegating work to the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Flow {
@@ -601,60 +648,16 @@ impl HelperSession {
                 candidates,
             } => {
                 let scales = &self.output_scale_milli;
-                let candidate = |output: u16,
-                                 side: &str,
-                                 x: i32,
-                                 y: i32,
-                                 width: i32,
-                                 height: i32|
-                 -> Option<HelperEdgeCandidate> {
-                    let side = match side {
-                        "left" => Side::Left,
-                        "right" => Side::Right,
-                        "top" => Side::Top,
-                        "bottom" => Side::Bottom,
-                        _ => return None,
-                    };
-                    let scale = scales.get(&output).copied().unwrap_or(1000);
-                    let x = limina_proto::physical_to_logical(x, scale);
-                    let y = limina_proto::physical_to_logical(y, scale);
-                    let width = limina_proto::physical_to_logical(width, scale);
-                    let height = limina_proto::physical_to_logical(height, scale);
-                    let extent = match side {
-                        Side::Left | Side::Right => height,
-                        Side::Top | Side::Bottom => width,
-                    };
-                    let position = match side {
-                        Side::Left | Side::Right => y,
-                        Side::Top | Side::Bottom => x,
-                    };
-                    let along = if extent > 0 {
-                        (i64::from(position.max(0)) * 1000 / i64::from(extent)).clamp(0, 1000)
-                            as u16
-                    } else {
-                        0
-                    };
-                    let position = if extent > 0 {
-                        position.clamp(0, extent.saturating_sub(1))
-                    } else {
-                        0
-                    };
-                    Some(HelperEdgeCandidate {
-                        output,
-                        side,
-                        along,
-                        position,
-                    })
-                };
                 let mapped: Vec<HelperEdgeCandidate> = if candidates.is_empty() {
-                    candidate(output, &side, x, y, width, height)
+                    helper_edge_candidate(scales, output, &side, x, y, width, height)
                         .into_iter()
                         .collect()
                 } else {
                     candidates
                         .into_iter()
                         .filter_map(|candidate_report| {
-                            candidate(
+                            helper_edge_candidate(
+                                scales,
                                 candidate_report.output,
                                 &candidate_report.side,
                                 candidate_report.x,
@@ -668,6 +671,33 @@ impl HelperSession {
                 if !mapped.is_empty() {
                     let _ = node_events
                         .send(Event::HelperEdge { candidates: mapped })
+                        .await;
+                }
+            }
+            HelperEvent::EdgePosition {
+                output,
+                side,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some(candidate) = helper_edge_candidate(
+                    &self.output_scale_milli,
+                    output,
+                    &side,
+                    x,
+                    y,
+                    width,
+                    height,
+                ) {
+                    let _ = node_events
+                        .send(Event::EdgePosition {
+                            output,
+                            side: candidate.side,
+                            along: candidate.along,
+                            position: Some(candidate.position),
+                        })
                         .await;
                 }
             }

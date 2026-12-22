@@ -82,6 +82,21 @@ fn connect(socket: &Path, timeout: Duration) -> Option<StatusConnection> {
     Some(reader)
 }
 
+/// Send one edge hint on a worker thread so the compositor loop keeps
+/// polling the pointer while the daemon holds the reply for a push barrier or
+/// dwell. The receiver yields the reply, or `None` on timeout/failure.
+pub fn spawn_edge_request(
+    socket: PathBuf,
+    payload: Value,
+) -> std::sync::mpsc::Receiver<Option<Reply>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut link = ControlLink::new(socket);
+        let _ = sender.send(link.request(&payload));
+    });
+    receiver
+}
+
 /// Poll daemon status on a dedicated connection. `None` means the daemon was
 /// unreachable or sent an unreadable reply.
 pub fn read_status(socket: &Path, connection: &mut Option<StatusConnection>) -> Option<Status> {

@@ -47,14 +47,14 @@ use wayland_client::{
 };
 
 use limina_ipc::{
-    VISUAL_EDGE_THICKNESS, VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect, cue_alpha,
-    edge_flash_rect, ring_radius,
+    Reply, VISUAL_EDGE_THICKNESS, VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect,
+    cue_alpha, edge_flash_rect, ring_radius,
 };
 use limina_proto::Side as CueSide;
 
-use crate::control::{ControlLink, StatusConnection, read_status};
+use crate::control::{ControlLink, StatusConnection, read_status, spawn_edge_request};
 use crate::x11::{EdgeGate, EdgeHit};
-use crate::{edge_cancel_payload, edge_payload, screens_payload};
+use crate::{edge_cancel_payload, edge_payload, edge_position_payload, screens_payload};
 
 /// The event loop wakes at least this often to service status polls, edge
 /// repeats, and the shutdown flag.
@@ -854,6 +854,9 @@ struct LayerShellState {
     seat_pointer: Option<ThemedPointer>,
     pointer_bar: Option<PointerState>,
     edge_gate: EdgeGate,
+    edge_position_link: ControlLink,
+    edge_request: Option<(EdgeHit, std::sync::mpsc::Receiver<Option<Reply>>)>,
+    last_edge_position: Option<(u16, &'static str, i32, i32)>,
     edge_active: bool,
     edge_repeat: Duration,
     cursor_hidden: bool,
@@ -906,8 +909,9 @@ impl LayerShellState {
         }
         self.sync_visual_cue(qh)?;
         if self.mode.handles_edges() {
+            self.poll_edge_request(now);
             if self.pointer_bar.is_some() {
-                self.attempt_edge(Instant::now(), false);
+                self.attempt_edge(now, false);
             }
             self.reconcile_cursor();
             if now >= self.report_retry_at {
@@ -1365,6 +1369,8 @@ impl LayerShellState {
     fn leave_bar(&mut self) {
         self.pointer_bar = None;
         let _ = self.edge_gate.update(None, Instant::now());
+        self.edge_request = None;
+        self.last_edge_position = None;
         // A pending daemon-side dwell must be cancelled when the pointer
         // leaves the bar; the daemon has no local input stream while it owns
         // focus.
@@ -1374,31 +1380,60 @@ impl LayerShellState {
         }
     }
 
+    fn poll_edge_request(&mut self, now: Instant) {
+        let outcome =
+            self.edge_request
+                .as_ref()
+                .and_then(|(pending_hit, rx)| match rx.try_recv() {
+                    Ok(reply) => Some((*pending_hit, reply)),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*pending_hit, None)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                });
+        let Some((pending_hit, reply)) = outcome else {
+            return;
+        };
+        self.edge_request = None;
+        self.last_edge_position = None;
+        if reply.is_some_and(|reply| reply.ok) {
+            self.edge_gate.accept(pending_hit);
+        } else {
+            self.edge_gate.reject(pending_hit, now, self.edge_repeat);
+            self.edge_active = false;
+        }
+    }
+
     fn attempt_edge(&mut self, now: Instant, prepare: bool) {
         let Some(hit) = self.pointer_bar.as_ref().map(|state| state.hit) else {
             let _ = self.edge_gate.update(None, now);
             return;
         };
+        if let Some((pending_hit, _)) = self.edge_request.as_ref() {
+            if pending_hit.output == hit.output && pending_hit.side == hit.side {
+                let position = (hit.output, hit.side, hit.x, hit.y);
+                if self.last_edge_position != Some(position) {
+                    self.last_edge_position = Some(position);
+                    let _ = self.edge_position_link.request(&edge_position_payload(
+                        hit.output, hit.side, hit.x, hit.y, hit.width, hit.height,
+                    ));
+                }
+            }
+            return;
+        }
         if self.edge_gate.update(Some(hit), now).is_none() {
             return;
         }
         if prepare {
             let _ = self.control.request(&json!({ "cmd": "edge_prepare" }));
         }
-        let accepted = self
-            .control
-            .request(&edge_payload(
-                hit.output, hit.side, hit.x, hit.y, hit.width, hit.height,
-            ))
-            .is_some_and(|reply| reply.ok);
-        let now = Instant::now();
-        if accepted {
-            self.edge_gate.accept(hit);
-            self.edge_active = true;
-        } else {
-            self.edge_gate.reject(hit, now, self.edge_repeat);
-            self.edge_active = false;
-        }
+        self.last_edge_position = Some((hit.output, hit.side, hit.x, hit.y));
+        self.edge_active = true;
+        self.edge_request = Some((
+            hit,
+            spawn_edge_request(
+                self.socket.clone(),
+                edge_payload(hit.output, hit.side, hit.x, hit.y, hit.width, hit.height),
+            ),
+        ));
     }
 
     fn shutdown(&mut self) {
@@ -1607,7 +1642,8 @@ fn run_loop(
         report_retry_at: Instant::now(),
         report_error_logged: false,
         socket: socket.clone(),
-        control: ControlLink::with_timeout(socket, EDGE_REQUEST_TIMEOUT),
+        control: ControlLink::with_timeout(socket.clone(), EDGE_REQUEST_TIMEOUT),
+        edge_position_link: ControlLink::with_timeout(socket, EDGE_REQUEST_TIMEOUT),
         status_connection: None,
         next_status: Instant::now(),
         remote_focus: None,
@@ -1615,6 +1651,8 @@ fn run_loop(
         seat_pointer: None,
         pointer_bar: None,
         edge_gate: EdgeGate::default(),
+        edge_request: None,
+        last_edge_position: None,
         edge_active: false,
         edge_repeat: repeat,
         cursor_hidden: false,

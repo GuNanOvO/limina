@@ -16,8 +16,8 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 use crate::{
-    FORWARD_ATTEMPTS, STATUS_FRAME, edge_cancel_payload, edge_payload, encode_frame,
-    final_forward_attempt, hello_frame, layer_shell::VisualOverlay, parse_edge_side,
+    FORWARD_ATTEMPTS, STATUS_FRAME, edge_cancel_payload, edge_payload, edge_position_payload,
+    encode_frame, final_forward_attempt, hello_frame, layer_shell::VisualOverlay, parse_edge_side,
     parse_output_id, parse_reply, parse_screens_json, screens_payload,
 };
 
@@ -68,6 +68,29 @@ impl Bridge {
             )
             .await;
         Ok(reply.is_some_and(|reply| reply.ok))
+    }
+
+    /// Report the cursor's current along-edge coordinate while an edge push
+    /// or dwell is waiting for the daemon. Uses the separate approach
+    /// connection so the held Edge reply cannot block position updates.
+    async fn edge_position(
+        &self,
+        output: i32,
+        side: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> zbus::fdo::Result<()> {
+        let side = parse_edge_side(&side).map_err(zbus::fdo::Error::InvalidArgs)?;
+        let output = parse_output_id(output).map_err(zbus::fdo::Error::InvalidArgs)?;
+        let _ = self
+            .forward_on(
+                &self.approach_control,
+                edge_position_payload(output, side, x, y, width, height),
+            )
+            .await;
+        Ok(())
     }
 
     async fn screens(&self, json: String) -> zbus::fdo::Result<bool> {

@@ -195,6 +195,16 @@ pub enum WireMessage {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         candidates: Vec<EdgeCandidate>,
     },
+    /// Updated cursor position while a reported edge push or dwell is still
+    /// waiting for the daemon's decision.
+    EdgePosition {
+        output: u16,
+        side: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
     /// Injection is blocked at an integrity boundary. Produced by the Windows
     /// UIPI boundary detection.
     CaptureBlocked {
@@ -254,6 +264,14 @@ pub enum HelperEvent {
         width: i32,
         height: i32,
         candidates: Vec<EdgeCandidate>,
+    },
+    EdgePosition {
+        output: u16,
+        side: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
     },
     CaptureBlocked {
         reason: String,
@@ -771,6 +789,30 @@ impl HelperClient {
                             break;
                         }
                     }
+                    Ok(WireMessage::EdgePosition {
+                        output,
+                        side,
+                        x,
+                        y,
+                        width,
+                        height,
+                    }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::EdgePosition {
+                                output,
+                                side,
+                                x,
+                                y,
+                                width,
+                                height,
+                            },
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
                     Ok(WireMessage::CaptureBlocked { reason, generation }) => {
                         if !forward_ok(forward_control_event(
                             &control_tx,
@@ -970,6 +1012,7 @@ impl HelperClient {
                 | Ok(Some(WireMessage::Captured { .. }))
                 | Ok(Some(WireMessage::Outputs { .. }))
                 | Ok(Some(WireMessage::Edge { .. }))
+                | Ok(Some(WireMessage::EdgePosition { .. }))
                 | Ok(Some(WireMessage::CaptureBlocked { .. }))
                 | Ok(Some(WireMessage::CaptureReady { .. }))
                 | Ok(Some(WireMessage::EdgeCancel)) => continue,
@@ -1096,6 +1139,34 @@ mod protocol_version_tests {
         assert!(matches!(
             decoded,
             WireMessage::InputPresence { present: false }
+        ));
+    }
+
+    #[test]
+    fn edge_position_is_an_explicit_wire_event() {
+        let line = serde_json::to_string(&WireMessage::EdgePosition {
+            output: 2,
+            side: "right".to_owned(),
+            x: 1920,
+            y: 700,
+            width: 1920,
+            height: 1080,
+        })
+        .unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"edge_position","output":2,"side":"right","x":1920,"y":700,"width":1920,"height":1080}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<WireMessage>(&line).unwrap(),
+            WireMessage::EdgePosition {
+                output: 2,
+                side,
+                x: 1920,
+                y: 700,
+                width: 1920,
+                height: 1080,
+            } if side == "right"
         ));
     }
 
