@@ -151,9 +151,8 @@ fn extract_ico_bmp(bytes: &[u8], expected_size: usize) -> Vec<u8> {
 fn parse_locale(path: &Path) -> BTreeMap<String, String> {
     let text =
         fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
-    let value: toml::Value = text
-        .parse()
-        .unwrap_or_else(|err| panic!("parse {}: {err}", path.display()));
+    let value: toml::Value =
+        toml::from_str(&text).unwrap_or_else(|err| panic!("parse {}: {err}", path.display()));
     let mut flat = BTreeMap::new();
     flatten("", &value, &mut flat);
     flat

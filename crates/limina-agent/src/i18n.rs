@@ -169,7 +169,7 @@ mod tests {
     use super::*;
 
     fn parse_locale(text: &str) -> BTreeMap<String, String> {
-        let value: toml::Value = text.parse().expect("locale TOML");
+        let value: toml::Value = toml::from_str(text).expect("locale TOML");
         let mut flat = BTreeMap::new();
         flatten("", &value, &mut flat);
         flat
