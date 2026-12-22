@@ -15,6 +15,8 @@ daemon_offline = "Not ready"
 [title]
 window_close = "Close window"
 window_minimize = "Minimize window"
+window_maximize = "Maximize window"
+window_restore = "Restore window"
 capture_paused = "Sharing paused"
 session_active = "Sharing active"
 service_offline = "Limina is not running"

@@ -311,6 +311,7 @@ struct ShortcutWindow {
     window: Arc<Window>,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
+    viewport_info: egui::ViewportInfo,
     surface: glutin::surface::Surface<WindowSurface>,
     painter: egui_glow::Painter,
     shown: bool,
@@ -329,7 +330,17 @@ impl ShortcutWindow {
         modifier_mask: u8,
         focused: bool,
     ) -> Result<Duration, String> {
-        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let maximized = self.window.is_maximized();
+        egui_winit::update_viewport_info(
+            &mut self.viewport_info,
+            &self.egui_ctx,
+            &self.window,
+            false,
+        );
+        let mut raw_input = self.egui_state.take_egui_input(&self.window);
+        raw_input
+            .viewports
+            .insert(egui::ViewportId::ROOT, self.viewport_info.clone());
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             crate::ui::views::settings::shortcuts::shortcut_child_editor(
                 ctx,
@@ -337,6 +348,7 @@ impl ShortcutWindow {
                 actions,
                 modifier_mask,
                 focused,
+                maximized,
             );
         });
         let repaint_delay = full_output
@@ -344,11 +356,29 @@ impl ShortcutWindow {
             .get(&egui::ViewportId::ROOT)
             .map(|output| output.repaint_delay)
             .unwrap_or(Duration::MAX);
+        self.viewport_info.events.clear();
+        let egui::FullOutput {
+            platform_output,
+            textures_delta,
+            shapes,
+            pixels_per_point,
+            viewport_output,
+        } = full_output;
+        let root_commands = viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|output| output.commands.clone())
+            .unwrap_or_default();
         self.egui_state
-            .handle_platform_output(&self.window, full_output.platform_output);
-        let primitives = self
-            .egui_ctx
-            .tessellate(full_output.shapes, full_output.pixels_per_point);
+            .handle_platform_output(&self.window, platform_output);
+        let mut actions_requested = ahash::HashSet::default();
+        egui_winit::process_viewport_commands(
+            &self.egui_ctx,
+            &mut self.viewport_info,
+            root_commands,
+            &self.window,
+            &mut actions_requested,
+        );
+        let primitives = self.egui_ctx.tessellate(shapes, pixels_per_point);
         let size: [u32; 2] = self.window.inner_size().into();
         if size[0] == 0 || size[1] == 0 {
             return Ok(repaint_delay);
@@ -359,9 +389,9 @@ impl ShortcutWindow {
         self.painter.clear(size, crate::ui::canvas_clear_color());
         self.painter.paint_and_update_textures(
             size,
-            full_output.pixels_per_point,
+            pixels_per_point,
             &primitives,
-            &full_output.textures_delta,
+            &textures_delta,
         );
         self.surface
             .swap_buffers(&gl.context)
@@ -802,11 +832,19 @@ impl WinitApp {
             event_loop.system_theme(),
             Some(max_texture_side),
         );
+        let mut viewport_info = egui::ViewportInfo::default();
+        egui_winit::update_viewport_info(&mut viewport_info, &egui_ctx, &window, true);
         let _ = gl.context.make_current(&gl.surface);
+        // Showing the window only after its first frame left the editor
+        // permanently hidden on Windows: a hidden window does not receive the
+        // initial RedrawRequested reliably. Show it now; the first rendered
+        // frame still requests focus once real content has been painted.
+        window.set_visible(true);
         Ok(ShortcutWindow {
             window,
             egui_ctx,
             egui_state,
+            viewport_info,
             surface,
             painter,
             shown: false,
@@ -1567,6 +1605,31 @@ impl WinitApp {
         }
     }
 
+    /// A remote node may open calibration while this machine's main window is
+    /// hidden in the tray or minimized. No first overlay exists yet, so no
+    /// overlay window can draw the session: restore the main window once so
+    /// the next frame enters the calibration overlay path.
+    fn sync_calibration_entry(&mut self) {
+        if self.native_wayland || !self.overlays.is_empty() || !self.calibration_active() {
+            return;
+        }
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let hidden = window.is_visible() != Some(true);
+        let minimized = window.is_minimized().unwrap_or(false);
+        if hidden || minimized {
+            if hidden {
+                window.set_visible(true);
+            }
+            if minimized {
+                window.set_minimized(false);
+            }
+            window.request_redraw();
+            self.request_repaint();
+        }
+    }
+
     fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         let viewport_builder = egui::ViewportBuilder::default()
             .with_title("Limina")
@@ -2216,6 +2279,7 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.sync_shortcut_window(event_loop);
+        self.sync_calibration_entry();
         #[cfg(windows)]
         if self.overlays.is_empty() {
             self.sync_window_visibility();
@@ -2418,7 +2482,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     egui_ctx.options_mut(|options| {
         options.input_options.line_scroll_speed = LINE_SCROLL_SPEED;
     });
-    let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(Some(egui_ctx.clone())));
+    let wake_proxy = proxy.clone();
+    let repaint: Arc<Mutex<Option<crate::model::RepaintHandle>>> = Arc::new(Mutex::new(Some(
+        crate::model::RepaintHandle::new(egui_ctx.clone(), move || {
+            // The egui callback can be suppressed by its cached repaint
+            // delay while the main window is hidden. Wake the event loop
+            // directly so overlay-only frames and calibration reveal still run.
+            let _ = wake_proxy.send_event(ShellEvent::Repaint(Instant::now()));
+        }),
+    )));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

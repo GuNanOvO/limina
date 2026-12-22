@@ -1896,7 +1896,7 @@ fn apply_shortcut_footer_action(
     }
 }
 
-fn shortcut_title_bar(ui: &mut egui::Ui, ctx: &egui::Context, model: &mut Model) {
+fn shortcut_title_bar(ui: &mut egui::Ui, ctx: &egui::Context, model: &mut Model, maximized: bool) {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 36.0),
         egui::Sense::click_and_drag(),
@@ -1921,55 +1921,153 @@ fn shortcut_title_bar(ui: &mut egui::Ui, ctx: &egui::Context, model: &mut Model)
         galley,
         ink(),
     );
-    if response.drag_started() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-    }
-    let _ = response.on_hover_text(t(Key::SettingsShortcutChildWindow));
     let button = 36.0;
     let close_rect = egui::Rect::from_min_size(
         egui::pos2(rect.right() - button, rect.top()),
         egui::vec2(button, button),
     );
+    let maximize_rect = close_rect.translate(egui::vec2(-button, 0.0));
+    let minimize_rect = maximize_rect.translate(egui::vec2(-button, 0.0));
+    let controls_left = minimize_rect.left();
+    if response.drag_started()
+        && response
+            .interact_pointer_pos()
+            .is_none_or(|pos| pos.x < controls_left)
+    {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    let _ = response.on_hover_text(t(Key::SettingsShortcutChildWindow));
     let close = ui.interact(
         close_rect,
         egui::Id::new("shortcut-window-close"),
         egui::Sense::click(),
     );
+    let maximize = ui.interact(
+        maximize_rect,
+        egui::Id::new("shortcut-window-maximize"),
+        egui::Sense::click(),
+    );
+    let minimize = ui.interact(
+        minimize_rect,
+        egui::Id::new("shortcut-window-minimize"),
+        egui::Sense::click(),
+    );
     close.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t(Key::TitleWindowClose))
     });
+    maximize.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            t(if maximized {
+                Key::TitleWindowRestore
+            } else {
+                Key::TitleWindowMaximize
+            }),
+        )
+    });
+    minimize.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t(Key::TitleWindowMinimize))
+    });
+    let button_stroke = |response: &egui::Response| {
+        egui::Stroke::new(
+            1.5_f32,
+            if response.hovered() || response.has_focus() {
+                ink()
+            } else {
+                muted_tone()
+            },
+        )
+    };
+    if maximize.hovered() || maximize.has_focus() {
+        ui.painter()
+            .rect_filled(maximize_rect, RECT_RADIUS, hover_bg());
+    }
+    if minimize.hovered() || minimize.has_focus() {
+        ui.painter()
+            .rect_filled(minimize_rect, RECT_RADIUS, hover_bg());
+    }
     let active = close.hovered() || close.has_focus();
     if active {
         ui.painter()
             .rect_filled(close_rect, RECT_RADIUS, window_close_hover_bg());
     }
     paint_focus_ring(ui, &close);
-    let stroke = if active {
+    paint_focus_ring(ui, &maximize);
+    paint_focus_ring(ui, &minimize);
+    let close_stroke = if active {
         egui::Stroke::new(1.5_f32, on_window_close_hover())
     } else {
         egui::Stroke::new(1.5_f32, ink())
     };
-    let center = close_rect.center();
+    let close_center = close_rect.center();
     ui.painter().line_segment(
         [
-            egui::pos2(center.x - 5.0, center.y - 5.0),
-            egui::pos2(center.x + 5.0, center.y + 5.0),
+            egui::pos2(close_center.x - 5.0, close_center.y - 5.0),
+            egui::pos2(close_center.x + 5.0, close_center.y + 5.0),
         ],
-        stroke,
+        close_stroke,
     );
     ui.painter().line_segment(
         [
-            egui::pos2(center.x + 5.0, center.y - 5.0),
-            egui::pos2(center.x - 5.0, center.y + 5.0),
+            egui::pos2(close_center.x + 5.0, close_center.y - 5.0),
+            egui::pos2(close_center.x - 5.0, close_center.y + 5.0),
         ],
-        stroke,
+        close_stroke,
     );
-    if close.clicked()
-        || (close.has_focus()
-            && ui.input(|input| {
-                input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
-            }))
-    {
+    let maximize_center = maximize_rect.center();
+    if maximized {
+        let back = egui::Rect::from_min_size(
+            egui::pos2(maximize_center.x - 4.0, maximize_center.y - 5.0),
+            egui::vec2(7.0, 7.0),
+        );
+        let front = egui::Rect::from_min_size(
+            egui::pos2(maximize_center.x - 2.0, maximize_center.y - 2.0),
+            egui::vec2(7.0, 7.0),
+        );
+        ui.painter().rect_stroke(
+            back,
+            0.0,
+            button_stroke(&maximize),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().rect_stroke(
+            front,
+            0.0,
+            button_stroke(&maximize),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        let frame = egui::Rect::from_center_size(maximize_center, egui::vec2(9.0, 9.0));
+        ui.painter().rect_stroke(
+            frame,
+            0.0,
+            button_stroke(&maximize),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let minimize_center = minimize_rect.center();
+    ui.painter().line_segment(
+        [
+            egui::pos2(minimize_center.x - 5.0, minimize_center.y),
+            egui::pos2(minimize_center.x + 5.0, minimize_center.y),
+        ],
+        button_stroke(&minimize),
+    );
+    let activated = |response: &egui::Response| {
+        response.clicked()
+            || (response.has_focus()
+                && ui.input(|input| {
+                    input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
+                }))
+    };
+    if activated(&minimize) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+    if activated(&maximize) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+    if activated(&close) {
         cancel_shortcut_window(model);
     }
 }
@@ -1982,6 +2080,7 @@ pub(crate) fn shortcut_child_editor(
     actions: &UnboundedSender<Action>,
     modifier_mask: u8,
     focused: bool,
+    maximized: bool,
 ) {
     crate::platform::store_shortcut_modifier_mask(ctx, modifier_mask);
     egui::TopBottomPanel::top("shortcut-window-titlebar")
@@ -1992,7 +2091,7 @@ pub(crate) fn shortcut_child_editor(
                 .fill(topbar())
                 .inner_margin(egui::Margin::same(0)),
         )
-        .show(ctx, |ui| shortcut_title_bar(ui, ctx, model));
+        .show(ctx, |ui| shortcut_title_bar(ui, ctx, model, maximized));
     let footer = egui::TopBottomPanel::bottom("shortcut-window-footer")
         .show_separator_line(false)
         .frame(
@@ -2553,7 +2652,7 @@ mod tests {
                 )),
                 ..Default::default()
             },
-            |ctx| shortcut_child_editor(ctx, &mut model, &actions, 0, true),
+            |ctx| shortcut_child_editor(ctx, &mut model, &actions, 0, true, false),
         );
         crate::ui::assert_text_fits_horizontally(&output, "shortcut child 960x620");
         assert_eq!(

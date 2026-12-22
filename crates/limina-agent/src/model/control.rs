@@ -368,6 +368,31 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     #[test]
+    fn wake_notifies_event_loop_when_egui_callback_is_throttled() {
+        use std::sync::atomic::AtomicUsize;
+
+        let ctx = egui::Context::default();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let callback_count = Arc::clone(&callbacks);
+        ctx.set_request_repaint_callback(move |_| {
+            callback_count.fetch_add(1, Ordering::SeqCst);
+        });
+        // An immediate repaint requested during a pass leaves egui's cached
+        // delay at zero. A following zero-delay request is intentionally
+        // silent, which used to strand hidden-window calibration overlays.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| ctx.request_repaint());
+        let before = callbacks.load(Ordering::SeqCst);
+        let notified = Arc::new(AtomicUsize::new(0));
+        let notify_count = Arc::clone(&notified);
+        let handle = Arc::new(Mutex::new(Some(RepaintHandle::new(ctx, move || {
+            notify_count.fetch_add(1, Ordering::SeqCst);
+        }))));
+        wake(&handle, false);
+        assert_eq!(notified.load(Ordering::SeqCst), 1);
+        assert_eq!(callbacks.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
     fn reply_errors_drop_raw_english_details() {
         crate::i18n::set_lang(crate::i18n::Lang::Zh);
         for code in [
@@ -1188,42 +1213,76 @@ pub(super) async fn update_settings(
     }
 }
 
+/// Background repaint access to the UI thread.
+///
+/// The egui request-repaint callback is intentionally suppressed when a
+/// context already has an immediate repaint cached, which happens while the
+/// main window is hidden behind calibration overlays. Event-loop wakeups must
+/// therefore also send an unconditional user event.
+#[derive(Clone)]
+pub(crate) struct RepaintHandle {
+    ctx: egui::Context,
+    notify: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl RepaintHandle {
+    pub(crate) fn new(ctx: egui::Context, notify: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            ctx,
+            notify: Arc::new(notify),
+        }
+    }
+
+    fn request(&self) {
+        self.ctx.request_repaint();
+        (self.notify)();
+    }
+}
+
 /// Wake the window. `activate` is true only for an explicit reveal (tray
 /// click, second launch, navigation); background refreshes merely repaint so
 /// they never steal the user's focus.
-pub(super) fn wake(repaint: &Arc<Mutex<Option<egui::Context>>>, activate: bool) {
-    if let Ok(ctx) = repaint.lock()
-        && let Some(ctx) = ctx.as_ref()
+pub(super) fn wake(repaint: &Arc<Mutex<Option<RepaintHandle>>>, activate: bool) {
+    if let Ok(repaint) = repaint.lock()
+        && let Some(repaint) = repaint.as_ref()
     {
         if activate {
             // A window minimized with the title-bar button keeps
             // `model.visible == true`, so this is the only restore.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            repaint
+                .ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            repaint
+                .ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            repaint.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        ctx.request_repaint();
+        repaint.request();
     }
 }
 
 /// Unmap the toplevel for a tray hide. Linux previously relied on `wake`
 /// sending `Visible(false)`; that path is now explicit so a Hide does not
 /// degrade to a taskbar minimize with an unpainted restored window.
-pub(super) fn hide(repaint: &Arc<Mutex<Option<egui::Context>>>) {
-    if let Ok(ctx) = repaint.lock()
-        && let Some(ctx) = ctx.as_ref()
+pub(super) fn hide(repaint: &Arc<Mutex<Option<RepaintHandle>>>) {
+    if let Ok(repaint) = repaint.lock()
+        && let Some(repaint) = repaint.as_ref()
     {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        ctx.request_repaint();
+        repaint
+            .ctx
+            .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        repaint.request();
     }
 }
 
 /// Real taskbar minimize; hiding to the tray stays with `Action::Hide`.
-pub(super) fn minimize(repaint: &Arc<Mutex<Option<egui::Context>>>) {
-    if let Ok(ctx) = repaint.lock()
-        && let Some(ctx) = ctx.as_ref()
+pub(super) fn minimize(repaint: &Arc<Mutex<Option<RepaintHandle>>>) {
+    if let Ok(repaint) = repaint.lock()
+        && let Some(repaint) = repaint.as_ref()
     {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        ctx.request_repaint();
+        repaint
+            .ctx
+            .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        repaint.request();
     }
 }

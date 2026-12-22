@@ -15,6 +15,7 @@ use crate::platform::setup::SetupError;
 mod control;
 mod worker;
 
+pub(crate) use control::RepaintHandle;
 use control::*;
 pub use worker::worker;
 
