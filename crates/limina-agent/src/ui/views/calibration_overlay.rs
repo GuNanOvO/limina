@@ -1812,28 +1812,39 @@ fn active_ray_overlay(
         .and_then(|session| session.pointer.as_ref())?;
     let owner = parse_peer_id(&pointer.peer)?;
     let local = parse_peer_id(&model.server.status.local_peer_id)?;
-    let (x_norm, y_norm) = if owner == local
-        && active_draft_for_output(model, pointer.output).is_some()
-    {
-        clamp_pointer_to_active_draft(model, pointer.output, pointer.x_norm, pointer.y_norm)
-    } else {
-        clamp_pointer_to_session_draft(model, owner, pointer.output, pointer.x_norm, pointer.y_norm)
-    };
-    let active = limina_layout::ActivePointer {
-        owner_peer: owner,
-        owner_output: pointer.output,
-        x_norm,
-        y_norm,
-    };
-    let drafts = effective_ray_drafts(model);
-    let (edges, layouts) = active_pointer_layouts(model);
-    let rays =
-        limina_layout::screen_rays(&edges, &drafts, &layouts, &active, local, output.output.id);
     let owner_here = owner == local && pointer.output == output.output.id;
+    let rays = if owner_here {
+        limina_layout::ScreenRays {
+            horizontal: vec![pointer.y_norm],
+            vertical: vec![pointer.x_norm],
+        }
+    } else {
+        let (x_norm, y_norm) =
+            if owner == local && active_draft_for_output(model, pointer.output).is_some() {
+                clamp_pointer_to_active_draft(model, pointer.output, pointer.x_norm, pointer.y_norm)
+            } else {
+                clamp_pointer_to_session_draft(
+                    model,
+                    owner,
+                    pointer.output,
+                    pointer.x_norm,
+                    pointer.y_norm,
+                )
+            };
+        let active = limina_layout::ActivePointer {
+            owner_peer: owner,
+            owner_output: pointer.output,
+            x_norm,
+            y_norm,
+        };
+        let drafts = effective_ray_drafts(model);
+        let (edges, layouts) = active_pointer_layouts(model);
+        limina_layout::screen_rays(&edges, &drafts, &layouts, &active, local, output.output.id)
+    };
     let cursor = owner_here.then(|| {
         egui::pos2(
-            rect.left() + rect.width() * f32::from(x_norm) / 1000.0,
-            rect.top() + rect.height() * f32::from(y_norm) / 1000.0,
+            rect.left() + rect.width() * f32::from(pointer.x_norm) / 1000.0,
+            rect.top() + rect.height() * f32::from(pointer.y_norm) / 1000.0,
         )
     });
     Some(ActiveRayOverlay { rays, cursor })
@@ -3444,6 +3455,37 @@ mod tests {
             .position(|action| matches!(action, Action::CalibrationPointer { .. }))
             .expect("pending preview emits its paired pointer");
         assert!(draft_index < pointer_index);
+    }
+
+    #[test]
+    fn owner_pointer_indicator_keeps_following_outside_seam_range() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut model = model_with_session();
+        let local = limina_proto::PeerId([1; 16]);
+        let mut ranged = session_draft(&model);
+        ranged.u0 = 200;
+        ranged.u1 = 800;
+        let session = model.server.status.calibration_session.as_mut().unwrap();
+        session.drafts[0] = ranged;
+        session.pointer = Some(limina_ipc::CalibrationPointerView {
+            peer: peer_hex(local),
+            output: 0,
+            x_norm: 500,
+            y_norm: 50,
+            seq: 1,
+        });
+        sync_calibration_session(&mut model);
+        let output = calibration_outputs(&model)
+            .into_iter()
+            .next()
+            .expect("overlay output");
+        let overlay =
+            active_ray_overlay(screen, &model, &output).expect("owner pointer produces rays");
+        assert_eq!(overlay.rays.horizontal, vec![50]);
+        assert_eq!(overlay.rays.vertical, vec![500]);
+        assert_eq!(overlay.cursor, Some(egui::pos2(400.0, 30.0)));
     }
 
     #[test]
