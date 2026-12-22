@@ -758,6 +758,12 @@ pub(crate) fn status_detail_lines(status: &Status) -> Vec<String> {
         ),
         format!("admin windows: {}", status.allow_admin_windows),
     ];
+    if status.listen_port != 0 {
+        lines.push(format!("mesh port:   {}", status.listen_port));
+        if let Some(from) = status.port_fallback_from {
+            lines.push(format!("port fallback: {from} -> {}", status.listen_port));
+        }
+    }
     let local_outputs = output_summary_lines(status, &status.local_peer_id);
     if !local_outputs.is_empty() {
         let name = device_label(status, &status.local_peer_id);

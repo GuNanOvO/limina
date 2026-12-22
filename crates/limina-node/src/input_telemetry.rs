@@ -22,14 +22,19 @@ pub(crate) struct InputTelemetry {
     pub(crate) service_mode: bool,
     pub(crate) sas_armed: HashSet<PeerId>,
     pub(crate) lock_armed: HashSet<PeerId>,
-    pub(crate) seq_awaiting_session: bool,
     /// Highest mesh session generation currently accepted; events from older
     /// sessions are stale and ignored.
     pub(crate) mesh_generation: u64,
-    /// Local helper batches never share the mesh nonce sequence.
+    /// Highest accepted session generation per peer; stale old-session events
+    /// are dropped after deterministic replacement.
+    pub(crate) peer_generations: HashMap<PeerId, u64>,
+    /// Local helper batches never share the mesh sequence namespace.
     pub(crate) local_seq: u64,
-    /// Local physical input that arrived while mesh forwarding was rotating.
-    pub(crate) rotation_buffer: Vec<InputEvent>,
+    /// Lease epoch that owns `Runtime::seq` (discrete Lane 1 sequences).
+    pub(crate) outbound_seq_epoch: Option<u64>,
+    /// Independent Lane 0 pointer sequence and its lease epoch.
+    pub(crate) pointer_seq: u64,
+    pub(crate) pointer_seq_epoch: Option<u64>,
     pub(crate) high_res_timer: Option<HighResTimerGuard>,
 }
 

@@ -404,7 +404,7 @@ fn default_pair_address(address: &str) -> Result<String, String> {
         };
         let rest = &address[close + 1..];
         if rest.is_empty() {
-            return Ok(format!("{address}:7382"));
+            return Ok(format!("{address}:29382"));
         }
         if let Some(port) = rest.strip_prefix(':')
             && !port.is_empty()
@@ -418,7 +418,7 @@ fn default_pair_address(address: &str) -> Result<String, String> {
     }
     let colon_count = address.matches(':').count();
     if colon_count == 0 {
-        return Ok(format!("{address}:7382"));
+        return Ok(format!("{address}:29382"));
     }
     if colon_count == 1 {
         let (host, port) = address.rsplit_once(':').expect("single colon");
@@ -432,7 +432,7 @@ fn default_pair_address(address: &str) -> Result<String, String> {
             "invalid pairing address {address:?}: port must be numeric"
         ));
     }
-    Ok(format!("[{address}]:7382"))
+    Ok(format!("[{address}]:29382"))
 }
 
 fn resolve_pair_code(code: Option<String>, code_stdin: bool) -> Result<String, String> {
@@ -920,7 +920,7 @@ mod tests {
         assert_eq!(
             resolve_pair_join(address, join_code, flag_connect, flag_code, code_stdin)
                 .expect("positional join"),
-            ("192.0.2.20:7382".to_owned(), "12345678".to_owned())
+            ("192.0.2.20:29382".to_owned(), "12345678".to_owned())
         );
 
         let CommandLine::Pair {
@@ -965,11 +965,11 @@ mod tests {
 
         assert_eq!(
             default_pair_address("192.0.2.20").expect("host default port"),
-            "192.0.2.20:7382"
+            "192.0.2.20:29382"
         );
         assert_eq!(
             default_pair_address("[::1]").expect("ipv6 default port"),
-            "[::1]:7382"
+            "[::1]:29382"
         );
         assert_eq!(
             default_pair_address("[::1]:9999").expect("ipv6 explicit port"),
@@ -986,7 +986,7 @@ mod tests {
                 "limina",
                 "pair",
                 "--connect",
-                "192.0.2.20:7382",
+                "192.0.2.20:29382",
                 "--code",
                 "12345678",
             ],
@@ -1004,7 +1004,7 @@ mod tests {
         let network_id = "0123456789abcdef0123456789abcdef";
         let session_id = "fedcba9876543210fedcba9876543210";
         let mut announcement =
-            limina_discovery::Announcement::node(peer(2), "desk", 7381).with_pair_port(7382);
+            limina_discovery::Announcement::node(peer(2), "desk", 29381).with_pair_port(29382);
         announcement.pairing_active = true;
         announcement.pairing_expires_in_secs = Some(30);
         announcement.pairing_session_id = Some(session_id.to_owned());
@@ -1012,7 +1012,7 @@ mod tests {
         announcement.network_name = Some("home".to_owned());
         let peers = vec![Discovered {
             announcement,
-            address: "192.0.2.20:7384".parse().expect("address"),
+            address: "192.0.2.20:29383".parse().expect("address"),
         }];
         let candidates = pairing_candidates(&peers);
         let candidate = &candidates[0];
@@ -1030,7 +1030,7 @@ mod tests {
         assert_eq!(
             command,
             Command::PairConnect {
-                connect: "192.0.2.20:7382".to_owned(),
+                connect: "192.0.2.20:29382".to_owned(),
                 code: "12345678".to_owned(),
                 name: None,
                 expected_peer_id: Some(peer(2)),
@@ -1047,13 +1047,13 @@ mod tests {
         let network_id = "0123456789abcdef0123456789abcdef";
         let session_id = "fedcba9876543210fedcba9876543210";
         let mut announcement =
-            limina_discovery::Announcement::node(peer(2), "desk", 7381).with_pair_port(7382);
+            limina_discovery::Announcement::node(peer(2), "desk", 29381).with_pair_port(29382);
         announcement.pairing_active = true;
         announcement.pairing_session_id = Some(session_id.to_owned());
         announcement.network_id = Some(network_id.to_owned());
         let peers = vec![Discovered {
             announcement,
-            address: "192.0.2.20:7384".parse().expect("address"),
+            address: "192.0.2.20:29383".parse().expect("address"),
         }];
         let candidate = pairing_candidates(&peers).remove(0);
 
@@ -1071,7 +1071,7 @@ mod tests {
         assert_eq!(
             auto,
             Command::PairConnect {
-                connect: "192.0.2.20:7382".to_owned(),
+                connect: "192.0.2.20:29382".to_owned(),
                 code: "12345678".to_owned(),
                 name: Some("laptop".to_owned()),
                 expected_peer_id: Some(peer(2)),
@@ -1081,7 +1081,7 @@ mod tests {
         );
 
         let explicit = build_pair_connect_request(
-            "192.0.2.30:7382".to_owned(),
+            "192.0.2.30:29382".to_owned(),
             "12345678".to_owned(),
             None,
             PairConnectOptions {
@@ -1097,7 +1097,7 @@ mod tests {
         assert_eq!(
             explicit,
             Command::PairConnect {
-                connect: "192.0.2.30:7382".to_owned(),
+                connect: "192.0.2.30:29382".to_owned(),
                 code: "12345678".to_owned(),
                 name: None,
                 expected_peer_id: Some(peer(3)),
@@ -1109,7 +1109,7 @@ mod tests {
         );
 
         let missing_network = build_pair_connect_request(
-            "192.0.2.30:7382".to_owned(),
+            "192.0.2.30:29382".to_owned(),
             "12345678".to_owned(),
             None,
             PairConnectOptions {
@@ -1122,7 +1122,7 @@ mod tests {
         assert!(missing_network.contains("--network-id"));
 
         let missing_name = build_pair_connect_request(
-            "192.0.2.30:7382".to_owned(),
+            "192.0.2.30:29382".to_owned(),
             "12345678".to_owned(),
             None,
             PairConnectOptions {
@@ -1135,7 +1135,7 @@ mod tests {
         assert!(missing_name.contains("--network-name"));
 
         let created = build_pair_connect_request(
-            "192.0.2.30:7382".to_owned(),
+            "192.0.2.30:29382".to_owned(),
             "12345678".to_owned(),
             None,
             PairConnectOptions {
@@ -1149,7 +1149,7 @@ mod tests {
         assert_eq!(
             created,
             Command::PairConnect {
-                connect: "192.0.2.30:7382".to_owned(),
+                connect: "192.0.2.30:29382".to_owned(),
                 code: "12345678".to_owned(),
                 name: None,
                 expected_peer_id: None,
@@ -1172,36 +1172,36 @@ mod tests {
             (Some("192.0.2.20".to_owned()), None)
         );
         let mut first =
-            limina_discovery::Announcement::node(peer(2), "desk", 7381).with_pair_port(7382);
+            limina_discovery::Announcement::node(peer(2), "desk", 29381).with_pair_port(29382);
         first.pairing_active = true;
         first.pairing_expires_in_secs = Some(30);
         let mut second =
-            limina_discovery::Announcement::node(peer(3), "tablet", 7381).with_pair_port(7383);
+            limina_discovery::Announcement::node(peer(3), "tablet", 29381).with_pair_port(7383);
         second.pairing_active = true;
         second.pairing_expires_in_secs = Some(30);
         let peers = vec![
             Discovered {
                 announcement: first.clone(),
-                address: "192.0.2.20:7384".parse().expect("address"),
+                address: "192.0.2.20:29383".parse().expect("address"),
             },
             Discovered {
                 announcement: first,
-                address: "198.51.100.20:7384".parse().expect("duplicate address"),
+                address: "198.51.100.20:29383".parse().expect("duplicate address"),
             },
             Discovered {
                 announcement: second,
-                address: "192.0.2.21:7384".parse().expect("address"),
+                address: "192.0.2.21:29383".parse().expect("address"),
             },
         ];
         let candidates = pairing_candidates(&peers);
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].name, "desk");
-        assert_eq!(candidates[0].address, "192.0.2.20:7382".parse().unwrap());
+        assert_eq!(candidates[0].address, "192.0.2.20:29382".parse().unwrap());
         assert_eq!(
             choose_pairing_candidate(&candidates[..1], None)
                 .expect("unique")
                 .address,
-            "192.0.2.20:7382".parse().unwrap()
+            "192.0.2.20:29382".parse().unwrap()
         );
         let err = choose_pairing_candidate(&candidates, None).expect_err("multiple");
         assert!(err.contains("desk"));
@@ -1228,7 +1228,7 @@ mod tests {
             Some(Status {
                 pairing: Some(PairingInfo {
                     code: "12345678".to_owned(),
-                    address: "127.0.0.1:7382".to_owned(),
+                    address: "127.0.0.1:29382".to_owned(),
                     network_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
                     network_name: Some("home".to_owned()),
                     expires_at_unix_ms: None,
@@ -1240,7 +1240,7 @@ mod tests {
         );
         let lines = pair_start_lines(&reply).expect("pairing lines");
         assert!(lines.iter().any(|line| line.contains("12345678")));
-        assert!(lines.iter().any(|line| line.contains("127.0.0.1:7382")));
+        assert!(lines.iter().any(|line| line.contains("127.0.0.1:29382")));
         assert!(
             lines
                 .iter()
@@ -1256,7 +1256,7 @@ mod tests {
             Some(Status {
                 pairing: Some(PairingInfo {
                     code: "12345678".to_owned(),
-                    address: "0.0.0.0:7382".to_owned(),
+                    address: "0.0.0.0:29382".to_owned(),
                     network_id: None,
                     network_name: Some("New network".to_owned()),
                     expires_at_unix_ms: None,
@@ -1279,7 +1279,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line == "local address: 192.0.2.50:7382")
+                .any(|line| line == "local address: 192.0.2.50:29382")
         );
         assert!(
             lines
@@ -1321,7 +1321,7 @@ mod tests {
             Some(Status {
                 pairing: Some(PairingInfo {
                     code: "12345678".to_owned(),
-                    address: "[::]:7382".to_owned(),
+                    address: "[::]:29382".to_owned(),
                     network_id: None,
                     network_name: None,
                     expires_at_unix_ms: None,
@@ -1344,7 +1344,7 @@ mod tests {
         assert!(
             ipv6_lines
                 .iter()
-                .any(|line| line == "local address: [2001:db8::1]:7382")
+                .any(|line| line == "local address: [2001:db8::1]:29382")
         );
         assert!(
             ipv6_lines
@@ -1360,12 +1360,12 @@ mod tests {
             "message": "pairing code 12345678",
             "status": {
                 "pairing_active": true,
-                "pairing": { "code": "12345678", "address": "127.0.0.1:7382" }
+                "pairing": { "code": "12345678", "address": "127.0.0.1:29382" }
             }
         });
         let pairing = Some(PairingInfo {
             code: "12345678".to_owned(),
-            address: "127.0.0.1:7382".to_owned(),
+            address: "127.0.0.1:29382".to_owned(),
             network_id: None,
             network_name: None,
             expires_at_unix_ms: None,

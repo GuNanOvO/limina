@@ -61,7 +61,7 @@ SEAT="${LIMINA_SEAT:-seat0}"
 
 # This build has no controller/controlled role. Every node uses the same
 # symmetric mesh configuration; peers are added later through pairing.
-ARGS="--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery"
+ARGS="--listen [::]:29381 --pair-listen 0.0.0.0:29382 --discovery"
 ENV_FILE=/etc/limina/limina.env
 
 install -d -m755 /etc/limina

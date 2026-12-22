@@ -5,19 +5,18 @@ use clap::Parser;
 #[derive(Debug, Parser)]
 #[command(name = "liminad", version = env!("LIMINA_VERSION_DISPLAY"), about = "Limina device service")]
 pub(crate) struct Args {
-    /// Network listener address.
-    #[arg(long, default_value = "0.0.0.0:7381")]
+    /// Network QUIC listener address (UDP). Defaults to dual-stack `[::]:29381`
+    /// with automatic fallback to `29384..=29390` and `:0` when unavailable.
+    #[arg(long, default_value = "[::]:29381")]
     pub(crate) listen: String,
-    /// Pairing listener address.
-    #[arg(long, default_value = "0.0.0.0:7382")]
+    /// Pairing listener address (TCP). Defaults to port `29382` with automatic
+    /// fallback to `29384..=29390` and `:0` when unavailable.
+    #[arg(long, default_value = "0.0.0.0:29382")]
     pub(crate) pair_listen: String,
-    /// Authenticated pointer-only UDP fast path bind port. 0 disables it.
-    #[arg(long, default_value_t = limina_mesh::POINTER_UDP_PORT)]
-    pub(crate) udp_port: u16,
-    /// Port advertised to other devices when the UDP bind is behind NAT or
-    /// port forwarding. Defaults to the bound port.
+    /// Port advertised to other devices when the QUIC bind is behind NAT or
+    /// port forwarding. Defaults to the actual bound port.
     #[arg(long)]
-    pub(crate) udp_advertise_port: Option<u16>,
+    pub(crate) advertise_port: Option<u16>,
     /// Directory for persistent configuration (defaults to the user config directory).
     #[arg(long)]
     pub(crate) config_dir: Option<PathBuf>,
@@ -60,7 +59,7 @@ pub(crate) struct Args {
     /// Stable display name used by discovery and pairing.
     #[arg(long)]
     pub(crate) name: Option<String>,
-    /// Answer UDP discovery queries on port 7384.
+    /// Answer UDP discovery queries on port 29383.
     #[arg(long)]
     pub(crate) discovery: bool,
     /// Enable clipboard sharing with other paired devices. Off by default.

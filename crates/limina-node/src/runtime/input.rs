@@ -372,37 +372,22 @@ async fn send_default_remote_sas(runtime: &mut Runtime) {
     }
 }
 
-/// Stop well before `u64::MAX` so the sender can renegotiate the mesh session
-/// (rotating UDP keys) instead of ever wrapping a sequence or reusing a nonce.
-pub(super) const INPUT_SEQ_SAFETY_LIMIT: u64 = u64::MAX - 1024;
-const ROTATION_BUFFER_LIMIT: usize = 8192;
-
-pub(super) fn next_input_sequence(runtime: &mut Runtime) -> Option<u64> {
-    if runtime.seq >= INPUT_SEQ_SAFETY_LIMIT {
-        return None;
+pub(super) fn next_input_sequence(runtime: &mut Runtime, epoch: u64) -> u64 {
+    if runtime.input_telemetry.outbound_seq_epoch != Some(epoch) {
+        runtime.input_telemetry.outbound_seq_epoch = Some(epoch);
+        runtime.seq = 0;
     }
-    runtime.seq += 1;
-    Some(runtime.seq)
+    runtime.seq = runtime.seq.saturating_add(1);
+    runtime.seq
 }
 
-/// Enter mesh input rotation: clean local session state while the old
-/// sessions can still receive lease releases, then ask the mesh for a
-/// rotation barrier. The sequence restarts only when the barrier confirms all
-/// pre-rotation sessions stopped.
-pub(super) async fn begin_input_sequence_rotation(runtime: &mut Runtime) {
-    if runtime.input_telemetry.seq_awaiting_session {
-        return;
+pub(super) fn next_pointer_sequence(runtime: &mut Runtime, epoch: u64) -> u64 {
+    if runtime.input_telemetry.pointer_seq_epoch != Some(epoch) {
+        runtime.input_telemetry.pointer_seq_epoch = Some(epoch);
+        runtime.input_telemetry.pointer_seq = 0;
     }
-    runtime.input_telemetry.seq_awaiting_session = true;
-    runtime.pending_input_ack = None;
-    tracing::warn!(
-        target: "limina_node::runtime",
-        seq = runtime.seq,
-        "input sequence reached the safety limit; rotating mesh sessions"
-    );
-    super::network::prepare_mesh_reconnect(runtime).await;
-    let generation = runtime.mesh.rotate_sessions();
-    runtime.input_telemetry.mesh_generation = generation;
+    runtime.input_telemetry.pointer_seq = runtime.input_telemetry.pointer_seq.saturating_add(1);
+    runtime.input_telemetry.pointer_seq
 }
 
 fn next_local_sequence(runtime: &mut Runtime) -> u64 {
@@ -421,99 +406,6 @@ pub(super) async fn send_local_helper_batch(runtime: &mut Runtime, events: Vec<I
         }),
     )
     .await;
-}
-
-fn buffer_rotation_events(runtime: &mut Runtime, events: Vec<InputEvent>) {
-    let room = ROTATION_BUFFER_LIMIT.saturating_sub(runtime.input_telemetry.rotation_buffer.len());
-    runtime
-        .input_telemetry
-        .rotation_buffer
-        .extend(events.into_iter().take(room));
-}
-
-async fn flush_rotation_buffer(runtime: &mut Runtime) {
-    let buffered = std::mem::take(&mut runtime.input_telemetry.rotation_buffer);
-    if buffered.is_empty() {
-        return;
-    }
-    let outbound = runtime
-        .outbound_active()
-        .filter(|lease| runtime.network.connected.contains(&lease.target));
-    let Some(lease) = outbound else {
-        send_local_helper_batch(runtime, buffered).await;
-        return;
-    };
-    let mut frame = Vec::new();
-    for event in buffered {
-        let frame_end = event.kind == 0 && event.code == 0;
-        frame.push(event);
-        if frame_end || frame.len() >= 512 {
-            send_outbound_mesh_events(
-                runtime,
-                lease.target,
-                lease.epoch,
-                std::mem::take(&mut frame),
-            )
-            .await;
-        }
-    }
-    if !frame.is_empty() {
-        send_outbound_mesh_events(runtime, lease.target, lease.epoch, frame).await;
-    }
-}
-
-async fn send_outbound_mesh_events(
-    runtime: &mut Runtime,
-    target: PeerId,
-    epoch: u64,
-    events: Vec<InputEvent>,
-) {
-    let Some(seq) = next_input_sequence(runtime) else {
-        return;
-    };
-    let pointer_only = pointer_only_events(&events);
-    if !pointer_only && !events.is_empty() {
-        runtime.note_outbound_input(target, epoch, seq);
-    }
-    if pointer_only {
-        runtime
-            .mesh
-            .send_pointer(
-                target,
-                InputBatch {
-                    epoch: epoch as u32,
-                    seq,
-                    events,
-                },
-            )
-            .await;
-    } else {
-        runtime
-            .mesh
-            .send(
-                target,
-                MeshMessage::Input {
-                    source: hex(&runtime.local.0),
-                    epoch: epoch as u32,
-                    seq,
-                    events,
-                },
-            )
-            .await;
-    }
-}
-
-/// Called only when the mesh rotation barrier confirms every session older
-/// than `generation` has stopped; a fresh TLS session then owns a fresh UDP
-/// key so sequence 1 cannot reuse an old nonce.
-pub(super) async fn complete_input_sequence_renegotiation(runtime: &mut Runtime, generation: u64) {
-    if runtime.input_telemetry.seq_awaiting_session
-        && runtime.input_telemetry.mesh_generation == generation
-    {
-        runtime.input_telemetry.seq_awaiting_session = false;
-        runtime.seq = 0;
-        flush_rotation_buffer(runtime).await;
-    }
 }
 
 fn absolute_warp_for(
@@ -1688,22 +1580,12 @@ impl Runtime {
                 // zero coalescing wait for the discrete input itself.
                 self.flush_outbound_pointer(true, target, lease_epoch).await;
             }
-            if self.input_telemetry.seq_awaiting_session {
-                buffer_rotation_events(self, events);
-                return;
-            }
             if pointer_only {
                 self.queue_outbound_pointer(target, lease_epoch, &events)
                     .await;
                 return;
             }
-            let Some(seq) = next_input_sequence(self) else {
-                begin_input_sequence_rotation(self).await;
-                // Rotation cleanup released the lease; consume this frame
-                // locally rather than dropping physical input.
-                send_local_helper_batch(self, events).await;
-                return;
-            };
+            let seq = next_input_sequence(self, lease_epoch);
             if !events.is_empty() {
                 self.note_outbound_input(target, lease_epoch, seq);
             }
@@ -1765,17 +1647,7 @@ impl Runtime {
             }
             return;
         };
-        if self.input_telemetry.seq_awaiting_session {
-            buffer_rotation_events(self, events);
-            self.input_telemetry.pointer_owner = None;
-            return;
-        }
-        let Some(seq) = next_input_sequence(self) else {
-            begin_input_sequence_rotation(self).await;
-            buffer_rotation_events(self, events);
-            self.input_telemetry.pointer_owner = None;
-            return;
-        };
+        let seq = next_pointer_sequence(self, epoch);
         self.mesh
             .send_pointer(
                 target,

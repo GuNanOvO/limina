@@ -414,6 +414,19 @@ impl DiscreteReorderBuffer {
         self.buffered.clear();
     }
 
+    /// Begin an epoch at an explicit first expected sequence. Used when a
+    /// fresh authenticated session carries an already-active lease whose
+    /// sender sequence continued across connection replacement.
+    pub fn start_epoch_at(&mut self, epoch: u64, next_expected: u64) -> WireResult<()> {
+        if next_expected == 0 {
+            return Err(WireReject::InvalidMessage("zero discrete sequence"));
+        }
+        self.active_epoch = Some(epoch);
+        self.next_expected = next_expected;
+        self.buffered.clear();
+        Ok(())
+    }
+
     pub fn invalidate_epoch(&mut self) {
         self.active_epoch = None;
         self.next_expected = 1;

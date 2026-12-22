@@ -1519,7 +1519,7 @@ pub fn topology_edit_action(
     }
 }
 
-pub const DEFAULT_PAIR_PORT: u16 = 7382;
+pub const DEFAULT_PAIR_PORT: u16 = 29382;
 pub(crate) const PAIRING_CODE_TTL_MS: u64 = 120_000;
 
 pub fn pairing_peer_address(peer: &limina_discovery::Discovered) -> String {
@@ -4172,28 +4172,29 @@ mod tests {
         pairing_active: bool,
         expires: Option<u64>,
     ) -> limina_discovery::Discovered {
-        let mut announcement = limina_discovery::Announcement::node(PeerId([byte; 16]), name, 7381)
-            .with_pair_port(pair_port)
-            .with_network(
-                network.map(|(id, _)| id.to_owned()),
-                network.map(|(_, name)| name.to_owned()),
-            );
+        let mut announcement =
+            limina_discovery::Announcement::node(PeerId([byte; 16]), name, 29381)
+                .with_pair_port(pair_port)
+                .with_network(
+                    network.map(|(id, _)| id.to_owned()),
+                    network.map(|(_, name)| name.to_owned()),
+                );
         announcement.pairing_active = pairing_active;
         announcement.pairing_session_id = pairing_active.then(|| format!("{:032x}", byte as u64));
         announcement.pairing_expires_in_secs = expires;
         limina_discovery::Discovered {
             announcement,
-            address: std::net::SocketAddr::from((ip, 7381)),
+            address: std::net::SocketAddr::from((ip, 29381)),
         }
     }
 
     #[test]
     fn pairing_address_defaults_port_for_hosts_and_ipv6() {
         assert_eq!(normalize_pairing_address(""), "");
-        assert_eq!(normalize_pairing_address("192.0.2.10"), "192.0.2.10:7382");
+        assert_eq!(normalize_pairing_address("192.0.2.10"), "192.0.2.10:29382");
         assert_eq!(
             normalize_pairing_address("desk.example"),
-            "desk.example:7382"
+            "desk.example:29382"
         );
         assert_eq!(
             normalize_pairing_address("192.0.2.10:7420"),
@@ -4201,11 +4202,11 @@ mod tests {
         );
         assert_eq!(
             normalize_pairing_address("2001:db8::1"),
-            "[2001:db8::1]:7382"
+            "[2001:db8::1]:29382"
         );
         assert_eq!(
             normalize_pairing_address("[2001:db8::1]"),
-            "[2001:db8::1]:7382"
+            "[2001:db8::1]:29382"
         );
         assert_eq!(
             normalize_pairing_address("[2001:db8::1]:7420"),
@@ -4218,13 +4219,13 @@ mod tests {
         let mut model = Model::default();
         model.server.status.local_peer_id = peer_hex(PeerId([1; 16]));
         let peers = vec![
-            test_discovered_peer(1, "Local", [192, 0, 2, 1], 7382, None, true, Some(60)),
-            test_discovered_peer(2, "Hidden", [192, 0, 2, 2], 7382, None, false, Some(60)),
+            test_discovered_peer(1, "Local", [192, 0, 2, 1], 29382, None, true, Some(60)),
+            test_discovered_peer(2, "Hidden", [192, 0, 2, 2], 29382, None, false, Some(60)),
             test_discovered_peer(
                 3,
                 "ThinkPad",
                 [192, 0, 2, 10],
-                7382,
+                29382,
                 Some(("net-office", "Office")),
                 true,
                 Some(60),
@@ -4233,24 +4234,24 @@ mod tests {
                 3,
                 "ThinkPad",
                 [192, 0, 2, 11],
-                7382,
+                29382,
                 Some(("net-office", "Office")),
                 true,
                 Some(60),
             ),
-            test_discovered_peer(4, "Expired", [192, 0, 2, 20], 7382, None, true, Some(0)),
+            test_discovered_peer(4, "Expired", [192, 0, 2, 20], 29382, None, true, Some(0)),
         ];
         update_pairing_discovered(&mut model, peers);
         assert_eq!(model.discovered.len(), 1);
         assert_eq!(model.discovered[0].announcement.name, "ThinkPad");
-        assert_eq!(model.address, "192.0.2.10:7382");
+        assert_eq!(model.address, "192.0.2.10:29382");
         assert_eq!(
             model.pairing_auto_address.as_deref(),
-            Some("192.0.2.10:7382")
+            Some("192.0.2.10:29382")
         );
 
         let mut manual = Model {
-            address: "198.51.100.20:7382".to_owned(),
+            address: "198.51.100.20:29382".to_owned(),
             ..Default::default()
         };
         update_pairing_discovered(
@@ -4259,20 +4260,20 @@ mod tests {
                 3,
                 "ThinkPad",
                 [192, 0, 2, 10],
-                7382,
+                29382,
                 None,
                 true,
                 Some(60),
             )],
         );
-        assert_eq!(manual.address, "198.51.100.20:7382");
+        assert_eq!(manual.address, "198.51.100.20:29382");
         assert!(manual.pairing_auto_address.is_none());
 
         update_pairing_discovered(
             &mut model,
             vec![
-                test_discovered_peer(3, "ThinkPad", [192, 0, 2, 10], 7382, None, true, Some(60)),
-                test_discovered_peer(4, "Laptop", [192, 0, 2, 20], 7382, None, true, Some(60)),
+                test_discovered_peer(3, "ThinkPad", [192, 0, 2, 10], 29382, None, true, Some(60)),
+                test_discovered_peer(4, "Laptop", [192, 0, 2, 20], 29382, None, true, Some(60)),
             ],
         );
         assert_eq!(model.discovered.len(), 2);
@@ -4288,14 +4289,14 @@ mod tests {
         };
         merge_pairing_discovered(
             &mut model,
-            test_discovered_peer(3, "ThinkPad", [192, 0, 2, 10], 7382, None, true, Some(60)),
+            test_discovered_peer(3, "ThinkPad", [192, 0, 2, 10], 29382, None, true, Some(60)),
         );
         assert_eq!(model.discovered.len(), 1);
         assert!(!model.discovery_completed);
-        assert_eq!(model.address, "192.0.2.10:7382");
+        assert_eq!(model.address, "192.0.2.10:29382");
         merge_pairing_discovered(
             &mut model,
-            test_discovered_peer(4, "Laptop", [192, 0, 2, 20], 7382, None, true, Some(60)),
+            test_discovered_peer(4, "Laptop", [192, 0, 2, 20], 29382, None, true, Some(60)),
         );
         assert_eq!(model.discovered.len(), 2);
         assert!(!model.discovery_completed);
@@ -4335,7 +4336,7 @@ mod tests {
                 3,
                 "ThinkPad",
                 [192, 0, 2, 10],
-                7382,
+                29382,
                 Some(("net-office", "Office")),
                 true,
                 Some(60),
@@ -4403,9 +4404,9 @@ mod tests {
             announcement: limina_discovery::Announcement::node(
                 limina_proto::PeerId([2; 16]),
                 "Laptop",
-                7381,
+                29381,
             ),
-            address: "192.0.2.20:7381".parse().expect("address"),
+            address: "192.0.2.20:29381".parse().expect("address"),
         }];
         reset_discovery(&mut model);
         assert!(!model.discovery_busy);
@@ -4413,7 +4414,7 @@ mod tests {
         assert!(model.discovered.is_empty());
 
         assert!(action_clears_notice(&Action::Submit {
-            address: "host:7382".to_owned(),
+            address: "host:29382".to_owned(),
             code: "12345678".to_owned(),
         }));
         assert!(action_clears_notice(&Action::PairingBack));
@@ -5191,7 +5192,7 @@ mod tests {
         let mut model = Model {
             pairing: Some(PairingInfo {
                 code: "12345678".to_owned(),
-                address: "127.0.0.1:7382".to_owned(),
+                address: "127.0.0.1:29382".to_owned(),
                 network_id: None,
                 network_name: None,
                 expires_at_unix_ms: None,
@@ -5210,7 +5211,7 @@ mod tests {
                     pairing_active: true,
                     pairing: Some(PairingInfo {
                         code: "87654321".to_owned(),
-                        address: "127.0.0.1:7382".to_owned(),
+                        address: "127.0.0.1:29382".to_owned(),
                         network_id: None,
                         network_name: None,
                         expires_at_unix_ms: None,
@@ -5337,11 +5338,11 @@ mod tests {
         let mut model = Model::default();
         model.server.status = status;
         let mut announcement =
-            limina_discovery::Announcement::new(limina_proto::PeerId([0x0a; 16]), "office", 7381);
+            limina_discovery::Announcement::new(limina_proto::PeerId([0x0a; 16]), "office", 29381);
         announcement.network_id = Some("office".to_owned());
         model.commute_discovered.push(limina_discovery::Discovered {
             announcement,
-            address: "192.0.2.10:7381".parse().expect("addr"),
+            address: "192.0.2.10:29381".parse().expect("addr"),
         });
         let (id, name, signature) = commute_candidate(&model).expect("candidate");
         assert_eq!(id, "office");

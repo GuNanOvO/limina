@@ -436,7 +436,6 @@ mod tests {
             "__inactive__".to_owned(),
             store,
             "127.0.0.1:0".parse().expect("listen address"),
-            0,
             None,
             mesh_tx,
         )

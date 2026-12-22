@@ -180,7 +180,7 @@ fn pair_start_status() -> Status {
     status.pairing_result = None;
     status.pairing = Some(PairingInfo {
         code: "12345678".to_owned(),
-        address: "127.0.0.1:7382".to_owned(),
+        address: "127.0.0.1:29382".to_owned(),
         network_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
         network_name: Some("Home".to_owned()),
         expires_at_unix_ms: None,

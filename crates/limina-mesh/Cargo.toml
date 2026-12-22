@@ -7,12 +7,11 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+bytes = "1"
 limina-config = { path = "../limina-config" }
-limina-proto = { path = "../limina-proto" }
+limina-proto = { path = "../limina-proto", features = ["wire"] }
 limina-tls = { path = "../limina-tls" }
-chacha20poly1305.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+quinn.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 socket2.workspace = true

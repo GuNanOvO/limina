@@ -112,7 +112,7 @@ mod tests {
             "--exclude-interface",
             "eth1",
             "--target",
-            "192.0.2.10:7384",
+            "192.0.2.10:29383",
         ]);
         assert!(matches!(
             command,
@@ -124,7 +124,7 @@ mod tests {
                 json: false,
             } if interface == vec!["tailscale*".to_owned(), "eth0".to_owned()]
                 && exclude_interface == vec!["eth1".to_owned()]
-                && target == Some(SocketAddr::from(([192, 0, 2, 10], 7384)))
+                && target == Some(SocketAddr::from(([192, 0, 2, 10], 29383)))
         ));
     }
 
@@ -144,18 +144,18 @@ mod tests {
 
     #[test]
     fn discover_lines_put_name_first_and_short_id_last() {
-        let announcement = limina_discovery::Announcement::node(peer(2), "desk", 7381)
-            .with_pair_port(7382)
+        let announcement = limina_discovery::Announcement::node(peer(2), "desk", 29381)
+            .with_pair_port(29382)
             .with_network(Some("0123456789abcdef0123456789abcdef"), Some("Home"));
         let discovered = limina_discovery::Discovered {
             announcement,
-            address: "192.0.2.20:7381".parse().expect("discovery address"),
+            address: "192.0.2.20:29381".parse().expect("discovery address"),
         };
         let lines = discover_lines(&[discovered]);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("desk"));
-        assert!(lines[0].contains("192.0.2.20:7381"));
-        assert!(lines[0].contains("pair 192.0.2.20:7382"));
+        assert!(lines[0].contains("192.0.2.20:29381"));
+        assert!(lines[0].contains("pair 192.0.2.20:29382"));
         assert!(lines[0].contains("network Home"));
         let full_id = crate::support::hex(&peer(2).0);
         assert!(lines[0].ends_with(&crate::support::short_id(&full_id)));
@@ -172,19 +172,19 @@ mod tests {
 
     #[test]
     fn discover_json_value_serializes_peers_without_loss() {
-        let announcement = limina_discovery::Announcement::node(peer(2), "desk", 7381)
-            .with_pair_port(7382)
+        let announcement = limina_discovery::Announcement::node(peer(2), "desk", 29381)
+            .with_pair_port(29382)
             .with_network(Some("0123456789abcdef0123456789abcdef"), Some("Home"));
         let discovered = limina_discovery::Discovered {
             announcement,
-            address: "192.0.2.20:7384".parse().expect("discovery address"),
+            address: "192.0.2.20:29383".parse().expect("discovery address"),
         };
         let value = discover_json_value(&[discovered]).expect("discover json");
-        assert_eq!(value["peers"][0]["address"], "192.0.2.20:7381");
-        assert_eq!(value["peers"][0]["pair_address"], "192.0.2.20:7382");
-        assert_eq!(value["peers"][0]["source"], "192.0.2.20:7384");
+        assert_eq!(value["peers"][0]["address"], "192.0.2.20:29381");
+        assert_eq!(value["peers"][0]["pair_address"], "192.0.2.20:29382");
+        assert_eq!(value["peers"][0]["source"], "192.0.2.20:29383");
         assert_eq!(value["peers"][0]["announcement"]["name"], "desk");
-        assert_eq!(value["peers"][0]["announcement"]["pair_port"], 7382);
+        assert_eq!(value["peers"][0]["announcement"]["pair_port"], 29382);
         assert_eq!(
             serde_json::to_string(&value)
                 .expect("json text")

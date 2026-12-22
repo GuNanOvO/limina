@@ -869,19 +869,14 @@ impl Runtime {
         epoch: u64,
         events: Vec<InputEvent>,
     ) {
-        if self.input_telemetry.seq_awaiting_session {
-            super::input::send_local_helper_batch(self, events).await;
-            return;
-        }
-        let Some(seq) = super::input::next_input_sequence(self) else {
-            Box::pin(super::input::begin_input_sequence_rotation(self)).await;
-            super::input::send_local_helper_batch(self, events).await;
-            return;
-        };
         let pointer_only = pointer_only_events(&events);
-        if !pointer_only {
+        let seq = if pointer_only {
+            super::input::next_pointer_sequence(self, epoch)
+        } else {
+            let seq = super::input::next_input_sequence(self, epoch);
             self.note_outbound_input(target, epoch, seq);
-        }
+            seq
+        };
         if pointer_only {
             self.mesh
                 .send_pointer(

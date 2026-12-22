@@ -403,7 +403,7 @@ mod tests {
         let secret = "super-secret-clipboard";
         assert_eq!(
             command_kind(&Command::PairConnect {
-                connect: "127.0.0.1:7382".to_owned(),
+                connect: "127.0.0.1:29382".to_owned(),
                 code: secret.to_owned(),
                 name: None,
                 expected_peer_id: None,

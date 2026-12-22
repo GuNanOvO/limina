@@ -265,7 +265,7 @@ pub struct TopologyAnnounce {
 }
 
 /// Clipboard payload limits. Large images/files are chunked and never use
-/// the UDP pointer fast path.
+/// the Lane 0 pointer fast path.
 pub const CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// 4 KiB chunks keep each clipboard TCP write small enough that a large
 /// concurrent paste cannot monopolise the kernel send buffer ahead of keys.

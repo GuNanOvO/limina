@@ -722,6 +722,13 @@ pub struct Status {
     pub epoch: u32,
     pub enabled: bool,
     pub connected: bool,
+    /// Actual bound mesh QUIC UDP listen port (may differ from 29381 after
+    /// fallback to 29384..=29390 or an ephemeral port).
+    #[serde(default)]
+    pub listen_port: u16,
+    /// Default port that was unavailable when `listen_port` fell back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_fallback_from: Option<u16>,
     /// Whether clipboard sharing is enabled on the daemon. Off by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub clipboard_enabled: bool,
@@ -1062,7 +1069,7 @@ mod tests {
             }
         );
         let command = Command::PairConnect {
-            connect: "peer.example:7382".to_owned(),
+            connect: "peer.example:29382".to_owned(),
             code: "12345678".to_owned(),
             name: Some("laptop".to_owned()),
             expected_peer_id: Some(limina_proto::PeerId([3; 16])),
@@ -1080,7 +1087,7 @@ mod tests {
     fn pairing_commands_round_trip() {
         for command in [
             Command::PairStart {
-                listen: Some("0.0.0.0:7382".to_owned()),
+                listen: Some("0.0.0.0:29382".to_owned()),
                 intent: PairingTarget::Auto,
             },
             Command::PairStart {
@@ -1088,7 +1095,7 @@ mod tests {
                 intent: PairingTarget::Auto,
             },
             Command::PairConnect {
-                connect: "peer.example:7382".to_owned(),
+                connect: "peer.example:29382".to_owned(),
                 code: "12345678".to_owned(),
                 name: Some("laptop".to_owned()),
                 expected_peer_id: None,
@@ -1159,6 +1166,8 @@ mod tests {
                 epoch: 3,
                 enabled: true,
                 connected: true,
+                listen_port: 29381,
+                port_fallback_from: None,
                 clipboard_enabled: false,
                 calibration_session: None,
                 calibration_error: None,
@@ -1171,7 +1180,7 @@ mod tests {
                 peers: vec![PeerView {
                     peer_id: "01010101010101010101010101010101".to_owned(),
                     name: "desk".to_owned(),
-                    address: Some("192.0.2.20:7381".to_owned()),
+                    address: Some("192.0.2.20:29381".to_owned()),
                     connected: true,
                 }],
                 last_peer_error: None,
@@ -1194,7 +1203,7 @@ mod tests {
                 pairing_active: true,
                 pairing: Some(PairingInfo {
                     code: "12345678".to_owned(),
-                    address: "127.0.0.1:7382".to_owned(),
+                    address: "127.0.0.1:29382".to_owned(),
                     network_id: None,
                     network_name: None,
                     expires_at_unix_ms: None,
@@ -1328,14 +1337,14 @@ mod tests {
             ),
             (
                 Command::PairConnect {
-                    connect: "peer.example:7382".to_owned(),
+                    connect: "peer.example:29382".to_owned(),
                     code: "12345678".to_owned(),
                     name: None,
                     expected_peer_id: None,
                     expected_session_id: None,
                     intent: PairingTarget::Auto,
                 },
-                r#"{"cmd":"pair_connect","connect":"peer.example:7382","code":"12345678"}"#,
+                r#"{"cmd":"pair_connect","connect":"peer.example:29382","code":"12345678"}"#,
             ),
             (
                 Command::NetworkCreate { name: None },
@@ -1395,7 +1404,7 @@ mod tests {
             &Reply::ok("running", Some(status)),
             concat!(
                 r#"{"ok":true,"message":"running","status":{"local_peer_id":"","#,
-                r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"#,
+                r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"listen_port":0,"#,
                 r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","#,
                 r#""peers":[],"networks":[],"peer_outputs":[],"pairing_active":false,"#,
                 r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"edge_push_px":0,"#,
