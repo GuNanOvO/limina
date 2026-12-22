@@ -14189,6 +14189,7 @@ mod runtime_event_tests {
             .expect("network")
             .replace_topology(announce)
             .expect("topology");
+        runtime.network.connected.insert(remote);
         let session = limina_mesh::CalibrationSessionId {
             opened_by: local,
             boot: 1,
@@ -14264,6 +14265,25 @@ mod runtime_event_tests {
             .expect("network")
             .replace_topology(announce)
             .expect("topology");
+        runtime.network.connected.insert(remote);
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout")
+            .set(
+                vec![limina_proto::OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 768,
+                    scale_milli: 1000,
+                    seat: "seat-local".to_owned(),
+                }],
+                Vec::new(),
+            )
+            .expect("local output");
         runtime.network.peer_outputs.insert(
             remote,
             (
@@ -14801,6 +14821,570 @@ mod runtime_event_tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn calibration_seam_failover_survives_middle_disconnect_and_reconnect() {
+        let (mut a_node, mut b_node, mut c_node, network) =
+            three_connected_nodes("cal-failover").await;
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        let c = c_node.runtime.local;
+        let records: Vec<_> = {
+            let store = a_node
+                .runtime
+                .network
+                .peer_store
+                .lock()
+                .expect("peer store");
+            store
+                .iter_network(&network)
+                .filter(|record| record.peer_id == b || record.peer_id == c)
+                .cloned()
+                .collect()
+        };
+        {
+            let mut store = b_node
+                .runtime
+                .network
+                .peer_store
+                .lock()
+                .expect("peer store");
+            for record in records.iter().filter(|record| record.peer_id == c) {
+                store.upsert(record.clone()).expect("b-c member record");
+            }
+        }
+        {
+            let mut store = c_node
+                .runtime
+                .network
+                .peer_store
+                .lock()
+                .expect("peer store");
+            for record in records.iter().filter(|record| record.peer_id == b) {
+                store.upsert(record.clone()).expect("c-b member record");
+            }
+        }
+        let quiet_deadline = Instant::now() + Duration::from_secs(1);
+        let mut empty_polls = 0;
+        while empty_polls < 5 && Instant::now() < quiet_deadline {
+            let mut drained = false;
+            for runtime in [
+                &mut a_node.runtime,
+                &mut b_node.runtime,
+                &mut c_node.runtime,
+            ] {
+                while runtime.mesh_rx.try_recv().is_ok() {
+                    drained = true;
+                }
+            }
+            empty_polls = if drained { 0 } else { empty_polls + 1 };
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let output = |seat: &str| limina_proto::OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000,
+            scale_milli: 1000,
+            seat: seat.to_owned(),
+        };
+        let out_a = output("seat-a");
+        let out_b = output("seat-b");
+        let out_c = output("seat-c");
+        for (runtime, local_output) in [
+            (&mut a_node.runtime, out_a.clone()),
+            (&mut b_node.runtime, out_b.clone()),
+            (&mut c_node.runtime, out_c.clone()),
+        ] {
+            runtime
+                .network
+                .layout
+                .lock()
+                .expect("layout")
+                .set(vec![local_output], Vec::new())
+                .expect("local outputs");
+        }
+        a_node
+            .runtime
+            .network
+            .peer_outputs
+            .insert(b, (1, vec![out_b.clone()]));
+        a_node
+            .runtime
+            .network
+            .peer_outputs
+            .insert(c, (1, vec![out_c.clone()]));
+        b_node
+            .runtime
+            .network
+            .peer_outputs
+            .insert(a, (1, vec![out_a.clone()]));
+        b_node
+            .runtime
+            .network
+            .peer_outputs
+            .insert(c, (1, vec![out_c.clone()]));
+        c_node
+            .runtime
+            .network
+            .peer_outputs
+            .insert(a, (1, vec![out_a.clone()]));
+        c_node
+            .runtime
+            .network
+            .peer_outputs
+            .insert(b, (1, vec![out_b.clone()]));
+        c_node.runtime.network.connected.insert(b);
+
+        let mut topology = limina_layout::Topology::empty(a, "node-a");
+        topology.upsert_node(b, "node-b").expect("b node");
+        topology.upsert_node(c, "node-c").expect("c node");
+        topology.set_position(a, a, 0, 0).expect("a position");
+        topology.set_position(a, b, 1000, 0).expect("b position");
+        topology.set_position(a, c, 2000, 0).expect("c position");
+        topology.set_edge(a, a, Side::Right, b).expect("a-b edge");
+        topology.set_edge(a, b, Side::Right, c).expect("b-c edge");
+        let shared = topology.announcement();
+        for runtime in [
+            &mut a_node.runtime,
+            &mut b_node.runtime,
+            &mut c_node.runtime,
+        ] {
+            runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state")
+                .replace_topology(shared.clone())
+                .expect("shared topology");
+            sync_layout_from_topology(&runtime.network, &runtime.shared_status);
+        }
+        let seam_key = |first: PeerId, second: PeerId| {
+            limina_layout::SeamKey::new(
+                limina_layout::SeamEnd {
+                    peer: first,
+                    output: 0,
+                    side: Side::Right,
+                },
+                limina_layout::SeamEnd {
+                    peer: second,
+                    output: 0,
+                    side: Side::Left,
+                },
+            )
+        };
+        let seam_ab = seam_key(a, b);
+        let seam_bc = seam_key(b, c);
+        let seam_ac = seam_key(a, c);
+
+        dispatch::on_control_event(&mut a_node.runtime, Event::CalibrationOpen { session: 1 })
+            .await;
+        assert!(
+            a_node.runtime.calibration.session_opened_by().is_some(),
+            "opener calibration session did not start: connected={:?} layout={:?}",
+            a_node.runtime.network.connected,
+            a_node
+                .runtime
+                .network
+                .layout
+                .lock()
+                .expect("layout")
+                .edges()
+        );
+        assert!(
+            a_node
+                .runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .calibration_session
+                .as_ref()
+                .is_some_and(|session| session.drafts.len() == 2),
+            "opener calibration drafts were not seeded: {:?}",
+            a_node
+                .runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .calibration_session
+        );
+        dispatch::on_control_event(
+            &mut a_node.runtime,
+            Event::CalibrationAction {
+                session: 1,
+                action: "save".to_owned(),
+            },
+        )
+        .await;
+        let calibration_count = |runtime: &Runtime| {
+            runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state")
+                .topology()
+                .map_or(0, |topology| topology.calibrations().len())
+        };
+        assert_eq!(
+            calibration_count(&a_node.runtime),
+            2,
+            "opener calibration save did not commit: error={:?}",
+            a_node
+                .runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .calibration_error
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            pump_mesh_events(&mut [
+                &mut a_node.runtime,
+                &mut b_node.runtime,
+                &mut c_node.runtime,
+            ])
+            .await;
+            let closed = [&a_node.runtime, &b_node.runtime, &c_node.runtime]
+                .into_iter()
+                .all(|runtime| runtime.calibration.session_opened_by().is_none());
+            let calibrated =
+                calibration_count(&a_node.runtime) == 2 && calibration_count(&c_node.runtime) == 2;
+            if closed && calibrated {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "initial two-seam calibration did not converge: sessions={:?} counts=({},{},{}) error={:?}",
+                [&a_node.runtime, &b_node.runtime, &c_node.runtime]
+                    .map(|runtime| runtime.calibration.session_opened_by()),
+                calibration_count(&a_node.runtime),
+                calibration_count(&b_node.runtime),
+                calibration_count(&c_node.runtime),
+                a_node
+                    .runtime
+                    .shared_status
+                    .lock()
+                    .expect("status")
+                    .calibration_error
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let alignment_path = a_node._dir.path().join(limina_config::ALIGNMENT_FILE);
+        assert_eq!(
+            limina_config::AlignmentStore::load(&alignment_path)
+                .expect("alignment store")
+                .seams()
+                .len(),
+            2
+        );
+
+        // Middle machine is absent from A's online set while its topology
+        // presence and C's local view still report it as active.
+        a_node.runtime.network.connected.remove(&b);
+        a_node.runtime.network.peer_outputs.remove(&b);
+        sync_layout_from_topology(&a_node.runtime.network, &a_node.runtime.shared_status);
+        let layout_edges = |runtime: &Runtime| {
+            runtime
+                .network
+                .layout
+                .lock()
+                .expect("layout")
+                .edges()
+                .to_vec()
+        };
+        assert!(
+            layout_edges(&a_node.runtime)
+                .iter()
+                .any(|edge| edge.side == Side::Right && edge.to_peer == c)
+        );
+        assert!(
+            layout_edges(&c_node.runtime)
+                .iter()
+                .all(|edge| edge.to_peer != a)
+        );
+
+        dispatch::on_control_event(&mut a_node.runtime, Event::CalibrationOpen { session: 2 })
+            .await;
+        let has_draft = |runtime: &Runtime, seam: &limina_layout::SeamKey| {
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .calibration_session
+                .as_ref()
+                .is_some_and(|session| session.drafts.iter().any(|draft| &draft.seam_key == seam))
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            pump_mesh_events(&mut [
+                &mut a_node.runtime,
+                &mut b_node.runtime,
+                &mut c_node.runtime,
+            ])
+            .await;
+            if has_draft(&a_node.runtime, &seam_ac) && has_draft(&c_node.runtime, &seam_ac) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "non-opener C did not accept relayed A-C draft"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        dispatch::on_control_event(
+            &mut a_node.runtime,
+            Event::CalibrationAction {
+                session: 2,
+                action: "save".to_owned(),
+            },
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            pump_mesh_events(&mut [
+                &mut a_node.runtime,
+                &mut b_node.runtime,
+                &mut c_node.runtime,
+            ])
+            .await;
+            let calibrated = [&a_node.runtime, &c_node.runtime]
+                .into_iter()
+                .all(|runtime| {
+                    runtime
+                        .network
+                        .network_state
+                        .lock()
+                        .expect("network state")
+                        .topology()
+                        .is_some_and(|topology| topology.calibrations().len() == 3)
+                });
+            if calibrated {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "failover seam save did not reach all nodes"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stored = limina_config::AlignmentStore::load(&alignment_path).expect("alignment store");
+        assert_eq!(stored.seams().len(), 3);
+        assert!(
+            stored
+                .seams()
+                .iter()
+                .any(|calibration| calibration.key == seam_ac)
+        );
+        let resolved = a_node
+            .runtime
+            .resolve_seam(0, Side::Right, Some(500), 500)
+            .expect("failover seam resolves");
+        assert_eq!(resolved.target, c);
+        assert!(resolved.mapped_coordinate.is_some());
+
+        a_node.runtime.network.connected.insert(b);
+        a_node
+            .runtime
+            .network
+            .peer_outputs
+            .insert(b, (2, vec![out_b.clone()]));
+        sync_layout_from_topology(&a_node.runtime.network, &a_node.runtime.shared_status);
+        let edges = layout_edges(&a_node.runtime);
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge.side == Side::Right && edge.to_peer == b)
+        );
+        assert!(edges.iter().all(|edge| edge.to_peer != c));
+        let resolved = a_node
+            .runtime
+            .resolve_seam(0, Side::Right, Some(500), 500)
+            .expect("reconnected direct seam resolves");
+        assert_eq!(resolved.target, b);
+        let topology = a_node
+            .runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .topology()
+            .cloned()
+            .expect("topology");
+        assert!(topology.calibration(&seam_ab).is_some());
+        assert!(topology.calibration(&seam_bc).is_some());
+        assert!(topology.calibration(&seam_ac).is_some());
+        assert_eq!(
+            limina_config::AlignmentStore::load(&alignment_path)
+                .expect("alignment store")
+                .seams()
+                .len(),
+            3
+        );
+
+        a_node.runtime.network.connected.remove(&b);
+        a_node.runtime.network.peer_outputs.remove(&b);
+        sync_layout_from_topology(&a_node.runtime.network, &a_node.runtime.shared_status);
+        assert!(
+            layout_edges(&a_node.runtime)
+                .iter()
+                .any(|edge| edge.side == Side::Right && edge.to_peer == c)
+        );
+        let resolved = a_node
+            .runtime
+            .resolve_seam(0, Side::Right, Some(500), 500)
+            .expect("historical failover seam resolves again");
+        assert_eq!(resolved.target, c);
+        assert!(resolved.mapped_coordinate.is_some());
+    }
+
+    #[tokio::test]
+    async fn calibration_refresh_preserves_edited_drafts_and_closes_invalid_seams() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let network = create_active_network(runtime, "cal-refresh");
+        let local = runtime.local;
+        let b = PeerId([0x44; 16]);
+        let c = PeerId([0x45; 16]);
+        let output = |id: u16| limina_proto::OutputAnnounce {
+            id,
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 1000,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        };
+        let out_local = output(0);
+        let out_b = output(0);
+        let out_c = output(0);
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout")
+            .set(vec![out_local.clone()], Vec::new())
+            .expect("local output");
+        runtime
+            .network
+            .peer_outputs
+            .insert(b, (1, vec![out_b.clone()]));
+        runtime
+            .network
+            .peer_outputs
+            .insert(c, (1, vec![out_c.clone()]));
+        runtime.network.connected.insert(b);
+        let mut topology = limina_layout::Topology::empty(local, "local");
+        topology.upsert_node(b, "b").expect("b node");
+        topology.upsert_node(c, "c").expect("c node");
+        topology
+            .set_position(local, local, 0, 0)
+            .expect("local pos");
+        topology.set_position(local, b, 1000, 0).expect("b pos");
+        topology.set_position(local, c, 2000, 0).expect("c pos");
+        topology
+            .set_edge(local, local, Side::Right, b)
+            .expect("a-b edge");
+        topology
+            .set_edge(local, b, Side::Right, c)
+            .expect("b-c edge");
+        let seam_ab = limina_layout::SeamKey::new(
+            limina_layout::SeamEnd {
+                peer: local,
+                output: 0,
+                side: Side::Right,
+            },
+            limina_layout::SeamEnd {
+                peer: b,
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        let seam_bc = limina_layout::SeamKey::new(
+            limina_layout::SeamEnd {
+                peer: b,
+                output: 0,
+                side: Side::Right,
+            },
+            limina_layout::SeamEnd {
+                peer: c,
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        let (first_output, second_output) = if seam_ab.first.peer == local {
+            (&out_local, &out_b)
+        } else {
+            (&out_b, &out_local)
+        };
+        let saved_ab = limina_layout::SeamCalibration::new(
+            seam_ab.clone(),
+            limina_layout::GeometryFingerprint::new(network.clone(), first_output, second_output),
+            200.0,
+            800.0,
+            200.0,
+            800.0,
+        )
+        .expect("saved calibration");
+        let announce = topology
+            .set_calibration(local, saved_ab)
+            .expect("topology calibration");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .replace_topology(announce)
+            .expect("topology");
+        dispatch::on_control_event(runtime, Event::CalibrationOpen { session: 1 }).await;
+        dispatch::on_control_event(
+            runtime,
+            Event::CalibrationDraft {
+                session: 1,
+                seam: seam_ab.clone(),
+                start: 100,
+                end: 900,
+                revision: 1,
+            },
+        )
+        .await;
+        let local_range = |runtime: &Runtime, seam: &limina_layout::SeamKey| {
+            let session = runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .calibration_session
+                .clone()
+                .expect("calibration session");
+            let draft = session
+                .drafts
+                .iter()
+                .find(|draft| &draft.seam_key == seam)
+                .cloned()?;
+            if seam.first.peer == runtime.local {
+                Some((draft.u0, draft.u1))
+            } else {
+                Some((draft.v0, draft.v1))
+            }
+        };
+        assert_eq!(local_range(runtime, &seam_ab), Some((100, 900)));
+
+        runtime.network.connected.insert(c);
+        calibration::refresh_after_connectivity(runtime).await;
+        assert_eq!(
+            local_range(runtime, &seam_ab),
+            Some((100, 900)),
+            "connectivity refresh must not overwrite an edited draft"
+        );
+        assert!(local_range(runtime, &seam_bc).is_some());
+
+        runtime.network.connected.remove(&b);
+        calibration::refresh_after_connectivity(runtime).await;
+        assert!(
+            runtime.calibration.session_opened_by().is_none(),
+            "invalidated session must close gracefully after a member goes offline"
+        );
     }
 
     #[tokio::test]

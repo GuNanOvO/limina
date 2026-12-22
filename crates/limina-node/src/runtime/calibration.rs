@@ -201,6 +201,16 @@ fn draft_range_valid(
     };
     end - start >= min_units
 }
+fn relay_seam_known(runtime: &Runtime, seam: &SeamKey) -> bool {
+    let state = runtime
+        .network
+        .network_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state
+        .topology()
+        .is_some_and(|topology| crate::layout_projection::seam_endpoints_active(topology, seam))
+}
 fn current_saved_calibrations(runtime: &Runtime, network: &str) -> Vec<SeamCalibration> {
     let calibrations: Vec<SeamCalibration> = runtime
         .network
@@ -258,6 +268,56 @@ async fn broadcast_calibration_snapshot(runtime: &mut Runtime, wire: Calibration
                 .await;
         }
     }
+}
+
+pub(super) async fn refresh_after_connectivity(runtime: &mut Runtime) {
+    let Some(current) = runtime.calibration.global.session() else {
+        return;
+    };
+    if current.id.opened_by != runtime.local {
+        return;
+    }
+    let session = current.id;
+    let network = current.network.clone();
+    let edges = runtime.topology_edges();
+    let valid_seams: std::collections::HashSet<SeamKey> = edges
+        .iter()
+        .filter_map(super::calibration_state::seam_key_for_edge)
+        .collect();
+    let invalid = runtime
+        .calibration
+        .global
+        .drafts()
+        .keys()
+        .any(|seam| !valid_seams.contains(seam));
+    if invalid || valid_seams.is_empty() {
+        runtime
+            .execute_close_action(session, CalibrationCloseAction::Cancel, runtime.local)
+            .await;
+        return;
+    }
+    let missing: Vec<TopologyEdge> = edges
+        .into_iter()
+        .filter(|edge| {
+            super::calibration_state::seam_key_for_edge(edge)
+                .is_some_and(|key| !runtime.calibration.global.drafts().contains_key(&key))
+        })
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let missing_keys: std::collections::HashSet<SeamKey> = missing
+        .iter()
+        .filter_map(super::calibration_state::seam_key_for_edge)
+        .collect();
+    let saved: Vec<SeamCalibration> = current_saved_calibrations(runtime, &network)
+        .into_iter()
+        .filter(|calibration| missing_keys.contains(&calibration.key))
+        .collect();
+    runtime.calibration.global.seed_edges(&missing);
+    runtime.calibration.global.seed_calibrations(&saved);
+    runtime.publish_calibration_status();
+    broadcast_calibration_snapshot(runtime, session).await;
 }
 
 fn expire_pending_local_pointer(runtime: &mut Runtime) {
@@ -783,24 +843,26 @@ impl Runtime {
             return;
         }
         let edges = self.topology_edges();
-        if self
-            .calibration
-            .global
-            .apply_draft(
-                DraftFrame {
-                    network: &network,
-                    id: session,
-                    owner,
-                    seam: &seam,
-                    start,
-                    end,
-                    revision: seq,
-                    active,
-                },
-                &edges,
-            )
-            .is_err()
-        {
+        let frame = DraftFrame {
+            network: &network,
+            id: session,
+            owner,
+            seam: &seam,
+            start,
+            end,
+            revision: seq,
+            active,
+        };
+        let applied = if local_is_opener {
+            self.calibration.global.apply_draft(frame, &edges)
+        } else if relay_seam_known(self, &seam) {
+            self.calibration
+                .global
+                .apply_relay_draft(frame, edges.len())
+        } else {
+            return;
+        };
+        if applied.is_err() {
             return;
         }
         self.publish_calibration_status();
@@ -1056,12 +1118,7 @@ impl Runtime {
             &self.network.peer_store,
             &self.network.connected,
         );
-        sync_layout_from_topology(
-            &self.network.network_state,
-            &self.network.layout,
-            &self.shared_status,
-            self.local,
-        );
+        sync_layout_from_topology(&self.network, &self.shared_status);
     }
 
     async fn reset_global_drafts(&mut self) -> Result<u64, CalibrationCloseError> {
@@ -1114,12 +1171,12 @@ impl Runtime {
 
 impl Runtime {
     fn topology_edges(&self) -> Vec<TopologyEdge> {
-        self.network
-            .network_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .topology()
-            .map(|topology| topology.edges().to_vec())
-            .unwrap_or_default()
+        crate::layout_projection::effective_edges_for_runtime(
+            self.local,
+            &self.network.layout,
+            &self.network.network_state,
+            &self.network.connected,
+            &self.network.peer_outputs,
+        )
     }
 }

@@ -182,16 +182,18 @@ fn load_runtime_stores(
             && !alignment_store.seams().is_empty()
             && let Some(mut topology) = network_state.topology().cloned()
         {
-            let mut changed = false;
-            for calibration in alignment_store.seams() {
-                if topology.calibration(&calibration.key).is_some() {
-                    continue;
-                }
-                if topology.set_calibration(local, calibration.clone()).is_ok() {
-                    changed = true;
-                }
-            }
-            if changed {
+            let missing: Vec<_> = alignment_store
+                .seams()
+                .iter()
+                .filter(|calibration| {
+                    topology.calibration(&calibration.key).is_none()
+                        && topology.contains(calibration.key.first.peer)
+                        && topology.contains(calibration.key.second.peer)
+                })
+                .cloned()
+                .collect();
+            if crate::layout_projection::install_persisted_alignments(&mut topology, local, missing)
+            {
                 let _ = network_state.replace_topology(topology.announcement());
             }
         }

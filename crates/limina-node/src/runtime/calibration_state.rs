@@ -226,6 +226,29 @@ impl CalibrationState {
         frame: DraftFrame<'_>,
         edges: &[TopologyEdge],
     ) -> Result<Option<Draft>, CalibrationStateError> {
+        if !seam_exists(edges, frame.seam) {
+            return Err(CalibrationStateError::UnknownSeam);
+        }
+        self.apply_draft_inner(frame, edges.len())
+    }
+
+    pub(super) fn apply_relay_draft(
+        &mut self,
+        frame: DraftFrame<'_>,
+        edge_count: usize,
+    ) -> Result<Option<Draft>, CalibrationStateError> {
+        let seam = frame.seam;
+        if seam.first.peer == seam.second.peer || seam.first.side.opposite() != seam.second.side {
+            return Err(CalibrationStateError::UnknownSeam);
+        }
+        self.apply_draft_inner(frame, edge_count)
+    }
+
+    fn apply_draft_inner(
+        &mut self,
+        frame: DraftFrame<'_>,
+        edge_count: usize,
+    ) -> Result<Option<Draft>, CalibrationStateError> {
         let DraftFrame {
             network,
             id,
@@ -245,9 +268,6 @@ impl CalibrationState {
         }
         if session.network != network {
             return Err(CalibrationStateError::NetworkMismatch);
-        }
-        if !seam_exists(edges, seam) {
-            return Err(CalibrationStateError::UnknownSeam);
         }
         if owner != seam.first.peer && owner != seam.second.peer {
             return Err(CalibrationStateError::NotSeamEndpoint);
@@ -274,7 +294,7 @@ impl CalibrationState {
         if !accepted {
             return Err(CalibrationStateError::StaleRevision);
         }
-        if existing.is_none() && self.drafts.len() >= Self::table_limit(edges.len()) {
+        if existing.is_none() && self.drafts.len() >= Self::table_limit(edge_count) {
             return Err(CalibrationStateError::TableFull);
         }
         let draft = self.drafts.entry(seam.clone()).or_default();

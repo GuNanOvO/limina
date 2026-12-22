@@ -10,24 +10,6 @@ fn persist_failure(message: impl Into<String>) -> PersistFailure {
     (None, message.into())
 }
 
-fn persist_alignments_for(
-    store_path: &std::path::Path,
-    network: &str,
-    topology: &TopologyAnnounce,
-) -> Result<(), String> {
-    let Some(path) = store_path
-        .parent()
-        .map(|parent| parent.join(limina_config::ALIGNMENT_FILE))
-    else {
-        return Ok(());
-    };
-    let _config_lock = limina_config::lock_config_state(&path).map_err(|err| err.to_string())?;
-    let mut store = limina_config::AlignmentStore::load(&path).map_err(|err| err.to_string())?;
-    store
-        .replace(network, topology.alignments.clone())
-        .map_err(|err| err.to_string())
-}
-
 /// Run one network-state read-modify-write on the blocking pool. The config
 /// lock and the store's fsync stay off the async worker; the guard lifetime
 /// covers the whole mutation so cross-process writers remain serialized.
@@ -365,8 +347,21 @@ pub(super) async fn remove_member(
                 if state.active() != Some(network.as_str()) {
                     return Ok(RemoveMemberOutcome::NotActive);
                 }
-                if let Err(err) = state.remove_member(target) {
-                    return Err((Some("membership"), format!("member removal failed: {err}")));
+                let removed = state
+                    .remove_member(target)
+                    .map_err(|err| (Some("membership"), format!("member removal failed: {err}")))?;
+                if let Some(topology) = removed.as_ref() {
+                    crate::alignment_store::persist_alignments_for(
+                        store.path(),
+                        &network,
+                        topology,
+                    )
+                    .map_err(|err| {
+                        (
+                            Some("membership"),
+                            format!("member removal alignment persistence failed: {err}"),
+                        )
+                    })?;
                 }
                 if let Err(err) = store.remove_in(&network, target) {
                     return Err((Some("peer-store"), format!("member removal failed: {err}")));
@@ -420,12 +415,8 @@ pub(super) async fn remove_member(
         &runtime.network.peer_store,
         &runtime.network.connected,
     );
-    sync_layout_from_topology(
-        &runtime.network.network_state,
-        &runtime.network.layout,
-        &runtime.shared_status,
-        runtime.local,
-    );
+    sync_layout_from_topology(&runtime.network, &runtime.shared_status);
+    super::calibration::refresh_after_connectivity(runtime).await;
     runtime.mesh.reload();
     let _ = reply.send(Reply::ok(
         format!("member {} removed from network {}", hex(&target.0), network),
@@ -621,12 +612,7 @@ impl Runtime {
                     &self.network.peer_store,
                     &self.network.connected,
                 );
-                sync_layout_from_topology(
-                    &self.network.network_state,
-                    &self.network.layout,
-                    &self.shared_status,
-                    self.local,
-                );
+                sync_layout_from_topology(&self.network, &self.shared_status);
                 let _ = reply.send(Reply::ok(
                     if active {
                         format!("network {requested_name} created and active")
@@ -864,12 +850,16 @@ impl Runtime {
                     .map_err(|err| persist_failure(format!("topology failed: {err}")))?;
                 if applied {
                     let _ = state.set_local_presence(local_presence);
-                    persist_alignments_for(store.path(), &network_for_persist, &topology_for_store)
-                        .map_err(|err| {
-                            persist_failure(format!(
-                                "topology alignments could not be persisted: {err}"
-                            ))
-                        })?;
+                    crate::alignment_store::persist_alignments_for(
+                        store.path(),
+                        &network_for_persist,
+                        &topology_for_store,
+                    )
+                    .map_err(|err| {
+                        persist_failure(format!(
+                            "topology alignments could not be persisted: {err}"
+                        ))
+                    })?;
                 }
                 Ok(applied)
             },
@@ -896,12 +886,8 @@ impl Runtime {
                 &self.network.peer_store,
                 &self.network.connected,
             );
-            sync_layout_from_topology(
-                &self.network.network_state,
-                &self.network.layout,
-                &self.shared_status,
-                self.local,
-            );
+            sync_layout_from_topology(&self.network, &self.shared_status);
+            super::calibration::refresh_after_connectivity(self).await;
         }
     }
 
@@ -1059,6 +1045,8 @@ impl Runtime {
             &self.network.peer_store,
             &self.network.connected,
         );
+        sync_layout_from_topology(&self.network, &self.shared_status);
+        super::calibration::refresh_after_connectivity(self).await;
         let _ = reply.send(Reply::ok("mesh reconnect requested", None));
     }
 
@@ -1153,13 +1141,9 @@ impl Runtime {
                     topology,
                 })
                 .await;
-            sync_layout_from_topology(
-                &self.network.network_state,
-                &self.network.layout,
-                &self.shared_status,
-                self.local,
-            );
         }
+        sync_layout_from_topology(&self.network, &self.shared_status);
+        super::calibration::refresh_after_connectivity(self).await;
         let lost_outbound = self
             .leases
             .outbound()
@@ -1347,12 +1331,7 @@ impl Runtime {
             &self.network.peer_store,
             &self.network.connected,
         );
-        sync_layout_from_topology(
-            &self.network.network_state,
-            &self.network.layout,
-            &self.shared_status,
-            self.local,
-        );
+        sync_layout_from_topology(&self.network, &self.shared_status);
         Ok(())
     }
 
@@ -1579,18 +1558,14 @@ impl Runtime {
             self.mesh
                 .broadcast(MeshMessage::Topology { network, topology })
                 .await;
-            sync_layout_from_topology(
-                &self.network.network_state,
-                &self.network.layout,
-                &self.shared_status,
-                self.local,
-            );
+            sync_layout_from_topology(&self.network, &self.shared_status);
             refresh_network_status(
                 &self.shared_status,
                 &self.network.network_state,
                 &self.network.peer_store,
                 &self.network.connected,
             );
+            super::calibration::refresh_after_connectivity(self).await;
         }
     }
 
@@ -1648,12 +1623,7 @@ impl Runtime {
             &self.network.peer_store,
             &self.network.connected,
         );
-        sync_layout_from_topology(
-            &self.network.network_state,
-            &self.network.layout,
-            &self.shared_status,
-            self.local,
-        );
+        sync_layout_from_topology(&self.network, &self.shared_status);
         self.refresh_runtime_status();
         let _ = reply.send(Reply::ok(
             limina_node::naming::device_name_update_message(&name),
@@ -1835,7 +1805,7 @@ impl Runtime {
         let topology = topology.clone();
         match tokio::task::spawn_blocking(move || {
             let path = lock_recover(&store).path().to_path_buf();
-            persist_alignments_for(&path, &network, &topology)
+            crate::alignment_store::persist_alignments_for(&path, &network, &topology)
         })
         .await
         {
@@ -1949,7 +1919,12 @@ impl Runtime {
                     state
                         .replace_topology(topology.clone())
                         .map_err(|err| persist_failure(format!("topology failed: {err}")))?;
-                    persist_alignments_for(store.path(), &network, &topology).map_err(|err| {
+                    crate::alignment_store::persist_alignments_for(
+                        store.path(),
+                        &network,
+                        &topology,
+                    )
+                    .map_err(|err| {
                         persist_failure(format!(
                             "topology alignments could not be persisted: {err}"
                         ))
@@ -2006,12 +1981,8 @@ impl Runtime {
             &self.network.peer_store,
             &self.network.connected,
         );
-        sync_layout_from_topology(
-            &self.network.network_state,
-            &self.network.layout,
-            &self.shared_status,
-            self.local,
-        );
+        sync_layout_from_topology(&self.network, &self.shared_status);
+        super::calibration::refresh_after_connectivity(self).await;
         let _ = reply.send(Reply::ok("topology updated", None));
     }
 }
@@ -2443,12 +2414,8 @@ async fn apply_same_epoch_snapshot(
         &runtime.network.peer_store,
         &runtime.network.connected,
     );
-    sync_layout_from_topology(
-        &runtime.network.network_state,
-        &runtime.network.layout,
-        &runtime.shared_status,
-        runtime.local,
-    );
+    sync_layout_from_topology(&runtime.network, &runtime.shared_status);
+    super::calibration::refresh_after_connectivity(runtime).await;
     runtime.mesh.reload();
     SnapshotBranch::Applied
 }
@@ -2505,7 +2472,9 @@ async fn apply_snapshot_merge(
                 incoming_topology.as_ref()
             {
                 if epoch > current_epoch {
-                    state.replace_topology(topology.clone()).map_err(|err| {
+                    let mut merged = topology.clone();
+                    crate::layout_projection::merge_state_alignments(state, &mut merged);
+                    state.replace_topology(merged).map_err(|err| {
                         (
                             Some("topology"),
                             format!("newer snapshot topology could not be persisted: {err}"),
@@ -2520,7 +2489,9 @@ async fn apply_snapshot_merge(
                     changed = true;
                     Ok(true)
                 } else {
-                    if matches!(state.apply_topology(topology.clone()), Ok(true)) {
+                    let mut merged = topology.clone();
+                    crate::layout_projection::merge_state_alignments(state, &mut merged);
+                    if matches!(state.apply_topology(merged), Ok(true)) {
                         changed = true;
                     }
                     Ok(true)
@@ -2693,12 +2664,8 @@ async fn apply_snapshot_merge(
         &runtime.network.peer_store,
         &runtime.network.connected,
     );
-    sync_layout_from_topology(
-        &runtime.network.network_state,
-        &runtime.network.layout,
-        &runtime.shared_status,
-        runtime.local,
-    );
+    sync_layout_from_topology(&runtime.network, &runtime.shared_status);
+    super::calibration::refresh_after_connectivity(runtime).await;
     runtime.mesh.reload();
     SnapshotBranch::Applied
 }
@@ -3141,18 +3108,14 @@ impl Runtime {
                 )
                 .await;
         }
-        sync_layout_from_topology(
-            &self.network.network_state,
-            &self.network.layout,
-            &self.shared_status,
-            self.local,
-        );
+        sync_layout_from_topology(&self.network, &self.shared_status);
         refresh_network_status(
             &self.shared_status,
             &self.network.network_state,
             &self.network.peer_store,
             &self.network.connected,
         );
+        super::calibration::refresh_after_connectivity(self).await;
         if let Some(snapshot) = build_snapshot(
             &self.network.network_state,
             &self.network.peer_store,
@@ -3580,12 +3543,7 @@ impl Runtime {
             &self.network.peer_store,
             &self.network.connected,
         );
-        sync_layout_from_topology(
-            &self.network.network_state,
-            &self.network.layout,
-            &self.shared_status,
-            self.local,
-        );
+        sync_layout_from_topology(&self.network, &self.shared_status);
     }
 
     pub(super) async fn on_remote_outputs(
@@ -3634,6 +3592,7 @@ impl Runtime {
         if replace {
             self.network.peer_outputs.insert(peer, (revision, outputs));
             publish_peer_outputs(&self.shared_status, &self.network.peer_outputs);
+            sync_layout_from_topology(&self.network, &self.shared_status);
         }
     }
 
@@ -3684,12 +3643,8 @@ impl Runtime {
         self.mesh.reconnect();
         self.network.connected.clear();
         self.last_input.clear();
-        sync_layout_from_topology(
-            &self.network.network_state,
-            &self.network.layout,
-            &self.shared_status,
-            self.local,
-        );
+        sync_layout_from_topology(&self.network, &self.shared_status);
+        super::calibration::refresh_after_connectivity(self).await;
         self.network.refresh_discovery_announcement();
         refresh_network_status(
             &self.shared_status,
@@ -3768,18 +3723,14 @@ impl Runtime {
                 .broadcast(MeshMessage::Topology { network, topology })
                 .await;
         }
-        sync_layout_from_topology(
-            &self.network.network_state,
-            &self.network.layout,
-            &self.shared_status,
-            self.local,
-        );
+        sync_layout_from_topology(&self.network, &self.shared_status);
         refresh_network_status(
             &self.shared_status,
             &self.network.network_state,
             &self.network.peer_store,
             &self.network.connected,
         );
+        super::calibration::refresh_after_connectivity(self).await;
         self.refresh_runtime_status();
         let _ = reply.send(Reply::ok("network away", None));
     }
@@ -3909,12 +3860,8 @@ impl Runtime {
             &self.network.peer_store,
             &self.network.connected,
         );
-        sync_layout_from_topology(
-            &self.network.network_state,
-            &self.network.layout,
-            &self.shared_status,
-            self.local,
-        );
+        sync_layout_from_topology(&self.network, &self.shared_status);
+        super::calibration::refresh_after_connectivity(self).await;
         self.mesh.reload();
     }
 }
@@ -4029,15 +3976,12 @@ fn merge_same_epoch_topology(
     let mut seen_keys = HashSet::new();
     for topology in [winner, loser].into_iter().flatten() {
         for calibration in &topology.alignments {
+            if alignments.len() >= limina_layout::MAX_STORED_ALIGNMENTS {
+                break;
+            }
             if seen_keys.insert(calibration.key.clone())
-                && edges.iter().any(|edge| {
-                    edge.from == calibration.key.first.peer
-                        && edge.from_output == calibration.key.first.output
-                        && edge.side == calibration.key.first.side
-                        && edge.to == calibration.key.second.peer
-                        && edge.to_output == calibration.key.second.output
-                        && edge.side.opposite() == calibration.key.second.side
-                })
+                && nodes.contains_key(&calibration.key.first.peer)
+                && nodes.contains_key(&calibration.key.second.peer)
             {
                 alignments.push(calibration.clone());
             }
