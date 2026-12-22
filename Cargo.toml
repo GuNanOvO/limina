@@ -25,6 +25,8 @@ rust-version = "1.89"
 
 [workspace.lints.rust]
 unused_must_use = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+non_ascii_idents = "deny"
 
 [workspace.lints.clippy]
 correctness = "deny"
@@ -32,10 +34,58 @@ suspicious = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }
 perf = { level = "warn", priority = -1 }
 style = { level = "warn", priority = -1 }
+
+# Production crash and incomplete-code bans (unit tests exempted via clippy.toml)
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+unwrap_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+fallible_impl_from = "deny"
+
+# Concurrency, async runtime, and stack safety
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+mutex_atomic = "deny"
+mutex_integer = "deny"
+rc_mutex = "deny"
+large_stack_arrays = "deny"
+
+# Unsafe, FFI, and RAII lifecycle discipline
 undocumented_unsafe_blocks = "deny"
+unnecessary_safety_comment = "deny"
+unnecessary_safety_doc = "deny"
+mem_forget = "deny"
+empty_drop = "deny"
+cast_ptr_alignment = "deny"
+as_ptr_cast_mut = "deny"
+ptr_cast_constness = "deny"
+transmute_ptr_to_ptr = "deny"
+transmute_undefined_repr = "deny"
+
+# Wire, path, and cross-platform correctness
+path_buf_push_overwrite = "deny"
+suspicious_open_options = "deny"
+case_sensitive_file_extension_comparisons = "deny"
+lossy_float_literal = "deny"
+fn_to_numeric_cast_any = "deny"
+invalid_upcast_comparisons = "deny"
+needless_bitwise_bool = "deny"
+str_split_at_newline = "deny"
+manual_instant_elapsed = "deny"
+mismatching_type_param_order = "deny"
+
+# Structural evolution and manifest hygiene
+rest_pat_in_fully_bound_structs = "deny"
+zero_sized_map_values = "deny"
+macro_use_imports = "deny"
+empty_enum_variants_with_brackets = "deny"
+empty_structs_with_brackets = "deny"
+error_impl_error = "deny"
+try_err = "deny"
+negative_feature_names = "deny"
+wildcard_dependencies = "deny"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

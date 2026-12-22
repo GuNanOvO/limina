@@ -115,6 +115,42 @@ fn calibration(a: PeerId, b: PeerId) -> limina_layout::SeamCalibration {
 }
 
 #[test]
+fn geometric_sync_does_not_skip_an_intermediate_display() {
+    let a = peer(1);
+    let b = peer(2);
+    let c = peer(3);
+    let mut topology = Topology::empty(a, "a");
+    topology.upsert_node(b, "b").expect("b node");
+    topology.upsert_node(c, "c").expect("c node");
+    let outputs = [
+        (a, vec![output(0, 0, 0, 1000, 1000)]),
+        (b, vec![output(0, 1100, 0, 1000, 1000)]),
+        (c, vec![output(0, 2300, 0, 1000, 1000)]),
+    ];
+    let announce = topology
+        .sync_edges_from_outputs(a, &outputs)
+        .expect("geometry")
+        .expect("edges");
+    let has_right_link = |from: PeerId, to: PeerId| {
+        announce
+            .edges
+            .iter()
+            .any(|edge| edge.from == from && edge.side == Side::Right && edge.to == to)
+    };
+    assert!(has_right_link(a, b), "{:?}", announce.edges);
+    assert!(has_right_link(b, c), "{:?}", announce.edges);
+    assert!(
+        !announce
+            .edges
+            .iter()
+            .any(|edge| (edge.from == a && edge.to == c) || (edge.from == c && edge.to == a)),
+        "sync must not connect across the middle display: {:?}",
+        announce.edges
+    );
+    assert_eq!(announce.edges.len(), 4, "{:?}", announce.edges);
+}
+
+#[test]
 fn calibration_round_trips_and_is_pruned_with_its_seam() {
     let a = peer(1);
     let b = peer(2);

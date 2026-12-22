@@ -778,8 +778,6 @@ pub fn process_is_elevated(pid: u32) -> io::Result<bool> {
     if groups_buffer.len() < size_of::<TOKEN_GROUPS>().div_ceil(size_of::<usize>()) {
         return Err(io::Error::other("token groups buffer is too small"));
     }
-    // SAFETY: the buffer holds a TOKEN_GROUPS header and GroupCount SID
-    // entries for the duration of this block.
     let groups = groups_buffer.as_ptr().cast::<TOKEN_GROUPS>();
     // SAFETY: `groups` points into the live TOKEN_GROUPS buffer, and each
     // GroupCount entry was copied by GetTokenInformation above.
@@ -918,7 +916,6 @@ pub fn active_sessions() -> Vec<u32> {
     let ok = unsafe { WTSEnumerateSessionsW(null_mut(), 0, 1, &mut sessions, &mut count) };
     let mut active = Vec::new();
     if ok != 0 && !sessions.is_null() {
-        // SAFETY: WTS returned `count` initialized entries.
         for index in 0..count as usize {
             // SAFETY: WTS allocated `count` initialized entries.
             let session = unsafe { &*sessions.add(index) };
@@ -979,8 +976,9 @@ pub fn session_locked(session: u32) -> Option<bool> {
         return None;
     }
     let result = if bytes as usize >= size_of::<WTSINFOEXW>() {
-        // SAFETY: the buffer is at least a full WTSINFOEXW.
-        let info = unsafe { &*(buffer.cast::<WTSINFOEXW>()) };
+        // SAFETY: the buffer is at least a full WTSINFOEXW; `read_unaligned`
+        // avoids assuming 8-byte alignment on a `*mut u16` WTS buffer.
+        let info = unsafe { std::ptr::read_unaligned(buffer.cast::<WTSINFOEXW>()) };
         if info.Level == 1 {
             // SAFETY: Level 1 selects the level-1 arm of the union.
             let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags } as u32;
@@ -1235,10 +1233,10 @@ pub fn spawn_session_helper(
         false,
     );
     let application = wide(helper.as_os_str());
-    let desktop = wide(OsStr::new(r"winsta0\default"));
+    let mut desktop = wide(OsStr::new(r"winsta0\default"));
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
-        lpDesktop: desktop.as_ptr() as *mut u16,
+        lpDesktop: desktop.as_mut_ptr(),
         ..STARTUPINFOW::default()
     };
     let mut process_info = PROCESS_INFORMATION::default();
@@ -1253,7 +1251,7 @@ pub fn spawn_session_helper(
             null(),
             0,
             CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
-            environment.0 as *const c_void,
+            environment.0.cast_const(),
             null(),
             &startup,
             &mut process_info,
@@ -1465,10 +1463,10 @@ pub fn spawn_privileged_session_helper(
         allow_secure_desktop,
     );
     let application = wide(helper.as_os_str());
-    let desktop = wide(OsStr::new(r"winsta0\default"));
+    let mut desktop = wide(OsStr::new(r"winsta0\default"));
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
-        lpDesktop: desktop.as_ptr() as *mut u16,
+        lpDesktop: desktop.as_mut_ptr(),
         ..STARTUPINFOW::default()
     };
     let mut process_info = PROCESS_INFORMATION::default();
@@ -1483,7 +1481,7 @@ pub fn spawn_privileged_session_helper(
             null(),
             0,
             CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
-            environment.0 as *const c_void,
+            environment.0.cast_const(),
             null(),
             &startup,
             &mut process_info,

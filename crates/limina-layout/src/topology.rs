@@ -524,9 +524,14 @@ impl Topology {
                 for from_output in from_outputs {
                     for to_output in to_outputs {
                         for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
-                            if output_gap(from_output, side, to_output).is_none_or(|gap| gap < 0)
-                                || perpendicular_overlap(from_output, side, to_output).is_none()
-                            {
+                            if !seam_is_adjacent(
+                                *from,
+                                from_output,
+                                side,
+                                *to,
+                                to_output,
+                                &geometry,
+                            ) {
                                 continue;
                             }
                             seams.push(TopologyEdge {
@@ -1139,6 +1144,48 @@ impl Topology {
         self.announce.revision += 1;
         Ok(())
     }
+}
+
+/// True when no third output sits between `from` and `to` on `side` within
+/// their shared perpendicular span. Stacked outputs that both touch the same
+/// side remain valid neighbours; a display lying in front blocks farther ones.
+fn seam_is_adjacent(
+    from_peer: PeerId,
+    from: &OutputAnnounce,
+    side: Side,
+    to_peer: PeerId,
+    to: &OutputAnnounce,
+    geometry: &std::collections::HashMap<PeerId, Vec<OutputAnnounce>>,
+) -> bool {
+    let Some(to_gap) = output_gap(from, side, to).filter(|gap| *gap >= 0) else {
+        return false;
+    };
+    let Some((overlap_start, overlap_end)) = perpendicular_overlap(from, side, to) else {
+        return false;
+    };
+    for (peer, outputs) in geometry {
+        for blocker in outputs {
+            if (*peer == from_peer && blocker.id == from.id)
+                || (*peer == to_peer && blocker.id == to.id)
+            {
+                continue;
+            }
+            let Some(blocker_gap) = output_gap(from, side, blocker) else {
+                continue;
+            };
+            if blocker_gap < 0 || blocker_gap >= to_gap {
+                continue;
+            }
+            let Some((blocker_start, blocker_end)) = perpendicular_overlap(from, side, blocker)
+            else {
+                continue;
+            };
+            if blocker_start < overlap_end && overlap_start < blocker_end {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn output_gap(from: &OutputAnnounce, side: Side, to: &OutputAnnounce) -> Option<i32> {

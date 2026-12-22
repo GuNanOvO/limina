@@ -372,7 +372,7 @@ async fn enqueue_auto_resume(
 struct ControlTaskDeps {
     socket: PathBuf,
     model: Arc<Mutex<Model>>,
-    repaint: Arc<Mutex<Option<egui::Context>>>,
+    repaint: Arc<Mutex<Option<RepaintHandle>>>,
     actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
     resume_generation: Arc<AtomicU64>,
     auto_resume_busy: Arc<AtomicBool>,
@@ -685,7 +685,7 @@ struct Worker {
     model: Arc<Mutex<Model>>,
     actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
     actions: UnboundedReceiver<Action>,
-    repaint: Arc<Mutex<Option<egui::Context>>>,
+    repaint: Arc<Mutex<Option<RepaintHandle>>>,
     tray: Option<crate::tray::TrayHandle>,
     pairing_token: u64,
     discovery_token: u64,
@@ -709,7 +709,7 @@ impl Worker {
         model: Arc<Mutex<Model>>,
         actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
         actions: UnboundedReceiver<Action>,
-        repaint: Arc<Mutex<Option<egui::Context>>>,
+        repaint: Arc<Mutex<Option<RepaintHandle>>>,
         tray: Option<crate::tray::TrayHandle>,
     ) -> Self {
         let resume_generation = Arc::new(AtomicU64::new(0));
@@ -1877,7 +1877,7 @@ pub async fn worker(
     model: Arc<Mutex<Model>>,
     actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
     actions: UnboundedReceiver<Action>,
-    repaint: Arc<Mutex<Option<egui::Context>>>,
+    repaint: Arc<Mutex<Option<RepaintHandle>>>,
     tray: Option<crate::tray::TrayHandle>,
 ) {
     Worker::new(socket, model, actions_tx, actions, repaint, tray)

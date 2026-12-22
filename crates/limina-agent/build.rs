@@ -1,3 +1,8 @@
+#![expect(
+    clippy::panic,
+    reason = "build script aborts compilation on invalid locale or icon assets"
+)]
+
 include!("../build_support.rs");
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,8 +86,16 @@ fn extract_ico_bmp(bytes: &[u8], expected_size: usize) -> Vec<u8> {
         if width != expected_size || height != expected_size {
             continue;
         }
-        let size = u32::from_le_bytes(bytes[entry + 8..entry + 12].try_into().unwrap()) as usize;
-        let offset = u32::from_le_bytes(bytes[entry + 12..entry + 16].try_into().unwrap()) as usize;
+        let size = u32::from_le_bytes(
+            bytes[entry + 8..entry + 12]
+                .try_into()
+                .expect("4-byte ICO entry size"),
+        ) as usize;
+        let offset = u32::from_le_bytes(
+            bytes[entry + 12..entry + 16]
+                .try_into()
+                .expect("4-byte ICO entry offset"),
+        ) as usize;
         let end = offset
             .checked_add(size)
             .expect("icon entry offset overflow");
@@ -93,11 +106,12 @@ fn extract_ico_bmp(bytes: &[u8], expected_size: usize) -> Vec<u8> {
             "limina.ico {expected_size}px entry must be a 32-bit DIB for build extraction"
         );
         assert!(data.len() >= 40, "limina.ico DIB header is truncated");
-        let header_size = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
-        let width = i32::from_le_bytes(data[4..8].try_into().unwrap());
-        let height_and_mask = i32::from_le_bytes(data[8..12].try_into().unwrap());
-        let bit_count = u16::from_le_bytes(data[14..16].try_into().unwrap());
-        let compression = u32::from_le_bytes(data[16..20].try_into().unwrap());
+        let header_size =
+            u32::from_le_bytes(data[0..4].try_into().expect("DIB header size")) as usize;
+        let width = i32::from_le_bytes(data[4..8].try_into().expect("DIB width"));
+        let height_and_mask = i32::from_le_bytes(data[8..12].try_into().expect("DIB height"));
+        let bit_count = u16::from_le_bytes(data[14..16].try_into().expect("DIB bit count"));
+        let compression = u32::from_le_bytes(data[16..20].try_into().expect("DIB compression"));
         let size = expected_size as i32;
         assert_eq!(
             (width, height_and_mask),

@@ -183,7 +183,7 @@ pub(crate) fn serve(primary: Primary, actions: UnboundedSender<Action>) {
     let Some(pipe) = pipe else {
         // The mutex must stay owned for the process lifetime even when the
         // activation pipe could not be created.
-        std::mem::forget(_mutex);
+        let _ = std::mem::ManuallyDrop::new(_mutex);
         return;
     };
     thread::spawn(move || {

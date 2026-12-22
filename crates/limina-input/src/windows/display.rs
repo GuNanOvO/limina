@@ -581,7 +581,6 @@ mod win32 {
         // as `lParam`; the callback cannot outlive that call.
         let monitors = unsafe { &mut *(data as *mut Vec<DisplayMonitor>) };
         let mut info = MONITORINFOEXW::default();
-        // SAFETY: MONITORINFOEXW starts with MONITORINFO and cbSize is set.
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         // SAFETY: `info` is a valid `MONITORINFOEXW` with `cbSize` set, and the
         // monitor handle comes from the enumeration callback.

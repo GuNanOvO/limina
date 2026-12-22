@@ -733,14 +733,11 @@ mod win32 {
         // SAFETY: token is a live token handle from WTSQueryUserToken.
         if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
             let error = io::Error::last_os_error();
-            // SAFETY: token is owned by this function.
             close(token);
             return Err(error);
         }
         let locked = lock_workstation_direct();
         let reverted = revert_to_self();
-        // SAFETY: token is owned by this function. Closing it never ends an
-        // impersonation, so the revert result is combined explicitly below.
         close(token);
         lock_after_impersonation(locked, reverted)
     }

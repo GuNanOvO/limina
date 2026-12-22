@@ -860,8 +860,9 @@ mod windows {
             return None;
         }
         // SAFETY: the length check above proves `sockaddr` covers a
-        // `SOCKADDR_IN`; only its family is read before the cast is trusted.
-        let sockaddr = unsafe { &*sockaddr.cast::<SOCKADDR_IN>() };
+        // `SOCKADDR_IN`; `read_unaligned` avoids assuming 4-byte alignment on
+        // a `SOCKADDR` pointer.
+        let sockaddr = unsafe { std::ptr::read_unaligned(sockaddr.cast::<SOCKADDR_IN>()) };
         if sockaddr.sin_family != AF_INET {
             return None;
         }

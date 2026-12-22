@@ -1,3 +1,35 @@
 # Keep Clippy's lint MSRV aligned with Cargo.toml's workspace rust-version and
 # the MSRV check in CI.
 msrv = "1.89"
+
+# Internal workspace: do not weaken diagnostics to preserve hypothetical semver
+# compatibility for unpublished public items.
+avoid-breaking-exported-api = false
+
+# Production code must propagate errors instead of panicking; unit tests may
+# assert directly with unwrap/expect/panic, while dbg! remains banned everywhere.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = false
+
+# Resource and signature complexity ceilings.
+large-error-threshold = 128
+stack-size-threshold = 16384
+too-many-arguments-threshold = 7
+
+disallowed-methods = [
+    { path = "std::mem::transmute_copy", reason = "bypasses size and alignment checks; use explicit byte conversions or MaybeUninit" },
+    { path = "std::mem::uninitialized", reason = "triggers immediate undefined behavior; use MaybeUninit" },
+    { path = "std::collections::hash_map::DefaultHasher::new", reason = "hash output is not stable across Rust versions; use SHA-256 or BLAKE3 for deterministic digests" },
+    { path = "std::str::from_utf8_unchecked", reason = "validate untrusted UTF-8 explicitly with std::str::from_utf8" },
+    { path = "std::string::String::from_utf8_unchecked", reason = "validate untrusted UTF-8 explicitly with String::from_utf8" },
+    { path = "std::option::Option::unwrap_unchecked", reason = "avoid UB-inducing unchecked unwraps; handle None explicitly" },
+    { path = "std::result::Result::unwrap_unchecked", reason = "avoid UB-inducing unchecked unwraps; handle Err explicitly" },
+    { path = "std::result::Result::unwrap_err_unchecked", reason = "avoid UB-inducing unchecked unwraps; handle Ok explicitly" },
+    { path = "std::hint::unreachable_unchecked", reason = "never rely on UB-inducing unreachable hints; return an error or enforce invariants via types" },
+]
+
+disallowed-types = [
+    { path = "std::collections::LinkedList", reason = "prefer Vec or VecDeque for cache locality and predictable memory usage" },
+]

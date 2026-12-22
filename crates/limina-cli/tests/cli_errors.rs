@@ -286,6 +286,10 @@ fn run_owned(args: &[String]) -> Output {
     run_limina(&args)
 }
 
+#[expect(
+    clippy::panic,
+    reason = "test helper reports malformed JSON diagnostics"
+)]
 fn parse_single_json(text: &str) -> serde_json::Value {
     serde_json::from_str(text.trim())
         .unwrap_or_else(|err| panic!("expected one JSON document: {err}\n{text}"))

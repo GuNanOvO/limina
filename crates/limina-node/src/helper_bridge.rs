@@ -2255,6 +2255,10 @@ mod helper_loop_ordering_tests {
         }
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "test fixture rejects unexpected startup requests"
+    )]
     async fn serve_startup_requests(
         lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
         write: &mut tokio::net::unix::OwnedWriteHalf,

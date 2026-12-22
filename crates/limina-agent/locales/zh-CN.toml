@@ -15,6 +15,8 @@ daemon_offline = "未就绪"
 [title]
 window_close = "关闭窗口"
 window_minimize = "最小化窗口"
+window_maximize = "最大化窗口"
+window_restore = "还原窗口"
 capture_paused = "共享已暂停"
 session_active = "正在共享"
 service_offline = "Limina 未运行"
