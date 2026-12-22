@@ -2,6 +2,8 @@ use super::*;
 
 use std::time::{Duration, Instant};
 
+use crate::bulk::ClipboardGateState;
+
 use limina_proto::{CLIPBOARD_MAX_BYTES, ClipboardKind, ClipboardOffer};
 use tokio::sync::watch;
 
@@ -34,11 +36,12 @@ pub(super) struct ClipboardCoordinator {
     pub(super) mesh: MeshHandle,
     pub(super) enabled: bool,
     pub(super) tx: broadcast::Sender<ClipboardMessage>,
+    pub(super) bulk: Arc<crate::bulk::BulkCoordinator>,
     pub(super) dedupe: ClipboardDedupe,
     pub(super) active: HashMap<[u8; 16], PeerId>,
     pub(super) incoming: HashMap<[u8; 16], PendingRemoteClipboard>,
     active_meta: HashMap<[u8; 16], ActiveTransferMeta>,
-    gate: watch::Sender<u64>,
+    gate: watch::Sender<ClipboardGateState>,
     gate_closed: bool,
 }
 
@@ -48,19 +51,22 @@ impl ClipboardCoordinator {
         mesh: MeshHandle,
         enabled: bool,
         tx: broadcast::Sender<ClipboardMessage>,
-        gate: watch::Sender<u64>,
+        gate: watch::Sender<ClipboardGateState>,
+        bulk: Arc<crate::bulk::BulkCoordinator>,
     ) -> Self {
+        let gate_closed = !gate.borrow().open;
         Self {
             local,
             mesh,
             enabled,
             tx,
+            bulk,
             dedupe: ClipboardDedupe::default(),
             active: HashMap::new(),
             incoming: HashMap::new(),
             active_meta: HashMap::new(),
             gate,
-            gate_closed: true,
+            gate_closed,
         }
     }
 
@@ -142,17 +148,23 @@ impl ClipboardCoordinator {
         self.active_meta.clear();
         self.dedupe.clear();
         self.gate_closed = true;
-        if was_open || had_transfers {
-            self.gate
-                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-            true
-        } else {
-            false
+        let notify = was_open || had_transfers;
+        if notify {
+            self.gate.send_modify(ClipboardGateState::close);
         }
+        self.bulk.abort_all(limina_mesh::CLOSE_GATE_CLOSED);
+        notify
     }
 
     pub(super) fn open_gate(&mut self) {
-        self.gate_closed = false;
+        if self.gate_closed {
+            self.gate_closed = false;
+            self.gate.send_modify(ClipboardGateState::open);
+        }
+    }
+
+    pub(super) fn gate_receiver(&self) -> watch::Receiver<ClipboardGateState> {
+        self.gate.subscribe()
     }
 
     pub(super) fn expire_incoming(&mut self, now: Instant) {
@@ -442,8 +454,9 @@ mod tests {
         .await
         .expect("mesh starts on loopback");
         let (tx, _rx) = broadcast::channel(16);
-        let (gate, _gate_rx) = watch::channel(0u64);
-        let coordinator = ClipboardCoordinator::new(local, mesh, true, tx, gate);
+        let (gate, _gate_rx) = watch::channel(ClipboardGateState::opened());
+        let bulk = Arc::new(crate::bulk::BulkCoordinator::new(None));
+        let coordinator = ClipboardCoordinator::new(local, mesh, true, tx, gate, bulk);
         (coordinator, dir, mesh_rx)
     }
 

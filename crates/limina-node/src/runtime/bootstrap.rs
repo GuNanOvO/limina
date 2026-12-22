@@ -3,6 +3,7 @@
 use super::*;
 
 use crate::audit::AuditLog;
+use crate::control::ControlDeps;
 use crate::helper_bridge::HelperSessionSource;
 #[cfg(windows)]
 use crate::helper_bridge::{PortableHelper, portable_helper_plan};
@@ -490,7 +491,9 @@ pub(super) async fn run_inner(
     #[cfg(not(windows))]
     let _ = power_events;
     let (clipboard_tx, _) = broadcast::channel::<ClipboardMessage>(4096);
-    let (clipboard_gate_tx, clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
+    let (clipboard_gate_tx, clipboard_gate_rx) =
+        tokio::sync::watch::channel(crate::bulk::ClipboardGateState::closed());
+    let bulk = Arc::new(crate::bulk::BulkCoordinator::new(Some(mesh.clone())));
     let mut peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)> = HashMap::new();
     let initial_outputs_revision = 1u64;
     {
@@ -541,8 +544,11 @@ pub(super) async fn run_inner(
         layout.clone(),
         pairing.clone(),
         events_tx.clone(),
-        clipboard_tx.clone(),
-        clipboard_gate_rx.clone(),
+        ControlDeps {
+            clipboard_tx: clipboard_tx.clone(),
+            clipboard_gate: clipboard_gate_rx.clone(),
+            bulk: bulk.clone(),
+        },
         audit,
     ));
     #[cfg(unix)]
@@ -770,6 +776,7 @@ pub(super) async fn run_inner(
             args.clipboard,
             clipboard_tx,
             clipboard_gate_tx,
+            bulk,
         ),
         calibration: calibration::CalibrationCoordinator::default(),
         shutdown_requested: false,

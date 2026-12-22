@@ -1851,7 +1851,8 @@ mod runtime_event_tests {
         });
         let (input_tx, input_rx) = mpsc::channel(16);
         let (clipboard_tx, _clipboard_rx) = broadcast::channel(16);
-        let (clipboard_gate_tx, _clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
+        let (clipboard_gate_tx, _clipboard_gate_rx) =
+            tokio::sync::watch::channel(crate::bulk::ClipboardGateState::opened());
         let settings = LocalSettings::default();
         let mut watchdog = tokio::time::interval(Duration::from_secs(5));
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1913,6 +1914,7 @@ mod runtime_event_tests {
                 false,
                 clipboard_tx,
                 clipboard_gate_tx,
+                Arc::new(crate::bulk::BulkCoordinator::new(None)),
             ),
             calibration: calibration::CalibrationCoordinator::default(),
             shutdown_requested: false,

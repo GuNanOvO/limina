@@ -1381,6 +1381,9 @@ impl Runtime {
             | MeshEvent::Pointer {
                 peer, generation, ..
             }
+            | MeshEvent::IncomingBulk {
+                peer, generation, ..
+            }
             | MeshEvent::Rtt {
                 peer, generation, ..
             } => Some((*peer, *generation)),
@@ -1487,6 +1490,52 @@ impl Runtime {
                     return;
                 }
                 self.on_mesh_message(peer, network, message).await
+            }
+            MeshEvent::IncomingBulk {
+                peer,
+                network,
+                lane,
+                offer_id,
+                meta,
+                stream,
+                generation: event_generation,
+            } => {
+                if event_generation < generation {
+                    return;
+                }
+                let active = self
+                    .network
+                    .network_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active()
+                    .map(ToOwned::to_owned);
+                if active.as_deref() != Some(network.as_str())
+                    || !self.network.connected.contains(&peer)
+                {
+                    tokio::spawn(async move {
+                        stream.abort(limina_mesh::CLOSE_GATE_CLOSED).await;
+                    });
+                    return;
+                }
+                let clipboard_enabled = self.clipboard.enabled;
+                let gate = self.clipboard.gate_receiver();
+                let bulk = self.clipboard.bulk.clone();
+                tokio::spawn(async move {
+                    crate::bulk::handle_incoming(
+                        crate::bulk::IncomingBulk {
+                            peer_id: peer,
+                            lane,
+                            offer_id,
+                            meta,
+                            stream,
+                        },
+                        clipboard_enabled,
+                        gate,
+                        &bulk,
+                    )
+                    .await;
+                });
             }
             MeshEvent::Rtt {
                 peer,
@@ -4152,7 +4201,8 @@ mod tests {
         });
         let (input_tx, input_rx) = mpsc::channel(16);
         let (clipboard_tx, _clipboard_rx) = broadcast::channel(16);
-        let (clipboard_gate_tx, _clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
+        let (clipboard_gate_tx, _clipboard_gate_rx) =
+            tokio::sync::watch::channel(crate::bulk::ClipboardGateState::opened());
         let settings = LocalSettings::default();
         let mut watchdog = tokio::time::interval(Duration::from_secs(5));
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4213,6 +4263,7 @@ mod tests {
                 false,
                 clipboard_tx,
                 clipboard_gate_tx,
+                Arc::new(crate::bulk::BulkCoordinator::new(None)),
             ),
             calibration: calibration::CalibrationCoordinator::default(),
             shutdown_requested: false,

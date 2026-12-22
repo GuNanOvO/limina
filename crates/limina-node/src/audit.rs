@@ -267,6 +267,8 @@ pub(crate) fn command_kind(command: &Command) -> Option<&'static str> {
         Command::SetDeviceName { .. } => Some("set_device_name"),
         Command::SetEdgeSuppress { .. } => Some("set_edge_suppress"),
         Command::ClipboardSubscribe => Some("clipboard_subscribe"),
+        Command::OpenBulkStream { .. } => Some("open_bulk_stream"),
+        Command::CancelTransfer { .. } => Some("cancel_transfer"),
         Command::ReadNodeLog { .. } => Some("read_node_log"),
         Command::Away => Some("away"),
         Command::ResumeNetwork => Some("resume_network"),

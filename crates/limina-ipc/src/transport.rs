@@ -468,6 +468,24 @@ pub struct ControlWriteHalf {
     inner: WriteHalf<BoxStream>,
 }
 
+impl AsyncWrite for ControlWriteHalf {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<Result<usize, io::Error>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buffer)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 impl ControlWriteHalf {
     /// Write one line. A trailing `\n` is appended when `line` does not
     /// already end with one, then the stream is flushed.
@@ -1084,5 +1102,37 @@ mod tests {
 
         assert_eq!(reply, "hello\n");
         server.await.expect("server task");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_split_preserves_buffered_binary_bytes_and_writes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = socket_path(&temp);
+        let mut listener = bind(&path).await.expect("bind");
+        let server = tokio::spawn(async move {
+            let mut connection = listener.accept().await.expect("accept");
+            let mut line = String::new();
+            assert_eq!(connection.read_line(&mut line).await.expect("read line"), 6);
+            assert_eq!(line, "hello\n");
+            let (mut read, mut write) = connection.into_split();
+            let mut buffered = [0u8; 4];
+            read.read_exact(&mut buffered).await.expect("read buffered");
+            assert_eq!(&buffered, b"BIN!");
+            write.write_all(b"reply").await.expect("write binary");
+            write.flush().await.expect("flush binary");
+        });
+        let client = connect(&path).await.expect("connect");
+        let (mut read, mut write) = client.into_split();
+        write
+            .write_all(b"hello\nBIN!")
+            .await
+            .expect("pipelined write");
+        write.flush().await.expect("flush");
+        let mut reply = [0u8; 5];
+        read.read_exact(&mut reply).await.expect("read reply");
+        assert_eq!(&reply, b"reply");
+        server.await.expect("server");
     }
 }
