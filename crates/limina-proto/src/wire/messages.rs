@@ -54,6 +54,11 @@ pub struct InputDiscrete {
 
 impl InputDiscrete {
     pub fn validate(&self) -> WireResult<()> {
+        if self.seq == 0 {
+            return Err(WireReject::InvalidMessage(
+                "input discrete sequence must be non-zero",
+            ));
+        }
         Ok(())
     }
 }

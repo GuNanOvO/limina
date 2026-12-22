@@ -247,7 +247,7 @@ pub(super) async fn forget_local_member(runtime: &mut Runtime, peer: PeerId) {
             runtime.release_inbound_source_input(peer).await;
         }
         runtime
-            .reject_input(peer, lease.epoch as u32, 0, RejectReason::Unreachable)
+            .reject_input(peer, lease.epoch, 0, RejectReason::Unreachable)
             .await;
         runtime.focus_state.sync_projection(&runtime.leases);
     }
@@ -1405,7 +1405,6 @@ impl Runtime {
                     .insert(peer, event_generation);
             }
         }
-        let generation = self.input_telemetry.mesh_generation;
         match event {
             MeshEvent::Connected {
                 peer,
@@ -1414,33 +1413,22 @@ impl Runtime {
                 address,
                 session_port,
                 incoming,
-                generation: event_generation,
+                generation: _,
             } => {
-                if event_generation < generation {
-                    return;
-                }
                 self.on_connected(peer, peer_name, network, address, session_port, incoming)
                     .await
             }
             MeshEvent::Disconnected {
                 peer,
                 network,
-                generation: event_generation,
-            } => {
-                if event_generation < generation {
-                    return;
-                }
-                self.on_disconnected(peer, network).await
-            }
+                generation: _,
+            } => self.on_disconnected(peer, network).await,
             MeshEvent::AddressChanged {
                 peer,
                 network,
                 address,
-                generation: event_generation,
+                generation: _,
             } => {
-                if event_generation < generation {
-                    return;
-                }
                 if self.network.connected.contains(&peer) {
                     let mut store = lock_recover(&self.network.peer_store);
                     if let Some(mut record) = store.get_in(&network, peer).cloned() {
@@ -1473,24 +1461,14 @@ impl Runtime {
                 epoch,
                 seq,
                 events,
-                generation: event_generation,
-            } => {
-                if event_generation < generation {
-                    return;
-                }
-                self.on_pointer(peer, &network, epoch, seq, events).await
-            }
+                generation: _,
+            } => self.on_pointer(peer, &network, epoch, seq, events).await,
             MeshEvent::Message {
                 peer,
                 network,
                 message,
-                generation: event_generation,
-            } => {
-                if event_generation < generation {
-                    return;
-                }
-                self.on_mesh_message(peer, network, message).await
-            }
+                generation: _,
+            } => self.on_mesh_message(peer, network, message).await,
             MeshEvent::IncomingBulk {
                 peer,
                 network,
@@ -1498,11 +1476,8 @@ impl Runtime {
                 offer_id,
                 meta,
                 stream,
-                generation: event_generation,
+                generation: _,
             } => {
-                if event_generation < generation {
-                    return;
-                }
                 let active = self
                     .network
                     .network_state
@@ -1539,15 +1514,12 @@ impl Runtime {
             }
             MeshEvent::Rtt {
                 peer,
-                generation: event_generation,
+                generation: _,
                 srtt_ms,
                 rttvar_ms,
                 loss_hint,
                 ..
             } => {
-                if event_generation < generation {
-                    return;
-                }
                 self.input_telemetry.mesh_rtt.insert(
                     peer,
                     (

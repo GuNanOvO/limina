@@ -22,9 +22,6 @@ pub(crate) struct InputTelemetry {
     pub(crate) service_mode: bool,
     pub(crate) sas_armed: HashSet<PeerId>,
     pub(crate) lock_armed: HashSet<PeerId>,
-    /// Highest mesh session generation currently accepted; events from older
-    /// sessions are stale and ignored.
-    pub(crate) mesh_generation: u64,
     /// Highest accepted session generation per peer; stale old-session events
     /// are dropped after deterministic replacement.
     pub(crate) peer_generations: HashMap<PeerId, u64>,

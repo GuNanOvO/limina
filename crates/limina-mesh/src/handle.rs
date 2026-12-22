@@ -108,8 +108,8 @@ impl MeshHandle {
         }
     }
 
-    /// Send pointer-only input over the authenticated UDP fast path, or fall
-    /// back through the same ordered command lane as every other message.
+    /// Send pointer-only input over the authenticated Lane 0 datagram path,
+    /// or fall through the ordered command lane when a datagram cannot be used.
     pub async fn send_pointer(&self, target: PeerId, batch: InputBatch) {
         // Pointer traffic is lossy under backpressure: blocking the runtime
         // loop on a full shared command lane can deadlock the session writer.

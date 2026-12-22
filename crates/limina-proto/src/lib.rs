@@ -1,7 +1,7 @@
 //! Shared wire types for the Limina protocols.
-//! These types are exchanged as serde payloads: JSON on the mesh and control
-//! endpoints, postcard in the pairing handshake. Cross-process fields and
-//! variants are append-only; never reorder or remove one.
+//! These payload types are serialized by the LWP v1 wire codecs (postcard,
+//! definite-length CBOR, and compact JSON control lines) and the pairing
+//! handshake. Keep field layouts explicit and deterministic.
 
 #![forbid(unsafe_code)]
 
@@ -165,7 +165,7 @@ pub fn physical_to_logical(value: i32, scale_milli: u16) -> i32 {
 /// `EV_SYN/SYN_REPORT`; the receiver applies it atomically and acknowledges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputBatch {
-    pub epoch: u32,
+    pub epoch: u64,
     pub seq: u64,
     pub events: Vec<InputEvent>,
 }
@@ -267,8 +267,8 @@ pub struct TopologyAnnounce {
 /// Clipboard payload limits. Large images/files are chunked and never use
 /// the Lane 0 pointer fast path.
 pub const CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
-/// 4 KiB chunks keep each clipboard TCP write small enough that a large
-/// concurrent paste cannot monopolise the kernel send buffer ahead of keys.
+/// 4 KiB chunks keep each clipboard stream write small enough that a large
+/// concurrent paste cannot monopolise a reliable lane ahead of keys.
 pub const CLIPBOARD_CHUNK_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

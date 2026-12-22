@@ -1,4 +1,4 @@
-//! Compatibility bridge between the internal mesh message API and LWP v1.
+//! Conversion between the internal mesh message API and the LWP v1 codec.
 
 #![deny(
     clippy::expect_used,
@@ -231,7 +231,7 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
             events,
             source: _,
         } => Ok(lw::WireMessage::InputDiscrete(lw::InputDiscrete {
-            epoch: u64::from(*epoch),
+            epoch: *epoch,
             seq: *seq,
             events: events.clone(),
         })),
@@ -253,7 +253,7 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
             reason,
         } => Ok(lw::WireMessage::InputRejected(lw::InputRejected {
             source: parse_peer(source, "source")?,
-            epoch: u64::from(*epoch),
+            epoch: *epoch,
             seq: *seq,
             reason: reason.clone(),
         })),
@@ -545,46 +545,34 @@ pub(crate) fn wire_to_mesh(
 ) -> Result<MeshMessage, String> {
     match message {
         lw::WireMessage::SessionHello(hello) => Ok(MeshMessage::Hello {
-            version: hello.protocol_major,
-            peer_id: peer_hex(peer),
             name: hello.device_name,
             network_id: hello.network_id,
-            udp_port: 0,
             session_port: hello.session_port,
             app_version: Some(hello.app_version),
-            min_mesh_version: Some(hello.min_supported_minor),
         }),
         lw::WireMessage::SessionReject(reject) => Ok(MeshMessage::Reject {
             code: reject.code,
             message: reject.message,
             app_version: reject.app_version,
         }),
-        lw::WireMessage::InputDiscrete(input) => {
-            let epoch = u32::try_from(input.epoch)
-                .map_err(|_| "input epoch exceeds legacy range".to_owned())?;
-            Ok(MeshMessage::Input {
-                source: peer_hex(peer),
-                epoch,
-                seq: input.seq,
-                events: input.events,
-            })
-        }
+        lw::WireMessage::InputDiscrete(input) => Ok(MeshMessage::Input {
+            source: peer_hex(peer),
+            epoch: input.epoch,
+            seq: input.seq,
+            events: input.events,
+        }),
         lw::WireMessage::InputApplied(applied) => Ok(MeshMessage::InputApplied {
             target: peer_hex(applied.target),
             source: peer_hex(applied.source),
             epoch: applied.epoch,
             seq: applied.seq,
         }),
-        lw::WireMessage::InputRejected(rejected) => {
-            let epoch = u32::try_from(rejected.epoch)
-                .map_err(|_| "input rejection epoch exceeds legacy range".to_owned())?;
-            Ok(MeshMessage::InputRejected {
-                source: peer_hex(rejected.source),
-                epoch,
-                seq: rejected.seq,
-                reason: rejected.reason,
-            })
-        }
+        lw::WireMessage::InputRejected(rejected) => Ok(MeshMessage::InputRejected {
+            source: peer_hex(rejected.source),
+            epoch: rejected.epoch,
+            seq: rejected.seq,
+            reason: rejected.reason,
+        }),
         lw::WireMessage::IdentifyScreen(message) => Ok(MeshMessage::IdentifyScreen {
             target: peer_hex(message.target),
             output: message.output,
@@ -883,7 +871,7 @@ pub(crate) fn pointer_datagram(
     let (dx, dy, has_motion) = coalesce_pointer_events(&batch.events);
     let mut datagram = lw::PointerDatagram {
         has_motion,
-        lease_epoch: u64::from(batch.epoch),
+        lease_epoch: batch.epoch,
         pointer_seq: batch.seq,
         dx,
         dy,
@@ -1007,14 +995,10 @@ mod tests {
         };
         let messages = vec![
             MeshMessage::Hello {
-                version: lw::PROTOCOL_MAJOR,
-                peer_id: peer_hex(peer),
                 name: "desk".to_owned(),
                 network_id: "net".to_owned(),
-                udp_port: 0,
                 session_port: 29381,
                 app_version: Some(crate::APP_VERSION.to_owned()),
-                min_mesh_version: Some(lw::PROTOCOL_MINOR),
             },
             MeshMessage::Reject {
                 code: limina_proto::PeerErrorCode::Protocol,

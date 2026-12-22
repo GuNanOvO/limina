@@ -84,24 +84,20 @@ pub enum CalibrationCloseError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MeshMessage {
     Hello {
-        version: u16,
-        peer_id: String,
         name: String,
         network_id: String,
-        udp_port: u16,
         session_port: u16,
         app_version: Option<String>,
-        min_mesh_version: Option<u16>,
     },
     Input {
         source: String,
-        epoch: u32,
+        epoch: u64,
         seq: u64,
         events: Vec<InputEvent>,
     },
     InputRejected {
         source: String,
-        epoch: u32,
+        epoch: u64,
         seq: u64,
         reason: String,
     },
@@ -323,7 +319,7 @@ pub enum MeshEvent {
     Pointer {
         peer: PeerId,
         network: Arc<str>,
-        epoch: u32,
+        epoch: u64,
         seq: u64,
         events: Vec<InputEvent>,
         generation: u64,

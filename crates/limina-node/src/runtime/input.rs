@@ -400,7 +400,7 @@ pub(super) async fn send_local_helper_batch(runtime: &mut Runtime, events: Vec<I
     send_helper(
         &runtime.helper,
         HelperCommand::Apply(InputBatch {
-            epoch: runtime.focus_state.generation as u32,
+            epoch: runtime.focus_state.generation,
             seq,
             events,
         }),
@@ -667,7 +667,7 @@ impl Runtime {
                 }
             }
         });
-        let warp_epoch = self.focus_state.generation as u32;
+        let warp_epoch = self.focus_state.generation;
         let absolute = absolute_warp_for(self, side, along, to_output, entry);
         let queued = send_helper(
             &self.helper,
@@ -744,7 +744,7 @@ impl Runtime {
         self.edge_state.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
         let side = side.as_str().to_owned();
         let warp_generation = self.focus_state.generation as u32;
-        let warp_epoch = warp_generation;
+        let warp_epoch = self.focus_state.generation;
         let output_id = source_output.as_ref().map(|output| output.id).unwrap_or(0);
         let absolute = absolute_warp_for(self, &side, along.min(1000), output_id, entry);
         let queued = send_helper(
@@ -1047,7 +1047,7 @@ impl Runtime {
     }
 
     pub(super) async fn flush_early_pointer(&mut self, source: PeerId, epoch: u64) {
-        let expected = epoch as u32;
+        let expected = epoch;
         let mut early = Vec::new();
         let mut remaining = Vec::new();
         for (candidate, peer, at, events) in std::mem::take(&mut self.edge_state.early_pointer) {
@@ -1159,13 +1159,8 @@ impl Runtime {
         self.apply_capture(desired).await;
         self.clear_rejection();
         for lease in &leases {
-            self.reject_input(
-                lease.source,
-                lease.epoch as u32,
-                0,
-                RejectReason::LocalInput,
-            )
-            .await;
+            self.reject_input(lease.source, lease.epoch, 0, RejectReason::LocalInput)
+                .await;
         }
         tracing::info!(target: "limina_node::runtime",
             sources = leases.len(),
@@ -1232,7 +1227,7 @@ impl Runtime {
         self.edge_state.warp_source = None;
         self.edge_state.warp_deadline = None;
         let warp_epoch = self.edge_state.warp_epoch.take();
-        let current_epoch = self.focus_state.generation as u32;
+        let current_epoch = self.focus_state.generation;
         if warp_epoch != Some(current_epoch) {
             self.edge_state.deferred_pointer.clear();
             return;
@@ -1298,7 +1293,7 @@ impl Runtime {
         &mut self,
         peer: PeerId,
         source: String,
-        epoch: u32,
+        epoch: u64,
         input_seq: u64,
         events: Vec<InputEvent>,
     ) {
@@ -1342,7 +1337,7 @@ impl Runtime {
                 .await;
             return;
         }
-        if lease.epoch as u32 != epoch {
+        if lease.epoch != epoch {
             self.reject_input(peer, epoch, input_seq, RejectReason::NoLease)
                 .await;
             return;
@@ -1473,9 +1468,9 @@ impl Runtime {
                 send_default_remote_sas(self).await;
             }
         } else if !events.is_empty() {
-            // TCP fallback for pure motion/EV_SYN batches must match the UDP
-            // fast path: no InputApplied ack, no held-input allocation, and no
-            // shared-release scan on every pointer frame.
+            // Fallback delivery for pure motion/EV_SYN batches must match the
+            // Lane 0 datagram path: no InputApplied ack, no held-input
+            // allocation, and no shared-release scan on every pointer frame.
             send_helper(
                 &self.helper,
                 HelperCommand::Apply(InputBatch {
@@ -1594,7 +1589,7 @@ impl Runtime {
                     target,
                     MeshMessage::Input {
                         source: hex(&self.local.0),
-                        epoch: lease_epoch as u32,
+                        epoch: lease_epoch,
                         seq,
                         events,
                     },
@@ -1649,14 +1644,7 @@ impl Runtime {
         };
         let seq = next_pointer_sequence(self, epoch);
         self.mesh
-            .send_pointer(
-                target,
-                InputBatch {
-                    epoch: epoch as u32,
-                    seq,
-                    events,
-                },
-            )
+            .send_pointer(target, InputBatch { epoch, seq, events })
             .await;
         if !self.input_telemetry.pointer.has_pending() {
             self.input_telemetry.pointer_owner = None;
@@ -1725,7 +1713,7 @@ impl Runtime {
     pub(super) fn buffer_early_pointer(
         &mut self,
         peer: PeerId,
-        epoch: u32,
+        epoch: u64,
         events: Vec<InputEvent>,
     ) {
         if let Some(entry) = self
@@ -1831,7 +1819,7 @@ impl Runtime {
         send_helper(
             &self.helper,
             HelperCommand::Apply(InputBatch {
-                epoch: self.focus_state.generation as u32,
+                epoch: self.focus_state.generation,
                 seq: 0,
                 events,
             }),
@@ -1881,7 +1869,7 @@ impl Runtime {
         &mut self,
         peer: PeerId,
         network: &str,
-        epoch: u32,
+        epoch: u64,
         pointer_seq: u64,
         events: Vec<InputEvent>,
     ) {
@@ -1933,10 +1921,10 @@ impl Runtime {
                 .await;
             return;
         }
-        if lease.epoch as u32 != epoch {
-            // UDP can arrive before the reliable TCP claim that establishes
-            // the new epoch. Hold it briefly instead of dropping the first
-            // motion.
+        if lease.epoch != epoch {
+            // Lane 0 pointer datagrams can arrive before the ordered Lane 1
+            // claim that establishes the new epoch. Hold them briefly instead
+            // of dropping the first motion.
             self.buffer_early_pointer(peer, epoch, events);
             return;
         }
@@ -1954,10 +1942,10 @@ impl Runtime {
         self.leases
             .refresh_inbound(peer, lease.epoch, now, LEASE_TTL_MS);
         self.clear_rejection();
-        // UDP pointer batches are pure motion/EV_SYN (validated above). They
-        // need no TCP InputApplied confirmation, no held-key bookkeeping, and
-        // no shared-release filtering; keep this path allocation-free beyond
-        // the scaled event vector.
+        // Lane 0 pointer batches are pure motion/EV_SYN (validated above).
+        // They need no Lane 1 InputApplied confirmation, no held-key
+        // bookkeeping, and no shared-release filtering; keep this path
+        // allocation-free beyond the scaled event vector.
         if self.edge_state.warp_pending {
             let room = 2048usize.saturating_sub(self.edge_state.deferred_pointer.len());
             self.edge_state

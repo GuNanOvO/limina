@@ -72,13 +72,13 @@ pub(crate) struct EdgeCoordinator {
     pub(super) last_warp: Option<(Instant, String, u32)>,
     pub(super) warp_pending: bool,
     pub(super) warp_generation: Option<u32>,
-    pub(super) warp_epoch: Option<u32>,
+    pub(super) warp_epoch: Option<u64>,
     pub(super) warp_source: Option<PeerId>,
     pub(super) warp_deadline: Option<Instant>,
     pub(crate) handoff_probe: Option<(PeerId, u64, u16, Side)>,
     pub(crate) handoff_probe_edge: Option<(u16, Side, u16, Option<i32>)>,
     pub(super) deferred_pointer: Vec<InputEvent>,
-    pub(super) early_pointer: Vec<(u32, PeerId, Instant, Vec<InputEvent>)>,
+    pub(super) early_pointer: Vec<(u64, PeerId, Instant, Vec<InputEvent>)>,
     pub(super) emergency: Option<EmergencyRouter>,
     pub(crate) pending_edge: Option<PendingEdge>,
     pub(crate) pending_push: Option<PendingPush>,
@@ -133,7 +133,7 @@ impl EdgeCoordinator {
         }
     }
 
-    pub(super) fn arm_warp(&mut self, token: u32, epoch: u32, queued: bool, timeout: Duration) {
+    pub(super) fn arm_warp(&mut self, token: u32, epoch: u64, queued: bool, timeout: Duration) {
         self.warp_pending = queued;
         if queued {
             self.warp_generation = Some(token);
@@ -1042,13 +1042,8 @@ impl Runtime {
                 if remaining {
                     self.release_inbound_source_input(lease.source).await;
                 }
-                self.reject_input(
-                    lease.source,
-                    lease.epoch as u32,
-                    0,
-                    RejectReason::LeaseExpired,
-                )
-                .await;
+                self.reject_input(lease.source, lease.epoch, 0, RejectReason::LeaseExpired)
+                    .await;
             }
             self.focus_state.sync_projection(&self.leases);
         }

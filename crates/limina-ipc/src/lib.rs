@@ -656,7 +656,7 @@ pub struct LeaseView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectView {
     pub peer: String,
-    pub epoch: u32,
+    pub epoch: u64,
     pub reason: String,
 }
 
@@ -807,7 +807,7 @@ pub struct Status {
     pub helper_metrics: Option<HelperMetrics>,
     /// Source-to-target keyboard/button receipt latency percentiles,
     /// measured when the target receives InputApplied before helper apply;
-    /// pointer-only/UDP delivery and helper injection latency are excluded.
+    /// pointer-only Lane 0 delivery and helper injection latency are excluded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_latency_p50_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

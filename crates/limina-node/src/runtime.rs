@@ -703,7 +703,7 @@ struct Runtime {
     focus_state: focus::FocusWatchdogCoordinator,
     seq: u64,
     pending: Vec<InputEvent>,
-    last_input: HashMap<PeerId, (u32, u64)>,
+    last_input: HashMap<PeerId, (u64, u64)>,
     watchdog: tokio::time::Interval,
     focus_announce: tokio::time::Interval,
     outputs_announce: tokio::time::Interval,
@@ -711,7 +711,7 @@ struct Runtime {
     inbound_held: HashMap<PeerId, HeldInput>,
     session_state: session_state::SessionGateCoordinator,
     leases: LeaseBook,
-    last_input_reject: Option<(PeerId, u32, String)>,
+    last_input_reject: Option<(PeerId, u64, String)>,
     #[cfg_attr(windows, allow(dead_code))]
     seat: String,
     conflict_cooldown_ms: u64,
@@ -845,7 +845,7 @@ impl Runtime {
 
     fn record_rejection_text(&mut self, peer: PeerId, epoch: u64, reason: String) {
         self.leases.record_rejection(peer, epoch, reason.clone());
-        self.last_input_reject = Some((peer, epoch as u32, reason));
+        self.last_input_reject = Some((peer, epoch, reason));
     }
 
     fn clear_rejection(&mut self) {
@@ -862,7 +862,7 @@ impl Runtime {
             .min(u128::from(u64::MAX)) as u64
     }
 
-    async fn reject_input(&mut self, peer: PeerId, epoch: u32, seq: u64, reason: RejectReason) {
+    async fn reject_input(&mut self, peer: PeerId, epoch: u64, seq: u64, reason: RejectReason) {
         let text = format!("{reason:?}");
         let already_sent =
             self.last_input_reject
@@ -873,7 +873,7 @@ impl Runtime {
         if already_sent {
             return;
         }
-        self.record_rejection(peer, u64::from(epoch), reason);
+        self.record_rejection(peer, epoch, reason);
         self.mesh
             .send(
                 peer,
@@ -992,10 +992,10 @@ impl Runtime {
             let warp_epoch = self
                 .edge_state
                 .warp_epoch
-                .unwrap_or(self.focus_state.generation as u32);
+                .unwrap_or(self.focus_state.generation);
             let deferred = std::mem::take(&mut self.edge_state.deferred_pointer);
             self.edge_state.clear_warp_state();
-            let current_epoch = self.focus_state.generation as u32;
+            let current_epoch = self.focus_state.generation;
             if warp_epoch == current_epoch && !deferred.is_empty() {
                 send_helper(
                     &self.helper,
@@ -1133,13 +1133,8 @@ impl Runtime {
                 if remaining {
                     self.release_inbound_source_input(lease.source).await;
                 }
-                self.reject_input(
-                    lease.source,
-                    lease.epoch as u32,
-                    0,
-                    RejectReason::LeaseExpired,
-                )
-                .await;
+                self.reject_input(lease.source, lease.epoch, 0, RejectReason::LeaseExpired)
+                    .await;
             }
             self.focus_state.sync_projection(&self.leases);
             if !remaining {
@@ -1300,6 +1295,9 @@ impl Runtime {
         self.session_state.local_capture = false;
         self.refresh_runtime_status();
         send_helper(&self.helper, HelperCommand::Shutdown).await;
+        if let Some(shutdown) = &self.shutdown {
+            shutdown.store(true, Ordering::Release);
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
         self.shutdown_requested = true;
     }
@@ -1312,6 +1310,9 @@ impl Runtime {
         self.session_state.local_capture = false;
         self.refresh_runtime_status();
         send_helper(&self.helper, HelperCommand::Shutdown).await;
+        if let Some(shutdown) = &self.shutdown {
+            shutdown.store(true, Ordering::Release);
+        }
         let _ = reply.send(Reply::ok("limina stopped", None));
         tokio::time::sleep(Duration::from_millis(250)).await;
         self.shutdown_requested = true;
@@ -9756,7 +9757,7 @@ mod runtime_event_tests {
         .unwrap_or(false);
         assert!(
             !got_input_applied,
-            "pure pointer packets must not emit TCP InputApplied"
+            "pure pointer packets must not emit Lane 1 InputApplied"
         );
     }
 
@@ -9792,7 +9793,7 @@ mod runtime_event_tests {
         }
         assert!(
             runtime.inbound_held.is_empty(),
-            "TCP fallback pointer packets must not allocate held entries"
+            "Lane 1 fallback pointer packets must not allocate held entries"
         );
         let got_input_applied = tokio::time::timeout(Duration::from_millis(100), async {
             loop {
@@ -9810,7 +9811,7 @@ mod runtime_event_tests {
         .unwrap_or(false);
         assert!(
             !got_input_applied,
-            "TCP fallback pointer packets must not emit InputApplied"
+            "Lane 1 fallback pointer packets must not emit InputApplied"
         );
     }
 
@@ -10182,7 +10183,7 @@ mod runtime_event_tests {
         runtime.on_input_event(syn_event()).await;
         assert!(
             runtime.pending_input_ack.is_none(),
-            "pointer-only UDP batches must not arm the ack watchdog"
+            "pointer-only Lane 0 batches must not arm the ack watchdog"
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
         runtime.on_focus_tick().await;
@@ -10209,7 +10210,7 @@ mod runtime_event_tests {
             .await;
         assert!(
             runtime.pending_input_ack.is_some(),
-            "keyboard TCP input must arm the ack watchdog"
+            "keyboard Lane 1 input must arm the ack watchdog"
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
         runtime.on_focus_tick().await;
@@ -10218,6 +10219,28 @@ mod runtime_event_tests {
             runtime.focus_state.watchdog_last_action,
             "input ack timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_shutdown_flag_is_released_before_grace_sleep() {
+        let mut node = test_node(None).await;
+        let flag = Arc::new(AtomicBool::new(false));
+        node.runtime.shutdown = Some(flag.clone());
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let timed = tokio::time::timeout(
+            Duration::from_millis(80),
+            node.runtime.on_shutdown(reply_tx),
+        )
+        .await;
+        assert!(
+            timed.is_err(),
+            "shutdown must keep a short helper grace period"
+        );
+        assert!(
+            flag.load(Ordering::Acquire),
+            "shutdown flag must be released before the grace sleep so clipboard workers can exit"
+        );
+        assert!(reply_rx.await.expect("shutdown reply").ok);
     }
 
     #[tokio::test]
@@ -10264,8 +10287,8 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         let target = PeerId([0xd6; 16]);
         manual_ready(runtime, target);
-        // Persisted generations can legitimately exceed u32::MAX; the wire
-        // epoch stays truncated even though generation no longer uses wall time.
+        // Persisted generations can legitimately exceed u32::MAX; the LWP
+        // epoch carries the full 64-bit value without truncation.
         runtime.focus_state.generation = u64::from(u32::MAX) + 5;
         runtime.settings.watchdog_enabled = true;
         runtime.settings.watchdog_timeout_ms = 20;
@@ -10296,7 +10319,7 @@ mod runtime_event_tests {
         let pending = runtime
             .pending_input_ack
             .as_ref()
-            .expect("keyboard TCP input arms the ack watchdog");
+            .expect("keyboard Lane 1 input arms the ack watchdog");
         assert_eq!(pending.epoch, epoch);
         let seq = pending.seq;
         runtime
@@ -10353,7 +10376,7 @@ mod runtime_event_tests {
         let pending = runtime
             .pending_input_ack
             .as_ref()
-            .expect("keyboard TCP input arms the ack watchdog");
+            .expect("keyboard Lane 1 input arms the ack watchdog");
         let seq = pending.seq;
         assert!(seq > 0);
         let stale_seq = seq.checked_sub(1).expect("fresh sequence is nonzero");
@@ -12297,9 +12320,12 @@ mod runtime_event_tests {
             .expect("active outbound");
         runtime.focus_state.sync_projection(&runtime.leases);
         let generation = runtime.focus_state.generation as u32;
-        runtime
-            .edge_state
-            .arm_warp(generation, generation, true, WARP_PENDING_TIMEOUT);
+        runtime.edge_state.arm_warp(
+            generation,
+            u64::from(generation),
+            true,
+            WARP_PENDING_TIMEOUT,
+        );
         runtime.edge_state.deferred_pointer.push(rel_event(0, 1));
         runtime
             .edge_state
@@ -12502,9 +12528,12 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         let generation = runtime.focus_state.generation as u32;
-        runtime
-            .edge_state
-            .arm_warp(generation, generation, true, WARP_PENDING_TIMEOUT);
+        runtime.edge_state.arm_warp(
+            generation,
+            u64::from(generation),
+            true,
+            WARP_PENDING_TIMEOUT,
+        );
         runtime.edge_state.deferred_pointer.push(rel_event(0, 1));
         runtime.edge_state.warp_deadline = Some(Instant::now() - Duration::from_millis(1));
         runtime.on_focus_tick().await;

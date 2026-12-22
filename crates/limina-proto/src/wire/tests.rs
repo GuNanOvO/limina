@@ -600,12 +600,49 @@ fn pointer_datagram_roundtrips_with_up_to_three_tail_entries() {
         decode_pointer_datagram(&bad),
         Err(WireReject::InvalidDatagram(_))
     ));
-    let mut bad_tail = encoded;
+    let mut bad_tail = encoded.clone();
     if let Some(count) = bad_tail.get_mut(26) {
         *count = 1;
     }
     assert!(matches!(
         decode_pointer_datagram(&bad_tail),
+        Err(WireReject::InvalidDatagram(_))
+    ));
+    let mut flag_without_tail = encoded.clone();
+    if let Some(flags) = flag_without_tail.get_mut(1) {
+        *flags = 0x01;
+    }
+    assert!(matches!(
+        decode_pointer_datagram(&flag_without_tail),
+        Err(WireReject::InvalidDatagram(_))
+    ));
+    let no_tail = PointerDatagram {
+        tail_count: 0,
+        tail: [DiscreteTailEntry::EMPTY; 3],
+        ..datagram
+    };
+    let mut no_tail_bytes = encode_pointer_datagram(&no_tail).expect("no tail datagram");
+    if let Some(flags) = no_tail_bytes.get_mut(1) {
+        *flags = 0x03;
+    }
+    assert!(matches!(
+        decode_pointer_datagram(&no_tail_bytes),
+        Err(WireReject::InvalidDatagram(_))
+    ));
+    let mut non_key_tail = encoded.clone();
+    if let Some(kind) = non_key_tail.get_mut(27 + 8..27 + 10) {
+        kind.copy_from_slice(&2u16.to_be_bytes());
+    }
+    assert!(matches!(
+        decode_pointer_datagram(&non_key_tail),
+        Err(WireReject::InvalidDatagram(_))
+    ));
+    let mut zero_tail_seq = encoded;
+    if let Some(seq) = zero_tail_seq.get_mut(27..27 + 8) {
+        seq.copy_from_slice(&0u64.to_be_bytes());
+    }
+    assert!(matches!(
+        decode_pointer_datagram(&zero_tail_seq),
         Err(WireReject::InvalidDatagram(_))
     ));
     assert_eq!(
@@ -1677,4 +1714,116 @@ fn resumed_file_digest_detects_prefix_and_suffix_tampering() {
         verify_resumed_file(prefix, suffix, total + 1, &digest),
         Err(WireReject::InvalidDigest)
     );
+}
+
+#[test]
+fn golden_and_truncation_for_lane3_lane4_framing() {
+    let clip_header = ClipboardFetchHeader {
+        offer_id: [0x11; 16],
+        requested_mime: "text/plain".to_owned(),
+        max_bytes: 1024,
+        prefetch: false,
+    };
+    let clip_meta_hex = "a4686f666665725f696490111111111111111111111111111111116e7265717565737465645f6d696d656a746578742f706c61696e696d61785f6279746573190400687072656665746368f4";
+    let clip_fetch_hex = "0300004ca4686f666665725f696490111111111111111111111111111111116e7265717565737465645f6d696d656a746578742f706c61696e696d61785f6279746573190400687072656665746368f4";
+    let clip_reply_hex = "0012a1624f6ba16b746f74616c5f627974657305";
+    let clip_meta = clip_header.encode_meta().expect("clip meta");
+    assert_eq!(clip_meta, crate::decode_hex(clip_meta_hex).expect("hex"));
+    let clip_fetch = encode_clipboard_fetch_stream(&clip_header).expect("clip fetch");
+    assert_eq!(clip_fetch, crate::decode_hex(clip_fetch_hex).expect("hex"));
+    let clip_reply =
+        encode_clipboard_reply(&ClipboardFetchReply::Ok { total_bytes: 5 }, &clip_header)
+            .expect("clip reply");
+    assert_eq!(clip_reply, crate::decode_hex(clip_reply_hex).expect("hex"));
+
+    let bulk_header = BulkFetchHeader {
+        offer_id: [0x22; 16],
+        mode: BulkFetchMode::FileRange {
+            file_index: 2,
+            start_offset: 16,
+        },
+    };
+    let bulk_meta_hex = "a2686f666665725f6964901822182218221822182218221822182218221822182218221822182218221822646d6f6465a16a66696c655f72616e6765a26a66696c655f696e646578026c73746172745f6f666673657410";
+    let bulk_fetch_hex = "04000057a2686f666665725f6964901822182218221822182218221822182218221822182218221822182218221822646d6f6465a16a66696c655f72616e6765a26a66696c655f696e646578026c73746172745f6f666673657410";
+    let bulk_reply_hex = "0013a1624f6ba16b746f74616c5f62797465731820";
+    let bulk_meta = bulk_header.encode_meta().expect("bulk meta");
+    assert_eq!(bulk_meta, crate::decode_hex(bulk_meta_hex).expect("hex"));
+    let bulk_fetch = encode_bulk_fetch_stream(&bulk_header).expect("bulk fetch");
+    assert_eq!(bulk_fetch, crate::decode_hex(bulk_fetch_hex).expect("hex"));
+    let bulk_reply = encode_bulk_reply(&BulkFetchReply::Ok { total_bytes: 32 }, &bulk_header)
+        .expect("bulk reply");
+    assert_eq!(bulk_reply, crate::decode_hex(bulk_reply_hex).expect("hex"));
+
+    let chunk = FileRangeChunk {
+        compressed: false,
+        final_chunk: true,
+        uncompressed_len: 3,
+        payload: b"abc".to_vec(),
+        digest: Some([0x44; 32]),
+    };
+    let chunk_hex =
+        "0000000302000000036162634444444444444444444444444444444444444444444444444444444444444444";
+    let chunk_bytes = encode_file_range_chunk(&chunk).expect("chunk");
+    assert_eq!(chunk_bytes, crate::decode_hex(chunk_hex).expect("hex"));
+
+    for end in 0..clip_meta.len() {
+        assert!(ClipboardFetchHeader::decode_meta(clip_meta.get(..end).unwrap_or(&[])).is_err());
+    }
+    for end in 0..clip_fetch.len() {
+        assert!(decode_clipboard_fetch_stream(clip_fetch.get(..end).unwrap_or(&[])).is_err());
+    }
+    for end in 0..clip_reply.len() {
+        assert!(
+            decode_clipboard_reply(clip_reply.get(..end).unwrap_or(&[]), &clip_header).is_err()
+        );
+    }
+    for end in 0..bulk_meta.len() {
+        assert!(BulkFetchHeader::decode_meta(bulk_meta.get(..end).unwrap_or(&[])).is_err());
+    }
+    for end in 0..bulk_fetch.len() {
+        assert!(decode_bulk_fetch_stream(bulk_fetch.get(..end).unwrap_or(&[])).is_err());
+    }
+    for end in 0..bulk_reply.len() {
+        assert!(decode_bulk_reply(bulk_reply.get(..end).unwrap_or(&[]), &bulk_header).is_err());
+    }
+    for end in 0..chunk_bytes.len() {
+        assert!(decode_file_range_chunk(chunk_bytes.get(..end).unwrap_or(&[])).is_err());
+    }
+}
+
+#[test]
+fn input_discrete_rejects_zero_sequence() {
+    let message = WireMessage::InputDiscrete(InputDiscrete {
+        epoch: 7,
+        seq: 0,
+        events: vec![key_event(30, 1), syn_event()],
+    });
+    assert!(matches!(
+        message.validate(),
+        Err(WireReject::InvalidMessage(_))
+    ));
+    assert!(encode_frame(&message).is_err());
+    let payload = postcard::to_allocvec(&InputDiscrete {
+        epoch: 7,
+        seq: 0,
+        events: vec![key_event(30, 1), syn_event()],
+    })
+    .expect("postcard payload");
+    let mut raw = Vec::new();
+    push_u32(
+        &mut raw,
+        u32::try_from(payload.len() + 4).expect("frame len"),
+    );
+    push_u16(&mut raw, MSG_INPUT_DISCRETE);
+    push_u16(&mut raw, 0);
+    raw.extend_from_slice(&payload);
+    assert!(matches!(
+        decode_frame(
+            StreamKind::Input,
+            CAP_INPUT_V1,
+            GateState::ActiveNetworkOnly,
+            &raw
+        ),
+        Err(WireReject::InvalidMessage(_))
+    ));
 }

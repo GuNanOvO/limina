@@ -30,10 +30,10 @@ use crate::handle::{Command, DeferredCommands, MeshHandle};
 use crate::lwp;
 use crate::protocol::{MeshError, MeshEvent, MeshMessage};
 use crate::transport::{
-    CLOSE_DUPLICATE_REPLACED, CLOSE_GATE_CLOSED, CLOSE_NETWORK_MISMATCH, CLOSE_NORMAL,
-    CLOSE_POLICY_DENIED, CLOSE_PROTOCOL_VIOLATION, CLOSE_QUOTA_OR_SPACE,
-    CLOSE_UNTRUSTED_OR_REMOVED, CLOSE_VERSION_MISMATCH, LaneReader, LaneStream, LaneWriter,
-    LinkStats, PeerSession, PeerTransport, StreamKind,
+    CLOSE_DUPLICATE_REPLACED, CLOSE_NETWORK_MISMATCH, CLOSE_NORMAL, CLOSE_POLICY_DENIED,
+    CLOSE_PROTOCOL_VIOLATION, CLOSE_QUOTA_OR_SPACE, CLOSE_UNTRUSTED_OR_REMOVED,
+    CLOSE_USER_CANCELLED, CLOSE_VERSION_MISMATCH, LaneReader, LaneStream, LaneWriter, LinkStats,
+    PeerSession, PeerTransport, StreamKind,
 };
 
 const CONTROL_QUEUE: usize = 256;
@@ -42,6 +42,8 @@ const INPUT_QUEUE: usize = 256;
 const COMMAND_QUEUE: usize = 1024;
 const MAX_AUX_STREAMS_PER_LANE: usize = 2;
 const MAX_GLOBAL_BULK_STREAMS: usize = 4;
+const MAX_INBOUND_HANDSHAKES: usize = 16;
+const MAX_PENDING_BULK_OPENS: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const REJECT_FLUSH_DELAY: Duration = Duration::from_millis(15);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
@@ -106,6 +108,8 @@ struct SessionEntry {
     pointer_seq: Arc<AtomicU64>,
     stop: watch::Sender<StopCommand>,
     capabilities: lw::CapabilitySet,
+    lane3_limit: Arc<Semaphore>,
+    lane4_limit: Arc<Semaphore>,
 }
 
 impl SessionEntry {
@@ -201,9 +205,9 @@ struct Shared {
     dial_notify: Arc<Notify>,
     local_session_port: u16,
     transport: Arc<PeerTransport>,
-    lane3_peer_limit: Arc<Semaphore>,
-    lane4_peer_limit: Arc<Semaphore>,
     lane4_global_limit: Arc<Semaphore>,
+    inbound_handshakes: Arc<Semaphore>,
+    bulk_open_limit: Arc<Semaphore>,
 }
 
 struct HandshakeOutcome {
@@ -378,6 +382,14 @@ fn select_session(
 enum InstallError {
     Network,
     Superseded,
+    Untrusted,
+}
+
+struct InstalledSession {
+    id: u64,
+    replaced: bool,
+    lane3_limit: Arc<Semaphore>,
+    lane4_limit: Arc<Semaphore>,
 }
 
 async fn install_session(
@@ -387,7 +399,7 @@ async fn install_session(
     outcome: &HandshakeOutcome,
     outgoing: bool,
     channels: &SessionChannels,
-) -> Result<(u64, bool), InstallError> {
+) -> Result<InstalledSession, InstallError> {
     let live_ok = shared
         .network
         .lock()
@@ -398,11 +410,16 @@ async fn install_session(
         return Err(InstallError::Network);
     }
     let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
+    let lane3_limit = Arc::new(Semaphore::new(MAX_AUX_STREAMS_PER_LANE));
+    let lane4_limit = Arc::new(Semaphore::new(MAX_AUX_STREAMS_PER_LANE));
     let previous = {
         let mut guard = shared
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !is_trusted(&shared.trust, peer) {
+            return Err(InstallError::Untrusted);
+        }
         let existing_outgoing = guard.get(&peer).map(|entry| entry.outgoing);
         if !select_session(shared.local, peer, outgoing, existing_outgoing) {
             return Err(InstallError::Superseded);
@@ -421,6 +438,8 @@ async fn install_session(
                 pointer_seq: channels.pointer_seq.clone(),
                 stop: channels.stop_tx.clone(),
                 capabilities: outcome.capabilities,
+                lane3_limit: lane3_limit.clone(),
+                lane4_limit: lane4_limit.clone(),
             },
         );
         previous
@@ -470,7 +489,12 @@ async fn install_session(
             generation: id,
         })
         .await;
-    Ok((id, was_replaced))
+    Ok(InstalledSession {
+        id,
+        replaced: was_replaced,
+        lane3_limit,
+        lane4_limit,
+    })
 }
 
 fn build_session_hello(shared: &Shared, network: &str) -> lw::SessionHello {
@@ -952,6 +976,7 @@ async fn handle_connection(
     remote_addr: SocketAddr,
     outgoing: bool,
     expected: Option<PeerId>,
+    handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Option<PeerErrorCode> {
     let network_snapshot = shared
         .network
@@ -1054,7 +1079,7 @@ async fn handle_connection(
         return Some(PeerErrorCode::Unauthenticated);
     }
     let channels = SessionChannels::new();
-    let (id, replaced) =
+    let installed =
         match install_session(&shared, peer, &session, &outcome, outgoing, &channels).await {
             Ok(installed) => installed,
             Err(InstallError::Network) => {
@@ -1065,8 +1090,21 @@ async fn handle_connection(
                 session.close(CLOSE_DUPLICATE_REPLACED, "duplicate connection");
                 return None;
             }
+            Err(InstallError::Untrusted) => {
+                session.close(CLOSE_UNTRUSTED_OR_REMOVED, "peer no longer trusted");
+                emit_handshake_failure(
+                    &shared.events,
+                    Some(peer),
+                    &outcome.network,
+                    PeerErrorCode::Unauthenticated,
+                    outcome.peer_version,
+                )
+                .await;
+                return Some(PeerErrorCode::Unauthenticated);
+            }
         };
-    run_connection_tasks(shared, session, outcome, channels, id, peer, replaced).await;
+    drop(handshake_permit);
+    run_connection_tasks(shared, session, outcome, channels, installed, peer).await;
     None
 }
 
@@ -1086,10 +1124,15 @@ async fn run_connection_tasks(
     session: PeerSession,
     outcome: HandshakeOutcome,
     channels: SessionChannels,
-    id: u64,
+    installed: InstalledSession,
     peer: PeerId,
-    replaced: bool,
 ) {
+    let InstalledSession {
+        id,
+        replaced,
+        lane3_limit,
+        lane4_limit,
+    } = installed;
     let HandshakeOutcome {
         control,
         input,
@@ -1170,6 +1213,8 @@ async fn run_connection_tasks(
         network: network_arc.clone(),
         generation: id,
         capabilities,
+        lane3_peer_limit: lane3_limit,
+        lane4_peer_limit: lane4_limit,
     };
     let aux_task = tokio::spawn(run_aux_accept(aux_ctx, stop_rx.clone()));
 
@@ -1329,7 +1374,7 @@ fn drain_reorder(guard: &mut lw::DiscreteReorderBuffer) -> Vec<(u64, Vec<InputEv
     emitted
 }
 
-async fn emit_input_frames(ctx: &ReaderCtx, epoch: u32, frames: Vec<(u64, Vec<InputEvent>)>) {
+async fn emit_input_frames(ctx: &ReaderCtx, epoch: u64, frames: Vec<(u64, Vec<InputEvent>)>) {
     for (seq, events) in frames {
         let _ = ctx
             .shared
@@ -1379,9 +1424,7 @@ async fn process_stream_frame(
     })?;
     match decoded.message {
         lw::WireMessage::InputDiscrete(input) => {
-            let Ok(epoch) = u32::try_from(input.epoch) else {
-                return Err(CLOSE_PROTOCOL_VIOLATION);
-            };
+            let epoch = input.epoch;
             let frames = feed_lane1(
                 &ctx.reorder,
                 ctx.allow_initial_baseline,
@@ -1478,9 +1521,7 @@ async fn process_datagram(datagram: &[u8], ctx: &ReaderCtx) -> Result<(), u32> {
         lw::DATAGRAM_KIND_POINTER => {
             let pointer =
                 lw::decode_pointer_datagram(datagram).map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
-            let Ok(epoch) = u32::try_from(pointer.lease_epoch) else {
-                return Err(CLOSE_PROTOCOL_VIOLATION);
-            };
+            let epoch = pointer.lease_epoch;
             if ctx.capabilities.contains(lw::CAP_KEY_REDUNDANT_TAIL) && pointer.tail_count > 0 {
                 let count = usize::from(pointer.tail_count);
                 let entries = pointer.tail.get(..count).unwrap_or(&[]);
@@ -1520,7 +1561,7 @@ async fn process_datagram(datagram: &[u8], ctx: &ReaderCtx) -> Result<(), u32> {
 
 async fn send_pointer_tail(
     session: &PeerSession,
-    epoch: u32,
+    epoch: u64,
     pointer_seq: u64,
     entries: &[lw::DiscreteTailEntry],
 ) {
@@ -1563,7 +1604,7 @@ async fn write_reliable_message(
             epoch, seq, events, ..
         } = message
     {
-        let epoch_wire = u64::from(*epoch);
+        let epoch_wire = *epoch;
         let entries = {
             let mut guard = tail
                 .lock()
@@ -1793,14 +1834,18 @@ async fn run_stats(
                     loss_hint: stats.loss_hint,
                 });
                 let addr = session.current_remote_addr();
-                if addr != last_addr {
+                if addr != last_addr
+                    && shared
+                        .events
+                        .try_send(MeshEvent::AddressChanged {
+                            peer,
+                            network: network.to_string(),
+                            address: addr,
+                            generation,
+                        })
+                        .is_ok()
+                {
                     last_addr = addr;
-                    let _ = shared.events.try_send(MeshEvent::AddressChanged {
-                        peer,
-                        network: network.to_string(),
-                        address: addr,
-                        generation,
-                    });
                 }
             }
         }
@@ -1814,6 +1859,8 @@ struct AuxCtx {
     network: Arc<str>,
     generation: u64,
     capabilities: lw::CapabilitySet,
+    lane3_peer_limit: Arc<Semaphore>,
+    lane4_peer_limit: Arc<Semaphore>,
 }
 
 async fn run_aux_accept(ctx: AuxCtx, mut stop: watch::Receiver<StopCommand>) {
@@ -1862,7 +1909,7 @@ async fn run_aux_accept(ctx: AuxCtx, mut stop: watch::Receiver<StopCommand>) {
                         return;
                     }
                 };
-                let Ok(permit) = ctx.shared.lane3_peer_limit.clone().try_acquire_owned() else {
+                let Ok(permit) = ctx.lane3_peer_limit.clone().try_acquire_owned() else {
                     accepted.stream.reset(CLOSE_QUOTA_OR_SPACE);
                     continue;
                 };
@@ -1879,7 +1926,11 @@ async fn run_aux_accept(ctx: AuxCtx, mut stop: watch::Receiver<StopCommand>) {
                     tokio::spawn(answer_policy_denied(accepted.stream, bytes, permit));
                     continue;
                 }
-                let stream = crate::transport::BulkStream::from_lane(accepted.stream, vec![permit]);
+                let stream = crate::transport::BulkStream::from_lane(
+                    accepted.stream,
+                    vec![permit],
+                    ctx.capabilities.bits(),
+                );
                 let _ = ctx
                     .shared
                     .events
@@ -1904,8 +1955,7 @@ async fn run_aux_accept(ctx: AuxCtx, mut stop: watch::Receiver<StopCommand>) {
                         return;
                     }
                 };
-                let Ok(peer_permit) = ctx.shared.lane4_peer_limit.clone().try_acquire_owned()
-                else {
+                let Ok(peer_permit) = ctx.lane4_peer_limit.clone().try_acquire_owned() else {
                     accepted.stream.reset(CLOSE_QUOTA_OR_SPACE);
                     continue;
                 };
@@ -1934,6 +1984,7 @@ async fn run_aux_accept(ctx: AuxCtx, mut stop: watch::Receiver<StopCommand>) {
                 let stream = crate::transport::BulkStream::from_lane(
                     accepted.stream,
                     vec![peer_permit, global_permit],
+                    ctx.capabilities.bits(),
                 );
                 let _ = ctx
                     .shared
@@ -2123,7 +2174,7 @@ async fn handle_pointer_command(
         return;
     };
     pointer_seq.store(batch.seq, Ordering::SeqCst);
-    let epoch_wire = u64::from(batch.epoch);
+    let epoch_wire = batch.epoch;
     let tail_entries = {
         let guard = tail
             .lock()
@@ -2268,8 +2319,18 @@ async fn run_command_loop(mut command_rx: mpsc::Receiver<Command>, shared: Arc<S
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&peer)
-                    .map(|entry| (entry.connection.clone(), entry.capabilities));
-                let Some((connection, capabilities)) = session else {
+                    .map(|entry| {
+                        (
+                            entry.connection.clone(),
+                            entry.capabilities,
+                            if lane == 3 {
+                                entry.lane3_limit.clone()
+                            } else {
+                                entry.lane4_limit.clone()
+                            },
+                        )
+                    });
+                let Some((connection, capabilities, lane_limit)) = session else {
                     let _ = reply.send(Err(MeshError::Protocol("peer not connected".into())));
                     continue;
                 };
@@ -2284,6 +2345,12 @@ async fn run_command_loop(mut command_rx: mpsc::Receiver<Command>, shared: Arc<S
                     )));
                     continue;
                 }
+                let Ok(lane_permit) = lane_limit.try_acquire_owned() else {
+                    let _ = reply.send(Err(MeshError::Protocol(
+                        "peer bulk lane concurrency limit reached".into(),
+                    )));
+                    continue;
+                };
                 if meta.len() > 4096 {
                     let _ = reply.send(Err(MeshError::Protocol("bulk metadata too large".into())));
                     continue;
@@ -2299,12 +2366,35 @@ async fn run_command_loop(mut command_rx: mpsc::Receiver<Command>, shared: Arc<S
                     ))));
                     continue;
                 }
+                let Ok(open_permit) = shared.bulk_open_limit.clone().try_acquire_owned() else {
+                    let _ = reply.send(Err(MeshError::Protocol(
+                        "too many pending bulk stream opens".into(),
+                    )));
+                    continue;
+                };
+                let mut reply = reply;
                 tokio::spawn(async move {
-                    let result = connection
-                        .open_lane(kind, &meta)
-                        .await
-                        .map(|stream| crate::transport::BulkStream::from_lane(stream, Vec::new()));
-                    let _ = reply.send(result);
+                    let _open_permit = open_permit;
+                    let result = tokio::select! {
+                        result = connection.open_lane(kind, &meta) => result.map(|stream| {
+                            crate::transport::BulkStream::from_lane(
+                                stream,
+                                vec![lane_permit],
+                                capabilities.bits(),
+                            )
+                        }),
+                        _ = reply.closed() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => Err(
+                            MeshError::Protocol("bulk stream open timed out".into())
+                        ),
+                    };
+                    if reply.is_closed() {
+                        if let Ok(stream) = result {
+                            stream.abort(CLOSE_USER_CANCELLED).await;
+                        }
+                    } else {
+                        let _ = reply.send(result);
+                    }
                 });
             }
         }
@@ -2371,7 +2461,7 @@ async fn enqueue_to_peer(
                 shared,
                 target,
                 Some(entry.id),
-                StopCommand::abort(CLOSE_GATE_CLOSED, "lane queue full"),
+                StopCommand::abort(CLOSE_QUOTA_OR_SPACE, "lane queue full"),
             )
             .await;
         }
@@ -2422,21 +2512,26 @@ async fn dial_peer(shared: Arc<Shared>, target: PeerId, address: String) {
     let Some((connection, remote_addr)) = connected else {
         if let Some(err) = last_error {
             let code = transport_failure_code(&err);
-            if handshake_failure_is_non_transient(code) {
-                let network = shared
-                    .network
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                emit_handshake_failure(&shared.events, Some(target), &network, code, None).await;
-                record_failure(code);
-            }
+            let network = shared
+                .network
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            emit_handshake_failure(&shared.events, Some(target), &network, code, None).await;
+            record_failure(code);
         }
         tracing::debug!(peer = %lwp::peer_hex(target), "mesh peer has no reachable resolved address");
         return;
     };
-    let failure =
-        handle_connection(shared.clone(), connection, remote_addr, true, Some(target)).await;
+    let failure = handle_connection(
+        shared.clone(),
+        connection,
+        remote_addr,
+        true,
+        Some(target),
+        None,
+    )
+    .await;
     let connected_now = shared
         .sessions
         .lock()
@@ -2467,13 +2562,32 @@ async fn run_accept_loop(shared: Arc<Shared>) {
         match accepted {
             Ok(incoming) => {
                 accept_backoff = INITIAL_ERROR_BACKOFF;
+                let Ok(handshake_permit) = shared.inbound_handshakes.clone().try_acquire_owned()
+                else {
+                    tracing::warn!(
+                        capacity = MAX_INBOUND_HANDSHAKES,
+                        "inbound QUIC handshake capacity reached; refusing connection"
+                    );
+                    drop(incoming);
+                    continue;
+                };
                 let shared = shared.clone();
                 tokio::spawn(async move {
-                    match incoming.complete(HANDSHAKE_TIMEOUT).await {
+                    let completed = incoming.complete(HANDSHAKE_TIMEOUT).await;
+                    match completed {
                         Ok((connection, remote_addr)) => {
-                            handle_connection(shared, connection, remote_addr, false, None).await;
+                            handle_connection(
+                                shared,
+                                connection,
+                                remote_addr,
+                                false,
+                                None,
+                                Some(handshake_permit),
+                            )
+                            .await;
                         }
                         Err(err) => {
+                            drop(handshake_permit);
                             tracing::warn!(%err, "inbound QUIC handshake failed");
                             let network = shared
                                 .network
@@ -2643,9 +2757,9 @@ pub async fn start(
         dial_notify,
         local_session_port: advertised_port,
         transport,
-        lane3_peer_limit: Arc::new(Semaphore::new(MAX_AUX_STREAMS_PER_LANE)),
-        lane4_peer_limit: Arc::new(Semaphore::new(MAX_AUX_STREAMS_PER_LANE)),
         lane4_global_limit: Arc::new(Semaphore::new(MAX_GLOBAL_BULK_STREAMS)),
+        inbound_handshakes: Arc::new(Semaphore::new(MAX_INBOUND_HANDSHAKES)),
+        bulk_open_limit: Arc::new(Semaphore::new(MAX_PENDING_BULK_OPENS)),
     });
     tokio::spawn(run_accept_loop(shared.clone()));
     tokio::spawn(run_dial_loop(shared.clone()));
@@ -3030,6 +3144,69 @@ mod tests {
         }
         assert_eq!(received, vec![1, 2, 3]);
 
+        let wide_epoch = u64::from(u32::MAX) + 9;
+        a.handle
+            .send(
+                b_peer,
+                MeshMessage::Input {
+                    source: lwp::peer_hex(a_peer),
+                    epoch: wide_epoch,
+                    seq: 1,
+                    events: key_events(52),
+                },
+            )
+            .await;
+        let wide_input = wait_message(
+            &mut b.events,
+            |message| matches!(message, MeshMessage::Input { epoch, .. } if *epoch == wide_epoch),
+        )
+        .await;
+        assert!(matches!(
+            wide_input,
+            MeshMessage::Input { epoch, seq: 1, .. } if epoch == wide_epoch
+        ));
+        a.handle
+            .send(
+                b_peer,
+                MeshMessage::InputRejected {
+                    source: lwp::peer_hex(a_peer),
+                    epoch: wide_epoch,
+                    seq: 1,
+                    reason: "wide epoch test".to_owned(),
+                },
+            )
+            .await;
+        let wide_rejected = wait_message(&mut b.events, |message| {
+            matches!(message, MeshMessage::InputRejected { epoch, .. } if *epoch == wide_epoch)
+        })
+        .await;
+        assert!(matches!(
+            wide_rejected,
+            MeshMessage::InputRejected { epoch, .. } if epoch == wide_epoch
+        ));
+        a.handle
+            .send_pointer(
+                b_peer,
+                InputBatch {
+                    epoch: wide_epoch,
+                    seq: 1,
+                    events: lwp::pointer_events(2, 2),
+                },
+            )
+            .await;
+        let pointer_deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(pointer_deadline);
+        loop {
+            tokio::select! {
+                _ = &mut pointer_deadline => panic!("wide epoch pointer not delivered"),
+                event = b.events.recv() => match event {
+                    Some(MeshEvent::Pointer { epoch, seq: 1, .. }) if epoch == wide_epoch => break,
+                    Some(_) => {}
+                    None => panic!("events closed"),
+                }
+            }
+        }
+
         a.handle.send(b_peer, MeshMessage::Ping { seq: 99 }).await;
         let pong = wait_message(&mut b.events, |message| {
             matches!(message, MeshMessage::Ping { seq: 99 })
@@ -3394,6 +3571,13 @@ mod tests {
         )
         .await;
         assert!(reject.is_none());
+        assert!(
+            session
+                .open_lane(StreamKind::Lane3, &vec![0u8; 4097])
+                .await
+                .is_err(),
+            "oversize lane metadata must be rejected before opening a stream"
+        );
 
         let clipboard_header = lw::ClipboardFetchHeader {
             offer_id: [0x51; 16],
@@ -3463,6 +3647,13 @@ mod tests {
         )
         .await;
         assert!(reject.is_none());
+        assert!(
+            session
+                .open_lane(StreamKind::Lane3, &vec![0u8; 4097])
+                .await
+                .is_err(),
+            "oversize lane metadata must be rejected before opening a stream"
+        );
 
         let clipboard_header = lw::ClipboardFetchHeader {
             offer_id: [0x61; 16],
@@ -3531,6 +3722,114 @@ mod tests {
             .expect("lane 4 timeout")
             .expect("lane 4 reply");
         assert_eq!(raw, reply);
+    }
+
+    #[tokio::test]
+    async fn bulk_lane_quota_is_per_session() {
+        let server_dir = tempfile::tempdir().expect("server dir");
+        let a_dir = tempfile::tempdir().expect("a dir");
+        let b_dir = tempfile::tempdir().expect("b dir");
+        let server_identity =
+            Arc::new(Identity::load_or_create(server_dir.path()).expect("server id"));
+        let a_identity = Arc::new(Identity::load_or_create(a_dir.path()).expect("a id"));
+        let b_identity = Arc::new(Identity::load_or_create(b_dir.path()).expect("b id"));
+        let server_peer = server_identity.peer_id();
+        let a_peer = a_identity.peer_id();
+        let server_addr = reserve_udp();
+        let mut server = start_node(
+            server_dir,
+            server_identity,
+            "server",
+            "net",
+            vec![
+                record(&a_identity, "a", "net", None),
+                record(&b_identity, "b", "net", None),
+            ],
+            server_addr,
+        )
+        .await;
+        let trust_a: TrustedPeerTable = Arc::new(std::sync::RwLock::new(vec![server_peer]));
+        let transport_a = PeerTransport::bind(
+            a_identity.tls(),
+            trust_a,
+            "127.0.0.1:0".parse().expect("a addr"),
+        )
+        .expect("a transport");
+        let trust_b: TrustedPeerTable = Arc::new(std::sync::RwLock::new(vec![server_peer]));
+        let transport_b = PeerTransport::bind(
+            b_identity.tls(),
+            trust_b,
+            "127.0.0.1:0".parse().expect("b addr"),
+        )
+        .expect("b transport");
+        let caps = lw::CAP_INPUT_V1 | lw::CAP_CLIPBOARD_LAZY_V1 | lw::CAP_FILES_BULK_V1;
+        let (session_a, _control_a, reject) = raw_handshake(
+            &transport_a,
+            server_addr,
+            &a_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        let (session_b, _control_b, reject) = raw_handshake(
+            &transport_b,
+            server_addr,
+            &b_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        let header = lw::ClipboardFetchHeader {
+            offer_id: [0x71; 16],
+            requested_mime: "text/plain".to_owned(),
+            max_bytes: 1024,
+            prefetch: false,
+        };
+        let meta = header.encode_meta().expect("clipboard meta");
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut lane = session_a
+                .open_lane(StreamKind::Lane3, &meta)
+                .await
+                .expect("open lane 3");
+            lane.finish().expect("finish lane 3");
+            let incoming = wait_incoming_bulk(&mut server.events, 3).await;
+            assert_eq!(incoming.1, header.offer_id);
+            held.push(incoming.3);
+        }
+        assert!(
+            server
+                .handle
+                .open_bulk_stream(a_peer, 3, meta.clone())
+                .await
+                .is_err(),
+            "outbound Lane 3 opens must share the same per-peer quota as inbound streams"
+        );
+        let mut third = session_a
+            .open_lane(StreamKind::Lane3, &meta)
+            .await
+            .expect("open third stream");
+        third.finish().expect("finish third stream");
+        let reset = tokio::time::timeout(Duration::from_secs(2), third.recv.read_to_end(16))
+            .await
+            .expect("third stream reset timeout")
+            .is_err();
+        assert!(reset, "third stream on full lane must be reset");
+
+        let mut lane_b = session_b
+            .open_lane(StreamKind::Lane3, &meta)
+            .await
+            .expect("open peer b lane");
+        lane_b.finish().expect("finish peer b lane");
+        let incoming_b = wait_incoming_bulk(&mut server.events, 3).await;
+        assert_eq!(incoming_b.1, header.offer_id);
+        drop(held);
     }
 
     async fn wait_incoming_bulk(

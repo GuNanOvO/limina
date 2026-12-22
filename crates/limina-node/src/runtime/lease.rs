@@ -93,7 +93,7 @@ impl Runtime {
                     lease.source,
                     MeshMessage::InputRejected {
                         source: hex(&lease.source.0),
-                        epoch: lease.epoch as u32,
+                        epoch: lease.epoch,
                         seq: 0,
                         reason: format!("{reason:?}"),
                     },
@@ -879,14 +879,7 @@ impl Runtime {
         };
         if pointer_only {
             self.mesh
-                .send_pointer(
-                    target,
-                    InputBatch {
-                        epoch: epoch as u32,
-                        seq,
-                        events,
-                    },
-                )
+                .send_pointer(target, InputBatch { epoch, seq, events })
                 .await;
         } else {
             self.mesh
@@ -894,7 +887,7 @@ impl Runtime {
                     target,
                     MeshMessage::Input {
                         source: hex(&self.local.0),
-                        epoch: epoch as u32,
+                        epoch,
                         seq,
                         events,
                     },
@@ -1469,7 +1462,7 @@ impl Runtime {
         &mut self,
         peer: PeerId,
         source: String,
-        epoch: u32,
+        epoch: u64,
         seq: u64,
         reason: String,
     ) {

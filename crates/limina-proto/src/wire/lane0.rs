@@ -143,6 +143,11 @@ pub fn decode_pointer_datagram(bytes: &[u8]) -> WireResult<PointerDatagram> {
     if tail_count > POINTER_TAIL_CAPACITY {
         return Err(WireReject::InvalidDatagram("tail_count exceeds 3"));
     }
+    if ((flags & 0x02) != 0) != (tail_count > 0) {
+        return Err(WireReject::InvalidDatagram(
+            "has_key_tail flag does not match tail_count",
+        ));
+    }
     let expected = POINTER_DATAGRAM_BASE_BYTES
         .checked_add(
             usize::from(tail_count)
@@ -170,6 +175,16 @@ pub fn decode_pointer_datagram(bytes: &[u8]) -> WireResult<PointerDatagram> {
                 value: read_i32(bytes, offset + 12)?,
             },
         };
+        if entry.discrete_seq == 0 {
+            return Err(WireReject::InvalidDatagram(
+                "tail entry sequence must be non-zero",
+            ));
+        }
+        if entry.event.kind != EV_KEY_KIND {
+            return Err(WireReject::InvalidDatagram(
+                "tail entry must carry a key event",
+            ));
+        }
         let slot = tail
             .get_mut(index)
             .ok_or(WireReject::InvalidDatagram("tail slot missing"))?;

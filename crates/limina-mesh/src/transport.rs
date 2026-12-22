@@ -2,7 +2,16 @@
     missing_docs,
     unsafe_op_in_unsafe_fn,
     clippy::multiple_unsafe_ops_per_block,
-    clippy::undocumented_unsafe_blocks
+    clippy::undocumented_unsafe_blocks,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::wildcard_enum_match_arm,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason
 )]
 
 //! QUIC transport abstraction and socket/port fallback helpers.
@@ -60,6 +69,9 @@ pub(crate) const MAX_FRAME_BYTES: usize = 512 * 1024 + 8;
 const MAX_STREAM_META: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DATAGRAM_BUFFER: usize = 64 * 1024;
+const STREAM_RECEIVE_WINDOW: u32 = 512 * 1024;
+const CONNECTION_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
+const CONNECTION_SEND_WINDOW: u64 = 4 * 1024 * 1024;
 const INITIAL_MTU: u16 = 1200;
 const MTU_UPPER_BOUND: u16 = 1452;
 const MAX_BIDI_STREAMS: u32 = 32;
@@ -87,11 +99,8 @@ pub fn is_port_unavailable(error: &std::io::Error) -> bool {
 }
 
 pub(crate) fn is_port_unavailable_with(windows: bool, error: &std::io::Error) -> bool {
-    match error.kind() {
-        std::io::ErrorKind::AddrInUse => true,
-        std::io::ErrorKind::PermissionDenied => windows,
-        _ => false,
-    }
+    matches!(error.kind(), std::io::ErrorKind::AddrInUse)
+        || (windows && matches!(error.kind(), std::io::ErrorKind::PermissionDenied))
 }
 
 pub(crate) struct BoundSocket<T> {
@@ -220,9 +229,9 @@ fn transport_config() -> Result<Arc<TransportConfig>, MeshError> {
         .initial_mtu(INITIAL_MTU)
         .min_mtu(INITIAL_MTU)
         .mtu_discovery_config(Some(mtu))
-        .send_window(DATAGRAM_BUFFER as u64)
-        .receive_window(VarInt::from_u32(DATAGRAM_BUFFER as u32))
-        .stream_receive_window(VarInt::from_u32(DATAGRAM_BUFFER as u32))
+        .send_window(CONNECTION_SEND_WINDOW)
+        .receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW))
+        .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_BIDI_STREAMS))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .keep_alive_interval(Some(KEEPALIVE_INTERVAL))
@@ -567,6 +576,7 @@ pub struct BulkStream {
     send: Arc<tokio::sync::Mutex<LaneWriter>>,
     recv: Arc<tokio::sync::Mutex<LaneReader>>,
     _keepalive: Arc<Vec<tokio::sync::OwnedSemaphorePermit>>,
+    capabilities: u64,
 }
 
 impl std::fmt::Debug for BulkStream {
@@ -579,13 +589,20 @@ impl BulkStream {
     pub(crate) fn from_lane(
         stream: LaneStream,
         keepalive: Vec<tokio::sync::OwnedSemaphorePermit>,
+        capabilities: u64,
     ) -> Self {
         let (send, recv) = stream.split();
         Self {
             send: Arc::new(tokio::sync::Mutex::new(send)),
             recv: Arc::new(tokio::sync::Mutex::new(recv)),
             _keepalive: Arc::new(keepalive),
+            capabilities,
         }
+    }
+
+    /// Negotiated LWP capability bits for the owning session.
+    pub fn capabilities(&self) -> u64 {
+        self.capabilities
     }
 
     /// Write bytes into the stream send direction.
@@ -655,10 +672,14 @@ async fn read_raw_frame(recv: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>,
         )));
     }
     let mut frame = vec![0u8; frame_len + 4];
-    frame[..4].copy_from_slice(&length_bytes);
-    recv.read_exact(&mut frame[4..])
-        .await
-        .map_err(connection_error)?;
+    let prefix = frame.get_mut(..4).ok_or_else(|| {
+        MeshError::Protocol("incoming frame allocation prefix out of range".into())
+    })?;
+    prefix.copy_from_slice(&length_bytes);
+    let body = frame
+        .get_mut(4..)
+        .ok_or_else(|| MeshError::Protocol("incoming frame allocation body out of range".into()))?;
+    recv.read_exact(body).await.map_err(connection_error)?;
     Ok(Some(frame))
 }
 
@@ -735,6 +756,9 @@ impl PeerSession {
                 "Lane 1/2 must not carry metadata".into(),
             ));
         }
+        if meta.len() > MAX_STREAM_META {
+            return Err(MeshError::Protocol("stream metadata too long".into()));
+        }
         let (mut send, recv) = self.connection.open_bi().await.map_err(connection_error)?;
         send.set_priority(kind.priority())
             .map_err(connection_error)?;
@@ -757,26 +781,38 @@ impl PeerSession {
             .accept_bi()
             .await
             .map_err(connection_error)?;
-        let mut header = [0u8; 4];
-        recv.read_exact(&mut header)
-            .await
-            .map_err(connection_error)?;
-        let kind = StreamKind::from_byte(header[0]);
-        if header[1] != 0 || matches!(kind, StreamKind::Unknown(_)) {
-            let _ = send.reset(VarInt::from_u32(CLOSE_PROTOCOL_VIOLATION));
-            return Err(MeshError::Protocol("invalid stream header".into()));
-        }
-        let meta_len = u16::from_be_bytes([header[2], header[3]]) as usize;
-        if meta_len > MAX_STREAM_META
-            || (matches!(kind, StreamKind::Input | StreamKind::Control) && meta_len != 0)
-        {
-            let _ = send.reset(VarInt::from_u32(CLOSE_PROTOCOL_VIOLATION));
-            return Err(MeshError::Protocol("invalid stream metadata length".into()));
-        }
-        let mut meta = vec![0u8; meta_len];
-        if meta_len > 0 {
-            recv.read_exact(&mut meta).await.map_err(connection_error)?;
-        }
+        let header_result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let mut header = [0u8; 4];
+            recv.read_exact(&mut header)
+                .await
+                .map_err(connection_error)?;
+            let kind = StreamKind::from_byte(header[0]);
+            if header[1] != 0 || matches!(kind, StreamKind::Unknown(_)) {
+                let _ = send.reset(VarInt::from_u32(CLOSE_PROTOCOL_VIOLATION));
+                return Err(MeshError::Protocol("invalid stream header".into()));
+            }
+            let meta_len = u16::from_be_bytes([header[2], header[3]]) as usize;
+            if meta_len > MAX_STREAM_META
+                || (matches!(kind, StreamKind::Input | StreamKind::Control) && meta_len != 0)
+            {
+                let _ = send.reset(VarInt::from_u32(CLOSE_PROTOCOL_VIOLATION));
+                return Err(MeshError::Protocol("invalid stream metadata length".into()));
+            }
+            let mut meta = vec![0u8; meta_len];
+            if meta_len > 0 {
+                recv.read_exact(&mut meta).await.map_err(connection_error)?;
+            }
+            Ok((kind, meta))
+        })
+        .await;
+        let (kind, meta) = match header_result {
+            Ok(result) => result?,
+            Err(_) => {
+                let _ = send.reset(VarInt::from_u32(CLOSE_PROTOCOL_VIOLATION));
+                let _ = recv.stop(VarInt::from_u32(CLOSE_PROTOCOL_VIOLATION));
+                return Err(MeshError::Protocol("stream header timed out".into()));
+            }
+        };
         send.set_priority(kind.priority())
             .map_err(connection_error)?;
         Ok(AcceptedLane {
@@ -862,6 +898,8 @@ pub(crate) struct LinkStatsSampler {
     rttvar: Duration,
     last_sent: u64,
     last_lost: u64,
+    window_sent: u64,
+    window_lost: u64,
     last_loss: f64,
 }
 
@@ -890,11 +928,15 @@ impl LinkStatsSampler {
         let delta_lost = sample.lost_packets.saturating_sub(self.last_lost);
         self.last_sent = sample.sent_packets;
         self.last_lost = sample.lost_packets;
-        self.last_loss = if delta_sent >= 10 {
-            (delta_lost as f64 / delta_sent as f64).clamp(0.0, 1.0)
-        } else {
-            (self.last_loss * 0.9_f64.powi(delta_sent as i32)).clamp(0.0, 1.0)
-        };
+        self.window_sent = self.window_sent.saturating_add(delta_sent);
+        self.window_lost = self.window_lost.saturating_add(delta_lost);
+        if self.window_sent >= 10 {
+            self.last_loss = (self.window_lost as f64 / self.window_sent as f64).clamp(0.0, 1.0);
+            self.window_sent = 0;
+            self.window_lost = 0;
+        } else if delta_sent == 0 && delta_lost == 0 {
+            self.last_loss = (self.last_loss * 0.9).clamp(0.0, 1.0);
+        }
 
         LinkStats {
             srtt_ms: srtt.as_secs_f64() * 1000.0,
@@ -965,12 +1007,12 @@ mod tests {
     #[test]
     fn port_candidates_skip_discovery_port() {
         let candidates = port_candidates(MESH_PORT);
-        assert_eq!(candidates[0], MESH_PORT);
+        assert_eq!(candidates.first(), Some(&MESH_PORT));
         assert!(!candidates.contains(&DISCOVERY_PORT));
         assert_eq!(candidates.len(), 8);
         assert_eq!(candidates.last(), Some(&29390));
         let pair = port_candidates(DEFAULT_PAIR_PORT);
-        assert_eq!(pair[0], DEFAULT_PAIR_PORT);
+        assert_eq!(pair.first(), Some(&DEFAULT_PAIR_PORT));
         assert!(!pair.contains(&DISCOVERY_PORT));
     }
 
@@ -1107,13 +1149,29 @@ mod tests {
         assert!((second.rttvar_ms - 42.5).abs() < 1e-6);
         assert!((second.loss_hint - 0.2).abs() < 1e-6);
 
-        let decayed = sampler.sample(PathSample {
+        let low_rate = sampler.sample(PathSample {
             rtt: Duration::from_millis(120),
             sent_packets: 13,
             lost_packets: 2,
             path_mtu: 1200,
         });
-        assert!((decayed.loss_hint - 0.2 * 0.9_f64.powi(3)).abs() < 1e-9);
+        assert!((low_rate.loss_hint - 0.2).abs() < 1e-9);
+
+        let completed_window = sampler.sample(PathSample {
+            rtt: Duration::from_millis(120),
+            sent_packets: 20,
+            lost_packets: 3,
+            path_mtu: 1200,
+        });
+        assert!((completed_window.loss_hint - 0.1).abs() < 1e-9);
+
+        let decayed = sampler.sample(PathSample {
+            rtt: Duration::from_millis(120),
+            sent_packets: 20,
+            lost_packets: 3,
+            path_mtu: 1200,
+        });
+        assert!((decayed.loss_hint - 0.1 * 0.9).abs() < 1e-9);
     }
 
     #[test]
@@ -1259,5 +1317,83 @@ mod tests {
             "ALPN mismatch must fail the QUIC handshake: {result:?}"
         );
         accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn accept_lane_rejects_oversized_header_and_times_out_stalled_header() {
+        let Ok(server_dir) = tempfile::tempdir() else {
+            return;
+        };
+        let Ok(client_dir) = tempfile::tempdir() else {
+            return;
+        };
+        let server_identity =
+            limina_config::Identity::load_or_create(server_dir.path()).expect("server identity");
+        let client_identity =
+            limina_config::Identity::load_or_create(client_dir.path()).expect("client identity");
+        let server_peer = server_identity.peer_id();
+        let client_peer = client_identity.peer_id();
+        let server = Arc::new(
+            PeerTransport::bind(
+                server_identity.tls(),
+                Arc::new(std::sync::RwLock::new(vec![client_peer])),
+                "127.0.0.1:0".parse().expect("server address"),
+            )
+            .expect("server transport"),
+        );
+        let server_addr = server.local_addr();
+        let accept_task = tokio::spawn(async move { server.accept(|| {}).await });
+        let client = PeerTransport::bind(
+            client_identity.tls(),
+            Arc::new(std::sync::RwLock::new(vec![server_peer])),
+            "127.0.0.1:0".parse().expect("client address"),
+        )
+        .expect("client transport");
+        let client_conn = client
+            .connect(server_addr, limina_tls::SERVER_NAME)
+            .await
+            .expect("client connect");
+        let (server_conn, remote) = accept_task
+            .await
+            .expect("accept join")
+            .expect("server accept");
+        let server_session = PeerSession::new(server_conn, client_peer, remote, false);
+        let client_session = PeerSession::new(client_conn, server_peer, server_addr, true);
+
+        let (mut bad_send, _bad_recv) = client_session
+            .connection
+            .open_bi()
+            .await
+            .expect("open bad stream");
+        bad_send
+            .write_all(&[0x03, 0x00, 0x10, 0x01])
+            .await
+            .expect("write oversized header");
+        let error = match server_session.accept_lane().await {
+            Err(error) => error,
+            Ok(_) => panic!("oversized metadata must be rejected"),
+        };
+        assert!(
+            matches!(error, MeshError::Protocol(ref message) if message.contains("metadata length")),
+            "unexpected error: {error:?}"
+        );
+
+        let (mut stalled_send, _stalled_recv) = client_session
+            .connection
+            .open_bi()
+            .await
+            .expect("open stalled stream");
+        stalled_send
+            .write_all(&[0x03])
+            .await
+            .expect("write partial header");
+        let error = match server_session.accept_lane().await {
+            Err(error) => error,
+            Ok(_) => panic!("stalled header must time out"),
+        };
+        assert!(
+            matches!(error, MeshError::Protocol(ref message) if message.contains("timed out")),
+            "unexpected error: {error:?}"
+        );
     }
 }

@@ -23,6 +23,5 @@ pub use transport::{
     DISCOVERY_PORT, MESH_PORT, PORT_FALLBACK_SLOTS, is_port_unavailable, port_candidates,
 };
 
-pub const MESH_VERSION: u16 = 13;
 /// Package version advertised in the mesh handshake.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

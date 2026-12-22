@@ -271,9 +271,10 @@ fn return_is_only_valid_through_the_entry_edge_and_live_lease() {
 }
 
 #[test]
-fn rejection_epochs_compare_the_truncated_wire_value() {
+fn rejection_epochs_compare_the_full_64_bit_value() {
     let epoch = u64::from(u32::MAX) + 8;
-    assert!(lease_epoch_matches_wire(epoch, 7));
+    assert!(lease_epoch_matches_wire(epoch, epoch));
+    assert!(!lease_epoch_matches_wire(epoch, 7));
     assert!(!lease_epoch_matches_wire(epoch, 6));
     assert!(lease_epoch_matches_wire(7, 7));
 }
