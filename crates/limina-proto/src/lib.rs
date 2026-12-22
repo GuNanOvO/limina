@@ -7,6 +7,8 @@
 
 pub mod keymap;
 pub mod monitor;
+#[cfg(feature = "wire")]
+pub mod wire;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
