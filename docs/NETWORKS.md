@@ -106,9 +106,9 @@ and per-peer exponential backoff for non-transient handshake failures. Each
 session samples its own Ping/Pong RTT with an RFC 6298 SRTT/RTTVAR estimator
 and adapts the TCP read timeout between 3 and 12 seconds; the latest estimate
 is exposed in status and `limina diag`. Outbound pointer frames use a
-link-adaptive coalescing window (2 ms base, 1.5–8 ms bounds) with a token
-bucket (125–666 pps), while keys, buttons, and wheel frames flush pending
-motion immediately. Pairing limits concurrent handshakes and serializes
+phase-locked, link-adaptive coalescing window (1 ms base, 1–8 ms bounds) with
+a token bucket (125–1000 pps), while keys, buttons, and wheel frames flush
+pending motion immediately. Pairing limits concurrent handshakes and serializes
 throttle accounting (malformed frames are counted). Clipboard sync is allowed
 only while the network is active, the session is allowed, and neither
 lock-down nor sleep is set; otherwise in-flight transfers are dropped and

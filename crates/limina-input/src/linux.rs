@@ -980,38 +980,7 @@ fn enqueue_capture_event(
     true
 }
 
-const RELATIVE_COALESCE_WINDOW: Duration = Duration::from_millis(1);
-
-#[derive(Debug, Default)]
-struct RelativeCoalescer {
-    dx: i32,
-    dy: i32,
-    deadline: Option<tokio::time::Instant>,
-}
-
-impl RelativeCoalescer {
-    fn push(&mut self, dx: i32, dy: i32, now: tokio::time::Instant) {
-        self.dx = self.dx.saturating_add(dx);
-        self.dy = self.dy.saturating_add(dy);
-        self.deadline.get_or_insert(now + RELATIVE_COALESCE_WINDOW);
-    }
-
-    fn take(&mut self) -> Option<(i32, i32)> {
-        if self.dx == 0 && self.dy == 0 {
-            self.deadline = None;
-            return None;
-        }
-        let motion = (self.dx, self.dy);
-        self.dx = 0;
-        self.dy = 0;
-        self.deadline = None;
-        Some(motion)
-    }
-
-    fn deadline(&self) -> Option<tokio::time::Instant> {
-        self.deadline
-    }
-}
+use crate::syn_report::SynReportCoalescer;
 
 fn is_relative_motion(event: &WireEvent) -> bool {
     event.kind == EV_REL
@@ -1019,13 +988,13 @@ fn is_relative_motion(event: &WireEvent) -> bool {
 }
 
 fn flush_relative_motion(
-    coalescer: &mut RelativeCoalescer,
+    coalescer: &mut SynReportCoalescer,
     pending: &mut std::collections::VecDeque<WireEvent>,
     frame_has_key: &mut bool,
     delivered: &mut BTreeSet<u16>,
     event_tx: &tokio::sync::mpsc::Sender<WireEvent>,
 ) -> bool {
-    let Some((dx, dy)) = coalescer.take() else {
+    let Some((dx, dy)) = coalescer.take(Instant::now()) else {
         return true;
     };
     if dx != 0
@@ -1239,7 +1208,7 @@ fn spawn_capture_reader(
         let mut frame_has_key = false;
         let mut dropped = false;
         let mut paused = false;
-        let mut relative = RelativeCoalescer::default();
+        let mut relative = SynReportCoalescer::default();
         'outer: loop {
             if shared.closed.load(Ordering::Acquire) {
                 break 'outer;
@@ -1332,7 +1301,7 @@ fn spawn_capture_reader(
                 }
                 continue;
             }
-            let relative_deadline = relative.deadline();
+            let relative_deadline = relative.deadline().map(tokio::time::Instant::from_std);
             tokio::select! {
                 biased;
                 _ = async move {
@@ -1404,18 +1373,29 @@ fn spawn_capture_reader(
                             } else {
                                 (0, wire.value)
                             };
-                            relative.push(dx, dy, tokio::time::Instant::now());
+                            relative.push_rel(dx, dy);
                         }
                         continue;
                     }
                     if matches!(action, CaptureInputAction::Forward)
                         && wire.kind == EV_SYN
                         && wire.code == SYN_REPORT
-                        && relative.deadline().is_some()
+                        && relative.has_pending()
                     {
+                        if relative.finish_report(Instant::now())
+                            && !flush_relative_motion(
+                                &mut relative,
+                                &mut pending,
+                                &mut frame_has_key,
+                                &mut delivered_keys,
+                                &event_tx,
+                            )
+                        {
+                            break 'outer;
+                        }
                         continue;
                     }
-                    if relative.deadline().is_some()
+                    if relative.has_pending()
                         && !flush_relative_motion(
                             &mut relative,
                             &mut pending,
@@ -2941,12 +2921,13 @@ mod tests {
 
     #[test]
     fn relative_coalescer_sums_axes_and_saturates() {
-        let now = tokio::time::Instant::now();
-        let mut coalescer = RelativeCoalescer::default();
-        coalescer.push(3, -2, now);
-        coalescer.push(i32::MAX, 4, now);
-        assert_eq!(coalescer.take(), Some((i32::MAX, 2)));
-        assert_eq!(coalescer.take(), None);
+        let now = Instant::now();
+        let mut coalescer = SynReportCoalescer::default();
+        coalescer.push_rel(3, -2);
+        coalescer.push_rel(i32::MAX, 4);
+        assert!(coalescer.finish_report(now));
+        assert_eq!(coalescer.take(now), Some((i32::MAX, 2)));
+        assert_eq!(coalescer.take(now), None);
         assert!(coalescer.deadline().is_none());
     }
 

@@ -15,11 +15,12 @@ use clap::Parser;
 use limina_helper::dispatch::{HelperBackend, Reply};
 use limina_helper::session::authorized_client;
 use limina_helper::{EdgeCandidate, MAX_HELPER_LINE_BYTES, Request, WireMessage};
+use limina_input::syn_report::SynReportCoalescer;
 use limina_input::windows::display::{self, DisplayEdge, DisplayMonitor};
 use limina_input::windows::local_input_present;
 use limina_input::windows::security;
 use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
-use limina_input::{EV_ABS, EV_REL};
+use limina_input::{EV_ABS, EV_REL, HighResTimerGuard};
 use limina_ipc::{
     BoundedLine, ControlReadHalf, ControlWriteHalf, bind_current_user, bind_system_only,
     process_is_local_system,
@@ -36,11 +37,6 @@ use crate::serve::{self, ClientSlot, LineReader, PendingFrames, RequestReader, S
 const LOCAL_POINTER_ACTIVITY_INTERVAL: Duration = Duration::from_millis(40);
 /// Maximum number of capture events carried by one `WireMessage::Events`.
 const INPUT_BATCH_LIMIT: usize = 64;
-/// Time window for coalescing raw relative mouse motion before it reaches the
-/// node. This is only a 1000 Hz IPC flood guard; the runtime applies the
-/// adaptive coalescing model. Keys, buttons, wheels, and absolute positioning
-/// bypass this window and flush pending motion first so ordering is preserved.
-const POINTER_COALESCE_WINDOW: Duration = Duration::from_millis(1);
 /// A stalled control pipe must never hold injection or process teardown
 /// indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -753,9 +749,8 @@ struct WindowsState {
     monitors: Vec<DisplayMonitor>,
     edge_latch: EdgeLatch,
     last_local_pointer_activity: Option<Instant>,
-    pending_motion_dx: i32,
-    pending_motion_dy: i32,
-    pending_motion_deadline: Option<Instant>,
+    motion: SynReportCoalescer,
+    high_res_timer: Option<HighResTimerGuard>,
     blocked: bool,
     block_generation: u32,
     display_tick: tokio::time::Interval,
@@ -774,6 +769,15 @@ struct WindowsState {
 }
 
 impl WindowsState {
+    fn sync_high_res_timer(&mut self) {
+        let active = !self.blocked
+            && self
+                .capture
+                .as_ref()
+                .is_some_and(|capture| !capture.is_paused());
+        HighResTimerGuard::sync(&mut self.high_res_timer, active);
+    }
+
     fn queue_local_button_state(&mut self) {
         let buttons = self.capture.as_ref().map_or(0, Capture::buttons);
         self.pending_frames
@@ -915,6 +919,7 @@ impl WindowsState {
             return;
         }
         self.blocked = reason.is_some();
+        self.sync_high_res_timer();
         self.block_generation = if initial {
             1
         } else {
@@ -981,12 +986,9 @@ impl WindowsState {
     }
 
     async fn flush_pending_motion(&mut self) -> std::io::Result<()> {
-        self.pending_motion_deadline = None;
-        let dx = std::mem::take(&mut self.pending_motion_dx);
-        let dy = std::mem::take(&mut self.pending_motion_dy);
-        if dx == 0 && dy == 0 {
+        let Some((dx, dy)) = self.motion.take(Instant::now()) else {
             return Ok(());
-        }
+        };
         if dx != 0 {
             self.pending_input.push_back(InputEvent {
                 kind: 2,
@@ -1030,17 +1032,16 @@ impl WindowsState {
     async fn forward_input(&mut self, event: InputEvent) -> std::io::Result<()> {
         if is_relative_motion(&event) {
             if event.code == 0 {
-                self.pending_motion_dx = self.pending_motion_dx.saturating_add(event.value);
+                self.motion.push_rel(event.value, 0);
             } else {
-                self.pending_motion_dy = self.pending_motion_dy.saturating_add(event.value);
+                self.motion.push_rel(0, event.value);
             }
-            self.pending_motion_deadline
-                .get_or_insert_with(|| Instant::now() + POINTER_COALESCE_WINDOW);
             return Ok(());
         }
-        // The SYN_REPORT of a coalesced motion frame is synthesized when the
-        // accumulated deltas flush; dropping it here avoids empty frames.
-        if event.kind == 0 && event.code == 0 && self.pending_motion_deadline.is_some() {
+        if event.kind == 0 && event.code == 0 && self.motion.has_pending() {
+            if self.motion.finish_report(Instant::now()) {
+                self.flush_pending_motion().await?;
+            }
             return Ok(());
         }
         // Keys, buttons, wheels, and absolute positioning flush accumulated
@@ -1138,6 +1139,7 @@ impl HelperBackend for WindowsState {
         match capture.resume().await {
             Ok(()) => {
                 self.reset_edge_latch();
+                self.sync_high_res_timer();
                 Reply::ok("grabbed")
             }
             Err(err) => Reply::error(err.to_string()),
@@ -1162,6 +1164,7 @@ impl HelperBackend for WindowsState {
         {
             self.note_restored_cursor();
         }
+        self.sync_high_res_timer();
         if let Err(err) = pause_result {
             return Reply::error(err.to_string());
         }
@@ -1192,6 +1195,7 @@ impl HelperBackend for WindowsState {
         {
             self.note_restored_cursor();
         }
+        self.sync_high_res_timer();
         match pause_result {
             Ok(()) => Reply::ok("released"),
             Err(err) => Reply::error(err.to_string()),
@@ -1366,6 +1370,7 @@ impl HelperBackend for WindowsState {
         if let Some(capture) = self.capture.as_mut() {
             let _ = capture.pause().await;
         }
+        self.sync_high_res_timer();
         if cursor_managed {
             self.note_restored_cursor();
         }
@@ -1431,7 +1436,8 @@ impl Session for WindowsState {
             return Ok(Step::Continue);
         }
         if self
-            .pending_motion_deadline
+            .motion
+            .deadline()
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
             self.flush_pending_motion().await?;
@@ -1495,13 +1501,13 @@ impl Session for WindowsState {
                 self.flush_pending_frames().await?;
             }
             _ = async {
-                match self.pending_motion_deadline {
+                match self.motion.deadline() {
                     Some(deadline) => {
                         tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                     }
                     None => std::future::pending::<()>().await,
                 }
-            }, if self.pending_motion_deadline.is_some() => {
+            }, if self.motion.deadline().is_some() => {
                 self.flush_pending_motion().await?;
             }
             event = self.events.recv() => {
@@ -1576,6 +1582,7 @@ impl Session for WindowsState {
         if let Some(capture) = self.capture.as_mut() {
             capture.restore_cursor();
         }
+        self.high_res_timer = None;
         if let Some(mut capture) = self.capture.take() {
             // Stopping joins the hook thread; never block the helper's
             // runtime on it.
@@ -1667,9 +1674,8 @@ async fn handle_client(
         monitors: current_monitors(),
         edge_latch: EdgeLatch::default(),
         last_local_pointer_activity: None,
-        pending_motion_dx: 0,
-        pending_motion_dy: 0,
-        pending_motion_deadline: None,
+        motion: SynReportCoalescer::default(),
+        high_res_timer: None,
         blocked: false,
         block_generation: 0,
         display_tick,
@@ -1717,6 +1723,7 @@ mod tests {
         release_before_lock, restored_edge_key,
     };
     use limina_helper::WireMessage;
+    use limina_input::syn_report::SynReportCoalescer;
     use limina_input::{EV_ABS, EV_REL};
     use limina_proto::{InputBatch, InputEvent};
     use std::path::Path;
@@ -2103,6 +2110,16 @@ mod tests {
             Path::new(r"\\.\pipe\limina-helper"),
             1
         ));
+    }
+
+    #[test]
+    fn syn_report_keeps_diagonal_axes_together() {
+        let start = Instant::now();
+        let mut motion = SynReportCoalescer::default();
+        motion.push_rel(12, 0);
+        motion.push_rel(0, -4);
+        assert!(motion.finish_report(start));
+        assert_eq!(motion.take(start), Some((12, -4)));
     }
 
     #[test]

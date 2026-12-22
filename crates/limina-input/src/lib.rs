@@ -16,7 +16,11 @@ use limina_proto::keymap::modifier;
 pub mod coalesce;
 pub mod pointer;
 pub mod shortcuts;
+pub mod syn_report;
+pub mod timer;
 pub mod windows_convert;
+
+pub use timer::HighResTimerGuard;
 
 pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
