@@ -104,6 +104,7 @@ pub enum PendingAction {
     Reconnect,
     Operate(String),
     ReleaseTarget,
+    TakeFocus,
 }
 
 /// Read-only authoritative daemon snapshot. It is replaced only from an IPC
@@ -1393,6 +1394,7 @@ pub enum Action {
     Reconnect,
     Operate(String),
     ReleaseTarget,
+    TakeFocus,
     Suspend,
     Resume,
     Away,
@@ -1856,6 +1858,7 @@ pub fn pending_action_for(action: &Action) -> Option<PendingAction> {
         Action::Reconnect => Some(PendingAction::Reconnect),
         Action::Operate(target) => Some(PendingAction::Operate(target.clone())),
         Action::ReleaseTarget => Some(PendingAction::ReleaseTarget),
+        Action::TakeFocus => Some(PendingAction::TakeFocus),
         _ => None,
     }
 }
@@ -1882,7 +1885,9 @@ pub fn pending_action_success_notice(pending: &PendingAction, status: &Status) -
             let device = names.label(target);
             i18n::format(Key::NoticeNowControlling, &[("device", &device)])
         }
-        PendingAction::ReleaseTarget => t(Key::NoticeReturnedLocal).to_owned(),
+        PendingAction::ReleaseTarget | PendingAction::TakeFocus => {
+            t(Key::NoticeReturnedLocal).to_owned()
+        }
     }
 }
 
@@ -2141,6 +2146,7 @@ pub fn tray_can_toggle_presence(model: &Model) -> bool {
 pub enum TrayAction {
     Show,
     ToggleCapture,
+    TakeFocus,
     AddDevice,
     Discover,
     Reconnect,
@@ -2151,7 +2157,7 @@ pub enum TrayAction {
 impl TrayAction {
     pub fn enabled(self, online: bool) -> bool {
         match self {
-            Self::ToggleCapture | Self::AddDevice | Self::Reconnect => online,
+            Self::ToggleCapture | Self::TakeFocus | Self::AddDevice | Self::Reconnect => online,
             Self::Show | Self::Discover | Self::Layout | Self::Quit => true,
         }
     }
@@ -2164,6 +2170,7 @@ impl TrayAction {
             } else {
                 Key::TrayResumeCapture
             }),
+            Self::TakeFocus => t(Key::TrayTakeFocus),
             Self::AddDevice => t(Key::TrayPairDevice),
             Self::Discover => t(Key::TrayDiscoverPeers),
             Self::Reconnect => t(Key::TrayReconnectMesh),
@@ -2178,6 +2185,7 @@ impl TrayAction {
             Self::Show => "window-restore",
             Self::ToggleCapture if capture_enabled => "media-playback-pause",
             Self::ToggleCapture => "media-playback-start",
+            Self::TakeFocus => "input-keyboard",
             Self::AddDevice => "network-connect",
             Self::Discover => "network-wired",
             Self::Reconnect => "view-refresh",
@@ -2191,6 +2199,7 @@ impl TrayAction {
             Self::Show => Action::Show,
             Self::ToggleCapture if capture_enabled => Action::Suspend,
             Self::ToggleCapture => Action::Resume,
+            Self::TakeFocus => Action::TakeFocus,
             Self::AddDevice => Action::Pair,
             Self::Discover => Action::Discover,
             Self::Reconnect => Action::Reconnect,
@@ -3178,6 +3187,7 @@ mod tests {
                 PendingAction::Operate("00112233445566778899aabbccddeeff".to_owned()),
             ),
             (Action::ReleaseTarget, PendingAction::ReleaseTarget),
+            (Action::TakeFocus, PendingAction::TakeFocus),
         ];
         for (action, pending) in &cases {
             assert_eq!(pending_action_for(action).as_ref(), Some(pending));
@@ -3247,6 +3257,10 @@ mod tests {
             );
             assert_eq!(
                 pending_action_success_notice(&PendingAction::ReleaseTarget, &status),
+                i18n::text(lang, Key::NoticeReturnedLocal)
+            );
+            assert_eq!(
+                pending_action_success_notice(&PendingAction::TakeFocus, &status),
                 i18n::text(lang, Key::NoticeReturnedLocal)
             );
             let controlling =
@@ -3349,6 +3363,7 @@ mod tests {
                 PendingAction::Reconnect => "\"cmd\":\"reconnect\"".to_owned(),
                 PendingAction::Operate(_) => "\"cmd\":\"operate\"".to_owned(),
                 PendingAction::ReleaseTarget => "\"cmd\":\"release_target\"".to_owned(),
+                PendingAction::TakeFocus => "\"cmd\":\"take_focus\"".to_owned(),
             }),
             "unexpected request {line:?}"
         );
@@ -3386,7 +3401,7 @@ mod tests {
                         i18n::text(Lang::En, Key::NoticeNowControlling).replace("{device}", "Desk"),
                         i18n::text(Lang::Zh, Key::NoticeNowControlling).replace("{device}", "Desk"),
                     ],
-                    PendingAction::ReleaseTarget => [
+                    PendingAction::ReleaseTarget | PendingAction::TakeFocus => [
                         i18n::text(Lang::En, Key::NoticeReturnedLocal).to_owned(),
                         i18n::text(Lang::Zh, Key::NoticeReturnedLocal).to_owned(),
                     ],
@@ -3420,6 +3435,7 @@ mod tests {
                 PendingAction::Operate("02".repeat(16)),
             ),
             (Action::ReleaseTarget, PendingAction::ReleaseTarget),
+            (Action::TakeFocus, PendingAction::TakeFocus),
         ];
         for (action, pending) in cases {
             exercise_pending_action(action.clone(), pending.clone(), true).await;
@@ -5010,6 +5026,7 @@ mod tests {
         }
         for action in [
             TrayAction::ToggleCapture,
+            TrayAction::TakeFocus,
             TrayAction::AddDevice,
             TrayAction::Reconnect,
         ] {
@@ -5041,6 +5058,10 @@ mod tests {
         assert!(matches!(
             TrayAction::ToggleCapture.action(true),
             Action::Suspend
+        ));
+        assert!(matches!(
+            TrayAction::TakeFocus.action(false),
+            Action::TakeFocus
         ));
         assert!(matches!(
             TrayAction::Quit.action(false),

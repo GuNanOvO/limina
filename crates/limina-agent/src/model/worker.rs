@@ -825,6 +825,7 @@ impl Worker {
             | Action::Reconnect
             | Action::Operate(_)
             | Action::ReleaseTarget
+            | Action::TakeFocus
             | Action::Suspend
             | Action::AutoResume
             | Action::Resume) => self.handle_link(action).await,
@@ -1086,6 +1087,14 @@ impl Worker {
                     Action::ReleaseTarget,
                     PendingAction::ReleaseTarget,
                     Command::ReleaseTarget,
+                )
+                .await
+            }
+            Action::TakeFocus => {
+                self.queue_pending(
+                    Action::TakeFocus,
+                    PendingAction::TakeFocus,
+                    Command::TakeFocus,
                 )
                 .await
             }

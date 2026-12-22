@@ -614,6 +614,23 @@ fn has_saved_networks(model: &Model) -> bool {
         .any(|network| !network.closed)
 }
 
+fn take_focus_button(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
+    let enabled = action_enabled(model, &Action::TakeFocus);
+    let response = AgentApp::secondary_button_width_enabled(
+        ui,
+        icons::with_text(Glyph::Keyboard, t(Key::StatusTakeFocus)),
+        ControlWidth::Wide,
+        enabled,
+    )
+    .on_hover_text(t(Key::StatusTakeFocusHint));
+    if response.clicked() {
+        let _ = actions.send(Action::TakeFocus);
+    }
+    if !enabled {
+        pending_indicator(ui);
+    }
+}
+
 fn status_controls(
     ui: &mut egui::Ui,
     model: &mut Model,
@@ -659,6 +676,7 @@ fn status_controls(
         {
             let _ = actions.send(Action::Resume);
         }
+        take_focus_button(ui, model, actions);
         if show_return_local && model.server.status.outbound.is_some() {
             let enabled = action_enabled(model, &Action::ReleaseTarget);
             if AgentApp::secondary_button_width_enabled(
@@ -1102,6 +1120,10 @@ fn welcome_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
         {
             model.network_switcher_open = true;
         }
+    }
+    if crate::model::service_online(model) {
+        ui.add_space(SPACE_3);
+        take_focus_button(ui, model, actions);
     }
 }
 
@@ -1648,6 +1670,46 @@ mod tests {
         assert!(
             model.network_switcher_open,
             "unrelated Switch network action was disabled by pending Reconnect"
+        );
+    }
+
+    #[test]
+    fn take_focus_control_is_available_when_blocked_and_offline_network() {
+        let mut model = online_multi_model();
+        model.server.status.session = "blocked".to_owned();
+        model.server.status.active_network = None;
+        model.server.status.outbound = None;
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let labels = [
+            i18n::text(Lang::En, Key::StatusTakeFocus),
+            i18n::text(Lang::Zh, Key::StatusTakeFocus),
+        ];
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers.clear();
+            for clipped in &output.shapes {
+                collect_text_centers(&clipped.shape, &mut centers);
+            }
+        }
+        let pos = centers
+            .iter()
+            .filter(|(text, _)| labels.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .next()
+            .expect("status TakeFocus control missing");
+        click_status_control(&ctx, screen, &mut model, &actions, pos);
+        let mut seen = Vec::new();
+        while let Ok(action) = received.try_recv() {
+            seen.push(action);
+        }
+        assert!(
+            seen.iter()
+                .any(|action| matches!(action, Action::TakeFocus)),
+            "TakeFocus control did not dispatch Action::TakeFocus: {seen:?}"
         );
     }
 
