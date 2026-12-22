@@ -118,9 +118,10 @@ fn embed_windows_resources(description_en: &str, description_zh: &str, internal:
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("out dir"));
     let template = std::fs::read_to_string(&manifest_template).expect("read app.manifest template");
     let manifest = template.replace("__VERSION__", &manifest_version(&version));
-    if manifest.contains("__VERSION__") {
-        panic!("app.manifest template contains an unresolved version placeholder");
-    }
+    assert!(
+        !manifest.contains("__VERSION__"),
+        "app.manifest template contains an unresolved version placeholder"
+    );
     let manifest_path = out_dir.join("app.manifest");
     std::fs::write(&manifest_path, manifest).expect("write generated app.manifest");
     let rc = out_dir.join("limina.rc");

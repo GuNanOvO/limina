@@ -2340,6 +2340,10 @@ mod tests {
     }
 
     impl DedupeRetryState {
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "test double asserts protocol invariant before returning simulated failure"
+        )]
         fn send(&mut self, messages: Vec<ClipboardMessage>) -> Result<(), LocalSendFailure> {
             if messages.len() == 1 && matches!(messages[0], ClipboardMessage::Cancel { .. }) {
                 self.cancel_send_attempts += 1;
