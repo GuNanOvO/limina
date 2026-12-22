@@ -12641,7 +12641,7 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
-    async fn capture_on_rejects_away_and_take_focus_rejects_blocked_session() {
+    async fn capture_on_rejects_away_and_take_focus_claims_blocked_session() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
@@ -12650,9 +12650,8 @@ mod runtime_event_tests {
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime.on_take_focus(reply_tx).await;
         let reply = reply_rx.await.expect("take focus reply");
-        assert!(!reply.ok);
-        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
-        assert!(reply.message.contains("unavailable"));
+        assert!(reply.ok);
+        assert_eq!(runtime.focus_state.focus, runtime.local);
 
         runtime.session_state.session.platform_session = PlatformSession::Allowed;
         runtime.network.network_presence = NetworkPresence::Away;
@@ -12667,6 +12666,58 @@ mod runtime_event_tests {
             runtime.session_state.session.capture_intent,
             CaptureIntent::Off
         );
+    }
+
+    #[tokio::test]
+    async fn take_focus_releases_helper_even_when_blocked_and_offline() {
+        let FakeHelper {
+            handle,
+            apply: _apply,
+            critical,
+            warp: _warp,
+        } = fake_helper();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_commands = Arc::clone(&seen);
+        let responder = tokio::spawn(async move {
+            let mut critical = critical;
+            while let Some(command) = critical.recv().await {
+                match command {
+                    HelperCommand::ReleaseAll => seen_commands
+                        .lock()
+                        .expect("seen mutex")
+                        .push("release_all"),
+                    HelperCommand::ReleaseLocalAck(ack) => {
+                        seen_commands
+                            .lock()
+                            .expect("seen mutex")
+                            .push("release_local");
+                        let _ = ack.send(true);
+                    }
+                    HelperCommand::ReleaseLocal => seen_commands
+                        .lock()
+                        .expect("seen mutex")
+                        .push("release_local"),
+                    _ => {}
+                }
+            }
+        });
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime.session_state.session.platform_session = PlatformSession::Blocked;
+        runtime.session_state.session.logind_lockdown = true;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_take_focus(reply_tx).await;
+        let reply = reply_rx.await.expect("take focus reply");
+        assert!(reply.ok);
+        responder.abort();
+        let _ = responder.await;
+        let seen = seen.lock().expect("seen mutex");
+        assert!(seen.contains(&"release_all"), "{seen:?}");
+        assert!(seen.contains(&"release_local"), "{seen:?}");
+        assert!(!runtime.session_state.local_capture);
+        assert_eq!(runtime.focus_state.focus, runtime.local);
     }
 
     #[tokio::test]
