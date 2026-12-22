@@ -895,82 +895,50 @@ struct CalibrationContext<'a> {
     local_layout: Option<&'a limina_proto::LayoutAnnounce>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct WorldOutputRect {
-    peer: limina_proto::PeerId,
-    output: u16,
-    x0: i64,
-    y0: i64,
-    x1: i64,
-    y1: i64,
-}
-
-impl WorldOutputRect {
-    fn from_output(
-        peer: limina_proto::PeerId,
-        origin_x: i32,
-        origin_y: i32,
-        output: &limina_proto::OutputAnnounce,
-    ) -> Self {
-        let x0 = i64::from(origin_x) + i64::from(output.x);
-        let y0 = i64::from(origin_y) + i64::from(output.y);
-        let w = i64::from(output.width.max(1));
-        let h = i64::from(output.height.max(1));
-        Self {
-            peer,
-            output: output.id,
-            x0,
-            y0,
-            x1: x0 + w,
-            y1: y0 + h,
-        }
-    }
-
-    fn perpendicular_overlaps(self, side: limina_proto::Side, other: Self) -> bool {
-        match side {
-            limina_proto::Side::Left | limina_proto::Side::Right => {
-                self.y0.max(other.y0) < self.y1.min(other.y1)
-            }
-            limina_proto::Side::Top | limina_proto::Side::Bottom => {
-                self.x0.max(other.x0) < self.x1.min(other.x1)
-            }
-        }
-    }
-
-    fn strictly_between(self, side: limina_proto::Side, blocker: Self, to: Self) -> bool {
-        match side {
-            limina_proto::Side::Right => blocker.x0 >= self.x1 && blocker.x1 <= to.x0,
-            limina_proto::Side::Left => blocker.x1 <= self.x0 && blocker.x0 >= to.x1,
-            limina_proto::Side::Bottom => blocker.y0 >= self.y1 && blocker.y1 <= to.y0,
-            limina_proto::Side::Top => blocker.y1 <= self.y0 && blocker.y0 >= to.y1,
-        }
-    }
-}
-
-fn peer_is_online(
+fn online_peers_for_layout(
     topology: &limina_layout::Topology,
     local: limina_proto::PeerId,
     peers: &[limina_ipc::PeerView],
-    peer: limina_proto::PeerId,
-) -> bool {
-    if peer == local {
-        return true;
+) -> std::collections::HashSet<limina_proto::PeerId> {
+    let mut online = std::collections::HashSet::new();
+    online.insert(local);
+    for node in topology.nodes() {
+        if node.peer == local || node.presence != limina_proto::NodePresence::Active {
+            continue;
+        }
+        if peers.is_empty()
+            || peers
+                .iter()
+                .any(|peer| peer.peer_id == peer_hex(node.peer) && peer.connected)
+        {
+            online.insert(node.peer);
+        }
     }
-    let active = topology
-        .nodes()
-        .iter()
-        .find(|node| node.peer == peer)
-        .is_some_and(|node| node.presence == limina_proto::NodePresence::Active);
-    if !active {
-        return false;
+    online
+}
+
+fn outputs_by_peer_for_layout(
+    topology: &limina_layout::Topology,
+    local: limina_proto::PeerId,
+    local_layout: Option<&limina_proto::LayoutAnnounce>,
+    peer_outputs: &[limina_ipc::PeerOutputs],
+) -> std::collections::HashMap<limina_proto::PeerId, Vec<limina_proto::OutputAnnounce>> {
+    let mut outputs = std::collections::HashMap::new();
+    for node in topology.nodes() {
+        let node_outputs = if node.peer == local {
+            local_layout.map(|layout| layout.outputs.clone())
+        } else {
+            let hex = peer_hex(node.peer);
+            peer_outputs
+                .iter()
+                .find(|report| report.peer_id == hex)
+                .map(|report| report.outputs.clone())
+        };
+        if let Some(node_outputs) = node_outputs.filter(|outputs| !outputs.is_empty()) {
+            outputs.insert(node.peer, node_outputs);
+        }
     }
-    if peers.is_empty() {
-        return true;
-    }
-    let hex = peer_hex(peer);
-    peers
-        .iter()
-        .any(|candidate| candidate.peer_id == hex && candidate.connected)
+    outputs
 }
 
 pub(crate) fn calibratable_seams(
@@ -980,74 +948,13 @@ pub(crate) fn calibratable_seams(
     peer_outputs: &[limina_ipc::PeerOutputs],
     peers: &[limina_ipc::PeerView],
 ) -> Vec<limina_proto::TopologyEdge> {
-    let mut rects = Vec::new();
-    for node in topology.nodes() {
-        if !peer_is_online(topology, local, peers, node.peer) {
-            continue;
-        }
-        let outputs: Option<&[limina_proto::OutputAnnounce]> = if node.peer == local {
-            local_layout.map(|layout| layout.outputs.as_slice())
-        } else {
-            let hex = peer_hex(node.peer);
-            peer_outputs
-                .iter()
-                .find(|report| report.peer_id == hex)
-                .map(|report| report.outputs.as_slice())
-        };
-        if let Some(outputs) = outputs.filter(|slice| !slice.is_empty()) {
-            for output in outputs {
-                rects.push(WorldOutputRect::from_output(
-                    node.peer, node.x, node.y, output,
-                ));
-            }
-        } else {
-            let fallback = limina_proto::OutputAnnounce {
-                id: 0,
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                scale_milli: 1000,
-                seat: String::new(),
-            };
-            rects.push(WorldOutputRect::from_output(
-                node.peer, node.x, node.y, &fallback,
-            ));
-        }
-    }
-
-    let find_rect = |peer: limina_proto::PeerId, output: u16| {
-        rects
-            .iter()
-            .copied()
-            .find(|rect| rect.peer == peer && rect.output == output)
-    };
-
-    let mut edges: Vec<limina_proto::TopologyEdge> = topology
-        .edges()
-        .iter()
-        .filter(|edge| edge.from == local && peer_is_online(topology, local, peers, edge.to))
-        .filter(|edge| {
-            let (Some(from_rect), Some(to_rect)) = (
-                find_rect(edge.from, edge.from_output),
-                find_rect(edge.to, edge.to_output),
-            ) else {
-                return true;
-            };
-            let occluded = rects.iter().copied().any(|blocker| {
-                (blocker.peer, blocker.output) != (from_rect.peer, from_rect.output)
-                    && (blocker.peer, blocker.output) != (to_rect.peer, to_rect.output)
-                    && from_rect.strictly_between(edge.side, blocker, to_rect)
-                    && from_rect.perpendicular_overlaps(edge.side, blocker)
-                    && to_rect.perpendicular_overlaps(edge.side, blocker)
-            });
-            !occluded
-        })
-        .copied()
-        .collect();
-    edges.sort_by_key(|edge| (edge.from_output, edge.side as u8, edge.to.0, edge.to_output));
-    edges.dedup();
-    edges
+    let online = online_peers_for_layout(topology, local, peers);
+    let outputs = outputs_by_peer_for_layout(topology, local, local_layout, peer_outputs);
+    topology
+        .effective_edges_for_online(&online, &outputs)
+        .into_iter()
+        .filter(|edge| edge.from == local)
+        .collect()
 }
 
 /// Start the shared calibration session from the Layout view. The session
@@ -1665,6 +1572,200 @@ mod tests {
             network.topology = Some(announce);
         }
         model
+    }
+
+    #[test]
+    fn calibratable_seams_bridge_offline_middle_machine() {
+        let a = limina_proto::PeerId([1; 16]);
+        let b = limina_proto::PeerId([2; 16]);
+        let c = limina_proto::PeerId([3; 16]);
+        let mut topology = limina_layout::Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b node");
+        topology.upsert_node(c, "c").expect("c node");
+        topology.set_position(a, a, 0, 0).expect("a position");
+        topology.set_position(a, b, 1920, 0).expect("b position");
+        topology.set_position(a, c, 3840, 0).expect("c position");
+        topology
+            .set_edge(a, a, limina_proto::Side::Right, b)
+            .expect("a-b edge");
+        topology
+            .set_edge(a, b, limina_proto::Side::Right, c)
+            .expect("b-c edge");
+        let output = |peer: limina_proto::PeerId| limina_proto::OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: peer_hex(peer),
+        };
+        let local_layout = limina_proto::LayoutAnnounce {
+            revision: 1,
+            outputs: vec![output(a)],
+            edges: Vec::new(),
+        };
+        let peer_outputs = vec![
+            limina_ipc::PeerOutputs {
+                peer_id: peer_hex(b),
+                revision: 1,
+                outputs: vec![output(b)],
+            },
+            limina_ipc::PeerOutputs {
+                peer_id: peer_hex(c),
+                revision: 1,
+                outputs: vec![output(c)],
+            },
+        ];
+        let peers = |b_connected: bool| {
+            vec![
+                limina_ipc::PeerView {
+                    peer_id: peer_hex(b),
+                    name: "b".to_owned(),
+                    address: None,
+                    connected: b_connected,
+                },
+                limina_ipc::PeerView {
+                    peer_id: peer_hex(c),
+                    name: "c".to_owned(),
+                    address: None,
+                    connected: true,
+                },
+            ]
+        };
+        let seams = calibratable_seams(
+            &topology,
+            a,
+            Some(&local_layout),
+            &peer_outputs,
+            &peers(false),
+        );
+        assert_eq!(
+            seams
+                .iter()
+                .map(|edge| (
+                    edge.from,
+                    edge.from_output,
+                    edge.side,
+                    edge.to,
+                    edge.to_output
+                ))
+                .collect::<Vec<_>>(),
+            vec![(a, 0, limina_proto::Side::Right, c, 0)]
+        );
+        let seams = calibratable_seams(
+            &topology,
+            a,
+            Some(&local_layout),
+            &peer_outputs,
+            &peers(true),
+        );
+        assert_eq!(
+            seams
+                .iter()
+                .map(|edge| (
+                    edge.from,
+                    edge.from_output,
+                    edge.side,
+                    edge.to,
+                    edge.to_output
+                ))
+                .collect::<Vec<_>>(),
+            vec![(a, 0, limina_proto::Side::Right, b, 0)]
+        );
+    }
+
+    #[test]
+    fn layout_view_enables_calibration_button_when_middle_machine_is_offline() {
+        let (mut model, _) = single_device_model();
+        let local = limina_proto::PeerId([1; 16]);
+        let middle = limina_proto::PeerId([2; 16]);
+        let remote = limina_proto::PeerId([3; 16]);
+        let mut topology = limina_layout::Topology::empty(local, "Studio");
+        topology.upsert_node(middle, "middle").expect("middle node");
+        topology.upsert_node(remote, "remote").expect("remote node");
+        topology
+            .set_position(local, local, 0, 0)
+            .expect("local pos");
+        topology
+            .set_position(local, middle, 1920, 0)
+            .expect("middle pos");
+        topology
+            .set_position(local, remote, 3840, 0)
+            .expect("remote pos");
+        topology
+            .set_edge(local, local, limina_proto::Side::Right, middle)
+            .expect("local-middle edge");
+        topology
+            .set_edge(local, middle, limina_proto::Side::Right, remote)
+            .expect("middle-remote edge");
+        let announce = topology.announcement();
+        let output = |peer: limina_proto::PeerId| limina_proto::OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: peer_hex(peer),
+        };
+        model.server.status.topology = Some(announce.clone());
+        model.server.status.layout = Some(limina_proto::LayoutAnnounce {
+            revision: 1,
+            outputs: vec![output(local)],
+            edges: Vec::new(),
+        });
+        model.server.status.peer_outputs = vec![
+            limina_ipc::PeerOutputs {
+                peer_id: peer_hex(middle),
+                revision: 1,
+                outputs: vec![output(middle)],
+            },
+            limina_ipc::PeerOutputs {
+                peer_id: peer_hex(remote),
+                revision: 1,
+                outputs: vec![output(remote)],
+            },
+        ];
+        model.server.status.peers = vec![
+            limina_ipc::PeerView {
+                peer_id: peer_hex(middle),
+                name: "middle".to_owned(),
+                address: None,
+                connected: false,
+            },
+            limina_ipc::PeerView {
+                peer_id: peer_hex(remote),
+                name: "remote".to_owned(),
+                address: None,
+                connected: true,
+            },
+        ];
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1500.0));
+        let labels = [
+            i18n::text(i18n::Lang::En, Key::LayoutCalibrate).to_owned(),
+            i18n::text(i18n::Lang::Zh, Key::LayoutCalibrate).to_owned(),
+        ];
+        let mut calibrate_pos = None;
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            calibrate_pos = output_text_centers(&output)
+                .into_iter()
+                .find(|(text, _)| labels.iter().any(|label| text.contains(label)))
+                .map(|(_, center)| center);
+        }
+        let calibrate_pos = calibrate_pos.expect("calibrate button missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, calibrate_pos);
+        let mut opened = false;
+        while let Ok(action) = received.try_recv() {
+            if matches!(action, Action::CalibrationOpen { .. }) {
+                opened = true;
+            }
+        }
+        assert!(opened, "calibrate button must emit CalibrationOpen");
     }
 
     #[test]

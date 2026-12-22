@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use limina_ipc::{
-    VISUAL_CUE_BLUE, VISUAL_CUE_GREEN, VISUAL_CUE_RED, VISUAL_EDGE_THICKNESS, VISUAL_RING_STROKE,
-    VisualCue, VisualCueKind, VisualRect, cue_alpha, edge_flash_rect, ring_radius,
+    Reply, VISUAL_CUE_BLUE, VISUAL_CUE_GREEN, VISUAL_CUE_RED, VISUAL_EDGE_THICKNESS,
+    VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect, cue_alpha, edge_flash_rect,
+    ring_radius,
 };
 use limina_proto::Side;
 use serde_json::{Value, json};
@@ -25,8 +26,8 @@ use x11rb::protocol::xproto::{
     StackMode, VisualClass, Window, WindowClass,
 };
 
-use crate::control::{ControlLink, StatusConnection, read_status};
-use crate::{edge_cancel_payload, edge_payload, screens_payload};
+use crate::control::{ControlLink, StatusConnection, read_status, spawn_edge_request};
+use crate::{edge_cancel_payload, edge_payload, edge_position_payload, screens_payload};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const SCREEN_POLL: Duration = Duration::from_millis(250);
@@ -908,6 +909,9 @@ fn run_loop(
     }
 
     let mut link = ControlLink::new(socket.clone());
+    let mut edge_position_link = ControlLink::new(socket.clone());
+    let mut edge_request: Option<(EdgeHit, std::sync::mpsc::Receiver<Option<Reply>>)> = None;
+    let mut last_edge_position: Option<(u16, &'static str, i32, i32)> = None;
     let mut last_reported: Option<Vec<Monitor>> = None;
     let mut report_retry_at = Instant::now();
     let mut report_error_logged = false;
@@ -1011,24 +1015,55 @@ fn run_loop(
         } else {
             None
         };
+        let edge_outcome =
+            edge_request
+                .as_ref()
+                .and_then(|(pending_hit, rx)| match rx.try_recv() {
+                    Ok(reply) => Some((*pending_hit, reply)),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*pending_hit, None)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                });
+        if let Some((pending_hit, reply)) = edge_outcome {
+            edge_request = None;
+            last_edge_position = None;
+            if reply.is_some_and(|reply| reply.ok) {
+                edge_gate.accept(pending_hit);
+            } else {
+                edge_gate.reject(pending_hit, Instant::now(), repeat);
+            }
+        }
         if hit.is_some() {
             edge_active = true;
         } else if edge_active {
             edge_active = false;
             let _ = link.request(&edge_cancel_payload());
         }
-        if let Some(hit) = edge_gate.update(hit, Instant::now()) {
-            let accepted = link
-                .request(&edge_payload(
-                    hit.output, hit.side, hit.x, hit.y, hit.width, hit.height,
-                ))
-                .is_some_and(|reply| reply.ok);
-            let now = Instant::now();
-            if accepted {
-                edge_gate.accept(hit);
-            } else {
-                edge_gate.reject(hit, now, repeat);
+        if let Some(hit) = hit {
+            if let Some((pending_hit, _)) = edge_request.as_ref() {
+                if pending_hit.output == hit.output && pending_hit.side == hit.side {
+                    let position = (hit.output, hit.side, hit.x, hit.y);
+                    if last_edge_position != Some(position) {
+                        last_edge_position = Some(position);
+                        let _ = edge_position_link.request(&edge_position_payload(
+                            hit.output, hit.side, hit.x, hit.y, hit.width, hit.height,
+                        ));
+                    }
+                }
+            } else if let Some(hit) = edge_gate.update(Some(hit), Instant::now()) {
+                last_edge_position = Some((hit.output, hit.side, hit.x, hit.y));
+                edge_request = Some((
+                    hit,
+                    spawn_edge_request(
+                        socket.clone(),
+                        edge_payload(hit.output, hit.side, hit.x, hit.y, hit.width, hit.height),
+                    ),
+                ));
             }
+        } else {
+            let now = Instant::now();
+            let _ = edge_gate.update(None, now);
+            edge_request = None;
+            last_edge_position = None;
         }
 
         if now >= next_status {

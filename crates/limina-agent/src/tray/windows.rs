@@ -68,6 +68,7 @@ const QUIT_ID: usize = 5;
 const DISCOVER_ID: usize = 6;
 const RECONNECT_ID: usize = 7;
 const NETWORK_TOGGLE_ID: usize = 8;
+const TAKE_FOCUS_ID: usize = 9;
 const NETWORK_SWITCH_BASE_ID: usize = 100;
 
 /// Platform-neutral handle used by the model worker to refresh the menu.
@@ -692,6 +693,7 @@ enum MenuCommand {
     Show,
     ToggleCapture,
     ToggleNetwork,
+    TakeFocus,
     Pair,
     Discover,
     Reconnect,
@@ -708,6 +710,7 @@ fn command_for_id(id: usize) -> Option<MenuCommand> {
         DISCOVER_ID => Some(MenuCommand::Discover),
         RECONNECT_ID => Some(MenuCommand::Reconnect),
         LAYOUT_ID => Some(MenuCommand::ShowLayout),
+        TAKE_FOCUS_ID => Some(MenuCommand::TakeFocus),
         QUIT_ID => Some(MenuCommand::Quit),
         _ => None,
     }
@@ -718,6 +721,7 @@ fn command_tray_action(command: MenuCommand) -> Option<TrayAction> {
         MenuCommand::Show => Some(TrayAction::Show),
         MenuCommand::ToggleCapture => Some(TrayAction::ToggleCapture),
         MenuCommand::ToggleNetwork => None,
+        MenuCommand::TakeFocus => Some(TrayAction::TakeFocus),
         MenuCommand::Pair => Some(TrayAction::AddDevice),
         MenuCommand::Discover => Some(TrayAction::Discover),
         MenuCommand::Reconnect => Some(TrayAction::Reconnect),
@@ -840,6 +844,7 @@ fn show_menu(window: HWND) {
     for (id, action) in [
         (SHOW_ID, TrayAction::Show),
         (CAPTURE_ID, TrayAction::ToggleCapture),
+        (TAKE_FOCUS_ID, TrayAction::TakeFocus),
     ] {
         let label = if action == TrayAction::ToggleCapture {
             t(capture_label(capture_enabled))
@@ -1098,6 +1103,7 @@ mod tests {
         assert_eq!(command_for_id(DISCOVER_ID), Some(MenuCommand::Discover));
         assert_eq!(command_for_id(RECONNECT_ID), Some(MenuCommand::Reconnect));
         assert_eq!(command_for_id(LAYOUT_ID), Some(MenuCommand::ShowLayout));
+        assert_eq!(command_for_id(TAKE_FOCUS_ID), Some(MenuCommand::TakeFocus));
         assert_eq!(command_for_id(QUIT_ID), Some(MenuCommand::Quit));
         assert_eq!(command_for_id(0), None);
         assert_eq!(command_for_id(99), None);
@@ -1125,6 +1131,10 @@ mod tests {
             Action::ShowLayout
         ));
         assert!(matches!(
+            action_for(MenuCommand::TakeFocus, false),
+            Action::TakeFocus
+        ));
+        assert!(matches!(
             action_for(MenuCommand::Quit, false),
             Action::RequestExit
         ));
@@ -1135,6 +1145,7 @@ mod tests {
         for command in [
             MenuCommand::ToggleCapture,
             MenuCommand::ToggleNetwork,
+            MenuCommand::TakeFocus,
             MenuCommand::Pair,
             MenuCommand::Reconnect,
         ] {
@@ -1271,6 +1282,8 @@ mod tests {
         }
         dispatch_menu_selection(NETWORK_TOGGLE_ID, true, true, true, &networks);
         assert!(matches!(receiver.try_recv(), Ok(Action::ResumeNetwork)));
+        dispatch_menu_selection(TAKE_FOCUS_ID, true, true, false, &networks);
+        assert!(matches!(receiver.try_recv(), Ok(Action::TakeFocus)));
         CONTEXT.with(|slot| {
             let _ = slot.borrow_mut().take();
         });

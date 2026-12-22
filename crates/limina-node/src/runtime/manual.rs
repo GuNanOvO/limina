@@ -180,34 +180,9 @@ impl Runtime {
         }
     }
     pub(super) async fn on_take_focus(&mut self, reply: oneshot::Sender<Reply>) {
-        if self.session_state.session.platform_session == PlatformSession::Blocked {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "capture blocked: the session is unavailable",
-            ));
-            return;
-        }
-        if self.session_state.session.logind_lockdown {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "capture blocked: the session is locked, inactive, or another user is active",
-            ));
-            return;
-        }
-        if self
-            .network
-            .network_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active()
-            .is_none()
-        {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::NoActiveNetwork,
-                "no active network",
-            ));
-            return;
-        }
+        // Emergency escape must work even when the session is blocked, locked
+        // down, or no network is active: release every held key/button and
+        // drop the local grab before replying.
         self.reclaim_local_focus().await;
         let _ = reply.send(Reply::ok("focus claimed", None));
     }

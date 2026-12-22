@@ -36,7 +36,7 @@ use crate::i18n::{Key, t};
 use crate::model::{Action, Model, View};
 use crate::settings::Settings;
 use crate::ui::AgentApp;
-use crate::ui::views::calibration_overlay::{self, CalibrationOutputOverlay};
+use crate::ui::views::calibration_overlay::{self, CalibrationOutputOverlay, OverlayFingerprint};
 
 #[derive(Debug, Parser)]
 #[command(name = "limina-agent", version = env!("LIMINA_VERSION_DISPLAY"), about = "Limina tray and pairing UI")]
@@ -191,6 +191,13 @@ fn monitor_for_output(
     })
 }
 
+fn should_render_overlay(
+    previous: Option<&OverlayFingerprint>,
+    current: &OverlayFingerprint,
+) -> bool {
+    previous != Some(current)
+}
+
 /// One transparent fullscreen calibration window for one physical output.
 /// Windows and X11 position these independently; Wayland keeps the
 /// single-window fallback in `AgentApp` instead and never creates these.
@@ -205,10 +212,16 @@ struct OverlayWindow {
     shown: bool,
     focus_on_show: bool,
     close_requested: bool,
+    dirty: bool,
+    last_fingerprint: Option<OverlayFingerprint>,
 }
 
 impl OverlayWindow {
     fn update_spec(&mut self, spec: &CalibrationOutputOverlay, monitors: &[MonitorRect]) {
+        if self.spec != *spec {
+            self.dirty = true;
+            self.last_fingerprint = None;
+        }
         if self.spec.output != spec.output {
             if let Some(monitor) = monitor_for_output(&spec.output, monitors) {
                 self.window
@@ -256,6 +269,8 @@ impl OverlayWindow {
         gl: &GlState,
         model: &mut Model,
         actions: &mpsc::UnboundedSender<Action>,
+        theme: crate::settings::ThemePreference,
+        system_dark: bool,
     ) -> Result<bool, String> {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let close_requested = self.close_requested;
@@ -273,12 +288,30 @@ impl OverlayWindow {
         self.close_requested = false;
         self.egui_state
             .handle_platform_output(&self.window, full_output.platform_output);
+        if terminal.get() {
+            self.dirty = false;
+            self.last_fingerprint = None;
+            return Ok(true);
+        }
+        let Some(frame) = calibration_overlay::overlay_frame_state(&self.egui_ctx) else {
+            return Err("calibration overlay frame state missing".to_owned());
+        };
+        let fingerprint = OverlayFingerprint {
+            frame,
+            theme,
+            system_dark,
+        };
+        if !should_render_overlay(self.last_fingerprint.as_ref(), &fingerprint) {
+            self.dirty = false;
+            return Ok(false);
+        }
         let primitives = self
             .egui_ctx
             .tessellate(full_output.shapes, full_output.pixels_per_point);
         let size: [u32; 2] = self.window.inner_size().into();
         if size[0] == 0 || size[1] == 0 {
-            return Ok(terminal.get());
+            self.last_fingerprint = None;
+            return Ok(false);
         }
         gl.context
             .make_current(&self.surface)
@@ -293,6 +326,8 @@ impl OverlayWindow {
         self.surface
             .swap_buffers(&gl.context)
             .map_err(|err| format!("calibration overlay swap: {err}"))?;
+        self.last_fingerprint = Some(fingerprint);
+        self.dirty = false;
         if !self.shown {
             self.shown = true;
             self.window.set_visible(true);
@@ -300,7 +335,7 @@ impl OverlayWindow {
                 self.window.focus_window();
             }
         }
-        Ok(terminal.get())
+        Ok(false)
     }
 }
 
@@ -427,6 +462,7 @@ struct WinitApp {
     window: Option<Arc<Window>>,
     gl: Option<GlState>,
     overlays: Vec<OverlayWindow>,
+    overlay_frame_pending: bool,
     shortcut_window: Option<ShortcutWindow>,
     shortcut_window_failed: bool,
     viewport_info: egui::ViewportInfo,
@@ -660,6 +696,7 @@ impl WinitApp {
             window: None,
             gl: None,
             overlays: Vec::new(),
+            overlay_frame_pending: false,
             shortcut_window: None,
             shortcut_window_failed: false,
             viewport_info: egui::ViewportInfo::default(),
@@ -688,6 +725,9 @@ impl WinitApp {
     }
 
     fn request_repaint(&mut self) {
+        for overlay in &mut self.overlays {
+            overlay.dirty = true;
+        }
         self.schedule_repaint(Instant::now());
     }
 
@@ -1464,6 +1504,8 @@ impl WinitApp {
             shown: false,
             focus_on_show: self.overlays.is_empty(),
             close_requested: false,
+            dirty: true,
+            last_fingerprint: None,
         })
     }
 
@@ -1471,6 +1513,7 @@ impl WinitApp {
     /// cloned for the frame and merged back so worker status updates are never
     /// held behind overlay painting.
     fn draw_calibration_overlays(&mut self, event_loop: &ActiveEventLoop) {
+        self.overlay_frame_pending = false;
         let before = match self.model.lock() {
             Ok(model) => model.clone(),
             Err(_) => return,
@@ -1508,12 +1551,21 @@ impl WinitApp {
         let actions = self.actions.clone();
         let mut terminal = false;
         for overlay in &mut self.overlays {
+            if !overlay.dirty {
+                continue;
+            }
             crate::ui::apply_theme_for_context(
                 &overlay.egui_ctx,
                 self.settings.theme,
                 self.system_dark,
             );
-            match overlay.render(gl, &mut model, &actions) {
+            match overlay.render(
+                gl,
+                &mut model,
+                &actions,
+                self.settings.theme,
+                self.system_dark,
+            ) {
                 Ok(finished) => terminal |= finished,
                 Err(err) => {
                     tracing::warn!(%err, "calibration overlay frame failed");
@@ -1537,7 +1589,7 @@ impl WinitApp {
 
     fn overlay_window_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        _event_loop: &ActiveEventLoop,
         index: usize,
         event: WindowEvent,
     ) {
@@ -1545,7 +1597,8 @@ impl WinitApp {
             return;
         }
         if matches!(event, WindowEvent::RedrawRequested) {
-            self.draw_calibration_overlays(event_loop);
+            self.overlays[index].dirty = true;
+            self.overlay_frame_pending = true;
             return;
         }
         match &event {
@@ -2284,6 +2337,12 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
         if self.overlays.is_empty() {
             self.sync_window_visibility();
         }
+        if self.overlay_frame_pending {
+            self.overlay_frame_pending = false;
+            if !self.overlays.is_empty() {
+                self.draw_calibration_overlays(event_loop);
+            }
+        }
         let now = Instant::now();
         let mut control_flow = ControlFlow::Wait;
         if let Some(when) = self.pending_repaint {
@@ -2295,10 +2354,15 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
                     if let Some(window) = self.window.as_ref() {
                         window.request_redraw();
                     }
-                } else if let Some(overlay) = self.overlays.first() {
-                    // Painting one window renders every overlay surface, so a
-                    // single redraw request is enough for the whole frame.
-                    overlay.window.request_redraw();
+                } else {
+                    for overlay in &mut self.overlays {
+                        overlay.dirty = true;
+                    }
+                    if let Some(overlay) = self.overlays.first() {
+                        // Painting one window renders every dirty overlay
+                        // surface, so one redraw request covers the frame.
+                        overlay.window.request_redraw();
+                    }
                 }
                 self.pending_repaint = None;
                 control_flow = ControlFlow::Poll;
@@ -2588,9 +2652,43 @@ mod tests {
         ScrollNormalizer, ScrollPlatform, TouchPhase, WINDOWS_DEFAULT_WHEEL_LINES,
         effective_wheel_lines, hidden_window_should_show, monitor_for_output,
         scroll_delta_logical_points, select_backend, shortcut_window_dimensions,
+        should_render_overlay,
     };
+    use crate::ui::views::calibration_overlay::{OverlayFingerprint, OverlayFrameState};
     use clap::Parser;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn unchanged_overlay_fingerprint_skips_render() {
+        let frame = OverlayFrameState {
+            rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0)),
+            pixels_per_point: 1.0,
+            top_avoid: None,
+            local_drafts: Vec::new(),
+            effective_rays: None,
+            cursor: None,
+            pointer: None,
+            active: Vec::new(),
+            visual_hovered: Vec::new(),
+            bar_notice: None,
+        };
+        let first = OverlayFingerprint {
+            frame: frame.clone(),
+            theme: crate::settings::ThemePreference::System,
+            system_dark: false,
+        };
+        assert!(!should_render_overlay(Some(&first), &first));
+        assert!(should_render_overlay(None, &first));
+        let mut theme_changed = first.clone();
+        theme_changed.theme = crate::settings::ThemePreference::Dark;
+        assert!(should_render_overlay(Some(&first), &theme_changed));
+        let mut notice_changed = first.clone();
+        notice_changed.frame.bar_notice = Some("changed".to_owned());
+        assert!(should_render_overlay(Some(&first), &notice_changed));
+        let mut hover_changed = first.clone();
+        hover_changed.frame.visual_hovered = vec![Some(crate::model::CalibrationDrag::Start)];
+        assert!(should_render_overlay(Some(&first), &hover_changed));
+    }
 
     #[test]
     fn wheel_line_delta_moves_about_110_to_120_logical_pixels() {

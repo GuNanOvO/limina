@@ -232,6 +232,7 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
             Outcome::Reply(Reply::ok("edge cancel acknowledged", None))
         }
         command @ Command::Edge { .. } => edge(command, context).await,
+        command @ Command::EdgePosition { .. } => edge_position(command, context).await,
         Command::CalibrationOpen { session } => {
             let _ = context
                 .events
@@ -473,6 +474,34 @@ async fn report_outputs(context: &CommandContext, outputs: Vec<OutputAnnounce>) 
         return daemon_stopped();
     }
     Reply::ok("outputs updated", None)
+}
+
+async fn edge_position(command: Command, context: &CommandContext) -> Outcome {
+    let (side, along) = match (command.side(), command.along()) {
+        (Some(side), Some(along)) => (side, along),
+        _ => {
+            return Outcome::Reply(Reply::coded(
+                ReplyCode::InvalidEdgeHint,
+                "invalid edge position",
+            ));
+        }
+    };
+    let output = command.output();
+    let position = command.position();
+    if context
+        .events
+        .send(Event::EdgePosition {
+            output,
+            side,
+            along,
+            position,
+        })
+        .await
+        .is_err()
+    {
+        return Outcome::Reply(daemon_stopped());
+    }
+    Outcome::Reply(Reply::ok("edge position updated", None))
 }
 
 async fn edge(command: Command, context: &CommandContext) -> Outcome {

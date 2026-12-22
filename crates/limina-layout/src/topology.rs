@@ -11,6 +11,7 @@ use crate::edge::perpendicular_overlap;
 
 const MAX_TOPOLOGY_NODES: usize = 64;
 const MAX_TOPOLOGY_NAME: usize = 128;
+pub const MAX_STORED_ALIGNMENTS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayoutError {
@@ -144,37 +145,34 @@ impl Topology {
             .find(|calibration| &calibration.key == key)
     }
 
-    /// Replace the calibration for one seam. The seam must exist in the
-    /// current edge set; stale geometry is validated by the runtime, not
-    /// silently rewritten here.
+    /// Replace the calibration for one seam. Historical calibrations are kept
+    /// even when the seam is not currently represented by a static edge, so a
+    /// node that later drops out can fail over onto a previously saved seam.
     pub fn set_calibration(
         &mut self,
         local: PeerId,
         calibration: SeamCalibration,
     ) -> Result<TopologyAnnounce, LayoutError> {
         self.ensure_revision_room()?;
-        if !self.seam_exists(&calibration.key) {
+        if !self.contains(calibration.key.first.peer) || !self.contains(calibration.key.second.peer)
+        {
             return Err(LayoutError::InvalidCalibration);
         }
+        SeamCalibration::new(
+            calibration.key.clone(),
+            calibration.geometry.clone(),
+            calibration.u0,
+            calibration.u1,
+            calibration.v0,
+            calibration.v1,
+        )
+        .map_err(|_| LayoutError::InvalidCalibration)?;
         let previous = self.announce.clone();
         self.announce
             .alignments
             .retain(|candidate| candidate.key != calibration.key);
         self.announce.alignments.push(calibration);
-        self.announce.alignments.sort_by(|left, right| {
-            (
-                left.key.first.peer.0,
-                left.key.first.output,
-                left.key.second.peer.0,
-                left.key.second.output,
-            )
-                .cmp(&(
-                    right.key.first.peer.0,
-                    right.key.first.output,
-                    right.key.second.peer.0,
-                    right.key.second.output,
-                ))
-        });
+        self.prune_alignments();
         self.announce.author = local;
         if let Err(err) = self.bump() {
             self.announce = previous;
@@ -206,11 +204,22 @@ impl Topology {
         {
             return Err(LayoutError::InvalidCalibration);
         }
-        if calibrations
-            .iter()
-            .any(|calibration| !self.seam_exists(&calibration.key))
-        {
+        if calibrations.iter().any(|calibration| {
+            !self.contains(calibration.key.first.peer)
+                || !self.contains(calibration.key.second.peer)
+        }) {
             return Err(LayoutError::InvalidCalibration);
+        }
+        for calibration in &calibrations {
+            SeamCalibration::new(
+                calibration.key.clone(),
+                calibration.geometry.clone(),
+                calibration.u0,
+                calibration.u1,
+                calibration.v0,
+                calibration.v1,
+            )
+            .map_err(|_| LayoutError::InvalidCalibration)?;
         }
         let previous = self.announce.clone();
         for calibration in calibrations {
@@ -219,20 +228,7 @@ impl Topology {
                 .retain(|candidate| candidate.key != calibration.key);
             self.announce.alignments.push(calibration);
         }
-        self.announce.alignments.sort_by(|left, right| {
-            (
-                left.key.first.peer.0,
-                left.key.first.output,
-                left.key.second.peer.0,
-                left.key.second.output,
-            )
-                .cmp(&(
-                    right.key.first.peer.0,
-                    right.key.first.output,
-                    right.key.second.peer.0,
-                    right.key.second.output,
-                ))
-        });
+        self.prune_alignments();
         self.announce.author = local;
         if let Err(err) = self.bump() {
             self.announce = previous;
@@ -267,29 +263,8 @@ impl Topology {
         Ok(Some(self.announcement()))
     }
 
-    fn seam_exists(&self, key: &SeamKey) -> bool {
-        self.announce.edges.iter().any(|edge| {
-            edge.from == key.first.peer
-                && edge.from_output == key.first.output
-                && edge.side == key.first.side
-                && edge.to == key.second.peer
-                && edge.to_output == key.second.output
-                && edge.side.opposite() == key.second.side
-        })
-    }
-
     fn prune_alignments(&mut self) {
-        let edges = self.announce.edges.clone();
-        self.announce.alignments.retain(|calibration| {
-            edges.iter().any(|edge| {
-                edge.from == calibration.key.first.peer
-                    && edge.from_output == calibration.key.first.output
-                    && edge.side == calibration.key.first.side
-                    && edge.to == calibration.key.second.peer
-                    && edge.to_output == calibration.key.second.output
-                    && edge.side.opposite() == calibration.key.second.side
-            })
-        });
+        prune_announcement_alignments(&mut self.announce);
     }
 
     pub fn contains(&self, peer: PeerId) -> bool {
@@ -745,6 +720,7 @@ impl Topology {
         self.announce
             .edges
             .sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
+        self.prune_alignments();
         self.bump()?;
         if validate_topology(&self.announce).is_err() {
             // A bridge can be rejected by a concurrent/shape invariant. The
@@ -755,6 +731,7 @@ impl Topology {
             fallback
                 .edges
                 .retain(|edge| edge.from != peer && edge.to != peer);
+            prune_announcement_alignments(&mut fallback);
             fallback.revision = fallback
                 .revision
                 .checked_add(1)
@@ -1106,6 +1083,244 @@ impl Topology {
         }
     }
 
+    /// Project this node's effective edges using the live online peer set and
+    /// the known output geometry of every online machine. Geometry placement
+    /// is used when available; otherwise same-side graph traversal skips
+    /// offline intermediate nodes without requiring matching output ids.
+    pub fn local_layout_for_online(
+        &self,
+        local: PeerId,
+        outputs: &[OutputAnnounce],
+        online_peers: &std::collections::HashSet<PeerId>,
+        outputs_by_peer: &std::collections::HashMap<PeerId, Vec<OutputAnnounce>>,
+    ) -> LayoutAnnounce {
+        let output_ids: std::collections::HashSet<u16> =
+            outputs.iter().map(|output| output.id).collect();
+        let mut edges: Vec<LayoutEdge> = self
+            .effective_edges_for_online(online_peers, outputs_by_peer)
+            .into_iter()
+            .filter(|edge| edge.from == local && output_ids.contains(&edge.from_output))
+            .map(|edge| LayoutEdge {
+                from_output: edge.from_output,
+                side: edge.side,
+                to_peer: edge.to,
+                to_output: edge.to_output,
+            })
+            .collect();
+        edges.sort_by_key(|edge| {
+            (
+                edge.from_output,
+                edge.side as u8,
+                edge.to_peer.0,
+                edge.to_output,
+            )
+        });
+        LayoutAnnounce {
+            revision: self.announce.revision.max(1),
+            outputs: outputs.to_vec(),
+            edges,
+        }
+    }
+
+    /// Single authoritative effective-edge projection for calibration,
+    /// routing, and UI commands. Online means Active in topology and present
+    /// in the live connection set.
+    pub fn effective_edges_for_online(
+        &self,
+        online_peers: &std::collections::HashSet<PeerId>,
+        outputs_by_peer: &std::collections::HashMap<PeerId, Vec<OutputAnnounce>>,
+    ) -> Vec<TopologyEdge> {
+        let online_nodes: Vec<&TopologyNode> = self
+            .announce
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.presence == NodePresence::Active && online_peers.contains(&node.peer)
+            })
+            .collect();
+        if online_nodes.len() < 2 {
+            return Vec::new();
+        }
+        let all_outputs_known = online_nodes.iter().all(|node| {
+            outputs_by_peer
+                .get(&node.peer)
+                .is_some_and(|outputs| !outputs.is_empty())
+        });
+        let any_position_known = online_nodes.iter().any(|node| node.x != 0 || node.y != 0);
+        let mut edges = if any_position_known || all_outputs_known {
+            self.effective_edges_geometric(&online_nodes, outputs_by_peer)
+        } else {
+            let online: std::collections::HashSet<PeerId> =
+                online_nodes.iter().map(|node| node.peer).collect();
+            self.effective_edges_graph(&online)
+        };
+        edges.sort_by_key(|edge| {
+            (
+                edge.from.0,
+                edge.from_output,
+                edge.side as u8,
+                edge.to.0,
+                edge.to_output,
+            )
+        });
+        edges.dedup();
+        edges
+    }
+
+    fn effective_edges_geometric(
+        &self,
+        online_nodes: &[&TopologyNode],
+        outputs_by_peer: &std::collections::HashMap<PeerId, Vec<OutputAnnounce>>,
+    ) -> Vec<TopologyEdge> {
+        let mut geometry: std::collections::HashMap<PeerId, Vec<OutputAnnounce>> =
+            std::collections::HashMap::new();
+        for node in online_nodes {
+            let mut node_outputs = outputs_by_peer
+                .get(&node.peer)
+                .filter(|outputs| !outputs.is_empty())
+                .cloned()
+                .unwrap_or_else(|| vec![relative_output()]);
+            for output in &mut node_outputs {
+                output.x = output.x.saturating_add(node.x);
+                output.y = output.y.saturating_add(node.y);
+                if output.width == 0 {
+                    output.width = 1;
+                }
+                if output.height == 0 {
+                    output.height = 1;
+                }
+            }
+            geometry.insert(node.peer, node_outputs);
+        }
+        let mut directed: std::collections::HashSet<(PeerId, u16, Side, PeerId, u16)> =
+            std::collections::HashSet::new();
+        for from in online_nodes {
+            let Some(from_outputs) = geometry.get(&from.peer) else {
+                continue;
+            };
+            for to in online_nodes {
+                if from.peer == to.peer {
+                    continue;
+                }
+                let Some(to_outputs) = geometry.get(&to.peer) else {
+                    continue;
+                };
+                for from_output in from_outputs {
+                    for to_output in to_outputs {
+                        for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+                            if seam_is_adjacent(
+                                from.peer,
+                                from_output,
+                                side,
+                                to.peer,
+                                to_output,
+                                &geometry,
+                            ) {
+                                directed.insert((
+                                    from.peer,
+                                    from_output.id,
+                                    side,
+                                    to.peer,
+                                    to_output.id,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        directed
+            .iter()
+            .copied()
+            .filter(|&(from, from_output, side, to, to_output)| {
+                directed.contains(&(to, to_output, side.opposite(), from, from_output))
+            })
+            .map(|(from, from_output, side, to, to_output)| TopologyEdge {
+                from,
+                side,
+                to,
+                from_output,
+                to_output,
+            })
+            .collect()
+    }
+
+    fn effective_edges_graph(
+        &self,
+        online: &std::collections::HashSet<PeerId>,
+    ) -> Vec<TopologyEdge> {
+        let mut edges = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for edge in &self.announce.edges {
+            if !online.contains(&edge.from) {
+                continue;
+            }
+            let Some((target, target_output)) = self.graph_target(edge, online) else {
+                continue;
+            };
+            if target == edge.from {
+                continue;
+            }
+            let forward = TopologyEdge {
+                from: edge.from,
+                side: edge.side,
+                to: target,
+                from_output: edge.from_output,
+                to_output: target_output,
+            };
+            let reciprocal = TopologyEdge {
+                from: target,
+                side: edge.side.opposite(),
+                to: edge.from,
+                from_output: target_output,
+                to_output: edge.from_output,
+            };
+            for candidate in [forward, reciprocal] {
+                if seen.insert((
+                    candidate.from,
+                    candidate.from_output,
+                    candidate.side,
+                    candidate.to,
+                    candidate.to_output,
+                )) {
+                    edges.push(candidate);
+                }
+            }
+        }
+        edges
+    }
+
+    fn graph_target(
+        &self,
+        edge: &TopologyEdge,
+        online: &std::collections::HashSet<PeerId>,
+    ) -> Option<(PeerId, u16)> {
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(edge.from);
+        let mut pending = std::collections::VecDeque::from([(edge.to, edge.to_output)]);
+        while let Some((current, current_output)) = pending.pop_front() {
+            if !visited.insert(current) {
+                continue;
+            }
+            if online.contains(&current) {
+                return Some((current, current_output));
+            }
+            let mut continuations: Vec<&TopologyEdge> = self
+                .announce
+                .edges
+                .iter()
+                .filter(|candidate| candidate.from == current && candidate.side == edge.side)
+                .collect();
+            continuations.sort_by_key(|candidate| {
+                (candidate.from_output, candidate.to.0, candidate.to_output)
+            });
+            for continuation in continuations {
+                pending.push_back((continuation.to, continuation.to_output));
+            }
+        }
+        None
+    }
+
     /// Follow same-side, same-output continuations through non-active
     /// nodes to the first active node. Returns None on a dead end or cycle.
     /// The stored topology is never mutated, so a node that becomes active
@@ -1188,6 +1403,58 @@ fn seam_is_adjacent(
     true
 }
 
+fn seam_in_edges(key: &SeamKey, edges: &[TopologyEdge]) -> bool {
+    edges.iter().any(|edge| {
+        edge.from == key.first.peer
+            && edge.from_output == key.first.output
+            && edge.side == key.first.side
+            && edge.to == key.second.peer
+            && edge.to_output == key.second.output
+            && edge.side.opposite() == key.second.side
+    })
+}
+
+fn prune_announcement_alignments(announce: &mut TopologyAnnounce) {
+    let nodes: std::collections::HashSet<PeerId> =
+        announce.nodes.iter().map(|node| node.peer).collect();
+    announce.alignments.retain(|calibration| {
+        nodes.contains(&calibration.key.first.peer) && nodes.contains(&calibration.key.second.peer)
+    });
+    if announce.alignments.len() <= MAX_STORED_ALIGNMENTS {
+        return;
+    }
+    let keep = {
+        let len = announce.alignments.len();
+        let mut keep = vec![false; len];
+        let mut remaining = MAX_STORED_ALIGNMENTS;
+        for index in (0..len).rev() {
+            if remaining == 0 {
+                break;
+            }
+            if seam_in_edges(&announce.alignments[index].key, &announce.edges) {
+                keep[index] = true;
+                remaining -= 1;
+            }
+        }
+        for index in (0..len).rev() {
+            if remaining == 0 {
+                break;
+            }
+            if !keep[index] {
+                keep[index] = true;
+                remaining -= 1;
+            }
+        }
+        keep
+    };
+    let mut index = 0;
+    announce.alignments.retain(|_| {
+        let keep_current = keep.get(index).copied().unwrap_or(false);
+        index += 1;
+        keep_current
+    });
+}
+
 fn output_gap(from: &OutputAnnounce, side: Side, to: &OutputAnnounce) -> Option<i32> {
     let from_right = from.x.saturating_add(i32::from(from.width));
     let from_bottom = from.y.saturating_add(i32::from(from.height));
@@ -1199,6 +1466,18 @@ fn output_gap(from: &OutputAnnounce, side: Side, to: &OutputAnnounce) -> Option<
         Side::Bottom => to.y.checked_sub(from_bottom)?,
         Side::Top => from.y.checked_sub(to_bottom)?,
     })
+}
+
+fn relative_output() -> OutputAnnounce {
+    OutputAnnounce {
+        id: 0,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale_milli: 1000,
+        seat: String::new(),
+    }
 }
 
 fn node_output(node: &TopologyNode) -> OutputAnnounce {
@@ -1288,21 +1567,19 @@ fn validate_topology(announce: &TopologyAnnounce) -> Result<(), LayoutError> {
             ));
         }
     }
+    if announce.alignments.len() > MAX_STORED_ALIGNMENTS {
+        return Err(LayoutError::InvalidCalibration);
+    }
     let mut calibration_keys = std::collections::HashSet::new();
     for calibration in &announce.alignments {
         if !calibration_keys.insert(calibration.key.clone()) {
             return Err(LayoutError::InvalidCalibration);
         }
-        let seam_exists = announce.edges.iter().any(|edge| {
-            edge.from == calibration.key.first.peer
-                && edge.from_output == calibration.key.first.output
-                && edge.side == calibration.key.first.side
-                && edge.to == calibration.key.second.peer
-                && edge.to_output == calibration.key.second.output
-                && edge.side.opposite() == calibration.key.second.side
-        });
-        if !seam_exists {
-            return Err(LayoutError::InvalidCalibration);
+        if !nodes.contains(&calibration.key.first.peer) {
+            return Err(LayoutError::UnknownNode(calibration.key.first.peer));
+        }
+        if !nodes.contains(&calibration.key.second.peer) {
+            return Err(LayoutError::UnknownNode(calibration.key.second.peer));
         }
         SeamCalibration::new(
             calibration.key.clone(),
@@ -1385,7 +1662,6 @@ mod tests {
         assert_eq!(announce.revision, before + 1);
         assert_eq!(topology.calibrations().len(), 2);
 
-        let settled = topology.announcement();
         let missing = SeamKey::new(
             SeamEnd {
                 peer: a,
@@ -1398,12 +1674,15 @@ mod tests {
                 side: Side::Left,
             },
         );
-        assert!(
-            topology
-                .set_calibrations(a, vec![calibration(missing, 0, 1920)])
-                .is_err()
-        );
-        assert_eq!(topology.announcement(), settled);
+        topology
+            .set_calibrations(a, vec![calibration(missing.clone(), 0, 1920)])
+            .expect("non-static seam calibration");
+        assert!(topology.calibration(&missing).is_some());
+        topology
+            .clear_calibration(a, &missing)
+            .expect("clear non-static seam")
+            .expect("cleared");
+        let settled = topology.announcement();
 
         let mut invalid = ab_calibration.clone();
         invalid.u0 = invalid.u1;
@@ -1521,6 +1800,325 @@ mod tests {
                 .assign_edge_outputs(a, a, 0, Side::Right, c, 0)
                 .map(|_| ())
         );
+    }
+
+    fn fixture_output(peer: PeerId, id: u16, x: i32, y: i32) -> OutputAnnounce {
+        OutputAnnounce {
+            id,
+            x,
+            y,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: format!("seat-{}", peer.0[0]),
+        }
+    }
+
+    fn fixture_outputs(
+        peer: PeerId,
+        outputs: Vec<OutputAnnounce>,
+        map: &mut std::collections::HashMap<PeerId, Vec<OutputAnnounce>>,
+    ) {
+        map.insert(peer, outputs);
+    }
+
+    fn fixture_msb(edge: &TopologyEdge) -> (PeerId, u16, Side, PeerId, u16) {
+        (
+            edge.from,
+            edge.from_output,
+            edge.side,
+            edge.to,
+            edge.to_output,
+        )
+    }
+
+    fn fixture_calibration(key: SeamKey) -> SeamCalibration {
+        let output = fixture_output(key.first.peer, key.first.output, 0, 0);
+        let partner = fixture_output(key.second.peer, key.second.output, 1920, 0);
+        SeamCalibration::new(
+            key,
+            GeometryFingerprint::new("net", &output, &partner),
+            100.0,
+            900.0,
+            200.0,
+            800.0,
+        )
+        .expect("calibration")
+    }
+
+    #[test]
+    fn effective_edges_bridge_offline_middle_in_geometry_mode() {
+        let (a, b, c) = (PeerId([1; 16]), PeerId([2; 16]), PeerId([3; 16]));
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.upsert_node(c, "c").expect("c");
+        topology.set_position(a, a, 0, 0).expect("a");
+        topology.set_position(a, b, 1920, 0).expect("b");
+        topology.set_position(a, c, 3840, 0).expect("c");
+        topology.set_edge(a, a, Side::Right, b).expect("a-b");
+        topology.set_edge(a, b, Side::Right, c).expect("b-c");
+        let mut outputs = std::collections::HashMap::new();
+        for peer in [a, b, c] {
+            fixture_outputs(peer, vec![fixture_output(peer, 0, 0, 0)], &mut outputs);
+        }
+        let online_bc: std::collections::HashSet<PeerId> = [a, b, c].into_iter().collect();
+        let online_ac: std::collections::HashSet<PeerId> = [a, c].into_iter().collect();
+
+        let edges = topology.effective_edges_for_online(&online_bc, &outputs);
+        assert_eq!(edges.len(), 4);
+        assert!(edges.iter().any(|edge| edge.from == a && edge.to == b));
+        assert!(edges.iter().any(|edge| edge.from == b && edge.to == c));
+        assert!(!edges.iter().any(|edge| edge.from == a && edge.to == c));
+
+        let edges = topology.effective_edges_for_online(&online_ac, &outputs);
+        assert_eq!(
+            edges.iter().map(fixture_msb).collect::<Vec<_>>(),
+            vec![(a, 0, Side::Right, c, 0), (c, 0, Side::Left, a, 0),]
+        );
+
+        topology
+            .set_presence(b, NodePresence::Away)
+            .expect("b away");
+        let edges = topology.effective_edges_for_online(&online_bc, &outputs);
+        assert_eq!(edges.len(), 2);
+        assert!(edges.iter().all(|edge| edge.from != b && edge.to != b));
+    }
+
+    #[test]
+    fn effective_edges_bridge_two_output_offline_middle() {
+        let (a, b, c) = (PeerId([1; 16]), PeerId([2; 16]), PeerId([3; 16]));
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.upsert_node(c, "c").expect("c");
+        topology.set_position(a, a, 0, 0).expect("a");
+        topology.set_position(a, b, 1920, 0).expect("b");
+        topology.set_position(a, c, 5760, 0).expect("c");
+        topology
+            .set_edge_outputs(a, a, 0, Side::Right, b, 0)
+            .expect("a-b");
+        topology
+            .set_edge_outputs(a, b, 1, Side::Right, c, 0)
+            .expect("b-c");
+        let mut outputs = std::collections::HashMap::new();
+        fixture_outputs(a, vec![fixture_output(a, 0, 0, 0)], &mut outputs);
+        fixture_outputs(
+            b,
+            vec![fixture_output(b, 0, 0, 0), fixture_output(b, 1, 1920, 0)],
+            &mut outputs,
+        );
+        fixture_outputs(c, vec![fixture_output(c, 0, 0, 0)], &mut outputs);
+        let online_all: std::collections::HashSet<PeerId> = [a, b, c].into_iter().collect();
+        let online_ac: std::collections::HashSet<PeerId> = [a, c].into_iter().collect();
+        let all_edges = topology.effective_edges_for_online(&online_all, &outputs);
+        assert!(all_edges.iter().any(|edge| edge.from == a && edge.to == b));
+        assert!(all_edges.iter().any(|edge| edge.from == b && edge.to == c));
+        assert!(!all_edges.iter().any(|edge| edge.from == a && edge.to == c));
+
+        let edges = topology.effective_edges_for_online(&online_ac, &outputs);
+        assert_eq!(
+            edges.iter().map(fixture_msb).collect::<Vec<_>>(),
+            vec![(a, 0, Side::Right, c, 0), (c, 0, Side::Left, a, 0),]
+        );
+    }
+
+    #[test]
+    fn effective_edges_graph_mode_skips_two_offline_nodes_and_holes() {
+        let (a, b, c, d) = (
+            PeerId([1; 16]),
+            PeerId([2; 16]),
+            PeerId([3; 16]),
+            PeerId([4; 16]),
+        );
+        let mut topology = Topology::empty(a, "a");
+        for peer in [b, c, d] {
+            topology.upsert_node(peer, "peer").expect("node");
+        }
+        topology.set_edge(a, a, Side::Right, b).expect("a-b");
+        topology.set_edge(a, b, Side::Right, c).expect("b-c");
+        topology.set_edge(a, c, Side::Right, d).expect("c-d");
+        let online: std::collections::HashSet<PeerId> = [a, d].into_iter().collect();
+        let outputs = std::collections::HashMap::new();
+        let edges = topology.effective_edges_for_online(&online, &outputs);
+        assert_eq!(
+            edges.iter().map(fixture_msb).collect::<Vec<_>>(),
+            vec![(a, 0, Side::Right, d, 0), (d, 0, Side::Left, a, 0),]
+        );
+
+        let mut diagonal = Topology::empty(a, "a");
+        diagonal.upsert_node(b, "b").expect("b");
+        diagonal.upsert_node(c, "c").expect("c");
+        diagonal.set_position(a, a, 0, 0).expect("a");
+        diagonal.set_position(a, b, 1920, 0).expect("b");
+        diagonal.set_position(a, c, 1920, 1080).expect("c");
+        diagonal.set_edge(a, a, Side::Right, b).expect("a-b");
+        diagonal.set_edge(a, b, Side::Bottom, c).expect("b-c");
+        let mut outputs = std::collections::HashMap::new();
+        fixture_outputs(a, vec![fixture_output(a, 0, 0, 0)], &mut outputs);
+        fixture_outputs(c, vec![fixture_output(c, 0, 0, 0)], &mut outputs);
+        let online: std::collections::HashSet<PeerId> = [a, c].into_iter().collect();
+        assert!(
+            diagonal
+                .effective_edges_for_online(&online, &outputs)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn effective_edges_geometry_fallback_uses_relative_node_origin() {
+        let (a, b, c) = (PeerId([1; 16]), PeerId([2; 16]), PeerId([3; 16]));
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.upsert_node(c, "c").expect("c");
+        topology.set_position(a, a, 0, 0).expect("a");
+        topology.set_position(a, b, 1920, 0).expect("b");
+        topology.set_position(a, c, 3840, 0).expect("c");
+        let mut outputs = std::collections::HashMap::new();
+        fixture_outputs(a, vec![fixture_output(a, 0, 0, 0)], &mut outputs);
+        fixture_outputs(c, vec![fixture_output(c, 0, 0, 0)], &mut outputs);
+        let online: std::collections::HashSet<PeerId> = [a, b, c].into_iter().collect();
+        let edges = topology.effective_edges_for_online(&online, &outputs);
+        assert!(edges.iter().any(|edge| edge.from == a && edge.to == b));
+        assert!(edges.iter().any(|edge| edge.from == b && edge.to == c));
+        assert!(!edges.iter().any(|edge| edge.from == a && edge.to == c));
+    }
+
+    #[test]
+    fn effective_edges_graph_mode_handles_two_output_middle() {
+        let (a, b, c) = (PeerId([1; 16]), PeerId([2; 16]), PeerId([3; 16]));
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.upsert_node(c, "c").expect("c");
+        topology
+            .set_edge_outputs(a, a, 0, Side::Right, b, 0)
+            .expect("a-b");
+        topology
+            .set_edge_outputs(a, b, 1, Side::Right, c, 0)
+            .expect("b-c");
+        let online: std::collections::HashSet<PeerId> = [a, c].into_iter().collect();
+        let outputs = std::collections::HashMap::new();
+        let edges = topology.effective_edges_for_online(&online, &outputs);
+        assert_eq!(
+            edges.iter().map(fixture_msb).collect::<Vec<_>>(),
+            vec![(a, 0, Side::Right, c, 0), (c, 0, Side::Left, a, 0),]
+        );
+    }
+
+    #[test]
+    fn calibration_store_accepts_history_and_enforces_bounds() {
+        let (a, b, c, d) = (
+            PeerId([1; 16]),
+            PeerId([2; 16]),
+            PeerId([3; 16]),
+            PeerId([4; 16]),
+        );
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.upsert_node(c, "c").expect("c");
+        topology.set_edge(a, a, Side::Right, b).expect("a-b");
+        topology.set_edge(a, b, Side::Right, c).expect("b-c");
+        let ac_key = SeamKey::new(
+            SeamEnd {
+                peer: a,
+                output: 0,
+                side: Side::Right,
+            },
+            SeamEnd {
+                peer: c,
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        topology
+            .set_calibration(a, fixture_calibration(ac_key.clone()))
+            .expect("non-static calibration");
+
+        let mut overflow = topology.announcement();
+        overflow.alignments = (0..=MAX_STORED_ALIGNMENTS)
+            .map(|index| {
+                let output = u16::try_from(index).expect("index fits");
+                fixture_calibration(SeamKey::new(
+                    SeamEnd {
+                        peer: a,
+                        output,
+                        side: Side::Right,
+                    },
+                    SeamEnd {
+                        peer: b,
+                        output,
+                        side: Side::Left,
+                    },
+                ))
+            })
+            .collect();
+        assert_eq!(
+            Topology::from_announcement(overflow),
+            Err(LayoutError::InvalidCalibration)
+        );
+
+        let mut unknown = topology.announcement();
+        unknown.alignments.push(fixture_calibration(SeamKey::new(
+            SeamEnd {
+                peer: a,
+                output: 0,
+                side: Side::Right,
+            },
+            SeamEnd {
+                peer: d,
+                output: 0,
+                side: Side::Left,
+            },
+        )));
+        assert_eq!(
+            Topology::from_announcement(unknown),
+            Err(LayoutError::UnknownNode(d))
+        );
+    }
+
+    #[test]
+    fn remove_node_prunes_only_removed_endpoints() {
+        let (a, b, c) = (PeerId([1; 16]), PeerId([2; 16]), PeerId([3; 16]));
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.upsert_node(c, "c").expect("c");
+        topology.set_edge(a, a, Side::Right, b).expect("a-b");
+        topology.set_edge(a, b, Side::Right, c).expect("b-c");
+        let ab = SeamKey::new(
+            SeamEnd {
+                peer: a,
+                output: 0,
+                side: Side::Right,
+            },
+            SeamEnd {
+                peer: b,
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        let ac = SeamKey::new(
+            SeamEnd {
+                peer: a,
+                output: 0,
+                side: Side::Right,
+            },
+            SeamEnd {
+                peer: c,
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        topology
+            .set_calibrations(
+                a,
+                vec![
+                    fixture_calibration(ab.clone()),
+                    fixture_calibration(ac.clone()),
+                ],
+            )
+            .expect("calibrations");
+        topology.remove_node(b).expect("remove b").expect("changed");
+        assert!(topology.calibration(&ab).is_none());
+        assert!(topology.calibration(&ac).is_some());
+        Topology::from_announcement(topology.announcement()).expect("valid topology");
     }
 
     #[test]

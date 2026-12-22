@@ -107,6 +107,25 @@ fn edge_payload(
     })
 }
 
+fn edge_position_payload(
+    output: u16,
+    side: &str,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> serde_json::Value {
+    json!({
+        "cmd": "edge_position",
+        "output": output,
+        "side": side,
+        "x": x,
+        "y": y,
+        "width": width,
+        "height": height,
+    })
+}
+
 fn screens_payload(outputs: serde_json::Value) -> serde_json::Value {
     json!({ "cmd": "report_outputs", "outputs": outputs })
 }
@@ -341,6 +360,23 @@ mod tests {
                 "side": "bottom",
                 "x": -1,
                 "y": 1079,
+                "width": 1920,
+                "height": 1080,
+            })
+        );
+    }
+
+    #[test]
+    fn edge_position_payload_updates_the_active_cursor_coordinate() {
+        let payload = edge_position_payload(1, "right", 1920, 700, 1920, 1080);
+        assert_eq!(
+            payload,
+            json!({
+                "cmd": "edge_position",
+                "output": 1,
+                "side": "right",
+                "x": 1920,
+                "y": 700,
                 "width": 1920,
                 "height": 1080,
             })

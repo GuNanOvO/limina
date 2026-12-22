@@ -128,6 +128,18 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .on_edge_command_inner(output, side, along, position, reply, true, false)
                 .await
         }
+        Event::EdgePosition {
+            output,
+            side,
+            along,
+            position,
+        } => crate::edge_position::on_edge_position(
+            &mut runtime.edge_state,
+            output,
+            side,
+            along,
+            position,
+        ),
         Event::HelperEdge { candidates } => {
             runtime.on_helper_edge(candidates).await;
         }
@@ -404,12 +416,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                     &runtime.network.peer_store,
                     &runtime.network.connected,
                 );
-                sync_layout_from_topology(
-                    &runtime.network.network_state,
-                    &runtime.network.layout,
-                    &runtime.shared_status,
-                    runtime.local,
-                );
+                sync_layout_from_topology(&runtime.network, &runtime.shared_status);
             }
         }
         Event::NetworkCreate { name, reply } => runtime.on_network_create(name, reply).await,
@@ -518,12 +525,7 @@ async fn on_outputs_reported(
     // Topology edges are keyed by real output ids. A newly reported id must
     // be projected without waiting for another topology edit; a successful
     // projection also clears a stale layout warning once seams are valid.
-    sync_layout_from_topology(
-        &runtime.network.network_state,
-        &runtime.network.layout,
-        &runtime.shared_status,
-        runtime.local,
-    );
+    sync_layout_from_topology(&runtime.network, &runtime.shared_status);
     let topology_mismatch = {
         let graph = runtime
             .network
@@ -535,9 +537,18 @@ async fn on_outputs_reported(
             .network_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .topology()
-            .is_some_and(|topology| topology.nodes().len() > 1 && graph.edges().is_empty())
+        state.topology().is_some_and(|topology| {
+            let online = topology
+                .nodes()
+                .iter()
+                .filter(|node| {
+                    node.presence == NodePresence::Active
+                        && (node.peer == runtime.local
+                            || runtime.network.connected.contains(&node.peer))
+                })
+                .count();
+            online > 1 && graph.edges().is_empty()
+        })
     };
     if topology_mismatch {
         warning.get_or_insert_with(|| {

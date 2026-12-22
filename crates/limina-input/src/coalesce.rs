@@ -2,7 +2,7 @@
 //!
 //! Relative deltas are linear, so coalescing a frame window changes only
 //! latency, never endpoint position. The window and packet rate follow the
-//! link's RTT variance and loss estimate: a clean LAN stays near 1.5 ms/666 Hz,
+//! link's RTT variance and loss estimate: a clean LAN runs at 1.0 ms/1000 Hz,
 //! while a jittery or lossy Wi-Fi link smoothly backs off toward 8 ms/125 Hz.
 //! Key, button, and wheel frames bypass the window and flush motion at once.
 
@@ -10,14 +10,14 @@ use std::time::{Duration, Instant};
 
 use limina_proto::InputEvent;
 
-pub const COALESCE_MIN_MS: f64 = 1.5;
-pub const COALESCE_BASE_MS: f64 = 1.5;
+pub const COALESCE_MIN_MS: f64 = 1.0;
+pub const COALESCE_BASE_MS: f64 = 1.0;
 pub const COALESCE_MAX_MS: f64 = 8.0;
 pub const RATE_MIN_PPS: f64 = 125.0;
-pub const RATE_MAX_PPS: f64 = 666.0;
+pub const RATE_MAX_PPS: f64 = 1000.0;
 const RTTVAR_WEIGHT: f64 = 0.05;
 const LOSS_WEIGHT: f64 = 50.0;
-const BUCKET_CAPACITY: f64 = 2.0;
+const BUCKET_CAPACITY: f64 = 1.0;
 
 /// Compute the link-adaptive coalescing window in milliseconds.
 pub fn adaptive_window_ms(rttvar_ms: f64, loss_rate: f64) -> f64 {
@@ -42,6 +42,7 @@ pub struct PointerCoalescer {
     rate_pps: f64,
     tokens: f64,
     refilled_ms: Option<f64>,
+    last_sent_ms: Option<f64>,
     dx: i32,
     dy: i32,
     has_dx: bool,
@@ -69,6 +70,7 @@ impl PointerCoalescer {
             rate_pps: 1000.0 / adaptive_window_ms(0.0, 0.0),
             tokens: 1.0,
             refilled_ms: None,
+            last_sent_ms: None,
             dx: 0,
             dy: 0,
             has_dx: false,
@@ -84,6 +86,10 @@ impl PointerCoalescer {
         let window = adaptive_window_ms(rttvar_ms, loss_rate);
         self.window_ms = window;
         self.rate_pps = (1000.0 / window).clamp(RATE_MIN_PPS, RATE_MAX_PPS);
+        if self.has_pending() {
+            let now_ms = self.refilled_ms.unwrap_or(0.0);
+            self.deadline_ms = Some(self.phase_deadline_ms(now_ms));
+        }
     }
 
     pub fn window_ms(&self) -> f64 {
@@ -104,10 +110,18 @@ impl PointerCoalescer {
         self.has_dx = false;
         self.has_dy = false;
         self.deadline_ms = None;
+        self.last_sent_ms = None;
+        self.tokens = 1.0;
+        self.refilled_ms = None;
     }
 
     fn now_ms(&self, now: Instant) -> f64 {
         now.saturating_duration_since(self.origin).as_secs_f64() * 1000.0
+    }
+
+    fn phase_deadline_ms(&self, now_ms: f64) -> f64 {
+        self.last_sent_ms
+            .map_or(now_ms, |last| (last + self.window_ms).max(now_ms))
     }
 
     fn refill(&mut self, now_ms: f64) {
@@ -152,7 +166,7 @@ impl PointerCoalescer {
             self.dy = self.dy.saturating_add(dy);
         }
         if self.deadline_ms.is_none() {
-            self.deadline_ms = Some(now_ms + self.window_ms);
+            self.deadline_ms = Some(self.phase_deadline_ms(now_ms));
         }
     }
 
@@ -194,8 +208,8 @@ impl PointerCoalescer {
         Some(out)
     }
 
-    /// Emit the pending pointer frame if both its coalescing window and token
-    /// budget allow it. Otherwise schedules the next deadline.
+    /// Emit the pending pointer frame if both its phase-locked window and
+    /// token budget allow it. Otherwise schedules the next deadline.
     pub fn due(&mut self, now: Instant) -> Option<Vec<InputEvent>> {
         if !self.has_pending() {
             return None;
@@ -205,12 +219,19 @@ impl PointerCoalescer {
             return None;
         }
         self.refill(now_ms);
-        if self.tokens < 1.0 {
-            let wait_ms = ((1.0 - self.tokens) / self.rate_pps * 1000.0).ceil();
-            self.deadline_ms = Some(now_ms + wait_ms.max(1.0));
+        let in_phase_window = self
+            .last_sent_ms
+            .is_some_and(|last| now_ms < last + self.window_ms);
+        if self.tokens < 1.0 || in_phase_window {
+            let wait_ms = ((1.0 - self.tokens) / self.rate_pps * 1000.0).max(0.05);
+            let phase_deadline = self
+                .last_sent_ms
+                .map_or(now_ms, |last| last + self.window_ms);
+            self.deadline_ms = Some(phase_deadline.max(now_ms + wait_ms));
             return None;
         }
         self.tokens -= 1.0;
+        self.last_sent_ms = Some(now_ms);
         self.take_events()
     }
 
@@ -226,6 +247,7 @@ impl PointerCoalescer {
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
         }
+        self.last_sent_ms = Some(now_ms);
         self.take_events()
     }
 }
@@ -249,50 +271,113 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn eight_kilohertz_stream_coalesces_with_zero_position_error() {
+    fn delta_x(events: &[InputEvent]) -> i64 {
+        events
+            .iter()
+            .filter(|event| event.kind == 2 && event.code == 0)
+            .map(|event| i64::from(event.value))
+            .sum()
+    }
+
+    fn simulate(
+        interval_ms: f64,
+        jitter_ms: f64,
+        events: usize,
+        stats: Option<(f64, f64)>,
+    ) -> (usize, i64, Vec<f64>) {
         let origin = Instant::now();
         let mut coalescer = PointerCoalescer::at(origin);
+        if let Some((rttvar, loss)) = stats {
+            coalescer.set_link_stats(rttvar, loss);
+        }
+        let duration_ms = events as f64 * interval_ms;
+        let window_end = origin + Duration::from_secs_f64(duration_ms / 1000.0);
         let mut frames = 0usize;
         let mut total = 0i64;
-        for index in 0..8000u32 {
-            let now = origin + Duration::from_secs_f64(f64::from(index) / 8000.0);
-            coalescer.push(&motion(1), now);
-            if let Some(events) = coalescer.due(now) {
-                frames += 1;
-                total += i64::from(events[0].value);
+        let mut times = Vec::new();
+        let count = |coalescer: &mut PointerCoalescer,
+                     at: Instant,
+                     frames: &mut usize,
+                     total: &mut i64,
+                     times: &mut Vec<f64>| {
+            if let Some(events) = coalescer.due(at) {
+                *frames += 1;
+                *total += delta_x(&events);
+                times.push(at.saturating_duration_since(origin).as_secs_f64() * 1000.0);
+            }
+        };
+        for index in 0..events {
+            let jitter = if jitter_ms == 0.0 {
+                0.0
+            } else if index % 2 == 0 {
+                jitter_ms
+            } else {
+                -jitter_ms
+            };
+            let t_ms = (index as f64 * interval_ms + jitter).max(0.0);
+            let at = origin + Duration::from_secs_f64(t_ms / 1000.0);
+            while let Some(deadline) = coalescer.deadline() {
+                let wake = deadline + Duration::from_nanos(1);
+                if wake > at || wake >= window_end {
+                    break;
+                }
+                count(&mut coalescer, wake, &mut frames, &mut total, &mut times);
+            }
+            coalescer.push(&motion(1), at);
+            if coalescer
+                .deadline()
+                .is_some_and(|deadline| deadline <= at && deadline < window_end)
+            {
+                count(
+                    &mut coalescer,
+                    at + Duration::from_nanos(1),
+                    &mut frames,
+                    &mut total,
+                    &mut times,
+                );
             }
         }
-        let end = origin + Duration::from_secs_f64(1.0 + 0.01);
-        if let Some(events) = coalescer.due(end) {
-            frames += 1;
-            total += i64::from(events[0].value);
+        let tail = window_end + Duration::from_millis(20);
+        if let Some(events) = coalescer.due(tail) {
+            total += delta_x(&events);
         }
-        assert_eq!(total, 8000, "coalescing must preserve total motion");
+        (frames, total, times)
+    }
+
+    #[test]
+    fn thousand_hertz_jittered_stream_stays_phase_locked_on_clean_link() {
+        let (frames, total, _times) = simulate(1.0, 0.1, 1000, Some((0.0, 0.0)));
+        assert_eq!(total, 1000, "coalescing must preserve total motion");
         assert!(
-            (500..=666).contains(&frames),
-            "8000 Hz should pace to 500-666 Hz on a clean link, got {frames} frames"
+            (900..=1000).contains(&frames),
+            "1000 Hz jittered stream should stay near 1000 Hz, got {frames} frames"
         );
     }
 
     #[test]
-    fn link_jitter_and_loss_smoothly_reduce_packet_rate() {
-        let origin = Instant::now();
-        let mut coalescer = PointerCoalescer::at(origin);
-        coalescer.set_link_stats(40.0, 0.03);
-        let window = coalescer.window_ms();
-        assert!((4.0..=8.0).contains(&window), "window={window}");
-        let mut frames = 0usize;
-        for index in 0..8000u32 {
-            let now = origin + Duration::from_secs_f64(f64::from(index) / 8000.0);
-            coalescer.push(&motion(2), now);
-            if coalescer.due(now).is_some() {
-                frames += 1;
-            }
-        }
+    fn eight_kilohertz_stream_bursts_never_double_on_clean_link() {
+        let (frames, total, times) = simulate(0.125, 0.0, 8000, Some((0.0, 0.0)));
+        assert_eq!(total, 8000, "coalescing must preserve total motion");
         assert!(
-            (125..=260).contains(&frames),
-            "degraded link should drop into the 125-250 Hz range, got {frames}"
+            (950..=1000).contains(&frames),
+            "8000 Hz should pace to 950-1000 Hz on a clean link, got {frames} frames"
+        );
+        for pair in times.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                gap >= 0.9,
+                "clean link emitted a double burst after {gap} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn link_jitter_and_loss_smoothly_reduce_packet_rate() {
+        let (frames, total, _times) = simulate(0.125, 0.0, 8000, Some((40.0, 0.03)));
+        assert_eq!(total, 8000, "coalescing must preserve total motion");
+        assert!(
+            (125..=250).contains(&frames),
+            "degraded link should drop into the 125-250 Hz range, got {frames} frames"
         );
     }
 
@@ -309,13 +394,18 @@ mod tests {
     fn discrete_input_flushes_motion_immediately() {
         let origin = Instant::now();
         let mut coalescer = PointerCoalescer::at(origin);
-        let now = origin + Duration::from_millis(1);
-        coalescer.push(&motion(7), now);
+        coalescer.push(&motion(7), origin);
+        let first = coalescer
+            .due(origin)
+            .expect("first frame sends immediately");
+        assert_eq!(first[0].value, 7);
+        let now = origin + Duration::from_micros(500);
+        coalescer.push(&motion(5), now);
         assert!(coalescer.due(now).is_none(), "window is still open");
         let flushed = coalescer
             .flush_now(now)
             .expect("key boundary must flush motion");
-        assert_eq!(flushed[0].value, 7);
+        assert_eq!(flushed[0].value, 5);
         assert!(!coalescer.has_pending());
     }
 }

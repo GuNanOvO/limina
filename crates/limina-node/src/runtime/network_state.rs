@@ -4,33 +4,24 @@ use super::network::AUTHORITATIVE_TOMBSTONE_EPOCH;
 use super::*;
 use limina_proto::{LayoutAnnounce, OutputAnnounce};
 
-fn default_layout_outputs() -> Vec<OutputAnnounce> {
-    vec![OutputAnnounce {
-        id: 0,
-        x: 0,
-        y: 0,
-        width: 1920,
-        height: 1080,
-        scale_milli: 1000,
-        seat: "seat0".to_owned(),
-    }]
-}
-
 fn project_layout_locked(
     state: &NetworkState,
     graph: &mut Layout,
     local: PeerId,
-) -> Option<LayoutAnnounce> {
-    let outputs = if graph.outputs().is_empty() {
-        default_layout_outputs()
-    } else {
-        graph.outputs().to_vec()
+    connected: &HashSet<PeerId>,
+    peer_outputs: &HashMap<PeerId, (u64, Vec<OutputAnnounce>)>,
+) -> Option<(LayoutAnnounce, bool)> {
+    let projection = {
+        let topology = state.topology()?;
+        crate::layout_projection::project(topology, local, graph.outputs(), connected, peer_outputs)
     };
-    let announcement = state
-        .topology()
-        .map(|topology| topology.local_layout_with_outputs(local, &outputs))?;
-    graph.set(outputs, announcement.edges).ok()?;
-    Some(graph.announcement())
+    graph
+        .set(
+            projection.announcement.outputs,
+            projection.announcement.edges,
+        )
+        .ok()?;
+    Some((graph.announcement(), projection.unresolved_warning))
 }
 
 pub(super) fn project_layout_from_topology(
@@ -41,51 +32,37 @@ pub(super) fn project_layout_from_topology(
     let mut graph = layout
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    project_layout_locked(state, &mut graph, local)
+    project_layout_locked(state, &mut graph, local, &HashSet::new(), &HashMap::new())
+        .map(|(announcement, _)| announcement)
 }
 
-pub(super) fn sync_layout_from_topology(
-    networks: &Arc<Mutex<NetworkState>>,
-    layout: &Arc<Mutex<Layout>>,
-    status: &Arc<StatusFeed>,
-    local: PeerId,
-) {
-    let mut graph = layout
+pub(super) fn sync_layout_from_topology(network: &NetworkRuntimeState, status: &Arc<StatusFeed>) {
+    let mut graph = network
+        .layout
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (announcement, unresolved_warning) = {
-        let state = networks
+    let projected = {
+        let state = network
+            .network_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let announcement = project_layout_locked(&state, &mut graph, local);
-        let unresolved_warning = announcement.as_ref().is_some_and(|announcement| {
-            let output_ids: std::collections::HashSet<u16> = announcement
-                .outputs
-                .iter()
-                .map(|output| output.id)
-                .collect();
-            let missing_topology_output = state.topology().is_some_and(|topology| {
-                topology
-                    .edges()
-                    .iter()
-                    .any(|edge| edge.from == local && !output_ids.contains(&edge.from_output))
-            });
-            let empty_seams = state.topology().is_some_and(|topology| {
-                topology.nodes().len() > 1 && announcement.edges.is_empty()
-            });
-            missing_topology_output || empty_seams
-        });
-        (announcement, unresolved_warning)
+        project_layout_locked(
+            &state,
+            &mut graph,
+            network.local,
+            &network.connected,
+            &network.peer_outputs,
+        )
     };
     drop(graph);
-    let Some(announcement) = announcement else {
+    let Some((announcement, unresolved_warning)) = projected else {
         return;
     };
     if let Ok(mut status) = status.lock() {
         status.layout_revision = Some(announcement.revision);
         status.layout = Some(announcement);
         // Only clear a dropped-edge/topology warning when the projection has
-        // actually restored all topology seams on the current outputs.
+        // actually restored the seam graph on the current outputs.
         if !unresolved_warning {
             status.layout_warning = None;
         }

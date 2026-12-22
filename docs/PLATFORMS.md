@@ -29,6 +29,12 @@ Physical-hardware verification remains pending; QEMU lifecycle or
 secure-desktop smoke results are not physical-hardware verification.
 Weak-network simulations, coalescing/RTT unit tests, and architecture checks
 run in software only; they do not change any matrix row to hardware-verified.
+Seam-calibration persistence and offline failover, calibration-overlay drag
+and redraw stabilization, 1000 Hz pointer pacing with `SYN_REPORT`
+aggregation and a scoped high-resolution timer guard, and the tray/status
+"Unstick keys & return" emergency entry are implemented and covered by
+unit/integration tests; they remain hardware-unverified until the physical
+three-machine run is recorded.
 The desktop agent UI (light/dark themes with five semantic color roles, unified
 standard-height controls, the independent self-drawn shortcuts window with a
 compact fallback on small displays, topology card clipping, staged pairing and
@@ -97,6 +103,13 @@ hardware verification pending.
   state file before changing `kwinrc`/`hidecursor` and rolls it back on the
   next launch after a crash. These paths have unit tests but physical-device
   and live-compositor verification remains pending.
+- Seam calibration is stored per machine/output/edge and projects effective
+  edges for online peers, including offline middle-node failover. Calibration
+  overlays redraw only dirty surfaces and pair drag updates; pointer pacing
+  targets 1000 Hz with `SYN_REPORT` aggregation and a scoped high-resolution
+  timer guard. These paths have unit/integration tests; physical
+  multi-machine calibration, drag stability, and 1000 Hz mouse polling remain
+  unverified.
 - Opt-in visual cues (`limina visual-cues on`, off by default) use a visual-only
   `wlr-layer-shell` Overlay surface with an empty input region while the KWin
   D-Bus bridge continues to own edge reporting. Cue rendering is unit-tested;
@@ -161,6 +174,10 @@ verification pending.
   exits. The login-autostart switch also updates the service start type
   (automatic when on, manual when off) and removes a legacy machine Run entry
   when disabled, so a reboot does not silently restart the daemon.
+- The tray and status page expose **Unstick keys & return**, which sends
+  `TakeFocus`; the node unconditionally releases all injected keys/buttons and
+  local capture even when the session is blocked, locked down, or no network
+  is active. Unit-tested; physical tray/desktop verification remains pending.
 - The helper owns low-level hooks, Raw Input, `SendInput`, and read-only local
   key monitoring for emergency focus. Ordinary mode runs as the interactive
   user and pauses fail-closed at UIPI/secure-desktop boundaries. Transient
@@ -253,6 +270,13 @@ local capture off, Windows remote `Win+L` with sticky-free unlock, Task Manager
 with 5 MB clipboard + typing, and the GUI theme/dialog/topology/wheel/Task
 Manager language acceptance. Automated unit, layout, syntax, target-compile and
 PE-resource checks in this repository do not replace those hardware results.
+The physical three-machine run must also cover seam calibration with all
+hosts online and with the Windows host offline (including boot-time offline
+failover), drag stability on the other hosts, 1000 Hz mouse polling across
+Linux/Windows links, display hotplug/scale recovery, UAC safe fallback,
+disconnect key/button release, remote `Win+L` unlock, the tray emergency
+release entry, MSI upgrade, bilingual Task Manager names, and autostart-off
+reboot behavior.
 
 Platform-neutral: `limina-proto`, `limina-mesh`, `limina-pair`, `limina-tls`,
 `limina-layout`, discovery, and the core focus/input state policy.

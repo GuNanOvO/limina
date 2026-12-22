@@ -91,7 +91,7 @@ fn wired_8000hz_and_degraded_link_metrics() {
         "wired 8kHz: frames={wired_frames} pps total={wired_total} p50={wired_p50:.2}ms p99={wired_p99:.2}ms"
     );
     assert_eq!(wired_total, 8000, "coalescing must preserve total motion");
-    assert!((400..=666).contains(&wired_frames));
+    assert!((950..=1001).contains(&wired_frames));
     assert!(wired_p99 <= 8.0);
 
     let (degraded_frames, degraded_total, mut degraded_latencies) =
@@ -152,10 +152,10 @@ fn hot_path_pointer_pipeline_benchmark_1000_and_8000hz() {
         );
         assert_eq!(total, i64::from(rate), "coalescing preserves motion");
         if rate == 8000 {
-            assert!((500..=666).contains(&frames), "8000 Hz frames={frames}");
+            assert!((950..=1001).contains(&frames), "8000 Hz frames={frames}");
             assert!(p99 <= 8.0, "8000 Hz p99={p99}ms");
         } else {
-            assert!((250..=666).contains(&frames), "1000 Hz frames={frames}");
+            assert!((900..=1000).contains(&frames), "1000 Hz frames={frames}");
             assert!(p99 <= 8.0, "1000 Hz p99={p99}ms");
         }
         assert!(

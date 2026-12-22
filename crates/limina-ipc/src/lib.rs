@@ -220,6 +220,17 @@ pub enum Command {
         width: i32,
         height: i32,
     },
+    /// Updated cursor position along an edge whose push barrier or dwell is
+    /// still pending. The daemon commits the crossing with this final
+    /// coordinate instead of the first edge-contact coordinate.
+    EdgePosition {
+        output: u16,
+        side: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
     /// Controlled side: generate a one-time code and wait for one controller.
     PairStart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,7 +408,7 @@ pub struct SettingsPatch {
 impl Command {
     pub fn side(&self) -> Option<Side> {
         match self {
-            Self::Edge { side, .. } => match side.as_str() {
+            Self::Edge { side, .. } | Self::EdgePosition { side, .. } => match side.as_str() {
                 "left" => Some(Side::Left),
                 "right" => Some(Side::Right),
                 "top" => Some(Side::Top),
@@ -410,7 +421,7 @@ impl Command {
 
     pub fn output(&self) -> u16 {
         match self {
-            Self::Edge { output, .. } => *output,
+            Self::Edge { output, .. } | Self::EdgePosition { output, .. } => *output,
             _ => 0,
         }
     }
@@ -420,6 +431,14 @@ impl Command {
     pub fn position(&self) -> Option<i32> {
         match self {
             Self::Edge {
+                side,
+                x,
+                y,
+                width,
+                height,
+                ..
+            }
+            | Self::EdgePosition {
                 side,
                 x,
                 y,
@@ -439,6 +458,14 @@ impl Command {
     pub fn along(&self) -> Option<u16> {
         match self {
             Self::Edge {
+                side,
+                x,
+                y,
+                width,
+                height,
+                ..
+            }
+            | Self::EdgePosition {
                 side,
                 x,
                 y,
@@ -747,6 +774,12 @@ pub struct Status {
     pub mesh_rtt_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_rttvar_ms: Option<u32>,
+    /// Current adaptive outbound pointer pacing window in microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_window_us: Option<u32>,
+    /// Current adaptive outbound pointer packet rate in packets per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_rate_pps: Option<u32>,
     /// Current local edge graph, when one has been loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutAnnounce>,
@@ -974,6 +1007,19 @@ mod tests {
         let json = serde_json::to_string(&command).expect("encode");
         let decoded: Command = serde_json::from_str(&json).expect("decode");
         assert_eq!(decoded, command);
+
+        let position = Command::EdgePosition {
+            output: 3,
+            side: "top".to_owned(),
+            x: 250,
+            y: 0,
+            width: 1000,
+            height: 1000,
+        };
+        assert_eq!(position.output(), 3);
+        assert_eq!(position.side(), Some(Side::Top));
+        assert_eq!(position.position(), Some(250));
+        assert_eq!(position.along(), Some(250));
     }
 
     #[test]
@@ -1137,6 +1183,8 @@ mod tests {
                 input_latency_samples: 0,
                 mesh_rtt_ms: None,
                 mesh_rttvar_ms: None,
+                pointer_window_us: None,
+                pointer_rate_pps: None,
                 layout: None,
                 layout_warning: None,
                 active_network: Some("01010101010101010101010101010101".to_owned()),
@@ -1254,6 +1302,20 @@ mod tests {
                 },
                 concat!(
                     r#"{"cmd":"edge","output":1,"side":"right","x":1920,"y":540,"#,
+                    r#""width":1920,"height":1080}"#,
+                ),
+            ),
+            (
+                Command::EdgePosition {
+                    output: 1,
+                    side: "right".to_owned(),
+                    x: 1920,
+                    y: 700,
+                    width: 1920,
+                    height: 1080,
+                },
+                concat!(
+                    r#"{"cmd":"edge_position","output":1,"side":"right","x":1920,"y":700,"#,
                     r#""width":1920,"height":1080}"#,
                 ),
             ),

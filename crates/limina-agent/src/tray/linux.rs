@@ -83,7 +83,11 @@ impl Tray for AgentTray {
             .into(),
         );
         items.push(MenuItem::Separator);
-        for action in [TrayAction::Show, TrayAction::ToggleCapture] {
+        for action in [
+            TrayAction::Show,
+            TrayAction::ToggleCapture,
+            TrayAction::TakeFocus,
+        ] {
             let sender = self.actions.clone();
             let target = action.action(capture_enabled);
             items.push(
@@ -291,6 +295,9 @@ mod tests {
         );
         assert!(matches!(receiver.try_recv(), Ok(Action::Resume)));
 
+        activate(&mut tray, &mut items, TrayAction::TakeFocus.label(false));
+        assert!(matches!(receiver.try_recv(), Ok(Action::TakeFocus)));
+
         activate(&mut tray, &mut items, TrayAction::Quit.label(false));
         assert!(matches!(receiver.try_recv(), Ok(Action::RequestExit)));
         assert!(receiver.try_recv().is_err());
@@ -322,6 +329,7 @@ mod tests {
         }
         for action in [
             TrayAction::ToggleCapture,
+            TrayAction::TakeFocus,
             TrayAction::AddDevice,
             TrayAction::Reconnect,
         ] {

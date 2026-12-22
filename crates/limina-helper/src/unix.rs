@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use limina_helper::dispatch::{self, HelperBackend, Reply};
 use limina_helper::{MAX_HELPER_LINE_BYTES, WireMessage};
-use limina_input::{Capture, Injector, LocalMonitor, LocalMonitorEvent, PreparedCapture, discover};
+use limina_input::{
+    Capture, HighResTimerGuard, Injector, LocalMonitor, LocalMonitorEvent, PreparedCapture,
+    discover,
+};
 use limina_ipc::{BoundedLine, read_bounded_line};
 use limina_proto::{InputBatch, InputEvent};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -296,6 +299,15 @@ struct ClientState {
     /// Latest confidently observed physical input-device presence. `None`
     /// means unknown after a monitor failure, discovery error, or stop.
     input_presence: Option<bool>,
+    high_res_timer: Option<HighResTimerGuard>,
+}
+
+fn sync_capture_timer(state: &mut ClientState) {
+    let active = state
+        .capture
+        .as_ref()
+        .is_some_and(|capture| !capture.is_paused());
+    HighResTimerGuard::sync(&mut state.high_res_timer, active);
 }
 
 struct UnixBackend {
@@ -352,6 +364,7 @@ impl HelperBackend for UnixBackend {
     }
 
     async fn shutdown(&mut self) -> Reply {
+        self.state.high_res_timer = None;
         handle_shutdown(&self.out).await
     }
 }
@@ -408,6 +421,7 @@ impl Session for UnixBackend {
         if let Some(mut capture) = state.capture.take() {
             capture.stop_and_drain().await;
         }
+        sync_capture_timer(state);
         if let Some(mut monitor) = state.monitor.take() {
             monitor.stop();
         }
@@ -611,6 +625,7 @@ pub(crate) async fn handle_client(stream: UnixStream) -> io::Result<()> {
         monitor_retry: None,
         monitor_retry_attempt: 0,
         input_presence: None,
+        high_res_timer: None,
     };
     let mut watchdog_tick = tokio::time::interval(std::time::Duration::from_secs(5));
     watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -674,7 +689,9 @@ async fn handle_prepare(state: &mut ClientState) -> Reply {
 async fn handle_grab(state: &mut ClientState) -> Reply {
     if let Some(capture) = state.capture.as_mut() {
         if capture.is_paused() {
-            return match capture.resume().await {
+            let result = capture.resume().await;
+            sync_capture_timer(state);
+            return match result {
                 // The event receiver was taken when this
                 // capture was first created; resume
                 // keeps using the same channel.
@@ -735,6 +752,7 @@ async fn handle_grab(state: &mut ClientState) -> Reply {
             state.no_input_until = None;
             state.capture_events = new_capture.take_events();
             state.capture = Some(new_capture);
+            sync_capture_timer(state);
             Reply::ok("grabbed")
         }
         Err(err) => Reply::error(format!("grab failed: {err}")),
@@ -762,6 +780,7 @@ async fn pause_capture(state: &mut ClientState, release_keys: bool) -> Reply {
     if let Some(capture) = state.capture.as_mut() {
         let _ = capture.pause().await;
     }
+    sync_capture_timer(state);
     if let Some(events) = state.capture_events.as_mut() {
         drain_capture_events(events, &mut state.capture_keys, &mut state.capture_replay);
     }
@@ -938,6 +957,7 @@ async fn handle_prewarm_complete(
                     Ok(mut new_capture) => {
                         state.capture_events = new_capture.take_events();
                         state.capture = Some(new_capture);
+                        sync_capture_timer(state);
                         dispatch::captured(out, true, "grabbed").await;
                     }
                     Err(err) => {
@@ -1200,6 +1220,7 @@ mod tests {
                 monitor_retry: None,
                 monitor_retry_attempt: 0,
                 input_presence: None,
+                high_res_timer: None,
             },
             prewarm_rx,
         )
