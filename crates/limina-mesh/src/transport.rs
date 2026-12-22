@@ -532,6 +532,10 @@ impl LaneWriter {
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<(), MeshError> {
         self.send.write_all(bytes).await.map_err(connection_error)
     }
+
+    pub(crate) fn reset(&mut self, code: u32) {
+        let _ = self.send.reset(VarInt::from_u32(code));
+    }
 }
 
 /// Inbound half of a bidirectional lane stream.
@@ -544,8 +548,86 @@ impl LaneReader {
         read_raw_frame(&mut self.recv).await
     }
 
+    pub(crate) async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, MeshError> {
+        self.recv.read(buf).await.map_err(connection_error)
+    }
+
+    pub(crate) async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), MeshError> {
+        self.recv.read_exact(buf).await.map_err(connection_error)
+    }
+
     pub(crate) fn stop(&mut self, code: u32) {
         let _ = self.recv.stop(VarInt::from_u32(code));
+    }
+}
+
+/// Opaque bidirectional lane stream handed to node-side bulk services.
+#[derive(Clone)]
+pub struct BulkStream {
+    send: Arc<tokio::sync::Mutex<LaneWriter>>,
+    recv: Arc<tokio::sync::Mutex<LaneReader>>,
+    _keepalive: Arc<Vec<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl std::fmt::Debug for BulkStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BulkStream").finish_non_exhaustive()
+    }
+}
+
+impl BulkStream {
+    pub(crate) fn from_lane(
+        stream: LaneStream,
+        keepalive: Vec<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Self {
+        let (send, recv) = stream.split();
+        Self {
+            send: Arc::new(tokio::sync::Mutex::new(send)),
+            recv: Arc::new(tokio::sync::Mutex::new(recv)),
+            _keepalive: Arc::new(keepalive),
+        }
+    }
+
+    /// Write bytes into the stream send direction.
+    pub async fn write_all(&self, bytes: &[u8]) -> Result<(), MeshError> {
+        let mut send = self.send.lock().await;
+        send.write_all(bytes).await
+    }
+
+    /// Read up to `buf.len()` bytes, returning `None` at stream end.
+    pub async fn read(&self, buf: &mut [u8]) -> Result<Option<usize>, MeshError> {
+        let mut recv = self.recv.lock().await;
+        recv.read(buf).await
+    }
+
+    /// Read exactly `buf.len()` bytes from the stream receive direction.
+    pub async fn read_exact(&self, buf: &mut [u8]) -> Result<(), MeshError> {
+        let mut recv = self.recv.lock().await;
+        recv.read_exact(buf).await
+    }
+
+    /// Finish the stream send direction normally.
+    pub async fn finish_send(&self) -> Result<(), MeshError> {
+        let mut send = self.send.lock().await;
+        send.finish()
+    }
+
+    /// Reset the outbound stream direction with a QUIC application code.
+    pub async fn reset_send(&self, code: u32) {
+        let mut send = self.send.lock().await;
+        send.reset(code);
+    }
+
+    /// Ask the peer to stop sending on the inbound direction.
+    pub async fn stop_recv(&self, code: u32) {
+        let mut recv = self.recv.lock().await;
+        recv.stop(code);
+    }
+
+    /// Abort both directions of the stream.
+    pub async fn abort(&self, code: u32) {
+        self.reset_send(code).await;
+        self.stop_recv(code).await;
     }
 }
 

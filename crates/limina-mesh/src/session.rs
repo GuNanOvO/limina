@@ -1167,6 +1167,9 @@ async fn run_connection_tasks(
         shared: shared.clone(),
         session: session.clone(),
         peer,
+        network: network_arc.clone(),
+        generation: id,
+        capabilities,
     };
     let aux_task = tokio::spawn(run_aux_accept(aux_ctx, stop_rx.clone()));
 
@@ -1808,6 +1811,9 @@ struct AuxCtx {
     shared: Arc<Shared>,
     session: PeerSession,
     peer: PeerId,
+    network: Arc<str>,
+    generation: u64,
+    capabilities: lw::CapabilitySet,
 }
 
 async fn run_aux_accept(ctx: AuxCtx, mut stop: watch::Receiver<StopCommand>) {
@@ -1860,16 +1866,33 @@ async fn run_aux_accept(ctx: AuxCtx, mut stop: watch::Receiver<StopCommand>) {
                     accepted.stream.reset(CLOSE_QUOTA_OR_SPACE);
                     continue;
                 };
-                let reply = lw::ClipboardFetchReply::Rejected {
-                    code: lw::ClipboardRejectCode::PolicyDenied,
-                    detail: "clipboard streams are not supported by this protocol version"
-                        .to_owned(),
-                };
-                let Ok(bytes) = lw::encode_clipboard_reply(&reply, &header) else {
-                    accepted.stream.reset(CLOSE_POLICY_DENIED);
+                if !ctx.capabilities.contains(lw::CAP_CLIPBOARD_LAZY_V1) {
+                    let reply = lw::ClipboardFetchReply::Rejected {
+                        code: lw::ClipboardRejectCode::PolicyDenied,
+                        detail: "clipboard streams are not supported by this protocol version"
+                            .to_owned(),
+                    };
+                    let Ok(bytes) = lw::encode_clipboard_reply(&reply, &header) else {
+                        accepted.stream.reset(CLOSE_POLICY_DENIED);
+                        continue;
+                    };
+                    tokio::spawn(answer_policy_denied(accepted.stream, bytes, permit));
                     continue;
-                };
-                tokio::spawn(answer_policy_denied(accepted.stream, bytes, permit));
+                }
+                let stream = crate::transport::BulkStream::from_lane(accepted.stream, vec![permit]);
+                let _ = ctx
+                    .shared
+                    .events
+                    .send(MeshEvent::IncomingBulk {
+                        peer: ctx.peer,
+                        network: ctx.network.to_string(),
+                        generation: ctx.generation,
+                        lane: 3,
+                        offer_id: header.offer_id,
+                        meta: accepted.meta,
+                        stream,
+                    })
+                    .await;
             }
             StreamKind::Lane4 => {
                 let header = match lw::BulkFetchHeader::decode_meta(&accepted.meta) {
@@ -1891,20 +1914,40 @@ async fn run_aux_accept(ctx: AuxCtx, mut stop: watch::Receiver<StopCommand>) {
                     accepted.stream.reset(CLOSE_QUOTA_OR_SPACE);
                     continue;
                 };
-                let reply = lw::BulkFetchReply::Rejected {
-                    code: lw::BulkRejectCode::PolicyDenied,
-                    detail: "bulk file streams are not supported by this protocol version"
-                        .to_owned(),
-                };
-                let Ok(bytes) = lw::encode_bulk_reply(&reply, &header) else {
-                    accepted.stream.reset(CLOSE_POLICY_DENIED);
+                if !ctx.capabilities.contains(lw::CAP_FILES_BULK_V1) {
+                    let reply = lw::BulkFetchReply::Rejected {
+                        code: lw::BulkRejectCode::PolicyDenied,
+                        detail: "bulk file streams are not supported by this protocol version"
+                            .to_owned(),
+                    };
+                    let Ok(bytes) = lw::encode_bulk_reply(&reply, &header) else {
+                        accepted.stream.reset(CLOSE_POLICY_DENIED);
+                        continue;
+                    };
+                    tokio::spawn(answer_policy_denied(
+                        accepted.stream,
+                        bytes,
+                        (peer_permit, global_permit),
+                    ));
                     continue;
-                };
-                tokio::spawn(answer_policy_denied(
+                }
+                let stream = crate::transport::BulkStream::from_lane(
                     accepted.stream,
-                    bytes,
-                    (peer_permit, global_permit),
-                ));
+                    vec![peer_permit, global_permit],
+                );
+                let _ = ctx
+                    .shared
+                    .events
+                    .send(MeshEvent::IncomingBulk {
+                        peer: ctx.peer,
+                        network: ctx.network.to_string(),
+                        generation: ctx.generation,
+                        lane: 4,
+                        offer_id: header.offer_id,
+                        meta: accepted.meta,
+                        stream,
+                    })
+                    .await;
             }
         }
     }
@@ -2053,7 +2096,8 @@ async fn handle_pointer_command(
             | Command::Reload
             | Command::Reconnect
             | Command::SetNetwork(_)
-            | Command::Disconnect(_)) => {
+            | Command::Disconnect(_)
+            | Command::OpenBulk { .. }) => {
                 pending_commands.push_back(other);
                 break;
             }
@@ -2203,6 +2247,65 @@ async fn run_command_loop(mut command_rx: mpsc::Receiver<Command>, shared: Arc<S
                 if let Some(entry) = stopped {
                     entry.stop(StopCommand::drain(CLOSE_NORMAL, "disconnected"));
                 }
+            }
+            Command::OpenBulk {
+                peer,
+                lane,
+                meta,
+                reply,
+            } => {
+                let kind = match lane {
+                    3 => Some(StreamKind::Lane3),
+                    4 => Some(StreamKind::Lane4),
+                    _ => None,
+                };
+                let Some(kind) = kind else {
+                    let _ = reply.send(Err(MeshError::Protocol("invalid bulk lane".into())));
+                    continue;
+                };
+                let session = shared
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&peer)
+                    .map(|entry| (entry.connection.clone(), entry.capabilities));
+                let Some((connection, capabilities)) = session else {
+                    let _ = reply.send(Err(MeshError::Protocol("peer not connected".into())));
+                    continue;
+                };
+                let required = if lane == 3 {
+                    lw::CAP_CLIPBOARD_LAZY_V1
+                } else {
+                    lw::CAP_FILES_BULK_V1
+                };
+                if !capabilities.contains(required) {
+                    let _ = reply.send(Err(MeshError::Protocol(
+                        "peer does not support bulk lane".into(),
+                    )));
+                    continue;
+                }
+                if meta.len() > 4096 {
+                    let _ = reply.send(Err(MeshError::Protocol("bulk metadata too large".into())));
+                    continue;
+                }
+                let validation = if lane == 3 {
+                    lw::ClipboardFetchHeader::decode_meta(&meta).map(|_| ())
+                } else {
+                    lw::BulkFetchHeader::decode_meta(&meta).map(|_| ())
+                };
+                if let Err(err) = validation {
+                    let _ = reply.send(Err(MeshError::Protocol(format!(
+                        "invalid bulk metadata: {err}"
+                    ))));
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let result = connection
+                        .open_lane(kind, &meta)
+                        .await
+                        .map(|stream| crate::transport::BulkStream::from_lane(stream, Vec::new()));
+                    let _ = reply.send(result);
+                });
             }
         }
     }
@@ -3342,6 +3445,116 @@ mod tests {
                 detail: "bulk file streams are not supported by this protocol version".to_owned(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn negotiated_lane3_and_lane4_emit_bulk_streams() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let caps = lw::CAP_INPUT_V1 | lw::CAP_CLIPBOARD_LAZY_V1 | lw::CAP_FILES_BULK_V1;
+        let (session, _control, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+
+        let clipboard_header = lw::ClipboardFetchHeader {
+            offer_id: [0x61; 16],
+            requested_mime: "text/plain".to_owned(),
+            max_bytes: 1024,
+            prefetch: false,
+        };
+        let meta = clipboard_header.encode_meta().expect("clipboard meta");
+        let mut lane3 = session
+            .open_lane(StreamKind::Lane3, &meta)
+            .await
+            .expect("open lane 3");
+        lane3.finish().expect("finish lane 3");
+        let incoming = wait_incoming_bulk(&mut server.events, 3).await;
+        assert_eq!(incoming.1, clipboard_header.offer_id);
+        assert_eq!(incoming.2, meta);
+        let reply = lw::encode_clipboard_reply(
+            &lw::ClipboardFetchReply::Ok { total_bytes: 0 },
+            &clipboard_header,
+        )
+        .expect("encode clipboard reply");
+        incoming
+            .3
+            .write_all(&reply)
+            .await
+            .expect("write clipboard reply");
+        incoming
+            .3
+            .finish_send()
+            .await
+            .expect("finish clipboard reply");
+        let raw = tokio::time::timeout(Duration::from_secs(2), lane3.recv.read_to_end(4096))
+            .await
+            .expect("lane 3 timeout")
+            .expect("lane 3 reply");
+        assert_eq!(raw, reply);
+
+        let bulk_header = lw::BulkFetchHeader {
+            offer_id: [0x62; 16],
+            mode: lw::BulkFetchMode::ManifestOnly,
+        };
+        let meta = bulk_header.encode_meta().expect("bulk meta");
+        let mut lane4 = session
+            .open_lane(StreamKind::Lane4, &meta)
+            .await
+            .expect("open lane 4");
+        lane4.finish().expect("finish lane 4");
+        let incoming = wait_incoming_bulk(&mut server.events, 4).await;
+        assert_eq!(incoming.1, bulk_header.offer_id);
+        let reply = lw::encode_bulk_reply(
+            &lw::BulkFetchReply::Rejected {
+                code: lw::BulkRejectCode::NoSubscriber,
+                detail: "none".to_owned(),
+            },
+            &bulk_header,
+        )
+        .expect("encode bulk reply");
+        incoming
+            .3
+            .write_all(&reply)
+            .await
+            .expect("write bulk reply");
+        incoming.3.finish_send().await.expect("finish bulk reply");
+        let raw = tokio::time::timeout(Duration::from_secs(2), lane4.recv.read_to_end(4096))
+            .await
+            .expect("lane 4 timeout")
+            .expect("lane 4 reply");
+        assert_eq!(raw, reply);
+    }
+
+    async fn wait_incoming_bulk(
+        events: &mut mpsc::Receiver<MeshEvent>,
+        expected_lane: u8,
+    ) -> ([u8; 16], [u8; 16], Vec<u8>, crate::transport::BulkStream) {
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("timed out waiting for IncomingBulk lane {expected_lane}"),
+                event = events.recv() => match event {
+                    Some(MeshEvent::IncomingBulk {
+                        lane,
+                        offer_id,
+                        meta,
+                        stream,
+                        ..
+                    }) if lane == expected_lane => return (offer_id, offer_id, meta, stream),
+                    Some(_) => {}
+                    None => panic!("mesh events closed"),
+                },
+            }
+        }
     }
 
     #[tokio::test]

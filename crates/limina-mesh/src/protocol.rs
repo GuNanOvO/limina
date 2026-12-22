@@ -7,6 +7,7 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
+use crate::transport::BulkStream;
 use limina_proto::{
     ClipboardMessage, InputEvent, LastPeerError, OutputAnnounce, PeerErrorCode, PeerId, SeamKey,
     TopologyAnnounce,
@@ -308,6 +309,16 @@ pub enum MeshEvent {
         network: String,
         message: MeshMessage,
         generation: u64,
+    },
+    /// An authenticated peer opened an inbound Lane 3/4 stream.
+    IncomingBulk {
+        peer: PeerId,
+        network: String,
+        generation: u64,
+        lane: u8,
+        offer_id: [u8; 16],
+        meta: Vec<u8>,
+        stream: BulkStream,
     },
     Pointer {
         peer: PeerId,

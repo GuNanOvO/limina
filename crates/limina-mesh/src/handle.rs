@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use limina_proto::{InputBatch, PeerId};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::protocol::MeshMessage;
+use crate::protocol::{MeshError, MeshMessage};
+use crate::transport::BulkStream;
 
 pub(crate) enum Command {
     Send(PeerId, MeshMessage, Option<u64>),
@@ -17,6 +18,12 @@ pub(crate) enum Command {
     Reconnect,
     SetNetwork(String),
     Disconnect(PeerId),
+    OpenBulk {
+        peer: PeerId,
+        lane: u8,
+        meta: Vec<u8>,
+        reply: oneshot::Sender<Result<BulkStream, MeshError>>,
+    },
 }
 
 impl Command {
@@ -29,6 +36,7 @@ impl Command {
             Self::Reconnect => "reconnect",
             Self::SetNetwork(..) => "set-network",
             Self::Disconnect(..) => "disconnect",
+            Self::OpenBulk { .. } => "open-bulk",
         }
     }
 }
@@ -141,6 +149,28 @@ impl MeshHandle {
     /// Close one peer's authenticated session without disturbing other peers.
     pub fn disconnect(&self, target: PeerId) {
         self.enqueue_control(Command::Disconnect(target));
+    }
+
+    /// Open an outbound Lane 3 (`lane == 3`) or Lane 4 (`lane == 4`) stream.
+    pub async fn open_bulk_stream(
+        &self,
+        peer: PeerId,
+        lane: u8,
+        meta: Vec<u8>,
+    ) -> Result<BulkStream, MeshError> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(Command::OpenBulk {
+                peer,
+                lane,
+                meta,
+                reply,
+            })
+            .await
+            .map_err(|_| MeshError::Protocol("mesh command channel closed".into()))?;
+        response
+            .await
+            .map_err(|_| MeshError::Protocol("bulk stream open cancelled".into()))?
     }
 
     /// Hold one overflow command in a single ordered queue. Reliable mesh

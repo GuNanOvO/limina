@@ -21,8 +21,12 @@ use crate::protocol::{
     MemberInfo, MeshMessage,
 };
 
-pub(crate) const LOCAL_CAPABILITIES: u64 =
-    lw::CAP_INPUT_V1 | lw::CAP_KEY_REDUNDANT_TAIL | lw::CAP_CALIBRATION_V1;
+pub(crate) const LOCAL_CAPABILITIES: u64 = lw::CAP_INPUT_V1
+    | lw::CAP_KEY_REDUNDANT_TAIL
+    | lw::CAP_CALIBRATION_V1
+    | lw::CAP_CLIPBOARD_LAZY_V1
+    | lw::CAP_FILES_BULK_V1
+    | lw::CAP_LZ4_CHUNK;
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
