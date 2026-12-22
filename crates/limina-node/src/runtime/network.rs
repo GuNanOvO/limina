@@ -2315,7 +2315,8 @@ async fn apply_same_epoch_snapshot(
             {
                 return Ok(false);
             }
-            if let Some(merged) = merged {
+            if let Some(mut merged) = merged {
+                crate::layout_projection::merge_state_alignments(state, &mut merged);
                 state.replace_topology(merged).map_err(|err| {
                     (
                         Some("topology"),

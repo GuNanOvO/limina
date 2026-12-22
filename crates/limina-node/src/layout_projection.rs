@@ -121,6 +121,12 @@ pub(crate) fn merge_state_alignments(
         .map(|topology| topology.calibrations().to_vec())
         .unwrap_or_default();
     merge_alignments(topology, &current);
+    if let Some(network) = state.active()
+        && let Err(err) =
+            crate::alignment_store::persist_alignments_for(state.store().path(), network, topology)
+    {
+        tracing::warn!(%err, "snapshot topology alignments could not be persisted");
+    }
 }
 
 pub(crate) fn merge_alignments(topology: &mut TopologyAnnounce, current: &[SeamCalibration]) {
