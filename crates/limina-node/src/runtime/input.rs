@@ -1684,7 +1684,8 @@ impl Runtime {
                 return;
             }
             if pointer_only {
-                self.queue_outbound_pointer(target, lease_epoch, &events);
+                self.queue_outbound_pointer(target, lease_epoch, &events)
+                    .await;
                 return;
             }
             let Some(seq) = next_input_sequence(self) else {
@@ -1719,33 +1720,9 @@ impl Runtime {
         send_local_helper_batch(self, events).await;
     }
 
-    fn queue_outbound_pointer(&mut self, target: PeerId, epoch: u64, events: &[InputEvent]) {
-        if self
-            .input_telemetry
-            .pointer_owner
-            .is_some_and(|(owner_target, owner_epoch)| {
-                owner_target != target || owner_epoch != epoch
-            })
-        {
-            self.input_telemetry.pointer.clear();
-        }
-        let rttvar_ms = self
-            .input_telemetry
-            .rtt
-            .get(&target)
-            .and_then(|estimator| estimator.rttvar_ms())
-            .unwrap_or(0.0);
-        let loss_hint = self
-            .input_telemetry
-            .mesh_loss
-            .get(&target)
-            .copied()
-            .unwrap_or(0.0);
-        self.input_telemetry
-            .pointer
-            .set_link_stats(rttvar_ms, loss_hint);
-        self.input_telemetry.pointer.push(events, Instant::now());
-        self.input_telemetry.pointer_owner = Some((target, epoch));
+    async fn queue_outbound_pointer(&mut self, target: PeerId, epoch: u64, events: &[InputEvent]) {
+        self.input_telemetry.queue_pointer(target, epoch, events);
+        self.flush_outbound_pointer(false, target, epoch).await;
     }
 
     async fn flush_outbound_pointer(&mut self, immediate: bool, target: PeerId, epoch: u64) {

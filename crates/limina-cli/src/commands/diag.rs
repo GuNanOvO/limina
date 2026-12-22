@@ -183,6 +183,12 @@ fn print_daemon_status(status: Option<&Status>) {
         if let (Some(srtt), Some(rttvar)) = (status.mesh_rtt_ms, status.mesh_rttvar_ms) {
             println!("mesh session rtt:   srtt {srtt} ms / rttvar {rttvar} ms");
         }
+        if let Some(window_us) = status.pointer_window_us {
+            println!(
+                "pointer pacing:     {}",
+                pointer_pacing_label(window_us, status.pointer_rate_pps)
+            );
+        }
         if let Some(p50) = status.input_latency_p50_ms {
             let p99 = status
                 .input_latency_p99_ms
@@ -319,6 +325,12 @@ fn diag_exit_code(status: Option<&Status>) -> ExitCode {
     }
 }
 
+fn pointer_pacing_label(window_us: u32, rate_pps: Option<u32>) -> String {
+    let window_ms = f64::from(window_us) / 1000.0;
+    let rate = rate_pps.map_or_else(|| "unknown".to_owned(), |rate| format!("{rate} Hz"));
+    format!("{window_ms:.1} ms / {rate}")
+}
+
 fn diag_features(status: &Status) -> Vec<&'static str> {
     let mut features = Vec::new();
     if !status.blocked_shortcuts.is_empty() {
@@ -436,6 +448,8 @@ fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
                 "srtt_ms": status.mesh_rtt_ms,
                 "rttvar_ms": status.mesh_rttvar_ms,
             },
+            "pointer_window_us": status.pointer_window_us,
+            "pointer_rate_pps": status.pointer_rate_pps,
             "last_peer_error": status.last_peer_error.as_ref().map(|error| serde_json::json!({
                 "code": error.code,
                 "peer_version": error.peer_version,
@@ -619,6 +633,20 @@ mod tests {
         );
         assert!(text.contains("0.4.0"));
         assert!(text.contains("redaction"));
+    }
+
+    #[test]
+    fn pointer_pacing_is_formatted_and_exposed_in_json() {
+        assert_eq!(pointer_pacing_label(1000, Some(1000)), "1.0 ms / 1000 Hz");
+        assert_eq!(pointer_pacing_label(1500, Some(666)), "1.5 ms / 666 Hz");
+        let status = Status {
+            pointer_window_us: Some(1000),
+            pointer_rate_pps: Some(1000),
+            ..Status::default()
+        };
+        let report = daemon_json(Some(&status)).expect("daemon json");
+        assert_eq!(report["pointer_window_us"], 1000);
+        assert_eq!(report["pointer_rate_pps"], 1000);
     }
 
     #[test]

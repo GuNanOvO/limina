@@ -15,6 +15,7 @@ mod consts;
 mod control;
 mod events;
 mod helper_bridge;
+mod input_telemetry;
 mod layout_projection;
 mod pairing;
 mod platform;

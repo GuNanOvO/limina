@@ -747,6 +747,12 @@ pub struct Status {
     pub mesh_rtt_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_rttvar_ms: Option<u32>,
+    /// Current adaptive outbound pointer pacing window in microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_window_us: Option<u32>,
+    /// Current adaptive outbound pointer packet rate in packets per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_rate_pps: Option<u32>,
     /// Current local edge graph, when one has been loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutAnnounce>,
@@ -1137,6 +1143,8 @@ mod tests {
                 input_latency_samples: 0,
                 mesh_rtt_ms: None,
                 mesh_rttvar_ms: None,
+                pointer_window_us: None,
+                pointer_rate_pps: None,
                 layout: None,
                 layout_warning: None,
                 active_network: Some("01010101010101010101010101010101".to_owned()),

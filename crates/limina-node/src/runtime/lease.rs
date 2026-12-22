@@ -108,6 +108,7 @@ impl Runtime {
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
         self.input_telemetry.lock_armed.clear();
+        self.input_telemetry.sync_high_res_timer(false);
         self.shortcut_filter.reset();
         self.reject_inbound_leases(inbounds, reason).await;
     }
@@ -123,6 +124,7 @@ impl Runtime {
         self.edge_state.handoff.target.reject("outbound stopped");
         self.input_telemetry.pointer.clear();
         self.input_telemetry.pointer_owner = None;
+        self.input_telemetry.sync_high_res_timer(false);
         if let Some(lease) = self.leases.clear_outbound() {
             self.mesh
                 .send(
@@ -164,6 +166,7 @@ impl Runtime {
         self.input_telemetry.lock_armed.clear();
         self.abort_handoff("leases cleared", false).await;
         self.cancel_pending_lease("leases cleared").await;
+        self.input_telemetry.sync_high_res_timer(false);
         if let Some(lease) = self.leases.clear_outbound() {
             self.mesh
                 .send(

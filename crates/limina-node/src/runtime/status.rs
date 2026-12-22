@@ -152,17 +152,10 @@ impl Runtime {
             });
             status.mesh_rtt_ms = mesh_rtt.map(|(srtt, _)| srtt);
             status.mesh_rttvar_ms = mesh_rtt.map(|(_, rttvar)| rttvar);
+            self.input_telemetry.write_pointer_pacing(&mut status);
             status.local_name = Some(self.network.name.clone());
         }
     }
-}
-
-fn percentile(sorted: &[u32], percentile: u32) -> Option<u32> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let index = (sorted.len().saturating_sub(1) as u64 * u64::from(percentile) / 100) as usize;
-    sorted.get(index).copied()
 }
 
 #[cfg(test)]

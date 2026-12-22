@@ -330,6 +330,8 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         input_latency_samples: 0,
         mesh_rtt_ms: None,
         mesh_rttvar_ms: None,
+        pointer_window_us: None,
+        pointer_rate_pps: None,
         layout: Some(layout),
         layout_warning: None,
         active_network,

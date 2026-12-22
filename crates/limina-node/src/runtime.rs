@@ -1,5 +1,5 @@
 use crate::status_feed::StatusFeed;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -22,7 +22,7 @@ use limina_node::hex;
 use limina_node::input_state::{
     CaptureIntent, EDGE_ATTRIBUTION_HOLD, ENTRY_EDGE_ARM_DISTANCE_PX, EdgeDecision, InboundLease,
     InputOrigin, LeaseBook, NetworkPresence, OutboundLease, OutboundState, PlatformSession,
-    PointerLeasePolicy, RejectPeers, RejectReason, RttEstimator, TargetHandoff, TargetHandoffSlot,
+    PointerLeasePolicy, RejectPeers, RejectReason, TargetHandoff, TargetHandoffSlot,
     claim_entry_edge, entry_motion_inward, handoff_already_resolved, handoff_candidate_matches,
     handoff_candidate_matches_wire, is_pointer_motion, lease_epoch_matches_wire,
     push_handoff_events, remote_pointer_attributed, target_edge_decision, validate_handoff_request,
@@ -783,28 +783,7 @@ struct PendingRemotePush {
     helper_edge: bool,
 }
 
-#[derive(Default)]
-struct InputTelemetry {
-    last_applied: Option<(PeerId, u64, u64)>,
-    latency: VecDeque<u32>,
-    rtt: HashMap<PeerId, RttEstimator>,
-    mesh_rtt: HashMap<PeerId, (u32, u32)>,
-    mesh_loss: HashMap<PeerId, f64>,
-    pointer: limina_input::coalesce::PointerCoalescer,
-    pointer_owner: Option<(PeerId, u64)>,
-    lease_heartbeat_ms: u64,
-    service_mode: bool,
-    sas_armed: HashSet<PeerId>,
-    lock_armed: HashSet<PeerId>,
-    seq_awaiting_session: bool,
-    /// Highest mesh session generation currently accepted; events from older
-    /// sessions are stale and ignored.
-    mesh_generation: u64,
-    /// Local helper batches never share the mesh nonce sequence.
-    local_seq: u64,
-    /// Local physical input that arrived while mesh forwarding was rotating.
-    rotation_buffer: Vec<InputEvent>,
-}
+use crate::input_telemetry::{InputTelemetry, percentile};
 
 struct PendingInputAck {
     peer: PeerId,
@@ -919,6 +898,7 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|shutdown| shutdown.load(Ordering::Acquire))
             {
+                self.input_telemetry.sync_high_res_timer(false);
                 self.shutdown_for_service().await;
                 if let Some(drained) = self.drained.as_ref() {
                     drained.store(true, Ordering::Release);
@@ -953,10 +933,14 @@ impl Runtime {
                 Wake::OutputsTick => dispatch::on_outputs_tick(self).await,
                 Wake::EdgePushTimeout => self.on_edge_push_timeout(),
                 Wake::PointerFlush => self.on_pointer_flush().await,
-                Wake::Control(None) | Wake::Mesh(None) => break,
+                Wake::Control(None) | Wake::Mesh(None) => {
+                    self.input_telemetry.sync_high_res_timer(false);
+                    break;
+                }
                 Wake::Control(Some(event)) => {
                     dispatch::on_control_event(self, event).await;
                     if self.shutdown_requested {
+                        self.input_telemetry.sync_high_res_timer(false);
                         return Ok(());
                     }
                 }
@@ -975,6 +959,11 @@ impl Runtime {
                 }
             }
             focus::flush_focus_recovery(self).await;
+            self.input_telemetry.sync_high_res_timer(
+                self.outbound_active().is_some()
+                    && self.network.network_presence == NetworkPresence::Active
+                    && self.session_state.session.platform_session == PlatformSession::Allowed,
+            );
             self.maybe_refresh_runtime_status(&mut last_status_refresh, hot_status_path);
         }
         Ok(())
@@ -1209,6 +1198,7 @@ impl Runtime {
         self.edge_state.clear_transient_input();
         self.edge_state.pending_handoff_source = None;
         self.edge_state.handoff.target.reject("capture suspended");
+        self.input_telemetry.sync_high_res_timer(false);
         if let Some(lease) = self.leases.clear_outbound() {
             self.mesh
                 .send(
@@ -15648,6 +15638,27 @@ mod runtime_event_tests {
         assert_eq!(reply.code, Some(ReplyCode::EdgeSuppressed));
         assert_eq!(reply.message, "remote mouse button is down");
         assert!(runtime.edge_state.helper_edge_held);
+    }
+
+    #[tokio::test]
+    async fn outbound_lease_timer_guard_drops_on_release() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let peer = PeerId([0x9e; 16]);
+        manual_ready(runtime, peer);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .begin_outbound(peer, 7, now, LEASE_TTL_MS)
+            .expect("outbound lease");
+        runtime
+            .leases
+            .activate_outbound(peer, 7, now, LEASE_TTL_MS)
+            .expect("active lease");
+        runtime.input_telemetry.sync_high_res_timer(true);
+        assert!(runtime.input_telemetry.high_res_timer.is_some());
+        runtime.stop_outbound().await;
+        assert!(runtime.input_telemetry.high_res_timer.is_none());
     }
 
     #[tokio::test]
