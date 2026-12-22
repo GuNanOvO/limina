@@ -205,6 +205,12 @@ try {
     if ($programRules.Count -lt 2) {
         throw "expected Domain+Private limina-node.exe firewall rules for fallback ports, got $($programRules.Count)"
     }
+    foreach ($rule in $programRules) {
+        if ($rule.Enabled -ne 'True') { throw "program firewall rule disabled: $($rule.Name)" }
+        if ($rule.Direction -ne 'Inbound') { throw "program firewall rule not inbound: $($rule.Name)" }
+        if ($rule.Action -ne 'Allow') { throw "program firewall rule not allow: $($rule.Name)" }
+        if ($rule.Profile -match 'Public') { throw "program firewall rule opens Public profile: $($rule.Name)" }
+    }
 
     # Exercise the same-version major upgrade path with an already-running
     # agent, matching the production updater hand-off. A headless CI runner has

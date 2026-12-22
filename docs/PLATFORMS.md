@@ -60,17 +60,20 @@ pixels and converts them with `OutputAnnounce.scale_milli` to logical size.
 while `aligned=false` uses proportional along-edge mapping.
 
 Clipboard transfer is gated to an active network, an allowed platform session,
-no logind lock-down, and no sleep state; 4 KiB chunks use compact base64 JSON
-on the bulk lane, while input, input acknowledgements, and output reports use
-a reliable ordered lane that clipboard traffic cannot overtake. Linux clipboard transfer is implemented by
+no logind lock-down, and no sleep state; 4 KiB clipboard chunks use compact
+base64 JSON over reliable LWP Lane 2 control messages during the transition,
+while input, input acknowledgements, and output reports use Lane 1 so
+clipboard traffic cannot overtake them. LWP Lane 3/4 self-delimited bulk
+streams provide the clipboard/file fetch path for future clipboard backends.
+Linux clipboard transfer is implemented by
 the Wayland `limina-bridge` backend and requires a compositor exposing
 `ext_data_control_manager_v1` or `zwlr_data_control_manager_v1`; X11 clipboard
 sync is unsupported.
 
 Diagnostic input latency measures source-to-target receipt for keyboard and
 button events (`InputApplied` acknowledged before helper injection), not
-end-to-end injection latency; pointer/UDP delivery and helper apply time are
-excluded.
+end-to-end injection latency; Lane 0 pointer delivery and helper apply time
+are excluded.
 
 “Linux only” lock-screen support means the daemon follows logind lock state
 and, when remote unlock is explicitly enabled, lets authenticated network

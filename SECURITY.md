@@ -40,10 +40,11 @@ privilege, and fail-closed session boundaries:
   role/session-bound confirmations, encrypted certificate/network metadata, and
   rate-limited pairing endpoints. LAN discovery only suggests candidates; it
   never grants trust.
-- **Mesh transport** uses mutual TLS with pinned self-signed Ed25519
-  certificates whose SPKI-derived peer ids must be trusted network members.
-  UDP pointer frames use role-separated keys exported from TLS and monotonic,
-  replay-protected sequence numbers.
+- **Mesh transport** uses QUIC/TLS 1.3 mutual authentication with pinned
+  self-signed Ed25519 certificates whose SPKI-derived peer ids must be trusted
+  network members. ALPN `limina/1`, disabled 0-RTT/session resumption, a
+  dynamic trust table, and structured close codes protect all five LWP v1
+  lanes, including Lane 0 pointer/calibration datagrams.
 - **Linux privilege split** runs the node as the dedicated `limina` system
   user, while `limina-helper` runs as `limina-helper` with no network
   capability and owns `evdev`/`uinput` through udev. On Linux, the helper

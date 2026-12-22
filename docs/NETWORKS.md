@@ -93,26 +93,26 @@ Away is not cleared by reconnect; resuming is explicit. Resuming from away
 makes the node available again, but it does not restore a focus target or a
 link; the next real edge crossing creates a new one.
 
-Transport hardening: UDP pointer datagrams use role-separated directional keys
-exported from the TLS session, cached per-session ChaCha20-Poly1305 key
-schedules, and monotonic `u64` input sequence numbers (the session is
-renegotiated before any wrap/reuse). Only continuous `REL_X`/`REL_Y` motion and
-`EV_SYN` use this fast path; wheel events and `InputApplied` use the reliable
-control lane. Replay state is a 256-bit sliding window and is updated under
-the same session lock that decrypts and validates the session generation.
-Mesh Hello has a 5-second timeout, TCP keepalive, prompt reader cancellation on
-writer failure, fresh same-direction replacement of stale half-open sessions,
-and per-peer exponential backoff for non-transient handshake failures. Each
-session samples its own Ping/Pong RTT with an RFC 6298 SRTT/RTTVAR estimator
-and adapts the TCP read timeout between 3 and 12 seconds; the latest estimate
-is exposed in status and `limina diag`. Outbound pointer frames use a
-phase-locked, link-adaptive coalescing window (1 ms base, 1–8 ms bounds) with
-a token bucket (125–1000 pps), while keys, buttons, and wheel frames flush
-pending motion immediately. Pairing limits concurrent handshakes and serializes
-throttle accounting (malformed frames are counted). Clipboard sync is allowed
-only while the network is active, the session is allowed, and neither
-lock-down nor sleep is set; otherwise in-flight transfers are dropped and
-cleared.
+Transport hardening: all mesh traffic runs over QUIC/TLS 1.3 on UDP 29381
+(ALPN `limina/1`) carrying LWP v1. The QUIC client opens the sole Lane 2
+handshake stream (`SessionHello`/`SessionReject`, 5 second timeout) and opens
+Lane 1 only after both sides validate the handshake; pre-auth datagrams or
+extra lanes close with `CLOSE_PROTOCOL_VIOLATION (0x05)`. TLS 1.3 disables
+0-RTT, session tickets, and resumption. The server validates peer certificates
+against a dynamic trusted-member table and closes removed members with
+`CLOSE_UNTRUSTED_OR_REMOVED (0x02)`. Duplicate connections are resolved
+deterministically in favour of the connection initiated by the lower `PeerId`.
+Lane 0 carries big-endian pointer and calibration datagrams; Lane 1 carries
+ordered postcard input frames with bounded sparse-key tail/reorder state;
+Lane 2 carries definite-length CBOR control frames; Lane 3/4 carry
+self-delimited clipboard/file bulk streams. QUIC path samples provide
+windowed RTT, loss, path-MTU, and address-migration diagnostics. Outbound
+pointer batches use a phase-locked, link-adaptive coalescing window (1 ms
+base, 1–8 ms bounds) with a token bucket (125–1000 pps), while keys, buttons,
+and wheel frames flush immediately. Pairing limits concurrent handshakes and
+serializes throttle accounting; clipboard sync is allowed only while the
+network is active, the session is allowed, and neither lock-down nor sleep is
+set.
 
 ## Input links and capture
 
@@ -237,7 +237,7 @@ topology value.
 ## Adversarial invariants
 
 1. A session can only exist for the active network. The mesh listener pins
-   only active-network certificates, `Hello` carries the network id, and a
+   only active-network certificates, `SessionHello` carries the network id, and a
    session that finishes a handshake after a switch re-checks the live network
    before it is installed. Mesh events carry the network id and are ignored
    after a switch.
@@ -270,34 +270,30 @@ topology value.
    refresh for verified matching certificates while preserving connected direct
    addresses; membership removal propagates through higher membership epochs and
    persisted `removed_members` tombstones, with full snapshots on leave/removal.
-10. `MESH_VERSION` is 13; a peer with another wire version is rejected at the
-    Hello instead of repeatedly failing on unknown network messages. `Hello`
-    carries optional `app_version` and `min_mesh_version` fields. A version,
-    network, identity, or
-    fatal framing failure is reported through a structured `LastPeerError`
-    (code, peer version, local version, timestamp) in the node `Status`, the
-    `limina diag` report, and the app diagnostics. The refusing side also sends
-    a best-effort `Reject { code, message, app_version }` frame before closing.
-    TLS certificate failures happen before application frames, so those are
-    local diagnostics only.
+10. LWP v1 requires protocol major `1`, an intersecting supported minor
+    range, and `CAP_INPUT_V1`; optional capabilities gate their frames and
+    lanes. Incompatible versions or network ids receive a structured
+    `SessionReject` and close code, malformed frames close with `0x05`, and
+    the refusal is reported through structured `LastPeerError` in `Status` and
+    `limina diag`. There is no legacy wire protocol or compatibility path.
 
-## Mesh compatibility
+## Protocol negotiation
 
-| Local | Peer | Result |
-|---|---|---|
-| Mesh 13 (current) | Mesh 13 (current) | Full session. Both sides exchange app versions and can report structured refusals. |
-| Mesh 13 (current) | Mesh 12 or older | Local side rejects at `Hello` with `version_mismatch`, then sends a best-effort `Reject`. The old side may only log a wire failure because it predates both fields. |
-| Mesh 12 or older | Mesh 13 (current) | The old side rejects the newer `Hello`; the new side records the refusal if it receives `Reject`/`Hello`, otherwise it records no application-level reason. Upgrade both ends for full diagnostics. |
-| Mesh 13 (current) | Mesh 13 with a higher `min_mesh_version` | Rejected as `version_mismatch`; upgrade the local side. |
-| Any | Wrong network id in `Hello` | Rejected as `network_mismatch`; both upgraded sides display the peer and local versions. |
-| Any | Certificate not pinned/trusted, or TLS handshake failure | Rejected during TLS or immediately after it. A TLS failure cannot carry a `Reject` frame; the local side still records `certificate_mismatch`/`tls_handshake`/`unauthenticated`. |
-| Any | Unknown/invalid frame | Session closes; the receiver records `unknown_frame` and attempts `Reject`. |
+LWP v1 `SessionHello` negotiates protocol major/minor and capabilities.
+Major must be `1`, the minor range must intersect, and `CAP_INPUT_V1` is
+mandatory; optional bits enable sparse-key tailing, calibration, clipboard
+lanes, file bulk lanes, and LZ4 chunk compression. Unknown or malformed frames
+close the session with `CLOSE_PROTOCOL_VIOLATION (0x05)`. Certificate or
+trust-table failures close before application frames; local diagnostics record
+`certificate_mismatch`, `tls_handshake`, or `unauthenticated`.
 
-Compatibility rule for `Hello`, `Status`, and `Reject`: optional fields are
-append-only. A build that does not know `app_version` or `min_mesh_version`
-ignores them rather than reinterpreting the session. `PeerErrorCode` is
-currently a closed enum; adding a new code requires matching peer versions or a
-compatible decoder change before it can be treated as ignorable.
+| Condition | Result |
+|---|---|
+| Valid LWP v1 peer in the active network | Full session; capabilities are intersected. |
+| Incompatible major or non-intersecting minor | `SessionReject(VersionMismatch)` and `CLOSE_VERSION_MISMATCH (0x04)`. |
+| Wrong network id | `SessionReject(NetworkMismatch)` and `CLOSE_NETWORK_MISMATCH (0x03)`. |
+| Untrusted or removed certificate/member | TLS rejection or `CLOSE_UNTRUSTED_OR_REMOVED (0x02)`. |
+| Unknown flags/type/lane or malformed frame | `CLOSE_PROTOCOL_VIOLATION (0x05)` with structured diagnostics where available. |
 
 ## Known limits
 

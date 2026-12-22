@@ -356,7 +356,7 @@ async fn loopback_damaged_network_preserves_wheel_and_key_latency() {
     );
     assert!(
         pointer_batches > 0 && pointer_batches < 80,
-        "expected some UDP pointer batches delivered/dropped, got {pointer_batches}"
+        "expected some Lane 0 pointer batches delivered/dropped, got {pointer_batches}"
     );
 
     let transfer_id = [0x33; 16];
