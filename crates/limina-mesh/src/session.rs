@@ -610,6 +610,7 @@ where
 }
 
 const PING_LATE_TIMEOUT: Duration = Duration::from_secs(1);
+const LOSS_WINDOW: usize = 16;
 
 struct SessionRtt {
     srtt_ms: f64,
@@ -617,8 +618,7 @@ struct SessionRtt {
     samples: u32,
     next_seq: u64,
     pending: VecDeque<(u64, Instant)>,
-    pongs_received: u64,
-    pings_lost: u64,
+    loss_window: VecDeque<bool>,
 }
 
 impl Default for SessionRtt {
@@ -629,17 +629,34 @@ impl Default for SessionRtt {
             samples: 0,
             next_seq: 0,
             pending: VecDeque::new(),
-            pongs_received: 0,
-            pings_lost: 0,
+            loss_window: VecDeque::with_capacity(LOSS_WINDOW),
         }
     }
 }
 
 impl SessionRtt {
+    fn record_loss(&mut self, lost: bool) {
+        if self.loss_window.len() >= LOSS_WINDOW {
+            self.loss_window.pop_front();
+        }
+        self.loss_window.push_back(lost);
+    }
+
+    fn prune_late_pending(&mut self, now: Instant) {
+        while let Some((_, sent_at)) = self.pending.front().copied() {
+            if now.saturating_duration_since(sent_at) < PING_LATE_TIMEOUT {
+                break;
+            }
+            self.pending.pop_front();
+            self.record_loss(true);
+        }
+    }
+
     fn begin_ping(&mut self, now: Instant) -> u64 {
+        self.prune_late_pending(now);
         self.next_seq = self.next_seq.wrapping_add(1);
         if self.pending.len() >= 8 && self.pending.pop_front().is_some() {
-            self.pings_lost = self.pings_lost.saturating_add(1);
+            self.record_loss(true);
         }
         self.pending.push_back((self.next_seq, now));
         self.next_seq
@@ -654,13 +671,13 @@ impl SessionRtt {
             .pending
             .iter()
             .filter(|(_, sent_at)| now.saturating_duration_since(*sent_at) >= PING_LATE_TIMEOUT)
-            .count() as f64;
-        let lost = self.pings_lost as f64 + late;
-        let received = self.pongs_received as f64;
-        if lost + received == 0.0 {
+            .count();
+        let lost = self.loss_window.iter().filter(|lost| **lost).count() + late;
+        let total = self.loss_window.len() + late;
+        if total == 0 {
             0.0
         } else {
-            (lost / (lost + received)).clamp(0.0, 1.0)
+            (lost as f64 / total as f64).clamp(0.0, 1.0)
         }
     }
 
@@ -671,11 +688,7 @@ impl SessionRtt {
             .position(|(pending_seq, _)| *pending_seq == seq)?;
         let (_, sent_at) = self.pending.remove(index)?;
         let elapsed = now.saturating_duration_since(sent_at);
-        if elapsed >= PING_LATE_TIMEOUT {
-            self.pings_lost = self.pings_lost.saturating_add(1);
-        } else {
-            self.pongs_received = self.pongs_received.saturating_add(1);
-        }
+        self.record_loss(elapsed >= PING_LATE_TIMEOUT);
         let rtt = elapsed.as_secs_f64() * 1000.0;
         let rtt = rtt.clamp(0.0, 5_000.0);
         if self.samples == 0 {
@@ -4236,6 +4249,25 @@ mod session_tests {
         tokio::time::timeout(Duration::from_secs(1), dial_notify.notified())
             .await
             .expect("pointer fallback did not wake dialer");
+    }
+
+    #[test]
+    fn session_rtt_loss_hint_recovers_after_bounded_window() {
+        let start = Instant::now();
+        let mut rtt = SessionRtt::default();
+        let _late = rtt.begin_ping(start);
+        assert!(rtt.loss_hint_at(start + Duration::from_millis(1_200)) > 0.0);
+        for index in 0..32 {
+            let sent = start + Duration::from_millis(1_300 + index * 2_000);
+            let seq = rtt.begin_ping(sent);
+            rtt.sample(seq, sent + Duration::from_millis(10))
+                .expect("pong");
+        }
+        assert_eq!(
+            rtt.loss_hint_at(start + Duration::from_secs(80)),
+            0.0,
+            "one late heartbeat must age out after the bounded window"
+        );
     }
 
     #[test]
