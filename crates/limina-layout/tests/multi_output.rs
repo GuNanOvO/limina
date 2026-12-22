@@ -151,7 +151,7 @@ fn geometric_sync_does_not_skip_an_intermediate_display() {
 }
 
 #[test]
-fn calibration_round_trips_and_is_pruned_with_its_seam() {
+fn calibration_round_trips_and_survives_edge_clear_until_member_removed() {
     let a = peer(1);
     let b = peer(2);
     let mut topology = Topology::empty(a, "a");
@@ -170,18 +170,24 @@ fn calibration_round_trips_and_is_pruned_with_its_seam() {
     topology
         .clear_edge_output(a, a, 0, Side::Top)
         .expect("clear seam");
+    assert!(
+        topology.calibration(&key).is_some(),
+        "historical seam calibration must survive edge changes for later failover"
+    );
+    topology.remove_node(b).expect("remove member");
     assert!(topology.calibrations().is_empty());
 }
 
 #[test]
-fn calibration_for_a_missing_seam_is_rejected() {
+fn calibration_for_missing_seam_between_known_members_is_preserved() {
     let a = peer(1);
     let b = peer(2);
     let mut topology = Topology::empty(a, "a");
     topology.upsert_node(b, "b").expect("b");
     let calibration = calibration(a, b);
-    assert!(matches!(
-        topology.set_calibration(a, calibration),
-        Err(limina_layout::LayoutError::InvalidCalibration)
-    ));
+    let key = calibration.key.clone();
+    topology
+        .set_calibration(a, calibration)
+        .expect("non-static failover calibration is accepted");
+    assert!(topology.calibration(&key).is_some());
 }
