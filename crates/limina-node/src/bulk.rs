@@ -29,6 +29,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, watch};
 
 pub(crate) const BULK_RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+type PromoteResult =
+    Result<(PendingServe, watch::Receiver<Option<u32>>), (&'static str, Option<PendingServe>)>;
 pub(crate) const BULK_RENDEZVOUS_LIMIT: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +102,7 @@ struct PendingServe {
     lane: u8,
     meta: Vec<u8>,
     stream: BulkStream,
+    lz4_allowed: bool,
     expires_at: Instant,
 }
 
@@ -119,6 +123,7 @@ pub(crate) struct BulkUpgrade {
     pub(crate) stream: BulkStream,
     pub(crate) cancel: watch::Receiver<Option<u32>>,
     pub(crate) gate_epoch: u64,
+    pub(crate) lz4_allowed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -203,6 +208,7 @@ impl BulkCoordinator {
         stream: BulkStream,
         gate: &watch::Receiver<ClipboardGateState>,
     ) -> Result<[u8; 16], (RejectKind, &'static str)> {
+        let lz4_allowed = stream.capabilities() & lw::CAP_LZ4_CHUNK != 0;
         if !gate.borrow().open {
             return Err((RejectKind::GateClosed, "clipboard gate is closed"));
         }
@@ -236,6 +242,7 @@ impl BulkCoordinator {
                     lane,
                     meta: meta.clone(),
                     stream,
+                    lz4_allowed,
                     expires_at: Instant::now() + BULK_RENDEZVOUS_TIMEOUT,
                 },
             );
@@ -278,31 +285,28 @@ impl BulkCoordinator {
         .await;
     }
 
-    async fn take_serve(
-        &self,
-        transfer_id: [u8; 16],
-        offer_id: [u8; 16],
-    ) -> Result<PendingServe, &'static str> {
-        let pending = self.lock_pending().remove(&transfer_id);
-        let Some(pending) = pending else {
-            return Err("unknown bulk transfer");
+    fn promote_serve(&self, transfer_id: [u8; 16], offer_id: [u8; 16]) -> PromoteResult {
+        let mut active = self.lock_active();
+        let mut pending = self.lock_pending();
+        let Some(existing) = pending.get(&transfer_id) else {
+            return Err(("unknown bulk transfer", None));
         };
-        if pending.offer_id != offer_id {
-            self.lock_pending().insert(transfer_id, pending);
-            return Err("bulk offer mismatch");
+        if existing.offer_id != offer_id {
+            return Err(("bulk offer mismatch", None));
         }
-        if Instant::now() > pending.expires_at {
-            reject_incoming(
-                pending.stream,
-                pending.lane,
-                &pending.meta,
-                RejectKind::PolicyDenied,
-                "bulk rendezvous timed out",
-            )
-            .await;
-            return Err("bulk rendezvous expired");
+        if active.contains_key(&transfer_id) {
+            return Err(("bulk transfer already exists", None));
         }
-        Ok(pending)
+        if Instant::now() > existing.expires_at {
+            let expired = pending.remove(&transfer_id);
+            return Err(("bulk rendezvous expired", expired));
+        }
+        let Some(pending_entry) = pending.remove(&transfer_id) else {
+            return Err(("unknown bulk transfer", None));
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        active.insert(transfer_id, ActiveBulk { cancel: cancel_tx });
+        Ok((pending_entry, cancel_rx))
     }
 
     fn insert_active(
@@ -336,8 +340,21 @@ impl BulkCoordinator {
         let gate_epoch = gate_state.epoch;
         match role {
             BulkStreamRole::ServeOffer { offer_id } => {
-                let pending = self.take_serve(transfer_id, offer_id).await?;
-                let cancel = self.insert_active(transfer_id)?;
+                let (pending, cancel) = match self.promote_serve(transfer_id, offer_id) {
+                    Ok(value) => value,
+                    Err((message, Some(expired))) => {
+                        reject_incoming(
+                            expired.stream,
+                            expired.lane,
+                            &expired.meta,
+                            RejectKind::PolicyDenied,
+                            "bulk rendezvous timed out",
+                        )
+                        .await;
+                        return Err(message);
+                    }
+                    Err((message, None)) => return Err(message),
+                };
                 Ok(BulkUpgrade {
                     reply: Reply::ok("bulk stream ready", None),
                     transfer_id,
@@ -349,6 +366,7 @@ impl BulkCoordinator {
                     stream: pending.stream,
                     cancel,
                     gate_epoch,
+                    lz4_allowed: pending.lz4_allowed,
                 })
             }
             BulkStreamRole::FetchFromPeer {
@@ -431,6 +449,7 @@ impl BulkCoordinator {
                         lane,
                         meta: meta_cbor,
                     },
+                    lz4_allowed: stream.capabilities() & lw::CAP_LZ4_CHUNK != 0,
                     stream,
                     cancel,
                     gate_epoch,
@@ -440,17 +459,28 @@ impl BulkCoordinator {
     }
 
     pub(crate) async fn cancel_transfer(&self, transfer_id: [u8; 16], code: u32) {
-        let pending = self.lock_pending().remove(&transfer_id);
-        if let Some(pending) = pending {
-            pending.stream.abort(code).await;
-            return;
-        }
-        let sender = self
-            .lock_active()
-            .get(&transfer_id)
-            .map(|entry| entry.cancel.clone());
+        let (sender, pending) = {
+            let active = self.lock_active();
+            let mut pending = self.lock_pending();
+            if let Some(entry) = active.get(&transfer_id) {
+                (Some(entry.cancel.clone()), None)
+            } else {
+                (None, pending.remove(&transfer_id))
+            }
+        };
         if let Some(sender) = sender {
             let _ = sender.send(Some(code));
+            return;
+        }
+        if let Some(pending) = pending {
+            reject_incoming(
+                pending.stream,
+                pending.lane,
+                &pending.meta,
+                RejectKind::NoSubscriber,
+                "local clipboard proxy declined bulk stream",
+            )
+            .await;
         }
     }
 
@@ -734,9 +764,8 @@ async fn copy_exact_data<S: BulkSource, T: BulkSink>(
     Ok(())
 }
 
-async fn read_reply_frame<S: BulkSource, T: BulkSink>(
+async fn read_reply_frame<S: BulkSource>(
     source: &mut S,
-    sink: &mut T,
     cancel: &mut RelayCancel,
 ) -> Result<Vec<u8>, u32> {
     let mut len_buf = [0u8; 2];
@@ -753,7 +782,6 @@ async fn read_reply_frame<S: BulkSource, T: BulkSink>(
     prefix.copy_from_slice(&len_buf);
     let body = frame.get_mut(2..).ok_or(CLOSE_PROTOCOL_VIOLATION)?;
     read_exact_bytes(source, body, cancel).await?;
-    write_bytes(sink, &frame, cancel).await?;
     Ok(frame)
 }
 
@@ -766,19 +794,22 @@ async fn relay_clipboard<S: BulkSource, T: BulkSink>(
 ) -> Result<(), u32> {
     let header =
         lw::ClipboardFetchHeader::decode_meta(meta).map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
-    let frame = read_reply_frame(source, sink, cancel).await?;
+    let frame = read_reply_frame(source, cancel).await?;
     let (reply, rest) =
         lw::decode_clipboard_reply(&frame, &header).map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
     if !rest.is_empty() {
         return Err(CLOSE_PROTOCOL_VIOLATION);
     }
-    if let lw::ClipboardFetchReply::Ok { total_bytes } = reply {
-        if total_bytes > header.max_bytes.min(lw::MAX_CLIPBOARD_STREAM_BYTES) {
+    if let lw::ClipboardFetchReply::Ok { total_bytes } = &reply {
+        if *total_bytes > header.max_bytes.min(lw::MAX_CLIPBOARD_STREAM_BYTES) {
             return Err(CLOSE_PROTOCOL_VIOLATION);
         }
-        if max_bytes != 0 && total_bytes > max_bytes {
+        if max_bytes != 0 && *total_bytes > max_bytes {
             return Err(CLOSE_QUOTA_OR_SPACE);
         }
+    }
+    write_bytes(sink, &frame, cancel).await?;
+    if let lw::ClipboardFetchReply::Ok { total_bytes } = reply {
         let mut hasher = Some(lw::StreamHasher::new(total_bytes));
         copy_exact_data(source, sink, total_bytes, &mut hasher, cancel).await?;
         let mut digest = [0u8; 32];
@@ -797,15 +828,34 @@ async fn relay_bulk<S: BulkSource, T: BulkSink>(
     sink: &mut T,
     meta: &[u8],
     max_bytes: u64,
+    lz4_allowed: bool,
     cancel: &mut RelayCancel,
 ) -> Result<(), u32> {
     let header = lw::BulkFetchHeader::decode_meta(meta).map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
-    let frame = read_reply_frame(source, sink, cancel).await?;
+    let frame = read_reply_frame(source, cancel).await?;
     let (reply, rest) =
         lw::decode_bulk_reply(&frame, &header).map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
     if !rest.is_empty() {
         return Err(CLOSE_PROTOCOL_VIOLATION);
     }
+    if let lw::BulkFetchReply::Ok { total_bytes } = &reply {
+        match header.mode {
+            lw::BulkFetchMode::ManifestOnly => {
+                if max_bytes != 0 && *total_bytes > max_bytes {
+                    return Err(CLOSE_QUOTA_OR_SPACE);
+                }
+            }
+            lw::BulkFetchMode::FileRange { start_offset, .. } => {
+                let expected = total_bytes
+                    .checked_sub(start_offset)
+                    .ok_or(CLOSE_PROTOCOL_VIOLATION)?;
+                if max_bytes != 0 && expected > max_bytes {
+                    return Err(CLOSE_QUOTA_OR_SPACE);
+                }
+            }
+        }
+    }
+    write_bytes(sink, &frame, cancel).await?;
     if let lw::BulkFetchReply::Ok { total_bytes } = reply {
         match header.mode {
             lw::BulkFetchMode::ManifestOnly => {
@@ -818,7 +868,7 @@ async fn relay_bulk<S: BulkSource, T: BulkSink>(
                     .first()
                     .copied()
                     .ok_or(CLOSE_PROTOCOL_VIOLATION)?;
-                if flags & !0x01 != 0 {
+                if flags & !0x01 != 0 || (flags & 0x01 != 0 && !lz4_allowed) {
                     return Err(CLOSE_PROTOCOL_VIOLATION);
                 }
                 let uncompressed_len = read_be_u32(&manifest_head, 1)?;
@@ -878,7 +928,7 @@ async fn relay_bulk<S: BulkSource, T: BulkSink>(
                     let mut head = [0u8; 9];
                     read_exact_bytes(source, &mut head, cancel).await?;
                     let flags = head.get(4).copied().ok_or(CLOSE_PROTOCOL_VIOLATION)?;
-                    if flags & !0x03 != 0 {
+                    if flags & !0x03 != 0 || (flags & 0x01 != 0 && !lz4_allowed) {
                         return Err(CLOSE_PROTOCOL_VIOLATION);
                     }
                     let payload_len = read_be_u32(&head, 0)?;
@@ -910,15 +960,14 @@ async fn relay_bulk<S: BulkSource, T: BulkSink>(
                             .update(&payload)
                             .map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
                     }
-                    write_bytes(sink, &chunk_frame, cancel).await?;
-                    received = received
+                    let next_received = received
                         .checked_add(u64::from(chunk.uncompressed_len))
                         .ok_or(CLOSE_PROTOCOL_VIOLATION)?;
-                    if received > expected {
+                    if next_received > expected {
                         return Err(CLOSE_PROTOCOL_VIOLATION);
                     }
                     if chunk.final_chunk {
-                        if received != expected {
+                        if next_received != expected {
                             return Err(CLOSE_PROTOCOL_VIOLATION);
                         }
                         if let Some(hasher) = hasher.take() {
@@ -927,6 +976,10 @@ async fn relay_bulk<S: BulkSource, T: BulkSink>(
                                 .verify(&digest)
                                 .map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
                         }
+                    }
+                    write_bytes(sink, &chunk_frame, cancel).await?;
+                    received = next_received;
+                    if chunk.final_chunk {
                         break;
                     }
                 }
@@ -942,11 +995,12 @@ async fn relay_response<S: BulkSource, T: BulkSink>(
     lane: u8,
     meta: &[u8],
     max_bytes: u64,
+    lz4_allowed: bool,
     cancel: &mut RelayCancel,
 ) -> Result<(), u32> {
     match lane {
         3 => relay_clipboard(source, sink, meta, max_bytes, cancel).await,
-        4 => relay_bulk(source, sink, meta, max_bytes, cancel).await,
+        4 => relay_bulk(source, sink, meta, max_bytes, lz4_allowed, cancel).await,
         _ => Err(CLOSE_PROTOCOL_VIOLATION),
     }
 }
@@ -965,6 +1019,7 @@ pub(crate) async fn run_upgrade(
         stream,
         cancel,
         gate_epoch,
+        lz4_allowed,
         ..
     } = upgrade;
     let gate_now = *gate.borrow();
@@ -990,6 +1045,7 @@ pub(crate) async fn run_upgrade(
                 lane,
                 &meta,
                 max_bytes,
+                lz4_allowed,
                 &mut relay_cancel,
             )
             .await
@@ -1003,6 +1059,7 @@ pub(crate) async fn run_upgrade(
                 lane,
                 &meta,
                 max_bytes,
+                lz4_allowed,
                 &mut relay_cancel,
             )
             .await
@@ -1660,12 +1717,13 @@ mod tests {
             total: 0,
             max_write: 0,
         };
-        relay_bulk(&mut source, &mut sink, &meta, 0, &mut cancel)
+        relay_bulk(&mut source, &mut sink, &meta, 0, false, &mut cancel)
             .await
             .expect("valid file range");
         assert_eq!(sink.total, u64::try_from(stream.len()).expect("len"));
 
         let mut corrupted = stream.clone();
+        let corrupted_len = corrupted.len();
         let last = corrupted.len().saturating_sub(1);
         if let Some(slot) = corrupted.get_mut(last) {
             *slot ^= 0x80;
@@ -1678,10 +1736,14 @@ mod tests {
             total: 0,
             max_write: 0,
         };
-        let error = relay_bulk(&mut source, &mut sink, &meta, 0, &mut cancel)
+        let error = relay_bulk(&mut source, &mut sink, &meta, 0, false, &mut cancel)
             .await
             .expect_err("tampered digest must fail");
         assert_eq!(error, CLOSE_PROTOCOL_VIOLATION);
+        assert!(
+            sink.total < u64::try_from(corrupted_len).expect("len"),
+            "tampered final chunk must not be forwarded"
+        );
 
         let mut truncated = stream;
         truncated.pop();
@@ -1693,10 +1755,65 @@ mod tests {
             total: 0,
             max_write: 0,
         };
-        let error = relay_bulk(&mut source, &mut sink, &meta, 0, &mut cancel)
+        let error = relay_bulk(&mut source, &mut sink, &meta, 0, false, &mut cancel)
             .await
             .expect_err("truncated final chunk must fail");
         assert_eq!(error, CLOSE_PROTOCOL_VIOLATION);
+    }
+
+    #[tokio::test]
+    async fn compressed_lane4_requires_lz4_capability() {
+        let data = vec![0x33u8; 4096];
+        let digest = lw::blake3_digest(&data);
+        let offer_id = [0x9a; 16];
+        let header = lw::BulkFetchHeader {
+            offer_id,
+            mode: lw::BulkFetchMode::FileRange {
+                file_index: 0,
+                start_offset: 0,
+            },
+        };
+        let meta = header.encode_meta().expect("meta");
+        let reply = lw::encode_bulk_reply(
+            &lw::BulkFetchReply::Ok {
+                total_bytes: u64::try_from(data.len()).expect("len"),
+            },
+            &header,
+        )
+        .expect("reply");
+        let chunk = lw::FileRangeChunk::from_data(&data, true, Some(digest), true)
+            .expect("compressed chunk");
+        let mut stream = reply;
+        stream.extend_from_slice(&lw::encode_file_range_chunk(&chunk).expect("frame"));
+        let (_cancel_tx, cancel_rx) = watch::channel(None);
+        let (_gate_tx, gate_rx) = watch::channel(ClipboardGateState::opened());
+        let mut cancel = RelayCancel {
+            cancel: cancel_rx,
+            gate: gate_rx,
+        };
+        let mut source = BytesSource {
+            bytes: stream.clone(),
+            pos: 0,
+        };
+        let mut sink = CountingSink {
+            total: 0,
+            max_write: 0,
+        };
+        let error = relay_bulk(&mut source, &mut sink, &meta, 0, false, &mut cancel)
+            .await
+            .expect_err("compressed chunk without capability must fail");
+        assert_eq!(error, CLOSE_PROTOCOL_VIOLATION);
+        let mut source = BytesSource {
+            bytes: stream,
+            pos: 0,
+        };
+        let mut sink = CountingSink {
+            total: 0,
+            max_write: 0,
+        };
+        relay_bulk(&mut source, &mut sink, &meta, 0, true, &mut cancel)
+            .await
+            .expect("compressed chunk with capability");
     }
 
     #[tokio::test]
@@ -1732,7 +1849,7 @@ mod tests {
             cancel: cancel_rx,
             gate: gate_rx,
         };
-        let error = relay_bulk(&mut source, &mut sink, &meta, 0, &mut cancel)
+        let error = relay_bulk(&mut source, &mut sink, &meta, 0, false, &mut cancel)
             .await
             .expect_err("offer mismatch must fail");
         assert_eq!(error, CLOSE_PROTOCOL_VIOLATION);
@@ -1799,6 +1916,7 @@ mod tests {
             clipboard_tx,
             clipboard_gate: gate_rx,
             bulk,
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let task = tokio::spawn(crate::control::handle_control(
             connection,
@@ -2003,9 +2121,16 @@ mod tests {
             gate: gate_rx,
         };
         let started = Instant::now();
-        relay_bulk(&mut source, &mut sink, &meta, TRANSFER_BYTES, &mut cancel)
-            .await
-            .expect("500 MiB relay");
+        relay_bulk(
+            &mut source,
+            &mut sink,
+            &meta,
+            TRANSFER_BYTES,
+            false,
+            &mut cancel,
+        )
+        .await
+        .expect("500 MiB relay");
         let expected = u64::try_from(reply.len()).expect("reply len")
             + chunks * (9 + u64::try_from(chunk_size).expect("chunk size u64"))
             + 32;
@@ -2118,14 +2243,17 @@ mod tests {
                 .await
                 .is_err()
         );
-        let mut buf = [0u8; 8];
-        let read = tokio::time::timeout(Duration::from_millis(500), a_stream.read(&mut buf))
-            .await
-            .expect("remote abort timeout");
-        assert!(
-            read.is_err() || matches!(read, Ok(None)),
-            "stream remained open: {read:?}"
-        );
+        let raw = read_stream_to_end(&a_stream).await;
+        let (decoded, rest) =
+            lw::decode_clipboard_reply(&raw, &header).expect("decode decline reply");
+        assert!(rest.is_empty());
+        assert!(matches!(
+            decoded,
+            lw::ClipboardFetchReply::Rejected {
+                code: lw::ClipboardRejectCode::NoSubscriber,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -2208,5 +2336,76 @@ mod tests {
             .await
             .expect("read response");
         assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn clipboard_relay_rejects_tampered_digest_without_finishing_sink() {
+        struct TrackingSink {
+            total: u64,
+            finished: bool,
+        }
+        impl BulkSink for TrackingSink {
+            async fn write_all_bytes(&mut self, bytes: &[u8]) -> Result<(), u32> {
+                self.total = self
+                    .total
+                    .checked_add(u64::try_from(bytes.len()).map_err(|_| CLOSE_PROTOCOL_VIOLATION)?)
+                    .ok_or(CLOSE_PROTOCOL_VIOLATION)?;
+                Ok(())
+            }
+            async fn finish(&mut self) -> Result<(), u32> {
+                self.finished = true;
+                Ok(())
+            }
+        }
+        let header = lw::ClipboardFetchHeader {
+            offer_id: [0x9b; 16],
+            requested_mime: "text/plain".to_owned(),
+            max_bytes: 1024,
+            prefetch: false,
+        };
+        let meta = header.encode_meta().expect("meta");
+        let data = b"clipboard payload bytes";
+        let reply = lw::encode_clipboard_reply(
+            &lw::ClipboardFetchReply::Ok {
+                total_bytes: u64::try_from(data.len()).expect("len"),
+            },
+            &header,
+        )
+        .expect("reply");
+        let mut stream = reply.clone();
+        stream.extend_from_slice(data);
+        let digest = lw::blake3_digest(data);
+        let digest_offset = stream.len();
+        stream.extend_from_slice(&digest);
+        if let Some(byte) = stream.get_mut(digest_offset) {
+            *byte ^= 0x80;
+        }
+        let (_cancel_tx, cancel_rx) = watch::channel(None);
+        let (_gate_tx, gate_rx) = watch::channel(ClipboardGateState::opened());
+        let mut cancel = RelayCancel {
+            cancel: cancel_rx,
+            gate: gate_rx,
+        };
+        let mut source = BytesSource {
+            bytes: stream.clone(),
+            pos: 0,
+        };
+        let mut sink = TrackingSink {
+            total: 0,
+            finished: false,
+        };
+        let error = relay_response(&mut source, &mut sink, 3, &meta, 1024, false, &mut cancel)
+            .await
+            .expect_err("tampered clipboard digest must fail");
+        assert_eq!(error, CLOSE_PROTOCOL_VIOLATION);
+        assert!(
+            !sink.finished,
+            "tampered stream must not finish the local sink"
+        );
+        assert_eq!(
+            sink.total,
+            u64::try_from(reply.len() + data.len()).expect("forwarded len"),
+            "only reply and payload may be forwarded before digest verification"
+        );
     }
 }

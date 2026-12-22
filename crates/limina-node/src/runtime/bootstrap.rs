@@ -494,6 +494,9 @@ pub(super) async fn run_inner(
     let (clipboard_gate_tx, clipboard_gate_rx) =
         tokio::sync::watch::channel(crate::bulk::ClipboardGateState::closed());
     let bulk = Arc::new(crate::bulk::BulkCoordinator::new(Some(mesh.clone())));
+    let shutdown_flag = shutdown
+        .clone()
+        .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let mut peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)> = HashMap::new();
     let initial_outputs_revision = 1u64;
     {
@@ -548,6 +551,7 @@ pub(super) async fn run_inner(
             clipboard_tx: clipboard_tx.clone(),
             clipboard_gate: clipboard_gate_rx.clone(),
             bulk: bulk.clone(),
+            shutdown: shutdown_flag.clone(),
         },
         audit,
     ));
@@ -780,7 +784,7 @@ pub(super) async fn run_inner(
         ),
         calibration: calibration::CalibrationCoordinator::default(),
         shutdown_requested: false,
-        shutdown,
+        shutdown: Some(shutdown_flag),
         drained,
         settings_path,
         settings,

@@ -157,9 +157,12 @@ impl ClipboardCoordinator {
     }
 
     pub(super) fn open_gate(&mut self) {
-        if self.gate_closed {
+        let state_open = self.gate.borrow().open;
+        if self.gate_closed || !state_open {
             self.gate_closed = false;
-            self.gate.send_modify(ClipboardGateState::open);
+            if !state_open {
+                self.gate.send_modify(ClipboardGateState::open);
+            }
         }
     }
 
@@ -229,7 +232,7 @@ impl ClipboardCoordinator {
         if !self.enabled {
             return None;
         }
-        self.gate_closed = false;
+        self.open_gate();
         if !message.validate() {
             let transfer_id = message.transfer_id();
             self.drop_owned_transfer(transfer_id, self.local);
@@ -309,7 +312,7 @@ impl ClipboardCoordinator {
         if !self.enabled {
             return None;
         }
-        self.gate_closed = false;
+        self.open_gate();
         if !message.validate() {
             let transfer_id = message.transfer_id();
             self.drop_owned_transfer(transfer_id, peer);
@@ -688,5 +691,31 @@ mod tests {
                 .is_some(),
             "gate clear must reset dedupe windows"
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_local_and_remote_publish_open_gate_state() {
+        let (mut coordinator, _dir, _mesh_rx) = test_coordinator().await;
+        let mut gate_rx = coordinator.gate.subscribe();
+        coordinator.close_for_gate();
+        let _ = gate_rx.borrow_and_update();
+        assert!(!gate_rx.borrow().open);
+        let local = coordinator.local;
+        let offer = clipboard_offer([0x73; 16], local, ClipboardKind::Text, [0x5b; 32]);
+        assert!(coordinator.prepare_local(offer, Instant::now()).is_some());
+        assert!(gate_rx.has_changed().unwrap_or(false));
+        assert!(gate_rx.borrow_and_update().open);
+
+        coordinator.close_for_gate();
+        let _ = gate_rx.borrow_and_update();
+        let peer = PeerId([0x74; 16]);
+        let remote = clipboard_offer([0x75; 16], peer, ClipboardKind::Text, [0x5c; 32]);
+        assert!(
+            coordinator
+                .process_remote(peer, remote, Instant::now())
+                .is_some()
+        );
+        assert!(gate_rx.has_changed().unwrap_or(false));
+        assert!(gate_rx.borrow_and_update().open);
     }
 }

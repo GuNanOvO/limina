@@ -1176,7 +1176,7 @@ mod tests {
         first.pairing_active = true;
         first.pairing_expires_in_secs = Some(30);
         let mut second =
-            limina_discovery::Announcement::node(peer(3), "tablet", 29381).with_pair_port(7383);
+            limina_discovery::Announcement::node(peer(3), "tablet", 29381).with_pair_port(29384);
         second.pairing_active = true;
         second.pairing_expires_in_secs = Some(30);
         let peers = vec![
@@ -1210,7 +1210,7 @@ mod tests {
             choose_pairing_candidate(&candidates, Some("2"))
                 .expect("second")
                 .address,
-            "192.0.2.21:7383".parse().unwrap()
+            "192.0.2.21:29384".parse().unwrap()
         );
         assert!(choose_pairing_candidate(&candidates, Some("3")).is_err());
         assert!(pairing_candidates(&[]).is_empty());

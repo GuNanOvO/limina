@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -80,6 +81,7 @@ pub(crate) struct ControlDeps {
     pub(crate) clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
     pub(crate) clipboard_gate: watch::Receiver<ClipboardGateState>,
     pub(crate) bulk: Arc<BulkCoordinator>,
+    pub(crate) shutdown: Arc<AtomicBool>,
 }
 
 /// Overrides the executable allowlist for development and integration tests.
@@ -415,6 +417,7 @@ pub(crate) async fn handle_control(
                     deps.clipboard_tx.clone(),
                     deps.clipboard_gate.clone(),
                     deps.bulk.clone(),
+                    deps.shutdown.clone(),
                 )
                 .await;
             }

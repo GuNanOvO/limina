@@ -106,7 +106,7 @@ fn peer_error_label(error: &limina_proto::LastPeerError) -> String {
     use limina_proto::PeerErrorCode;
     let reason = match error.code {
         PeerErrorCode::VersionMismatch => {
-            "mesh version mismatch; update both nodes to compatible versions"
+            "protocol version mismatch; update both nodes to compatible versions"
         }
         PeerErrorCode::NetworkMismatch => {
             "network mismatch; both devices must be on the same active network"
@@ -200,7 +200,7 @@ fn print_daemon_status(status: Option<&Status>) {
                 .input_latency_p99_ms
                 .map_or_else(|| "none".to_owned(), |value| format!("{value} ms"));
             println!(
-                "input receipt:      p50 {p50} ms / p99 {p99} ({} samples; source→target keyboard/button receipt before helper apply; pointer/UDP excluded)",
+                "input receipt:      p50 {p50} ms / p99 {p99} ({} samples; source→target keyboard/button receipt before helper apply; Lane 0 pointer excluded)",
                 status.input_latency_samples
             );
         }

@@ -651,6 +651,7 @@ mod tests {
             clipboard_tx,
             clipboard_gate: clipboard_gate_rx,
             bulk: test.context.bulk.clone(),
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let handler = tokio::spawn(crate::control::handle_control(
             connection,

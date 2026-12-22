@@ -58,6 +58,7 @@ pub(super) async fn clipboard_subscription(
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
     mut gate: tokio::sync::watch::Receiver<ClipboardGateState>,
     bulk: Arc<crate::bulk::BulkCoordinator>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
     let mut rx = clipboard_tx.subscribe();
     let mut bulk_rx = bulk.subscribe();
@@ -67,6 +68,8 @@ pub(super) async fn clipboard_subscription(
     let (mut reader, mut write) = connection.into_split();
     let mut pending_offers: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
     let mut discard = String::new();
+    let mut shutdown_tick = tokio::time::interval(Duration::from_millis(50));
+    shutdown_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
@@ -97,6 +100,33 @@ pub(super) async fn clipboard_subscription(
                     Err(_) => return Ok(()),
                 }
             }
+            _ = shutdown_tick.tick() => {
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = write.write_json_line(&ClipboardEvent::Shutdown).await;
+                    return Ok(());
+                }
+            }
+            notice = bulk_rx.recv() => {
+                let gate_open = gate.borrow().open;
+                match notice {
+                    Ok(notice) if gate_open => {
+                        write
+                            .write_json_line(&ClipboardEvent::BulkServeRequest {
+                                transfer_id: notice.transfer_id,
+                                peer_id: notice.peer_id,
+                                offer_id: notice.offer_id,
+                                lane: notice.lane,
+                                meta_cbor: notice.meta_cbor,
+                            })
+                            .await?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "bulk serve subscriber lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    Ok(_) => {}
+                }
+            }
             event = rx.recv() => {
                 let gate_open = gate.borrow().open;
                 match event {
@@ -119,27 +149,6 @@ pub(super) async fn clipboard_subscription(
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "clipboard subscriber lagged");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                    Ok(_) => {}
-                }
-            }
-            notice = bulk_rx.recv() => {
-                let gate_open = gate.borrow().open;
-                match notice {
-                    Ok(notice) if gate_open => {
-                        write
-                            .write_json_line(&ClipboardEvent::BulkServeRequest {
-                                transfer_id: notice.transfer_id,
-                                peer_id: notice.peer_id,
-                                offer_id: notice.offer_id,
-                                lane: notice.lane,
-                                meta_cbor: notice.meta_cbor,
-                            })
-                            .await?;
-                    }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "bulk serve subscriber lagged");
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     Ok(_) => {}
@@ -184,6 +193,7 @@ mod tests {
             tx.clone(),
             gate_rx,
             bulk,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ));
         let mut client = client;
         let mut ack = String::new();
@@ -284,6 +294,7 @@ mod tests {
             tx,
             gate_rx,
             bulk.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ));
         let mut client = client;
         let mut ack = String::new();
@@ -308,5 +319,45 @@ mod tests {
             } if transfer_id == [0x11; 16] && offer_id == [0x33; 16]
         ));
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn clipboard_subscription_emits_shutdown_event() {
+        use limina_ipc::ClipboardEvent;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = crate::control::test_control_path(dir.path());
+        let mut listener = crate::control::bind_test_control(&socket)
+            .await
+            .expect("bind control");
+        let client = crate::control::connect_test_control(&socket)
+            .await
+            .expect("connect control");
+        let connection = listener.accept().await.expect("accept control");
+        let (tx, _rx) = tokio::sync::broadcast::channel::<ClipboardMessage>(16);
+        let (_gate_tx, gate_rx) = tokio::sync::watch::channel(ClipboardGateState::opened());
+        let bulk = Arc::new(crate::bulk::BulkCoordinator::new(None));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(clipboard_subscription(
+            connection,
+            tx,
+            gate_rx,
+            bulk,
+            shutdown.clone(),
+        ));
+        let mut client = client;
+        let mut ack = String::new();
+        assert!(client.read_line(&mut ack).await.expect("read ack") > 0);
+        shutdown.store(true, Ordering::Release);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_line(&mut line))
+            .await
+            .expect("shutdown event timeout")
+            .expect("shutdown line");
+        let event: ClipboardEvent = serde_json::from_str(line.trim()).expect("event json");
+        assert_eq!(event, ClipboardEvent::Shutdown);
+        task.await
+            .expect("subscription task")
+            .expect("subscription result");
     }
 }

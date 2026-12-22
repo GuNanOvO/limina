@@ -1838,7 +1838,15 @@ async fn subscribe_once(
                     return Ok(false);
                 }
             }
-            ClipboardEvent::BulkServeRequest { .. } => {}
+            ClipboardEvent::BulkServeRequest { transfer_id, .. } => {
+                if let Ok(mut control) = control_client(socket, CONTROL_IO_TIMEOUT).await {
+                    let _ = with_timeout(
+                        CONTROL_IO_TIMEOUT,
+                        control.write_json_line(&Command::CancelTransfer { transfer_id }),
+                    )
+                    .await;
+                }
+            }
             ClipboardEvent::Shutdown => return Ok(true),
         }
     }

@@ -78,10 +78,8 @@ pub struct Announcement {
     pub peer_id: PeerId,
     pub name: String,
     pub port: u16,
-    #[serde(default = "default_pair_port")]
     pub pair_port: u16,
     /// True only while this node is actively showing a one-time pairing code.
-    #[serde(default)]
     pub pairing_active: bool,
     /// Random public token published only while a pairing code is displayed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,10 +95,6 @@ pub struct Announcement {
     pub network_name: Option<String>,
 }
 
-fn default_pair_port() -> u16 {
-    DEFAULT_PAIR_PORT
-}
-
 impl Announcement {
     pub fn new(peer_id: PeerId, name: impl Into<String>, port: u16) -> Self {
         Self {
@@ -108,7 +102,7 @@ impl Announcement {
             peer_id,
             name: name.into(),
             port,
-            pair_port: default_pair_port(),
+            pair_port: DEFAULT_PAIR_PORT,
             pairing_active: false,
             pairing_session_id: None,
             pairing_expires_in_secs: None,
@@ -1389,15 +1383,15 @@ mod tests {
         );
 
         let mut other_port = announcement;
-        other_port.pair_port = 7383;
+        other_port.pair_port = 29384;
         push_discovered(&mut peers, other_port, real);
         assert_eq!(peers.len(), 3, "pair_port is part of the dedupe key");
     }
 
     #[test]
-    fn pairing_announcement_fields_round_trip_and_legacy_defaults() {
+    fn pairing_announcement_fields_round_trip() {
         let mut announcement =
-            Announcement::node(PeerId([0x56; 16]), "node", 29381).with_pair_port(7390);
+            Announcement::node(PeerId([0x56; 16]), "node", 29381).with_pair_port(29384);
         announcement.pairing_active = true;
         announcement.pairing_session_id = Some("0123456789abcdef0123456789abcdef".to_owned());
         announcement.pairing_expires_in_secs = Some(120);
@@ -1413,17 +1407,16 @@ mod tests {
         let parsed: Announcement = serde_json::from_value(value.clone()).expect("deserialize");
         assert_eq!(parsed, announcement);
 
-        let mut legacy = value.clone();
-        let object = legacy.as_object_mut().expect("announcement object");
-        object.remove("pairing_active");
-        object.remove("pairing_session_id");
-        object.remove("pairing_expires_in_secs");
-        object.remove("pair_port");
-        let parsed: Announcement = serde_json::from_value(legacy).expect("legacy decode");
-        assert!(!parsed.pairing_active);
-        assert_eq!(parsed.pairing_session_id, None);
-        assert_eq!(parsed.pairing_expires_in_secs, None);
-        assert_eq!(parsed.pair_port, default_pair_port());
+        let mut missing_pair_port = value.clone();
+        if let Some(object) = missing_pair_port.as_object_mut() {
+            object.remove("pair_port");
+        }
+        assert!(serde_json::from_value::<Announcement>(missing_pair_port).is_err());
+        let mut missing_pairing_active = value.clone();
+        if let Some(object) = missing_pairing_active.as_object_mut() {
+            object.remove("pairing_active");
+        }
+        assert!(serde_json::from_value::<Announcement>(missing_pairing_active).is_err());
 
         let mut bad = announcement.clone();
         bad.pairing_session_id = Some("0".repeat(31));
@@ -1431,6 +1424,10 @@ mod tests {
         let mut bad = announcement.clone();
         bad.pair_port = 0;
         assert!(!bad.valid());
+        let mut inactive_ephemeral = announcement.clone();
+        inactive_ephemeral.pairing_active = false;
+        inactive_ephemeral.pair_port = 0;
+        assert!(inactive_ephemeral.valid());
         let mut active_without_token = announcement;
         active_without_token.pairing_session_id = None;
         assert!(active_without_token.valid());
@@ -1498,7 +1495,7 @@ mod tests {
     #[tokio::test]
     async fn discovery_ports_and_shared_bind_are_stable() {
         assert_eq!(DISCOVERY_PORT, 29383);
-        assert_eq!(default_pair_port(), 29382);
+        assert_eq!(DEFAULT_PAIR_PORT, 29382);
         let first = bind(0).await.expect("first shared bind");
         let address = first.local_addr().expect("first addr");
         let second = bind_udp(address)

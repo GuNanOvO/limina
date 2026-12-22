@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use limina_ipc::{ClipboardEvent, Reply};
+use limina_ipc::{ClipboardEvent, Command, Reply};
 use limina_proto::ClipboardMessage;
 use smithay_client_toolkit::reexports::calloop;
 use smithay_client_toolkit::reexports::calloop::channel::Event as ChannelEvent;
@@ -346,7 +346,9 @@ fn subscribe_once(
                         }
                         enqueue_remote(tx, message, stop)?;
                     }
-                    ClipboardEvent::BulkServeRequest { .. } => {}
+                    ClipboardEvent::BulkServeRequest { transfer_id, .. } => {
+                        let _ = decline_bulk_request(socket, transfer_id);
+                    }
                     ClipboardEvent::Shutdown => return Ok(true),
                 }
                 if stop.load(Ordering::Relaxed) {
@@ -358,6 +360,20 @@ fn subscribe_once(
             Err(err) => return Err(err),
         }
     }
+}
+
+fn decline_bulk_request(socket: &Path, transfer_id: [u8; 16]) -> io::Result<()> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_write_timeout(Some(DAEMON_TIMEOUT))?;
+    stream.set_read_timeout(Some(DAEMON_TIMEOUT))?;
+    let mut pending = Vec::new();
+    handshake(&mut stream, &mut pending)?;
+    let mut frame =
+        serde_json::to_vec(&Command::CancelTransfer { transfer_id }).map_err(io::Error::other)?;
+    frame.push(b'\n');
+    stream.write_all(&frame)?;
+    let _ = read_control_line(&mut stream, &mut pending, MAX_CONTROL_LINE)?;
+    Ok(())
 }
 
 fn enqueue_remote(
