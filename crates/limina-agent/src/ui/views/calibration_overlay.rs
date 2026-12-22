@@ -1587,14 +1587,36 @@ fn active_pointer_layouts(
     Vec<limina_proto::TopologyEdge>,
     HashMap<limina_proto::PeerId, Vec<limina_proto::OutputAnnounce>>,
 ) {
-    let edges = model
-        .server
-        .status
-        .topology
-        .clone()
-        .and_then(|announce| limina_layout::Topology::from_announcement(announce).ok())
-        .map(|topology| topology.edges().to_vec())
-        .unwrap_or_default();
+    let mut edges = Vec::new();
+    if let Some(session) = model.server.status.calibration_session.as_ref() {
+        for draft in &session.drafts {
+            let key = &draft.seam_key;
+            edges.push(limina_proto::TopologyEdge {
+                from: key.first.peer,
+                from_output: key.first.output,
+                side: key.first.side,
+                to: key.second.peer,
+                to_output: key.second.output,
+            });
+            edges.push(limina_proto::TopologyEdge {
+                from: key.second.peer,
+                from_output: key.second.output,
+                side: key.second.side,
+                to: key.first.peer,
+                to_output: key.first.output,
+            });
+        }
+    }
+    edges.sort_by_key(|edge| {
+        (
+            edge.from.0,
+            edge.from_output,
+            edge.side as u8,
+            edge.to.0,
+            edge.to_output,
+        )
+    });
+    edges.dedup();
     let mut layouts = HashMap::new();
     if let Some(local) = parse_peer_id(&model.server.status.local_peer_id)
         && let Some(layout) = model.server.status.layout.as_ref()
@@ -2214,6 +2236,71 @@ mod tests {
             pointer: None,
         });
         model
+    }
+
+    #[test]
+    fn active_pointer_layouts_follow_offline_failover_draft_seam() {
+        let local = limina_proto::PeerId([1; 16]);
+        let remote = limina_proto::PeerId([3; 16]);
+        let seam_ac = limina_layout::SeamKey::new(
+            limina_layout::SeamEnd {
+                peer: local,
+                output: 0,
+                side: limina_proto::Side::Right,
+            },
+            limina_layout::SeamEnd {
+                peer: remote,
+                output: 0,
+                side: limina_proto::Side::Left,
+            },
+        );
+        let mut model = Model::default();
+        model.server.status.local_peer_id = peer_hex(local);
+        model.server.status.active_network = Some("net".to_owned());
+        model.server.status.layout = Some(limina_proto::LayoutAnnounce {
+            revision: 1,
+            outputs: vec![output(0, 0, 800, 600)],
+            edges: Vec::new(),
+        });
+        model.server.status.peer_outputs = vec![PeerOutputs {
+            peer_id: peer_hex(remote),
+            revision: 1,
+            outputs: vec![output(0, 0, 800, 600)],
+        }];
+        model.server.status.calibration_session = Some(CalibrationSessionView {
+            session_id: 9,
+            opened_by: peer_hex(local),
+            network: "net".to_owned(),
+            drafts: vec![CalibrationSeamDraftView {
+                seam_key: seam_ac.clone(),
+                u0: 0,
+                u1: 1000,
+                v0: 0,
+                v1: 1000,
+                seq: 0,
+            }],
+            pointer: None,
+        });
+        let (edges, layouts) = active_pointer_layouts(&model);
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge.from == local && edge.to == remote),
+            "session drafts must drive active overlay pointer edges"
+        );
+        let drafts = effective_ray_drafts(&model);
+        assert!(drafts.contains_key(&seam_ac));
+        let active = limina_layout::ActivePointer {
+            owner_peer: local,
+            owner_output: 0,
+            x_norm: 500,
+            y_norm: 500,
+        };
+        let rays = limina_layout::screen_rays(&edges, &drafts, &layouts, &active, remote, 0);
+        assert!(
+            !rays.horizontal.is_empty() || !rays.vertical.is_empty(),
+            "offline failover draft must produce cross-screen rays"
+        );
     }
 
     fn session_draft(model: &Model) -> CalibrationSeamDraftView {

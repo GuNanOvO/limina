@@ -76,13 +76,22 @@ pub(super) fn merge_undo_topology(
         .filter(|edge| current_peers.contains(&edge.from) && current_peers.contains(&edge.to))
         .cloned()
         .collect();
+    let alignments = previous
+        .alignments
+        .iter()
+        .filter(|calibration| {
+            current_peers.contains(&calibration.key.first.peer)
+                && current_peers.contains(&calibration.key.second.peer)
+        })
+        .cloned()
+        .collect();
     limina_proto::TopologyAnnounce {
         revision: current.revision.saturating_add(1),
         author: current.author,
         nodes,
         edges,
         aligned: previous.aligned,
-        alignments: previous.alignments.clone(),
+        alignments,
     }
 }
 
@@ -183,22 +192,22 @@ mod tests {
                 first: OutputFingerprint {
                     x: 0,
                     y: 0,
-                    width: 100,
-                    height: 100,
+                    width: 1000,
+                    height: 1000,
                     scale_milli: 1000,
                 },
                 second: OutputFingerprint {
                     x: 0,
                     y: 0,
-                    width: 100,
-                    height: 100,
+                    width: 1000,
+                    height: 1000,
                     scale_milli: 1000,
                 },
             },
-            u0: 0.0,
-            u1: 50.0,
-            v0: 0.0,
-            v1: 50.0,
+            u0: 100.0,
+            u1: 900.0,
+            v0: 100.0,
+            v1: 900.0,
         }
     }
 
@@ -234,7 +243,20 @@ mod tests {
         );
         previous.aligned = true;
         let calibration = calibration();
-        previous.alignments = vec![calibration.clone()];
+        let mut removed_endpoint = calibration.clone();
+        removed_endpoint.key = SeamKey {
+            first: SeamEnd {
+                peer: second,
+                output: 0,
+                side: Side::Right,
+            },
+            second: SeamEnd {
+                peer: absent,
+                output: 0,
+                side: Side::Left,
+            },
+        };
+        previous.alignments = vec![calibration.clone(), removed_endpoint];
 
         let merged = merge_undo_topology(&current, &previous);
         assert_eq!(merged.revision, 6);
@@ -257,6 +279,53 @@ mod tests {
                 edge(second, Side::Right, third)
             ]
         );
+    }
+
+    #[test]
+    fn merge_undo_topology_removed_member_calibration_stays_valid() {
+        let first = peer(1);
+        let second = peer(2);
+        let absent = peer(4);
+        let current = announce(
+            5,
+            first,
+            vec![node(first, 0, 0), node(second, 100, 0)],
+            vec![
+                edge(first, Side::Right, second),
+                edge(second, Side::Left, first),
+            ],
+        );
+        let mut previous = announce(
+            4,
+            second,
+            vec![
+                node(first, 0, 0),
+                node(second, 100, 0),
+                node(absent, 200, 0),
+            ],
+            vec![
+                edge(first, Side::Right, second),
+                edge(second, Side::Left, first),
+            ],
+        );
+        let kept = calibration();
+        let mut removed = calibration();
+        removed.key = SeamKey {
+            first: SeamEnd {
+                peer: second,
+                output: 0,
+                side: Side::Right,
+            },
+            second: SeamEnd {
+                peer: absent,
+                output: 0,
+                side: Side::Left,
+            },
+        };
+        previous.alignments = vec![kept.clone(), removed];
+        let merged = merge_undo_topology(&current, &previous);
+        assert_eq!(merged.alignments, [kept]);
+        limina_layout::Topology::from_announcement(merged).expect("merged topology validates");
     }
 
     #[test]
