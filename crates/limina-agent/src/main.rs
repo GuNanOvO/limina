@@ -23,6 +23,7 @@ use egui_winit::winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     window::{Window, WindowId},
 };
+use glow::HasContext as _;
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder};
 use glutin::display::GetGlDisplay as _;
@@ -1580,10 +1581,19 @@ impl WinitApp {
             .with_transparent(true);
         let window_attributes =
             egui_winit::create_winit_window_attributes(&self.egui_ctx, viewport_builder.clone());
+        // Windows WGL must request hardware acceleration explicitly and must
+        // not request WGL_TRANSPARENT_ARB: on Intel Arc drivers the latter
+        // selects a software OpenGL 1.1 pixel format even though the desktop
+        // exposes OpenGL 4.6. Alpha bits still come from the ConfigTemplate
+        // default, so DWM-composited transparent windows keep working.
         let config_template = ConfigTemplateBuilder::new()
-            .prefer_hardware_accelerated(None)
             .with_depth_size(0)
-            .with_stencil_size(0)
+            .with_stencil_size(0);
+        #[cfg(windows)]
+        let config_template = config_template.prefer_hardware_accelerated(Some(true));
+        #[cfg(not(windows))]
+        let config_template = config_template
+            .prefer_hardware_accelerated(None)
             .with_transparency(true);
         let display_builder = glutin_winit::DisplayBuilder::new()
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
@@ -1666,6 +1676,21 @@ impl WinitApp {
                 loader_display.get_proc_address(symbol) as *const _
             })
         });
+        // SAFETY: `context` is current on this thread and glow only queries
+        // the live GL state.
+        let (gl_version, gl_renderer, gl_vendor) = unsafe {
+            (
+                glow_context.get_parameter_string(glow::VERSION),
+                glow_context.get_parameter_string(glow::RENDERER),
+                glow_context.get_parameter_string(glow::VENDOR),
+            )
+        };
+        tracing::info!(
+            %gl_version,
+            %gl_renderer,
+            %gl_vendor,
+            "OpenGL context ready"
+        );
         let painter = egui_glow::Painter::new(glow_context, "", None, true)
             .map_err(|err| format!("OpenGL painter setup failed: {err}"))?;
         let max_texture_side = painter.max_texture_side();
