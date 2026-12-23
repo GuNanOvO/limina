@@ -959,17 +959,30 @@ mod winsock {
         SIO_UDP_CONNRESET, SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, WSAIoctl, setsockopt,
     };
 
+    const OPTION_BYTES: usize = size_of::<u32>();
+
+    fn socket_handle(socket: u64) -> io::Result<usize> {
+        usize::try_from(socket).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WinSock socket handle does not fit usize",
+            )
+        })
+    }
+
     pub(super) fn configure_socket(socket: &socket2::Socket) -> io::Result<()> {
         let enabled: u32 = 1;
+        let handle = socket_handle(socket.as_raw_socket())?;
+        let option_len = i32::try_from(OPTION_BYTES).unwrap_or(i32::MAX);
         // SAFETY: `socket` owns a live WinSock handle; `enabled` is four bytes
         // and `setsockopt` copies it synchronously.
         let result = unsafe {
             setsockopt(
-                socket.as_raw_socket() as usize,
+                handle,
                 SOL_SOCKET,
                 SO_EXCLUSIVEADDRUSE,
                 (&enabled as *const u32).cast(),
-                size_of::<u32>() as i32,
+                option_len,
             )
         };
         if result == SOCKET_ERROR {
@@ -982,14 +995,18 @@ mod winsock {
     pub(super) fn disable_udp_connreset(socket: &UdpSocket) {
         let disabled: u32 = 0;
         let mut returned: u32 = 0;
+        let Ok(handle) = socket_handle(socket.as_raw_socket()) else {
+            return;
+        };
+        let option_len = u32::try_from(OPTION_BYTES).unwrap_or(u32::MAX);
         // SAFETY: `socket` owns a live WinSock handle; the ioctl reads four
         // bytes from `disabled` and writes the unused count to `returned`.
         let _ = unsafe {
             WSAIoctl(
-                socket.as_raw_socket() as usize,
+                handle,
                 SIO_UDP_CONNRESET,
                 (&disabled as *const u32).cast(),
-                size_of::<u32>() as u32,
+                option_len,
                 ptr::null_mut(),
                 0,
                 &mut returned,
