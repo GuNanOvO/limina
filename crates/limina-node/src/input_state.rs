@@ -301,17 +301,13 @@ pub fn handoff_candidate_matches(pending: Option<(PeerId, u64)>, peer: PeerId, e
     pending.is_some_and(|(next, next_epoch)| next == peer && next_epoch == epoch)
 }
 
-/// Candidate correlation for `InputRejected`, whose epoch is the 32-bit wire
-/// value. Lease epochs are 64-bit, so both ends must compare the truncated
-/// value exactly as `lease_epoch_matches_wire` does.
+/// Candidate correlation for `InputRejected` with the full 64-bit lease epoch.
 pub fn handoff_candidate_matches_wire(
     pending: Option<(PeerId, u64)>,
     peer: PeerId,
-    epoch: u32,
+    epoch: u64,
 ) -> bool {
-    pending.is_some_and(|(next, next_epoch)| {
-        next == peer && lease_epoch_matches_wire(next_epoch, epoch)
-    })
+    pending.is_some_and(|(next, next_epoch)| next == peer && next_epoch == epoch)
 }
 
 /// Input events that represent pointer motion: `EV_REL` and `EV_ABS`.
@@ -494,11 +490,9 @@ pub fn push_handoff_events(buffer: &mut Vec<InputEvent>, frame: Vec<InputEvent>)
     *buffer = kept;
 }
 
-/// `Input` and `InputRejected` carry a 32-bit epoch even though lease epochs
-/// are 64-bit. Both ends must compare the same truncated value; otherwise a
-/// real epoch over `u32::MAX` can never acknowledge a rejection.
-pub fn lease_epoch_matches_wire(epoch: u64, wire_epoch: u32) -> bool {
-    epoch as u32 == wire_epoch
+/// Wire epochs are 64-bit and must match the lease epoch without truncation.
+pub fn lease_epoch_matches_wire(epoch: u64, wire_epoch: u64) -> bool {
+    epoch == wire_epoch
 }
 
 /// A return is valid only through the recorded entry edge of the current
@@ -1810,13 +1804,13 @@ mod tests {
         assert!(!handoff_candidate_matches(pending, B, 12));
         assert!(!handoff_candidate_matches(None, C, 12));
 
-        // Rejections carry the truncated epoch; a full 64-bit epoch must
-        // still correlate through the same value the target received.
-        let wide = Some((C, u64::from(u32::MAX) + 7));
-        assert!(handoff_candidate_matches_wire(wide, C, 6));
-        assert!(!handoff_candidate_matches_wire(wide, C, 7));
-        assert!(!handoff_candidate_matches_wire(wide, B, 6));
-        assert!(!handoff_candidate_matches_wire(None, C, 6));
+        // Rejections carry the full 64-bit epoch without truncation.
+        let wide_epoch = u64::from(u32::MAX) + 7;
+        let wide = Some((C, wide_epoch));
+        assert!(handoff_candidate_matches_wire(wide, C, wide_epoch));
+        assert!(!handoff_candidate_matches_wire(wide, C, 6));
+        assert!(!handoff_candidate_matches_wire(wide, B, wide_epoch));
+        assert!(!handoff_candidate_matches_wire(None, C, wide_epoch));
     }
 
     #[test]

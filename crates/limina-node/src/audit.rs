@@ -267,6 +267,8 @@ pub(crate) fn command_kind(command: &Command) -> Option<&'static str> {
         Command::SetDeviceName { .. } => Some("set_device_name"),
         Command::SetEdgeSuppress { .. } => Some("set_edge_suppress"),
         Command::ClipboardSubscribe => Some("clipboard_subscribe"),
+        Command::OpenBulkStream { .. } => Some("open_bulk_stream"),
+        Command::CancelTransfer { .. } => Some("cancel_transfer"),
         Command::ReadNodeLog { .. } => Some("read_node_log"),
         Command::Away => Some("away"),
         Command::ResumeNetwork => Some("resume_network"),
@@ -403,7 +405,7 @@ mod tests {
         let secret = "super-secret-clipboard";
         assert_eq!(
             command_kind(&Command::PairConnect {
-                connect: "127.0.0.1:7382".to_owned(),
+                connect: "127.0.0.1:29382".to_owned(),
                 code: secret.to_owned(),
                 name: None,
                 expected_peer_id: None,

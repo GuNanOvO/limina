@@ -56,9 +56,6 @@ struct Args {
     /// Force the X11/XWayland backend; useful when a Wayland GL surface is black.
     #[arg(long)]
     x11: bool,
-    /// Use the GPU OpenGL context (default; retained for compatibility).
-    #[arg(long, conflicts_with = "software_gl")]
-    hardware_gl: bool,
     /// Use software OpenGL rendering on Linux (Wayland/X11); also honors LIBGL_ALWAYS_SOFTWARE=1.
     #[arg(long)]
     software_gl: bool,
@@ -2431,13 +2428,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     #[cfg(unix)]
-    if args.hardware_gl && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_some() {
-        // SAFETY: this runs before any GUI thread is started.
-        unsafe {
-            std::env::remove_var("LIBGL_ALWAYS_SOFTWARE");
-        }
-    }
-    #[cfg(unix)]
     if args.software_gl && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() {
         // Explicit opt-in to software rendering; hardware GL is the default
         // and initialize() retries with software rendering on failure.
@@ -2446,11 +2436,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
         }
     }
-    let software_gl = if args.hardware_gl {
-        false
-    } else {
-        args.software_gl || std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_some()
-    };
+    let software_gl = args.software_gl || std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_some();
     tracing::info!(
         version = env!("LIMINA_VERSION_DISPLAY"),
         log = %log.display(),
@@ -2858,7 +2844,7 @@ mod tests {
         assert!(!args.x11);
         assert!(Args::try_parse_from(["limina-agent", "--x11"]).is_ok());
         assert!(Args::try_parse_from(["limina-agent", "--software-gl"]).is_ok());
-        assert!(Args::try_parse_from(["limina-agent", "--software-gl", "--hardware-gl"]).is_err());
+        assert!(Args::try_parse_from(["limina-agent", "--hardware-gl"]).is_err());
         assert!(
             Args::try_parse_from(["limina-agent", "--wayland"]).is_err(),
             "the removed --wayland flag must not parse"

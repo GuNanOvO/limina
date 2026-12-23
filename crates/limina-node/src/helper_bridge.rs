@@ -2158,7 +2158,7 @@ mod helper_loop_ordering_tests {
 
     fn batch(epoch: u32, seq: u32, events: Vec<InputEvent>) -> InputBatch {
         InputBatch {
-            epoch,
+            epoch: u64::from(epoch),
             seq: u64::from(seq),
             events,
         }

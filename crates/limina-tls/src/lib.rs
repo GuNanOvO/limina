@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use limina_proto::PeerId;
@@ -21,6 +21,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 pub const SERVER_NAME: &str = "limina";
+pub const ALPN_PROTOCOL: &[u8] = b"limina/1";
+
+/// Shared, reloadable set of peer identities accepted by TLS verifiers.
+pub type TrustedPeerTable = Arc<RwLock<Vec<PeerId>>>;
 
 #[derive(Debug)]
 pub enum TlsError {
@@ -337,14 +341,18 @@ pub fn fingerprint(cert: &[u8]) -> [u8; 32] {
 
 #[derive(Debug)]
 struct PinnedServer {
-    trusted_peer_ids: Vec<PeerId>,
+    trusted_peers: TrustedPeerTable,
     provider: Arc<CryptoProvider>,
 }
 
-fn trusted_ed25519_certificate(cert: &[u8], trusted_peer_ids: &[PeerId]) -> bool {
-    !trusted_peer_ids.is_empty()
-        && verify_self_signed_ed25519_cert(cert)
-            .is_ok_and(|(peer_id, _)| trusted_peer_ids.contains(&peer_id))
+fn trusted_ed25519_certificate(cert: &[u8], trusted_peers: &TrustedPeerTable) -> bool {
+    let Ok((peer_id, _)) = verify_self_signed_ed25519_cert(cert) else {
+        return false;
+    };
+    trusted_peers
+        .read()
+        .map(|peer_ids| peer_ids.contains(&peer_id))
+        .unwrap_or(false)
 }
 
 impl ServerCertVerifier for PinnedServer {
@@ -356,7 +364,7 @@ impl ServerCertVerifier for PinnedServer {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if trusted_ed25519_certificate(end_entity.as_ref(), &self.trusted_peer_ids) {
+        if trusted_ed25519_certificate(end_entity.as_ref(), &self.trusted_peers) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
@@ -402,7 +410,7 @@ impl ServerCertVerifier for PinnedServer {
 
 #[derive(Debug)]
 struct PinnedClient {
-    trusted_peer_ids: Vec<PeerId>,
+    trusted_peers: TrustedPeerTable,
     provider: Arc<CryptoProvider>,
 }
 
@@ -425,7 +433,7 @@ impl ClientCertVerifier for PinnedClient {
         _intermediates: &[CertificateDer<'_>],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        if trusted_ed25519_certificate(end_entity.as_ref(), &self.trusted_peer_ids) {
+        if trusted_ed25519_certificate(end_entity.as_ref(), &self.trusted_peers) {
             Ok(ClientCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
@@ -481,9 +489,19 @@ pub fn server_config(
     identity: &TlsIdentity,
     trusted_client_peer_ids: &[PeerId],
 ) -> Result<ServerConfig, TlsError> {
+    server_config_with_trust(
+        identity,
+        Arc::new(RwLock::new(trusted_client_peer_ids.to_vec())),
+    )
+}
+
+pub fn server_config_with_trust(
+    identity: &TlsIdentity,
+    trusted_peers: TrustedPeerTable,
+) -> Result<ServerConfig, TlsError> {
     let provider = provider();
     let verifier = Arc::new(PinnedClient {
-        trusted_peer_ids: trusted_client_peer_ids.to_vec(),
+        trusted_peers,
         provider: provider.clone(),
     });
     let mut config = ServerConfig::builder_with_provider(provider)
@@ -493,7 +511,9 @@ pub fn server_config(
             vec![CertificateDer::from(identity.cert.clone())],
             key(identity),
         )?;
+    config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
     config.send_tls13_tickets = 0;
+    config.max_early_data_size = 0;
     Ok(config)
 }
 
@@ -501,18 +521,29 @@ pub fn client_config(
     identity: &TlsIdentity,
     trusted_server_peer_ids: &[PeerId],
 ) -> Result<ClientConfig, TlsError> {
+    client_config_with_trust(
+        identity,
+        Arc::new(RwLock::new(trusted_server_peer_ids.to_vec())),
+    )
+}
+
+pub fn client_config_with_trust(
+    identity: &TlsIdentity,
+    trusted_peers: TrustedPeerTable,
+) -> Result<ClientConfig, TlsError> {
     let provider = provider();
     let mut config = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedServer {
-            trusted_peer_ids: trusted_server_peer_ids.to_vec(),
+            trusted_peers,
             provider,
         }))
         .with_client_auth_cert(
             vec![CertificateDer::from(identity.cert.clone())],
             key(identity),
         )?;
+    config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
     config.resumption = rustls::client::Resumption::disabled();
     Ok(config)
 }
@@ -538,61 +569,6 @@ where
 {
     let acceptor = TlsAcceptor::from(config);
     Ok(acceptor.accept(stream).await?)
-}
-
-const UDP_KEY_C2S_LABEL: &[u8] = b"limina/udp/pointer/c2s/v1";
-const UDP_KEY_S2C_LABEL: &[u8] = b"limina/udp/pointer/s2c/v1";
-const UDP_KEY_CONTEXT: &[u8] = b"limina-udp-pointer";
-
-/// Directional UDP pointer keys exported from one authenticated TLS session.
-/// Both peers derive the same pair, then each sends with one direction and
-/// receives with the other. Separate keys make cross-direction nonce reuse
-/// harmless and keep the UDP fast path bound to the TLS epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UdpKeys {
-    /// Key used by the TLS client when sending and the server when receiving.
-    pub client_to_server: [u8; 32],
-    /// Key used by the TLS server when sending and the client when receiving.
-    pub server_to_client: [u8; 32],
-}
-
-/// Export keying material from a client or server TLS stream.
-pub trait UdpKeySource {
-    fn export_udp_material(&self, output: &mut [u8; 32], label: &[u8]) -> Result<(), TlsError>;
-}
-
-impl<S> UdpKeySource for tokio_rustls::client::TlsStream<S> {
-    fn export_udp_material(&self, output: &mut [u8; 32], label: &[u8]) -> Result<(), TlsError> {
-        self.get_ref()
-            .1
-            .export_keying_material(&mut *output, label, Some(UDP_KEY_CONTEXT))
-            .map(|_| ())
-            .map_err(TlsError::Rustls)
-    }
-}
-
-impl<S> UdpKeySource for tokio_rustls::server::TlsStream<S> {
-    fn export_udp_material(&self, output: &mut [u8; 32], label: &[u8]) -> Result<(), TlsError> {
-        self.get_ref()
-            .1
-            .export_keying_material(&mut *output, label, Some(UDP_KEY_CONTEXT))
-            .map(|_| ())
-            .map_err(TlsError::Rustls)
-    }
-}
-
-/// Derive the independent client-to-server and server-to-client UDP keys for
-/// this TLS session. The exporter binds both keys to the authenticated TLS
-/// connection, so reconnects rotate them and no secret is sent over UDP.
-pub fn export_udp_keys<S: UdpKeySource + ?Sized>(stream: &S) -> Result<UdpKeys, TlsError> {
-    let mut client_to_server = [0u8; 32];
-    stream.export_udp_material(&mut client_to_server, UDP_KEY_C2S_LABEL)?;
-    let mut server_to_client = [0u8; 32];
-    stream.export_udp_material(&mut server_to_client, UDP_KEY_S2C_LABEL)?;
-    Ok(UdpKeys {
-        client_to_server,
-        server_to_client,
-    })
 }
 
 pub fn server_peer_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> Option<Vec<u8>> {
@@ -652,35 +628,6 @@ mod tests {
         stream.read_exact(&mut buffer).await.expect("read");
         assert_eq!(&buffer, b"pong");
         server.await.expect("server join");
-    }
-
-    #[tokio::test]
-    async fn udp_exporter_matches_both_sides_with_independent_directions() {
-        let server_id = identity(3);
-        let client_id = identity(4);
-        let server_config =
-            Arc::new(server_config(&server_id, &[peer_id_of(&client_id)]).expect("server config"));
-        let client_config =
-            Arc::new(client_config(&client_id, &[peer_id_of(&server_id)]).expect("client config"));
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn(async move {
-            let stream = accept(server_io, server_config).await.expect("accept");
-            export_udp_keys(&stream).expect("server exporter")
-        });
-        let stream = connect(client_io, client_config).await.expect("connect");
-        let client_keys = export_udp_keys(&stream).expect("client exporter");
-        let server_keys = server.await.expect("server join");
-        assert_eq!(client_keys, server_keys);
-        assert_ne!(client_keys.client_to_server, [0u8; 32]);
-        assert_ne!(client_keys.server_to_client, [0u8; 32]);
-        assert_ne!(
-            client_keys.client_to_server, client_keys.server_to_client,
-            "c2s and s2c UDP keys must be independent"
-        );
-        // Direction mapping is deterministic across both endpoints: client
-        // send == server recv and server send == client recv.
-        assert_eq!(client_keys.client_to_server, server_keys.client_to_server);
-        assert_eq!(client_keys.server_to_client, server_keys.server_to_client);
     }
 
     #[tokio::test]
@@ -790,5 +737,51 @@ mod tests {
         let server = tokio::spawn(async move { accept(server_io, server_config).await });
         let _client = connect(client_io, client_config).await;
         assert!(server.await.expect("server join").is_err());
+    }
+
+    #[tokio::test]
+    async fn quic_configs_set_alpn_disable_early_data_and_use_dynamic_trust() {
+        let server_id = identity(20);
+        let client_id = identity(21);
+        let server_peer = peer_id_of(&server_id);
+        let client_peer = peer_id_of(&client_id);
+        let dynamic_trust: TrustedPeerTable = Arc::new(RwLock::new(Vec::new()));
+        let server_config = Arc::new(
+            server_config_with_trust(&server_id, dynamic_trust.clone()).expect("server config"),
+        );
+        let client_config = Arc::new(
+            client_config_with_trust(&client_id, Arc::new(RwLock::new(vec![server_peer])))
+                .expect("client config"),
+        );
+        assert_eq!(server_config.alpn_protocols, vec![ALPN_PROTOCOL.to_vec()]);
+        assert_eq!(server_config.max_early_data_size, 0);
+        assert_eq!(server_config.send_tls13_tickets, 0);
+        assert_eq!(client_config.alpn_protocols, vec![ALPN_PROTOCOL.to_vec()]);
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let rejected_server = {
+            let config = server_config.clone();
+            tokio::spawn(async move { accept(server_io, config).await })
+        };
+        let rejected_client = connect(client_io, client_config.clone()).await;
+        let rejected_server = rejected_server.await.expect("server join");
+        assert!(
+            rejected_client.is_err() || rejected_server.is_err(),
+            "untrusted client must be rejected by one side of the handshake"
+        );
+
+        dynamic_trust.write().expect("trust").push(client_peer);
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let accepted_server = {
+            let config = server_config.clone();
+            tokio::spawn(async move { accept(server_io, config).await })
+        };
+        let _client = connect(client_io, client_config)
+            .await
+            .expect("dynamic trust connect");
+        let _server = accepted_server
+            .await
+            .expect("server join")
+            .expect("dynamic trust accept");
     }
 }

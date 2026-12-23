@@ -247,7 +247,7 @@ pub(super) async fn forget_local_member(runtime: &mut Runtime, peer: PeerId) {
             runtime.release_inbound_source_input(peer).await;
         }
         runtime
-            .reject_input(peer, lease.epoch as u32, 0, RejectReason::Unreachable)
+            .reject_input(peer, lease.epoch, 0, RejectReason::Unreachable)
             .await;
         runtime.focus_state.sync_projection(&runtime.leases);
     }
@@ -404,11 +404,9 @@ pub(super) async fn remove_member(
     ) {
         runtime.mesh.broadcast(snapshot).await;
     }
-    // The removed peer learns about its removal from that snapshot. Give its
-    // writer a brief opportunity to flush before the session is torn down;
-    // the mesh command lane has no per-message delivery acknowledgement.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    runtime.mesh.disconnect(target);
+    // Reload refreshes the dynamic trust table and gracefully drains/closes
+    // the removed member with CLOSE_UNTRUSTED_OR_REMOVED (0x02), flushing the
+    // snapshot above first. The explicit disconnect is a fallback.
     refresh_network_status(
         &runtime.shared_status,
         &runtime.network.network_state,
@@ -418,6 +416,7 @@ pub(super) async fn remove_member(
     sync_layout_from_topology(&runtime.network, &runtime.shared_status);
     super::calibration::refresh_after_connectivity(runtime).await;
     runtime.mesh.reload();
+    runtime.mesh.disconnect(target);
     let _ = reply.send(Reply::ok(
         format!("member {} removed from network {}", hex(&target.0), network),
         None,
@@ -1366,13 +1365,47 @@ impl Runtime {
     }
 
     pub(super) async fn on_mesh_event(&mut self, event: MeshEvent) {
-        let generation = self.input_telemetry.mesh_generation;
-        match event {
-            MeshEvent::SessionsRotated {
-                generation: rotated,
-            } => {
-                super::input::complete_input_sequence_renegotiation(self, rotated).await;
+        let peer_generation = match &event {
+            MeshEvent::Connected {
+                peer, generation, ..
             }
+            | MeshEvent::Disconnected {
+                peer, generation, ..
+            }
+            | MeshEvent::AddressChanged {
+                peer, generation, ..
+            }
+            | MeshEvent::Message {
+                peer, generation, ..
+            }
+            | MeshEvent::Pointer {
+                peer, generation, ..
+            }
+            | MeshEvent::IncomingBulk {
+                peer, generation, ..
+            }
+            | MeshEvent::Rtt {
+                peer, generation, ..
+            } => Some((*peer, *generation)),
+            MeshEvent::HandshakeFailed { .. } => None,
+        };
+        if let Some((peer, event_generation)) = peer_generation {
+            let known = self
+                .input_telemetry
+                .peer_generations
+                .get(&peer)
+                .copied()
+                .unwrap_or(0);
+            if event_generation < known {
+                return;
+            }
+            if matches!(event, MeshEvent::Connected { .. }) && event_generation > known {
+                self.input_telemetry
+                    .peer_generations
+                    .insert(peer, event_generation);
+            }
+        }
+        match event {
             MeshEvent::Connected {
                 peer,
                 name: peer_name,
@@ -1380,23 +1413,47 @@ impl Runtime {
                 address,
                 session_port,
                 incoming,
-                generation: event_generation,
+                generation: _,
             } => {
-                if event_generation < generation {
-                    return;
-                }
                 self.on_connected(peer, peer_name, network, address, session_port, incoming)
                     .await
             }
             MeshEvent::Disconnected {
                 peer,
                 network,
-                generation: event_generation,
+                generation: _,
+            } => self.on_disconnected(peer, network).await,
+            MeshEvent::AddressChanged {
+                peer,
+                network,
+                address,
+                generation: _,
             } => {
-                if event_generation < generation {
-                    return;
+                if self.network.connected.contains(&peer) {
+                    let mut store = lock_recover(&self.network.peer_store);
+                    if let Some(mut record) = store.get_in(&network, peer).cloned() {
+                        let port = if record.session_port != 0 {
+                            record.session_port
+                        } else {
+                            address.port()
+                        };
+                        let updated = std::net::SocketAddr::new(address.ip(), port).to_string();
+                        if record.address.as_deref() != Some(updated.as_str()) {
+                            record.address = Some(updated);
+                            if let Err(err) = store.upsert(record) {
+                                tracing::warn!(
+                                    target: "limina_node::runtime",
+                                    peer=%hex(&peer.0),
+                                    %network,
+                                    %err,
+                                    "migrated peer address could not be persisted"
+                                );
+                            } else {
+                                self.shared_status.mark_dirty();
+                            }
+                        }
+                    }
                 }
-                self.on_disconnected(peer, network).await
             }
             MeshEvent::Pointer {
                 peer,
@@ -1404,35 +1461,65 @@ impl Runtime {
                 epoch,
                 seq,
                 events,
-                generation: event_generation,
-            } => {
-                if event_generation < generation {
-                    return;
-                }
-                self.on_pointer(peer, &network, epoch, seq, events).await
-            }
+                generation: _,
+            } => self.on_pointer(peer, &network, epoch, seq, events).await,
             MeshEvent::Message {
                 peer,
                 network,
                 message,
-                generation: event_generation,
+                generation: _,
+            } => self.on_mesh_message(peer, network, message).await,
+            MeshEvent::IncomingBulk {
+                peer,
+                network,
+                lane,
+                offer_id,
+                meta,
+                stream,
+                generation: _,
             } => {
-                if event_generation < generation {
+                let active = self
+                    .network
+                    .network_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active()
+                    .map(ToOwned::to_owned);
+                if active.as_deref() != Some(network.as_str())
+                    || !self.network.connected.contains(&peer)
+                {
+                    tokio::spawn(async move {
+                        stream.abort(limina_mesh::CLOSE_GATE_CLOSED).await;
+                    });
                     return;
                 }
-                self.on_mesh_message(peer, network, message).await
+                let clipboard_enabled = self.clipboard.enabled;
+                let gate = self.clipboard.gate_receiver();
+                let bulk = self.clipboard.bulk.clone();
+                tokio::spawn(async move {
+                    crate::bulk::handle_incoming(
+                        crate::bulk::IncomingBulk {
+                            peer_id: peer,
+                            lane,
+                            offer_id,
+                            meta,
+                            stream,
+                        },
+                        clipboard_enabled,
+                        gate,
+                        &bulk,
+                    )
+                    .await;
+                });
             }
             MeshEvent::Rtt {
                 peer,
-                generation: event_generation,
+                generation: _,
                 srtt_ms,
                 rttvar_ms,
                 loss_hint,
                 ..
             } => {
-                if event_generation < generation {
-                    return;
-                }
                 self.input_telemetry.mesh_rtt.insert(
                     peer,
                     (
@@ -2402,12 +2489,12 @@ async fn apply_same_epoch_snapshot(
     if let Some(snapshot) = snapshot.as_ref() {
         runtime.mesh.broadcast(snapshot.clone()).await;
     }
-    for removed in removed_members.iter().copied() {
+    let removed_list: Vec<PeerId> = removed_members.iter().copied().collect();
+    for removed in removed_list.iter().copied() {
         if let Some(snapshot) = snapshot.as_ref() {
             runtime.mesh.send(removed, snapshot.clone()).await;
         }
         forget_local_member(runtime, removed).await;
-        runtime.mesh.disconnect(removed);
     }
     refresh_network_status(
         &runtime.shared_status,
@@ -2418,6 +2505,9 @@ async fn apply_same_epoch_snapshot(
     sync_layout_from_topology(&runtime.network, &runtime.shared_status);
     super::calibration::refresh_after_connectivity(runtime).await;
     runtime.mesh.reload();
+    for removed in removed_list {
+        runtime.mesh.disconnect(removed);
+    }
     SnapshotBranch::Applied
 }
 
@@ -2655,9 +2745,9 @@ async fn apply_snapshot_merge(
             }
         }
     }
-    for removed in removed_now {
+    let removed_list = removed_now;
+    for removed in removed_list.iter().copied() {
         forget_local_member(runtime, removed).await;
-        runtime.mesh.disconnect(removed);
     }
     refresh_network_status(
         &runtime.shared_status,
@@ -2668,6 +2758,9 @@ async fn apply_snapshot_merge(
     sync_layout_from_topology(&runtime.network, &runtime.shared_status);
     super::calibration::refresh_after_connectivity(runtime).await;
     runtime.mesh.reload();
+    for removed in removed_list {
+        runtime.mesh.disconnect(removed);
+    }
     SnapshotBranch::Applied
 }
 
@@ -4054,7 +4147,6 @@ mod tests {
             "__inactive__".to_owned(),
             store.clone(),
             listen.parse().expect("listen address"),
-            0,
             None,
             mesh_tx,
         )
@@ -4081,7 +4173,8 @@ mod tests {
         });
         let (input_tx, input_rx) = mpsc::channel(16);
         let (clipboard_tx, _clipboard_rx) = broadcast::channel(16);
-        let (clipboard_gate_tx, _clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
+        let (clipboard_gate_tx, _clipboard_gate_rx) =
+            tokio::sync::watch::channel(crate::bulk::ClipboardGateState::opened());
         let settings = LocalSettings::default();
         let mut watchdog = tokio::time::interval(Duration::from_secs(5));
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4142,6 +4235,7 @@ mod tests {
                 false,
                 clipboard_tx,
                 clipboard_gate_tx,
+                Arc::new(crate::bulk::BulkCoordinator::new(None)),
             ),
             calibration: calibration::CalibrationCoordinator::default(),
             shutdown_requested: false,

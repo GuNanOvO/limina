@@ -3,6 +3,7 @@
 use super::*;
 
 use crate::audit::AuditLog;
+use crate::control::ControlDeps;
 use crate::helper_bridge::HelperSessionSource;
 #[cfg(windows)]
 use crate::helper_bridge::{PortableHelper, portable_helper_plan};
@@ -252,7 +253,7 @@ fn build_discovery_announcement(
         .pair_listen
         .parse::<std::net::SocketAddr>()
         .map(|address| address.port())
-        .unwrap_or(7382);
+        .unwrap_or(29382);
     let (network_id, network_name) = {
         let state = network_state
             .lock()
@@ -278,6 +279,8 @@ struct StatusInit<'a> {
     settings: &'a LocalSettings,
     local: PeerId,
     name: &'a str,
+    listen_port: u16,
+    port_fallback_from: Option<u16>,
     peers: Vec<PeerView>,
     layout: LayoutAnnounce,
     active_network: Option<String>,
@@ -292,6 +295,8 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         settings,
         local,
         name,
+        listen_port,
+        port_fallback_from,
         peers,
         layout,
         active_network,
@@ -311,6 +316,8 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         clipboard_enabled: args.clipboard,
         visual_cues: settings.visual_cues,
         connected: false,
+        listen_port,
+        port_fallback_from,
         layout_revision: Some(layout.revision),
         remote_unlock: settings.remote_unlock,
         allow_admin_windows: settings.allow_admin_windows,
@@ -423,13 +430,37 @@ pub(super) async fn run_inner(
         initial_presence,
     } = load_runtime_stores(&paths, local, &name, &layout)?;
     let listen: std::net::SocketAddr = args.listen.parse()?;
+    let active_network_for_mesh = network_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active()
+        .unwrap_or("__inactive__")
+        .to_owned();
+    let (mesh_tx, mesh_rx) = mpsc::channel::<MeshEvent>(1024);
+    let mesh: MeshHandle = start_mesh(
+        identity.clone(),
+        name.clone(),
+        active_network_for_mesh.clone(),
+        store.clone(),
+        listen,
+        args.advertise_port,
+        mesh_tx,
+    )
+    .await?;
+    let mesh_listen_port = mesh.listen_port();
+    let mesh_advertise_port = args
+        .advertise_port
+        .filter(|port| *port != 0)
+        .unwrap_or(mesh_listen_port);
     let discovery_announcement =
-        build_discovery_announcement(&args, local, &name, listen.port(), &network_state);
+        build_discovery_announcement(&args, local, &name, mesh_advertise_port, &network_state);
     let status = Arc::new(StatusFeed::new(build_initial_status(StatusInit {
         args: &args,
         settings: &settings,
         local,
         name: &name,
+        listen_port: mesh_listen_port,
+        port_fallback_from: mesh.port_fallback_from(),
         peers: initial_peers,
         layout: initial_layout,
         active_network: initial_active,
@@ -460,7 +491,12 @@ pub(super) async fn run_inner(
     #[cfg(not(windows))]
     let _ = power_events;
     let (clipboard_tx, _) = broadcast::channel::<ClipboardMessage>(4096);
-    let (clipboard_gate_tx, clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
+    let (clipboard_gate_tx, clipboard_gate_rx) =
+        tokio::sync::watch::channel(crate::bulk::ClipboardGateState::closed());
+    let bulk = Arc::new(crate::bulk::BulkCoordinator::new(Some(mesh.clone())));
+    let shutdown_flag = shutdown
+        .clone()
+        .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let mut peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)> = HashMap::new();
     let initial_outputs_revision = 1u64;
     {
@@ -474,11 +510,7 @@ pub(super) async fn run_inner(
         status: status.clone(),
         local,
         default_listen: args.pair_listen.clone(),
-        session_port: args
-            .listen
-            .parse::<std::net::SocketAddr>()
-            .map(|a| a.port())
-            .unwrap_or(SESSION_PORT),
+        session_port: mesh_advertise_port,
         task: Arc::new(Mutex::new(None)),
         events: events_tx.clone(),
         operation: Arc::new(tokio::sync::Mutex::new(())),
@@ -515,8 +547,12 @@ pub(super) async fn run_inner(
         layout.clone(),
         pairing.clone(),
         events_tx.clone(),
-        clipboard_tx.clone(),
-        clipboard_gate_rx.clone(),
+        ControlDeps {
+            clipboard_tx: clipboard_tx.clone(),
+            clipboard_gate: clipboard_gate_rx.clone(),
+            bulk: bulk.clone(),
+            shutdown: shutdown_flag.clone(),
+        },
         audit,
     ));
     #[cfg(unix)]
@@ -544,24 +580,6 @@ pub(super) async fn run_inner(
             }
         }
     }
-    let active_network_for_mesh = network_state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .active()
-        .unwrap_or("__inactive__")
-        .to_owned();
-    let (mesh_tx, mesh_rx) = mpsc::channel::<MeshEvent>(1024);
-    let mesh: MeshHandle = start_mesh(
-        identity.clone(),
-        name.clone(),
-        active_network_for_mesh.clone(),
-        store.clone(),
-        listen,
-        args.udp_port,
-        args.udp_advertise_port,
-        mesh_tx,
-    )
-    .await?;
 
     let (input_tx, input_rx) = mpsc::channel::<Vec<InputEvent>>(1024);
     let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(1024);
@@ -762,10 +780,11 @@ pub(super) async fn run_inner(
             args.clipboard,
             clipboard_tx,
             clipboard_gate_tx,
+            bulk,
         ),
         calibration: calibration::CalibrationCoordinator::default(),
         shutdown_requested: false,
-        shutdown,
+        shutdown: Some(shutdown_flag),
         drained,
         settings_path,
         settings,

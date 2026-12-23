@@ -693,8 +693,8 @@ mod tests {
         network: Option<(&str, &str)>,
         pairing_active: bool,
     ) -> Discovered {
-        let mut announcement = Announcement::node(PeerId([byte; 16]), name, 7381)
-            .with_pair_port(7382)
+        let mut announcement = Announcement::node(PeerId([byte; 16]), name, 29381)
+            .with_pair_port(29382)
             .with_network(
                 network.map(|(id, _)| id.to_owned()),
                 network.map(|(_, name)| name.to_owned()),
@@ -704,7 +704,7 @@ mod tests {
         announcement.pairing_expires_in_secs = Some(60);
         Discovered {
             announcement,
-            address: std::net::SocketAddr::from(([192, 0, 2, 10], 7381)),
+            address: std::net::SocketAddr::from(([192, 0, 2, 10], 29381)),
         }
     }
 
@@ -736,22 +736,22 @@ mod tests {
             Some(PairingRequirement::Address)
         );
         assert_eq!(
-            pairing_requirement("host:7382", "", false),
+            pairing_requirement("host:29382", "", false),
             Some(PairingRequirement::Code)
         );
         assert_eq!(
-            pairing_requirement("host:7382", "1234", false),
+            pairing_requirement("host:29382", "1234", false),
             Some(PairingRequirement::Code)
         );
         assert_eq!(
-            pairing_requirement("host:7382", "1234567a", false),
+            pairing_requirement("host:29382", "1234567a", false),
             Some(PairingRequirement::Code)
         );
         assert_eq!(
-            pairing_requirement("host:7382", "12345678", true),
+            pairing_requirement("host:29382", "12345678", true),
             Some(PairingRequirement::Busy)
         );
-        assert_eq!(pairing_requirement("host:7382", "12345678", false), None);
+        assert_eq!(pairing_requirement("host:29382", "12345678", false), None);
         assert_eq!(
             pairing_requirement_key(PairingRequirement::Address),
             Key::PairingNeedAddress
@@ -812,7 +812,7 @@ mod tests {
         model.pairing_mode = PairingMode::ShowCode;
         model.pairing = Some(PairingInfo {
             code: "12345678".to_owned(),
-            address: "0.0.0.0:7382".to_owned(),
+            address: "0.0.0.0:29382".to_owned(),
             network_id: Some("net-office".to_owned()),
             network_name: Some("Office".to_owned()),
             expires_at_unix_ms: Some(now_unix_ms() + 90_000),
@@ -828,7 +828,7 @@ mod tests {
         ];
         assert!(texts.iter().any(|text| regenerate.contains(&text.as_str())));
         assert!(
-            !texts.iter().any(|text| text.contains("0.0.0.0:7382")),
+            !texts.iter().any(|text| text.contains("0.0.0.0:29382")),
             "show-code page should not expose the listening address: {texts:?}"
         );
     }
@@ -987,7 +987,7 @@ mod tests {
             true,
         )];
         update_pairing_discovered(&mut model, discovered);
-        assert_eq!(model.address, "192.0.2.10:7382");
+        assert_eq!(model.address, "192.0.2.10:29382");
 
         let _ = pairing_frame_to(&ctx, screen, &mut model, &actions, Vec::new());
         let output = pairing_frame_to(&ctx, screen, &mut model, &actions, Vec::new());
@@ -1101,7 +1101,7 @@ mod tests {
         assert!(matches!(
             action,
             Action::Submit { ref address, ref code }
-                if address == "192.0.2.10:7382" && code == "02218588"
+                if address == "192.0.2.10:29382" && code == "02218588"
         ));
     }
 
@@ -1115,7 +1115,7 @@ mod tests {
         let mut model = Model {
             pairing_mode: PairingMode::JoinDevice,
             busy: true,
-            address: "192.0.2.20:7382".to_owned(),
+            address: "192.0.2.20:29382".to_owned(),
             code: "12345678".to_owned(),
             ..Default::default()
         };

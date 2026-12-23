@@ -703,7 +703,7 @@ struct Runtime {
     focus_state: focus::FocusWatchdogCoordinator,
     seq: u64,
     pending: Vec<InputEvent>,
-    last_input: HashMap<PeerId, (u32, u64)>,
+    last_input: HashMap<PeerId, (u64, u64)>,
     watchdog: tokio::time::Interval,
     focus_announce: tokio::time::Interval,
     outputs_announce: tokio::time::Interval,
@@ -711,7 +711,7 @@ struct Runtime {
     inbound_held: HashMap<PeerId, HeldInput>,
     session_state: session_state::SessionGateCoordinator,
     leases: LeaseBook,
-    last_input_reject: Option<(PeerId, u32, String)>,
+    last_input_reject: Option<(PeerId, u64, String)>,
     #[cfg_attr(windows, allow(dead_code))]
     seat: String,
     conflict_cooldown_ms: u64,
@@ -845,7 +845,7 @@ impl Runtime {
 
     fn record_rejection_text(&mut self, peer: PeerId, epoch: u64, reason: String) {
         self.leases.record_rejection(peer, epoch, reason.clone());
-        self.last_input_reject = Some((peer, epoch as u32, reason));
+        self.last_input_reject = Some((peer, epoch, reason));
     }
 
     fn clear_rejection(&mut self) {
@@ -862,7 +862,7 @@ impl Runtime {
             .min(u128::from(u64::MAX)) as u64
     }
 
-    async fn reject_input(&mut self, peer: PeerId, epoch: u32, seq: u64, reason: RejectReason) {
+    async fn reject_input(&mut self, peer: PeerId, epoch: u64, seq: u64, reason: RejectReason) {
         let text = format!("{reason:?}");
         let already_sent =
             self.last_input_reject
@@ -873,7 +873,7 @@ impl Runtime {
         if already_sent {
             return;
         }
-        self.record_rejection(peer, u64::from(epoch), reason);
+        self.record_rejection(peer, epoch, reason);
         self.mesh
             .send(
                 peer,
@@ -992,10 +992,10 @@ impl Runtime {
             let warp_epoch = self
                 .edge_state
                 .warp_epoch
-                .unwrap_or(self.focus_state.generation as u32);
+                .unwrap_or(self.focus_state.generation);
             let deferred = std::mem::take(&mut self.edge_state.deferred_pointer);
             self.edge_state.clear_warp_state();
-            let current_epoch = self.focus_state.generation as u32;
+            let current_epoch = self.focus_state.generation;
             if warp_epoch == current_epoch && !deferred.is_empty() {
                 send_helper(
                     &self.helper,
@@ -1133,13 +1133,8 @@ impl Runtime {
                 if remaining {
                     self.release_inbound_source_input(lease.source).await;
                 }
-                self.reject_input(
-                    lease.source,
-                    lease.epoch as u32,
-                    0,
-                    RejectReason::LeaseExpired,
-                )
-                .await;
+                self.reject_input(lease.source, lease.epoch, 0, RejectReason::LeaseExpired)
+                    .await;
             }
             self.focus_state.sync_projection(&self.leases);
             if !remaining {
@@ -1300,6 +1295,9 @@ impl Runtime {
         self.session_state.local_capture = false;
         self.refresh_runtime_status();
         send_helper(&self.helper, HelperCommand::Shutdown).await;
+        if let Some(shutdown) = &self.shutdown {
+            shutdown.store(true, Ordering::Release);
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
         self.shutdown_requested = true;
     }
@@ -1312,6 +1310,9 @@ impl Runtime {
         self.session_state.local_capture = false;
         self.refresh_runtime_status();
         send_helper(&self.helper, HelperCommand::Shutdown).await;
+        if let Some(shutdown) = &self.shutdown {
+            shutdown.store(true, Ordering::Release);
+        }
         let _ = reply.send(Reply::ok("limina stopped", None));
         tokio::time::sleep(Duration::from_millis(250)).await;
         self.shutdown_requested = true;
@@ -1825,7 +1826,6 @@ mod runtime_event_tests {
             network.to_owned(),
             store.clone(),
             listen.parse().expect("listen address"),
-            0,
             None,
             mesh_tx,
         )
@@ -1852,7 +1852,8 @@ mod runtime_event_tests {
         });
         let (input_tx, input_rx) = mpsc::channel(16);
         let (clipboard_tx, _clipboard_rx) = broadcast::channel(16);
-        let (clipboard_gate_tx, _clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
+        let (clipboard_gate_tx, _clipboard_gate_rx) =
+            tokio::sync::watch::channel(crate::bulk::ClipboardGateState::opened());
         let settings = LocalSettings::default();
         let mut watchdog = tokio::time::interval(Duration::from_secs(5));
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1914,6 +1915,7 @@ mod runtime_event_tests {
                 false,
                 clipboard_tx,
                 clipboard_gate_tx,
+                Arc::new(crate::bulk::BulkCoordinator::new(None)),
             ),
             calibration: calibration::CalibrationCoordinator::default(),
             shutdown_requested: false,
@@ -1943,9 +1945,9 @@ mod runtime_event_tests {
     }
 
     fn free_loopback_addr() -> String {
-        // Tests run in separate processes under nextest. A process-unique
-        // starting port plus probe avoids two tests selecting and dropping the
-        // same OS-assigned ephemeral port before their mesh servers bind it.
+        // Mesh listeners bind QUIC on UDP while pairing fallback uses TCP. A
+        // process-unique starting port plus probing both stacks avoids two
+        // tests selecting and dropping the same port before their servers bind.
         static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
         let pid = u64::from(std::process::id());
         for attempt in 0..1024u64 {
@@ -1955,16 +1957,18 @@ mod runtime_event_tests {
                     .wrapping_mul(2_654_435_761)
                     .wrapping_add(offset.wrapping_mul(40_503))
                     .wrapping_add(attempt))
-                    % 29_000) as u16;
+                    % 9_000) as u16;
             let address = format!("127.0.0.1:{port}");
-            if let Ok(listener) = std::net::TcpListener::bind(&address) {
-                drop(listener);
+            let udp = std::net::UdpSocket::bind(&address);
+            let tcp = std::net::TcpListener::bind(&address);
+            if udp.is_ok() && tcp.is_ok() {
+                drop(udp);
+                drop(tcp);
                 return address;
             }
         }
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
-        listener
-            .local_addr()
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve loopback port");
+        udp.local_addr()
             .expect("reserved loopback address")
             .to_string()
     }
@@ -2046,7 +2050,6 @@ mod runtime_event_tests {
             network.to_owned(),
             remote_store,
             remote_listen.parse().expect("remote listen address"),
-            0,
             None,
             remote_events_tx,
         )
@@ -4459,14 +4462,11 @@ mod runtime_event_tests {
     }
 
     async fn three_connected_nodes(name: &str) -> (TestNode, TestNode, TestNode, String) {
-        let mut reservations = Vec::new();
-        for _ in 0..3 {
-            let listener =
-                std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
-            reservations.push(listener.local_addr().expect("loopback address"));
-        }
-        let addrs: Vec<String> = reservations.iter().map(ToString::to_string).collect();
-        drop(reservations);
+        let addrs = [
+            free_loopback_addr(),
+            free_loopback_addr(),
+            free_loopback_addr(),
+        ];
         let network = format!("network-{name}");
         let mut a_node = test_node_with_network(None, &network, &addrs[0]).await;
         let mut b_node = test_node_with_network(None, &network, &addrs[1]).await;
@@ -4527,21 +4527,36 @@ mod runtime_event_tests {
             let connected = a_node.runtime.network.connected.contains(&b)
                 && a_node.runtime.network.connected.contains(&c)
                 && b_node.runtime.network.connected.contains(&a)
-                && c_node.runtime.network.connected.contains(&a);
+                && b_node.runtime.network.connected.contains(&c)
+                && c_node.runtime.network.connected.contains(&a)
+                && c_node.runtime.network.connected.contains(&b);
             if connected {
                 break;
             }
             assert!(Instant::now() < deadline, "three-node connect timed out");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let settle = Instant::now() + Duration::from_millis(100);
-        while Instant::now() < settle {
-            pump_mesh_events(&mut [
+        // Drain all post-handshake topology/presence/snapshot chatter before
+        // tests install their authoritative topology fixture.
+        let mut quiet_since = Instant::now();
+        let quiesce_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < quiesce_deadline {
+            let mut had_event = false;
+            for runtime in [
                 &mut a_node.runtime,
                 &mut b_node.runtime,
                 &mut c_node.runtime,
-            ])
-            .await;
+            ] {
+                while let Ok(event) = runtime.mesh_rx.try_recv() {
+                    had_event = true;
+                    runtime.on_mesh_event(event).await;
+                }
+            }
+            if had_event {
+                quiet_since = Instant::now();
+            } else if quiet_since.elapsed() >= Duration::from_millis(200) {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         (a_node, b_node, c_node, network)
@@ -4554,7 +4569,7 @@ mod runtime_event_tests {
         let shared = Arc::new(Mutex::new(limina_discovery::Announcement::node(
             runtime.local,
             "test-node",
-            7381,
+            29381,
         )));
         runtime.network.discovery_announcement = Some(shared.clone());
 
@@ -5561,7 +5576,7 @@ mod runtime_event_tests {
             &home,
             d,
             d_cert.clone(),
-            "198.51.100.10:7381",
+            "198.51.100.10:29381",
             "node-d",
         );
         let local_record = PeerRecord::new_with_cert(
@@ -5572,9 +5587,9 @@ mod runtime_event_tests {
         .expect("local record");
         let moved_record = PeerRecord::new_with_cert(d, "node-d-moved", d_cert)
             .expect("moved record")
-            .with_address("198.51.100.20:7382")
+            .with_address("198.51.100.20:29382")
             .expect("moved address")
-            .with_session_port(7382)
+            .with_session_port(29382)
             .with_network(home.clone())
             .expect("network");
         let mut topology = limina_layout::Topology::empty(local, "test-node");
@@ -5608,11 +5623,11 @@ mod runtime_event_tests {
             let record = store.get_in(&home, d).expect("d record");
             assert_eq!(
                 record.address.as_deref(),
-                Some("198.51.100.10:7381"),
+                Some("198.51.100.10:29381"),
                 "connected direct address must win over gossip"
             );
             assert_eq!(
-                record.session_port, 7381,
+                record.session_port, 29381,
                 "preserved direct address must keep its paired session port"
             );
             assert_eq!(record.name, "node-d-moved");
@@ -5631,8 +5646,8 @@ mod runtime_event_tests {
             .await;
         let store = runtime.network.peer_store.lock().expect("store");
         let record = store.get_in(&home, d).expect("d record");
-        assert_eq!(record.address.as_deref(), Some("198.51.100.20:7382"));
-        assert_eq!(record.session_port, 7382);
+        assert_eq!(record.address.as_deref(), Some("198.51.100.20:29382"));
+        assert_eq!(record.session_port, 29382);
     }
 
     #[tokio::test]
@@ -6274,7 +6289,7 @@ mod runtime_event_tests {
         let mut info = MemberInfo {
             peer_id: hex(&peer.0),
             name: "peer".to_owned(),
-            address: Some("192.0.2.10:7381".to_owned()),
+            address: Some("192.0.2.10:29381".to_owned()),
             cert: Some(hex(&cert)),
             session_port: 7444,
         };
@@ -6339,7 +6354,7 @@ mod runtime_event_tests {
                     name: "peer-b".to_owned(),
                     address: None,
                     cert: Some(hex(&other_cert)),
-                    session_port: 7381,
+                    session_port: 29381,
                 }],
                 None,
                 None,
@@ -6368,7 +6383,7 @@ mod runtime_event_tests {
                     name: "peer-b".to_owned(),
                     address: None,
                     cert: Some(hex(&[1, 2, 3])),
-                    session_port: 7381,
+                    session_port: 29381,
                 }],
                 None,
                 None,
@@ -6520,7 +6535,7 @@ mod runtime_event_tests {
         let (peer, cert) = valid_snapshot_identity(0x68);
         let record = PeerRecord::new_with_cert(peer, "peer", cert.clone())
             .expect("peer record")
-            .with_address("192.0.2.1:7381")
+            .with_address("192.0.2.1:29381")
             .expect("old address")
             .with_network(home.clone())
             .expect("network");
@@ -6573,7 +6588,7 @@ mod runtime_event_tests {
         let (peer, cert) = valid_snapshot_identity(0x69);
         let record = PeerRecord::new_with_cert(peer, "peer", cert)
             .expect("peer record")
-            .with_address("192.0.2.1:7381")
+            .with_address("192.0.2.1:29381")
             .expect("address")
             .with_network(&home)
             .expect("network");
@@ -6601,7 +6616,7 @@ mod runtime_event_tests {
                 "peer".to_owned(),
                 home,
                 "192.0.2.55:49152".parse().expect("address"),
-                7381,
+                29381,
                 true,
             )
             .await;
@@ -6618,17 +6633,11 @@ mod runtime_event_tests {
 
     #[tokio::test]
     async fn three_nodes_sync_certified_membership_and_remove_online_member() {
-        let mut reservations = Vec::new();
-        for _ in 0..3 {
-            let listener =
-                std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
-            reservations.push((listener.local_addr().expect("loopback address"), listener));
-        }
-        let addrs: Vec<String> = reservations
-            .iter()
-            .map(|(address, _)| address.to_string())
-            .collect();
-        drop(reservations);
+        let addrs = [
+            free_loopback_addr(),
+            free_loopback_addr(),
+            free_loopback_addr(),
+        ];
 
         let network = "network-home".to_owned();
         let mut a_node = test_node_with_network(None, &network, &addrs[0]).await;
@@ -6719,12 +6728,35 @@ mod runtime_event_tests {
                     .peer_store
                     .lock()
                     .expect("peer store");
+                let a_epoch = a_node
+                    .runtime
+                    .network
+                    .network_state
+                    .lock()
+                    .expect("network state")
+                    .membership_epoch();
+                let b_epoch = b_node
+                    .runtime
+                    .network
+                    .network_state
+                    .lock()
+                    .expect("network state")
+                    .membership_epoch();
+                let c_epoch = c_node
+                    .runtime
+                    .network
+                    .network_state
+                    .lock()
+                    .expect("network state")
+                    .membership_epoch();
                 b_store.contains_in(&network, c)
                     && c_store.contains_in(&network, b)
                     && b_node.runtime.network.connected.contains(&c)
                     && c_node.runtime.network.connected.contains(&b)
                     && b_node.runtime.network.connected.contains(&a)
                     && c_node.runtime.network.connected.contains(&a)
+                    && a_epoch == b_epoch
+                    && b_epoch == c_epoch
             };
             if synced {
                 break;
@@ -6822,25 +6854,28 @@ mod runtime_event_tests {
         }
 
         // The removed identity no longer has a server-side pin.
-        let tcp = tokio::net::TcpStream::connect(&addrs[0])
-            .await
-            .expect("tcp connect");
-        let config = limina_tls::client_config(c_node.runtime.network.identity.tls(), &[a])
+        let rustls = limina_tls::client_config(c_node.runtime.network.identity.tls(), &[a])
             .expect("client config");
-        let rejected = match tokio::time::timeout(
-            Duration::from_secs(2),
-            limina_tls::connect(tcp, Arc::new(config)),
+        let crypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from(rustls).expect("QUIC client config");
+        let client_config = quinn::ClientConfig::new(Arc::new(crypto));
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp socket");
+        socket.set_nonblocking(true).expect("nonblocking");
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
         )
-        .await
-        {
-            Ok(Ok(mut tls)) => {
-                use tokio::io::AsyncReadExt;
-                let mut byte = [0u8; 1];
-                match tokio::time::timeout(Duration::from_secs(2), tls.read(&mut byte)).await {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => true,
-                    Ok(Ok(_)) => false,
-                }
-            }
+        .expect("quinn endpoint");
+        let address: std::net::SocketAddr = addrs[0].parse().expect("mesh address");
+        let connecting = endpoint
+            .connect_with(client_config, address, limina_tls::SERVER_NAME)
+            .expect("connect start");
+        let rejected = match tokio::time::timeout(Duration::from_secs(2), connecting).await {
+            Ok(Ok(connection)) => tokio::time::timeout(Duration::from_secs(2), connection.closed())
+                .await
+                .is_ok(),
             _ => true,
         };
         assert!(
@@ -6940,7 +6975,7 @@ mod runtime_event_tests {
                 peer,
                 "peer".to_owned(),
                 home.clone(),
-                "127.0.0.1:7381".parse().expect("socket address"),
+                "127.0.0.1:29381".parse().expect("socket address"),
                 0,
                 false,
             )
@@ -7075,7 +7110,7 @@ mod runtime_event_tests {
                 peer,
                 "peer".to_owned(),
                 home.clone(),
-                "127.0.0.1:7381".parse().expect("socket address"),
+                "127.0.0.1:29381".parse().expect("socket address"),
                 0,
                 false,
             )
@@ -9722,7 +9757,7 @@ mod runtime_event_tests {
         .unwrap_or(false);
         assert!(
             !got_input_applied,
-            "pure pointer packets must not emit TCP InputApplied"
+            "pure pointer packets must not emit Lane 1 InputApplied"
         );
     }
 
@@ -9758,7 +9793,7 @@ mod runtime_event_tests {
         }
         assert!(
             runtime.inbound_held.is_empty(),
-            "TCP fallback pointer packets must not allocate held entries"
+            "Lane 1 fallback pointer packets must not allocate held entries"
         );
         let got_input_applied = tokio::time::timeout(Duration::from_millis(100), async {
             loop {
@@ -9776,7 +9811,7 @@ mod runtime_event_tests {
         .unwrap_or(false);
         assert!(
             !got_input_applied,
-            "TCP fallback pointer packets must not emit InputApplied"
+            "Lane 1 fallback pointer packets must not emit InputApplied"
         );
     }
 
@@ -10148,7 +10183,7 @@ mod runtime_event_tests {
         runtime.on_input_event(syn_event()).await;
         assert!(
             runtime.pending_input_ack.is_none(),
-            "pointer-only UDP batches must not arm the ack watchdog"
+            "pointer-only Lane 0 batches must not arm the ack watchdog"
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
         runtime.on_focus_tick().await;
@@ -10175,7 +10210,7 @@ mod runtime_event_tests {
             .await;
         assert!(
             runtime.pending_input_ack.is_some(),
-            "keyboard TCP input must arm the ack watchdog"
+            "keyboard Lane 1 input must arm the ack watchdog"
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
         runtime.on_focus_tick().await;
@@ -10184,6 +10219,28 @@ mod runtime_event_tests {
             runtime.focus_state.watchdog_last_action,
             "input ack timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_shutdown_flag_is_released_before_grace_sleep() {
+        let mut node = test_node(None).await;
+        let flag = Arc::new(AtomicBool::new(false));
+        node.runtime.shutdown = Some(flag.clone());
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let timed = tokio::time::timeout(
+            Duration::from_millis(80),
+            node.runtime.on_shutdown(reply_tx),
+        )
+        .await;
+        assert!(
+            timed.is_err(),
+            "shutdown must keep a short helper grace period"
+        );
+        assert!(
+            flag.load(Ordering::Acquire),
+            "shutdown flag must be released before the grace sleep so clipboard workers can exit"
+        );
+        assert!(reply_rx.await.expect("shutdown reply").ok);
     }
 
     #[tokio::test]
@@ -10230,8 +10287,8 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         let target = PeerId([0xd6; 16]);
         manual_ready(runtime, target);
-        // Persisted generations can legitimately exceed u32::MAX; the wire
-        // epoch stays truncated even though generation no longer uses wall time.
+        // Persisted generations can legitimately exceed u32::MAX; the LWP
+        // epoch carries the full 64-bit value without truncation.
         runtime.focus_state.generation = u64::from(u32::MAX) + 5;
         runtime.settings.watchdog_enabled = true;
         runtime.settings.watchdog_timeout_ms = 20;
@@ -10262,7 +10319,7 @@ mod runtime_event_tests {
         let pending = runtime
             .pending_input_ack
             .as_ref()
-            .expect("keyboard TCP input arms the ack watchdog");
+            .expect("keyboard Lane 1 input arms the ack watchdog");
         assert_eq!(pending.epoch, epoch);
         let seq = pending.seq;
         runtime
@@ -10319,7 +10376,7 @@ mod runtime_event_tests {
         let pending = runtime
             .pending_input_ack
             .as_ref()
-            .expect("keyboard TCP input arms the ack watchdog");
+            .expect("keyboard Lane 1 input arms the ack watchdog");
         let seq = pending.seq;
         assert!(seq > 0);
         let stale_seq = seq.checked_sub(1).expect("fresh sequence is nonzero");
@@ -12263,9 +12320,12 @@ mod runtime_event_tests {
             .expect("active outbound");
         runtime.focus_state.sync_projection(&runtime.leases);
         let generation = runtime.focus_state.generation as u32;
-        runtime
-            .edge_state
-            .arm_warp(generation, generation, true, WARP_PENDING_TIMEOUT);
+        runtime.edge_state.arm_warp(
+            generation,
+            u64::from(generation),
+            true,
+            WARP_PENDING_TIMEOUT,
+        );
         runtime.edge_state.deferred_pointer.push(rel_event(0, 1));
         runtime
             .edge_state
@@ -12468,9 +12528,12 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         let generation = runtime.focus_state.generation as u32;
-        runtime
-            .edge_state
-            .arm_warp(generation, generation, true, WARP_PENDING_TIMEOUT);
+        runtime.edge_state.arm_warp(
+            generation,
+            u64::from(generation),
+            true,
+            WARP_PENDING_TIMEOUT,
+        );
         runtime.edge_state.deferred_pointer.push(rel_event(0, 1));
         runtime.edge_state.warp_deadline = Some(Instant::now() - Duration::from_millis(1));
         runtime.on_focus_tick().await;
@@ -13325,27 +13388,11 @@ mod runtime_event_tests {
                 value: 1,
             }],
         );
-        runtime.seq = super::input::INPUT_SEQ_SAFETY_LIMIT;
-        assert_eq!(super::input::next_input_sequence(runtime), None);
-        assert_eq!(runtime.seq, super::input::INPUT_SEQ_SAFETY_LIMIT);
-        // Repeated calls never wrap or reuse a nonce.
-        assert_eq!(super::input::next_input_sequence(runtime), None);
-        assert_eq!(runtime.seq, super::input::INPUT_SEQ_SAFETY_LIMIT);
-
-        super::input::begin_input_sequence_rotation(runtime).await;
-        assert!(runtime.input_telemetry.seq_awaiting_session);
-        assert!(
-            runtime.network.connected.is_empty(),
-            "rotation cleanup clears connected peers"
-        );
-        assert!(runtime.leases.inbounds().is_empty());
-        assert!(runtime.inbound_held.is_empty());
-        let generation = runtime.input_telemetry.mesh_generation;
-        assert!(generation > 0);
-        super::input::complete_input_sequence_renegotiation(runtime, generation).await;
-        assert!(!runtime.input_telemetry.seq_awaiting_session);
-        assert_eq!(runtime.seq, 0);
-        assert_eq!(super::input::next_input_sequence(runtime), Some(1));
+        runtime.seq = u64::MAX - 1;
+        runtime.input_telemetry.outbound_seq_epoch = Some(7);
+        assert_eq!(super::input::next_input_sequence(runtime, 7), u64::MAX);
+        assert_eq!(super::input::next_input_sequence(runtime, 7), u64::MAX);
+        assert_eq!(super::input::next_input_sequence(runtime, 8), 1);
 
         runtime
             .leases
@@ -13372,58 +13419,6 @@ mod runtime_event_tests {
             .on_input_message(peer, hex(&peer.0), 7, high + 1, events)
             .await;
         assert_eq!(runtime.last_input.get(&peer).copied(), Some((7, high + 1)));
-    }
-
-    #[tokio::test]
-    async fn local_helper_input_survives_mesh_safety_limit_without_peers() {
-        let FakeHelper {
-            handle, mut apply, ..
-        } = fake_helper();
-        let mut node = test_node(Some(handle)).await;
-        let runtime = &mut node.runtime;
-        allow_session(runtime);
-        runtime.session_state.session.capture_intent = CaptureIntent::Off;
-        runtime.seq = super::input::INPUT_SEQ_SAFETY_LIMIT;
-        runtime.on_input_event(rel_event(0, 1)).await;
-        runtime.on_input_event(syn_event()).await;
-        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
-            panic!("local input at the mesh safety limit must still reach the helper");
-        };
-        assert_eq!(batch.events, vec![rel_event(0, 1), syn_event()]);
-        assert_eq!(runtime.seq, super::input::INPUT_SEQ_SAFETY_LIMIT);
-        assert!(!runtime.input_telemetry.seq_awaiting_session);
-    }
-
-    #[tokio::test]
-    async fn safety_rotation_barrier_resets_only_after_old_sessions_stop() {
-        let local_listen = free_loopback_addr();
-        let mut node = test_node_with_network(None, "net", &local_listen).await;
-        let runtime = &mut node.runtime;
-        allow_session(runtime);
-        let _network = create_active_network(runtime, "net");
-        let RemoteMesh {
-            peer: _, handle, ..
-        } = start_remote_mesh(runtime, local_listen.clone(), "net").await;
-        runtime.seq = super::input::INPUT_SEQ_SAFETY_LIMIT;
-        super::input::begin_input_sequence_rotation(runtime).await;
-        assert!(runtime.input_telemetry.seq_awaiting_session);
-        let expected = runtime.input_telemetry.mesh_generation;
-        let rotated = tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                match runtime.mesh_rx.recv().await {
-                    Some(event @ MeshEvent::SessionsRotated { .. }) => break event,
-                    Some(_) => continue,
-                    None => panic!("mesh event channel closed"),
-                }
-            }
-        })
-        .await
-        .expect("rotation barrier event");
-        runtime.on_mesh_event(rotated).await;
-        assert!(!runtime.input_telemetry.seq_awaiting_session);
-        assert_eq!(runtime.seq, 0);
-        let _ = expected;
-        drop(handle);
     }
 
     #[cfg(not(windows))]
@@ -13778,7 +13773,7 @@ mod runtime_event_tests {
                 peer,
                 "peer".to_owned(),
                 network.clone(),
-                "192.0.2.1:7382".parse().expect("address"),
+                "192.0.2.1:29382".parse().expect("address"),
                 0,
                 false,
             )
@@ -16185,7 +16180,7 @@ mod runtime_event_tests {
             MeshMessage::Input {
                 source: hex(&a.0),
                 epoch: 3,
-                seq: 10_000,
+                seq: 1,
                 events: vec![InputEvent {
                     kind: 1,
                     code: 30,
@@ -16198,12 +16193,7 @@ mod runtime_event_tests {
             loop {
                 match b_node.runtime.mesh_rx.recv().await {
                     Some(MeshEvent::Message {
-                        message:
-                            MeshMessage::Input {
-                                seq: 10_000,
-                                events,
-                                ..
-                            },
+                        message: MeshMessage::Input { seq: 1, events, .. },
                         ..
                     }) => return events,
                     Some(_) => {}

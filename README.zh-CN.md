@@ -27,7 +27,7 @@ Limina 是一款面向 Linux 与 Windows 的对称、点对点软件 KVM。一�
 ## 核心特性
 
 - **点对点网状网络** — 任意成员都可以显示一次性配对码；新设备通过任意已有成员加入整个网络。可以保存多个网络，但同一时间只有一个处于活跃状态。
-- **端到端认证传输** — SPAKE2 一次性配对码、固定 Ed25519 身份、TCP 7381 双向 TLS，以及用于 UDP 指针快路径（7383）的按方向分离 ChaCha20-Poly1305 密钥。局域网发现（UDP 7384）只提供候选提示，绝不授予信任。
+- **端到端认证传输** — SPAKE2 一次性配对码与固定 Ed25519 身份，基于 QUIC（UDP 29381）的双向 TLS 1.3 承载 LWP v1 五车道协议（Lane 0 指针/校准数据报、Lane 1 输入、Lane 2 控制、Lane 3/4 批量流）。配对使用 TCP 29382，局域网发现使用 UDP 29383；发现报文只提供候选提示，绝不授予信任。
 - **Linux，包括无头环境** — 节点以专用且无特权的 `limina` 系统用户运行；`limina-helper` 以无网络能力、空 capability 集合的专用 `limina-helper` 用户运行，并通过 udev 获取 `evdev`/`uinput` 权限。KDE Plasma（KWin 脚本）、GNOME Wayland（Shell 扩展 + bridge）、X11 以及 wlroots/兼容合成器由运行时选择的 `limina-bridge` 支持。没有键盘的 SSH 主机也可以通过 CLI 完成配置。
 - **Windows** — MSI 会安装 `LiminaNode` 服务（Session 0，LocalSystem）、每会话 `limina-helper` 和带按机器自启的中等完整性级别托盘 agent。随 ZIP 提供的 `install-service.ps1` 脚本会注册相同的服务与每会话 helper 布局，但不会安装或自启托盘 agent。便携模式（不传 `--service` 直接运行 `limina-node.exe`）会把普通用户 helper 内嵌到节点进程中。UIPI 与安全桌面边界默认 Fail-Closed；锁屏与 UAC 安全桌面输入只在已安装服务模式下由用户显式开启。
 - **对称捕获模型** — “捕获”只决定本机键鼠是否可以离开本机，不阻止他人入站和回切边缘。按目标租约、冲突模式、紧急看门狗以及可配置的边缘切换临时暂停快捷键，保证多机环境始终可恢复。
@@ -107,8 +107,8 @@ Linux 软件包、Windows ZIP/MSI 与 `get-limina.sh` 的完整资产列表和�
 ```sh
 limina status
 limina discover
-limina pair join 192.0.2.20:7382 12345678
-limina discover --interface tailscale0 --target 100.64.0.2:7384
+limina pair join 192.0.2.20:29382 12345678
+limina discover --interface tailscale0 --target 100.64.0.2:29383
 ```
 
 `192.0.2.0/24` 是 RFC 5737 文档地址空间；`100.64.0.2` 是常见于 Tailscale 的共享/CGNAT 地址空间示例。配对意图、网络操作、租约语义、拓扑收敛和持久化细节见 [`docs/NETWORKS.md`](docs/NETWORKS.md)。
@@ -125,7 +125,7 @@ limina discover --interface tailscale0 --target 100.64.0.2:7384
 
 Linux 剪贴板同步默认关闭，并使用 Wayland 的 `limina-bridge` 后端；合成器需要提供 `ext_data_control_manager_v1` 或 `zwlr_data_control_manager_v1`。X11 不支持剪贴板同步。在 Linux 服务安装中开启时，请在 `/etc/limina/limina.env` 的 `LIMINAD_ARGS` 中加入 `--clipboard`，重启 `limina-system`，并通过用户级 unit drop-in 或直接运行 `limina-bridge --clipboard`。安装/setup 脚本不会开启剪贴板共享。
 
-Windows MSI 默认勾选的 `Clipboard` 功能会给服务追加 `--clipboard`；可在交互式功能树中取消，或在无人值守安装中通过功能属性禁用。脚本或便携安装默认关闭剪贴板共享，需要显式选择：给 `install-service.ps1` 传 `-Clipboard`，或以 `--clipboard` 启动便携节点。传输使用可靠 TCP mesh 分片，绝不使用 UDP 指针路径。
+Windows MSI 默认勾选的 `Clipboard` 功能会给服务追加 `--clipboard`；可在交互式功能树中取消，或在无人值守安装中通过功能属性禁用。脚本或便携安装默认关闭剪贴板共享，需要显式选择：给 `install-service.ps1` 传 `-Clipboard`，或以 `--clipboard` 启动便携节点。传输使用 QUIC mesh 上的可靠 LWP 流车道，绝不使用 Lane 0 指针数据报路径。
 
 Linux 支持 Unicode 文本、PNG 图片和 `text/uri-list` 文件；接收到的文件只会写入具有路径校验的私有 `$XDG_RUNTIME_DIR/limina/clipboard/` 目录，携带 `x-kde-passwordManagerHint` 的 offer 会在读取数据前放弃。Windows 支持有界 Unicode 文本（`CF_UNICODETEXT`）和 PNG 图片（优先读取原生 PNG，或转换 24/32 位 `CF_DIB`；写回 `CF_DIB` 与 PNG）。Windows 文件剪贴板传输（`CF_HDROP`）尚未实现，也不会对外声明文件格式。剪贴板传输只在网络活跃、会话允许且没有锁定或休眠时放行；完整平台矩阵和验证边界见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
 
@@ -142,7 +142,7 @@ Linux 支持 Unicode 文本、PNG 图片和 `text/uri-list` 文件；接收到�
 ## 安全模型
 
 - **配对显式且短时有效** — 一次性 8 位 SPAKE2 v2 配对码、绑定角色与会话的确认标签、加密的证书/网络元数据以及限速的配对端点；发现报文绝不授予信任。
-- **每个 mesh 连接都固定身份** — 双向 TLS 要求对端提供有效的自签名 Ed25519 证书，且由 SPKI 派生的 `PeerId` 必须是已信任成员。UDP 指针帧使用 TLS 导出的角色分离密钥与单调、防重放的序号。
+- **每个 mesh 连接都固定身份** — 双向 TLS 1.3 要求对端提供有效的自签名 Ed25519 证书，且由 SPKI 派生的 `PeerId` 必须是已信任成员；QUIC 禁用 0-RTT/会话恢复，使用 ALPN `limina/1` 与结构化关闭码，Lane 0 数据报继承已认证的 QUIC 保护。
 - **Linux 最小权限** — `liminad` 以专用 `limina` 用户运行；`limina-helper` 以无网络能力的 `limina-helper` 用户运行，仅能通过 systemd socket 访问，并校验可执行文件和 UID。控制 socket 限制给配置的桌面 UID 和白名单可执行文件。
 - **会话边界 Fail-Closed** — 锁屏、休眠、用户切换、未知会话状态以及 Windows UIPI/安全桌面边界都会停止捕获并释放授权。远程锁屏/UAC 输入默认关闭，并且需要已安装服务模式与显式本地开启。
 - **不记录键击内容** — 日志、诊断和持久化配置不会记录用户输入的键内容或剪贴板正文。
@@ -156,13 +156,13 @@ Limina 是一个包含 14 个 crate 的 Rust workspace（Rust stable，edition 2
 
 | Crate | 作用 | 平台 |
 |---|---|---|
-| `limina-proto` | 键码映射、输入事件帧、剪贴板校验 | 跨平台 |
+| `limina-proto` | 键码映射、输入事件帧、剪贴板校验与 sans-IO LWP v1 协议核心 | 跨平台 |
 | `limina-tls` | Ed25519 身份、自签名证书、固定证书 mTLS 验证 | 跨平台 |
 | `limina-pair` | SPAKE2 v2 一次性配对码与加密元数据交换 | 跨平台 |
 | `limina-config` | 身份/证书、对端、网络、设置、路径 | 跨平台 |
 | `limina-layout` | 2D 拓扑校验、外边缘投影、接缝几何 | 跨平台 |
 | `limina-discovery` | 局域网 UDP 发现与网卡过滤 | 跨平台 |
-| `limina-mesh` | mTLS/TCP 会话引擎与 UDP 指针快路径 | 跨平台 |
+| `limina-mesh` | QUIC/TLS 1.3 LWP v1 五车道会话引擎 | 跨平台 |
 | `limina-ipc` | 控制协议与传输（Unix socket / Windows 命名管道） | 跨平台 |
 | `limina-node` | 对等节点守护进程：捕获策略、租约、路由、剪贴板、服务 | 跨平台 |
 | `limina-input` | 输入捕获/注入与快捷键过滤 | 跨平台 |
@@ -176,7 +176,7 @@ Limina 是一个包含 14 个 crate 的 Rust workspace（Rust stable，edition 2
 ## 文档
 
 - [`docs/PLATFORMS.md`](docs/PLATFORMS.md) — 公开平台/能力矩阵与硬件验证边界
-- [`docs/NETWORKS.md`](docs/NETWORKS.md) — 网络、配对流程、租约、拓扑算法、持久化与兼容性限制
+- [`docs/NETWORKS.md`](docs/NETWORKS.md) — 网络、配对流程、租约、拓扑算法、持久化与协议边界
 - [`docs/RELEASE-VERIFICATION.md`](docs/RELEASE-VERIFICATION.md) — 发布产物的校验和与 GitHub 构建来源证明校验
 - [`packaging/README.md`](packaging/README.md) — Linux 打包、systemd/udev、setup、升级与卸载
 - [`packaging/windows/README.md`](packaging/windows/README.md) — Windows ZIP/MSI 布局、WiX 要求与验收脚本

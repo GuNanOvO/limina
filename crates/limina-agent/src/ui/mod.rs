@@ -2000,7 +2000,7 @@ mod tests {
         let mut pairing = Model {
             pairing: Some(limina_ipc::PairingInfo {
                 code: "12345678".to_owned(),
-                address: "192.0.2.200:7382".to_owned(),
+                address: "192.0.2.200:29382".to_owned(),
                 network_id: None,
                 network_name: Some("Home Studio network".to_owned()),
                 expires_at_unix_ms: Some(u64::MAX),

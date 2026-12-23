@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Version of the daemon/client control protocol. Clients send
 /// [`Command::Hello`] before any operational command on every new connection.
-pub const IPC_PROTOCOL_VERSION: u16 = 6;
+pub const IPC_PROTOCOL_VERSION: u16 = 7;
 
 /// Human-readable message returned when an upgraded or stale client speaks a
 /// different control protocol version.
@@ -125,8 +125,35 @@ fn default_control_socket_with(
 
 /// A clipboard event streamed to a subscribed bridge connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClipboardEvent {
-    pub message: ClipboardMessage,
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ClipboardEvent {
+    /// Legacy message stream used while clipboard messages travel over Lane 2.
+    Legacy { message: ClipboardMessage },
+    /// Local serving proxy request for an inbound remote Lane 3/4 stream.
+    BulkServeRequest {
+        transfer_id: [u8; 16],
+        peer_id: PeerId,
+        offer_id: [u8; 16],
+        lane: u8,
+        meta_cbor: Vec<u8>,
+    },
+    /// Graceful stop notification for clipboard workers.
+    Shutdown,
+}
+
+/// Direction of an `OpenBulkStream` data connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BulkStreamRole {
+    /// Pull a Lane 3/4 response from a remote peer.
+    FetchFromPeer {
+        peer_id: PeerId,
+        offer_id: [u8; 16],
+        lane: u8,
+        meta_cbor: Vec<u8>,
+    },
+    /// Serve a local clipboard/file offer for an inbound remote Lane 3/4 stream.
+    ServeOffer { offer_id: [u8; 16] },
 }
 
 /// Network ownership intent carried explicitly by pairing control commands.
@@ -283,6 +310,17 @@ pub enum Command {
     /// Send a locally captured clipboard offer/chunk to the daemon.
     ClipboardLocal {
         message: ClipboardMessage,
+    },
+    /// Upgrade this control connection into a self-delimited binary stream
+    /// after the daemon acknowledges the command.
+    OpenBulkStream {
+        transfer_id: [u8; 16],
+        role: BulkStreamRole,
+        max_bytes: u64,
+    },
+    /// Abort an in-flight bulk transfer and release its stream resources.
+    CancelTransfer {
+        transfer_id: [u8; 16],
     },
     /// Replace receiver-local preferences atomically. Missing fields are
     /// preserved, so CLI and GUI edits cannot clobber each other.
@@ -618,7 +656,7 @@ pub struct LeaseView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectView {
     pub peer: String,
-    pub epoch: u32,
+    pub epoch: u64,
     pub reason: String,
 }
 
@@ -722,6 +760,13 @@ pub struct Status {
     pub epoch: u32,
     pub enabled: bool,
     pub connected: bool,
+    /// Actual bound mesh QUIC UDP listen port (may differ from 29381 after
+    /// fallback to 29384..=29390 or an ephemeral port).
+    #[serde(default)]
+    pub listen_port: u16,
+    /// Default port that was unavailable when `listen_port` fell back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_fallback_from: Option<u16>,
     /// Whether clipboard sharing is enabled on the daemon. Off by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub clipboard_enabled: bool,
@@ -762,7 +807,7 @@ pub struct Status {
     pub helper_metrics: Option<HelperMetrics>,
     /// Source-to-target keyboard/button receipt latency percentiles,
     /// measured when the target receives InputApplied before helper apply;
-    /// pointer-only/UDP delivery and helper injection latency are excluded.
+    /// pointer-only Lane 0 delivery and helper injection latency are excluded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_latency_p50_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1062,7 +1107,7 @@ mod tests {
             }
         );
         let command = Command::PairConnect {
-            connect: "peer.example:7382".to_owned(),
+            connect: "peer.example:29382".to_owned(),
             code: "12345678".to_owned(),
             name: Some("laptop".to_owned()),
             expected_peer_id: Some(limina_proto::PeerId([3; 16])),
@@ -1080,7 +1125,7 @@ mod tests {
     fn pairing_commands_round_trip() {
         for command in [
             Command::PairStart {
-                listen: Some("0.0.0.0:7382".to_owned()),
+                listen: Some("0.0.0.0:29382".to_owned()),
                 intent: PairingTarget::Auto,
             },
             Command::PairStart {
@@ -1088,7 +1133,7 @@ mod tests {
                 intent: PairingTarget::Auto,
             },
             Command::PairConnect {
-                connect: "peer.example:7382".to_owned(),
+                connect: "peer.example:29382".to_owned(),
                 code: "12345678".to_owned(),
                 name: Some("laptop".to_owned()),
                 expected_peer_id: None,
@@ -1159,6 +1204,8 @@ mod tests {
                 epoch: 3,
                 enabled: true,
                 connected: true,
+                listen_port: 29381,
+                port_fallback_from: None,
                 clipboard_enabled: false,
                 calibration_session: None,
                 calibration_error: None,
@@ -1171,7 +1218,7 @@ mod tests {
                 peers: vec![PeerView {
                     peer_id: "01010101010101010101010101010101".to_owned(),
                     name: "desk".to_owned(),
-                    address: Some("192.0.2.20:7381".to_owned()),
+                    address: Some("192.0.2.20:29381".to_owned()),
                     connected: true,
                 }],
                 last_peer_error: None,
@@ -1194,7 +1241,7 @@ mod tests {
                 pairing_active: true,
                 pairing: Some(PairingInfo {
                     code: "12345678".to_owned(),
-                    address: "127.0.0.1:7382".to_owned(),
+                    address: "127.0.0.1:29382".to_owned(),
                     network_id: None,
                     network_name: None,
                     expires_at_unix_ms: None,
@@ -1328,14 +1375,14 @@ mod tests {
             ),
             (
                 Command::PairConnect {
-                    connect: "peer.example:7382".to_owned(),
+                    connect: "peer.example:29382".to_owned(),
                     code: "12345678".to_owned(),
                     name: None,
                     expected_peer_id: None,
                     expected_session_id: None,
                     intent: PairingTarget::Auto,
                 },
-                r#"{"cmd":"pair_connect","connect":"peer.example:7382","code":"12345678"}"#,
+                r#"{"cmd":"pair_connect","connect":"peer.example:29382","code":"12345678"}"#,
             ),
             (
                 Command::NetworkCreate { name: None },
@@ -1395,7 +1442,7 @@ mod tests {
             &Reply::ok("running", Some(status)),
             concat!(
                 r#"{"ok":true,"message":"running","status":{"local_peer_id":"","#,
-                r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"#,
+                r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"listen_port":0,"#,
                 r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","#,
                 r#""peers":[],"networks":[],"peer_outputs":[],"pairing_active":false,"#,
                 r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"edge_push_px":0,"#,
@@ -1573,6 +1620,92 @@ mod tests {
         assert_eq!(
             default_control_socket_with(None, None, false),
             Some(PathBuf::from(crate::WINDOWS_PIPE_PATH))
+        );
+    }
+
+    #[test]
+    fn ipc_v7_bulk_events_and_commands_round_trip() {
+        assert_eq!(IPC_PROTOCOL_VERSION, 7);
+        let peer = PeerId([3; 16]);
+        let request = ClipboardEvent::BulkServeRequest {
+            transfer_id: [1; 16],
+            peer_id: peer,
+            offer_id: [2; 16],
+            lane: 4,
+            meta_cbor: vec![0xaa, 0xbb],
+        };
+        let encoded = serde_json::to_value(&request).expect("encode bulk serve notice");
+        assert_eq!(
+            encoded.get("event").and_then(|v| v.as_str()),
+            Some("bulk_serve_request")
+        );
+        let decoded: ClipboardEvent =
+            serde_json::from_value(encoded).expect("decode bulk serve notice");
+        assert_eq!(decoded, request);
+        let shutdown = ClipboardEvent::Shutdown;
+        assert_eq!(
+            serde_json::to_value(&shutdown).expect("encode shutdown"),
+            serde_json::json!({"event": "shutdown"})
+        );
+        let legacy = ClipboardEvent::Legacy {
+            message: ClipboardMessage::Complete {
+                transfer_id: [9; 16],
+            },
+        };
+        let legacy_json = serde_json::to_value(&legacy).expect("encode legacy");
+        assert_eq!(
+            legacy_json.get("event").and_then(|v| v.as_str()),
+            Some("legacy")
+        );
+        assert_eq!(
+            serde_json::from_value::<ClipboardEvent>(legacy_json).expect("decode legacy"),
+            legacy
+        );
+        let open_fetch = Command::OpenBulkStream {
+            transfer_id: [4; 16],
+            role: BulkStreamRole::FetchFromPeer {
+                peer_id: peer,
+                offer_id: [5; 16],
+                lane: 3,
+                meta_cbor: vec![1, 2, 3],
+            },
+            max_bytes: 4096,
+        };
+        let open_json = serde_json::to_value(&open_fetch).expect("encode open bulk");
+        assert_eq!(
+            open_json.get("cmd").and_then(|v| v.as_str()),
+            Some("open_bulk_stream")
+        );
+        assert_eq!(
+            serde_json::from_value::<Command>(open_json).expect("decode open bulk"),
+            open_fetch
+        );
+        let serve = Command::OpenBulkStream {
+            transfer_id: [6; 16],
+            role: BulkStreamRole::ServeOffer { offer_id: [7; 16] },
+            max_bytes: 1024,
+        };
+        let serve_json = serde_json::to_value(&serve).expect("encode serve bulk");
+        assert_eq!(
+            serde_json::from_value::<Command>(serve_json).expect("decode serve bulk"),
+            serve
+        );
+        let cancel = Command::CancelTransfer {
+            transfer_id: [8; 16],
+        };
+        assert_eq!(
+            serde_json::to_value(&cancel)
+                .expect("encode cancel")
+                .get("cmd")
+                .and_then(|v| v.as_str()),
+            Some("cancel_transfer")
+        );
+        assert_eq!(
+            serde_json::from_value::<Command>(
+                serde_json::to_value(&cancel).expect("encode cancel")
+            )
+            .expect("decode cancel"),
+            cancel
         );
     }
 }

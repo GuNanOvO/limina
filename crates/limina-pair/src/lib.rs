@@ -800,7 +800,7 @@ mod v2_tests {
         let tls = TlsIdentity::from_ed25519_key(seed_bytes(seed)).expect("TLS identity");
         PairingMetadata {
             cert: tls.cert_der().to_vec(),
-            session_port: 7381,
+            session_port: 29381,
             network_id: network_id.to_owned(),
             network_name: network_name.to_owned(),
             device_name: device_name.to_owned(),

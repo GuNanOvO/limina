@@ -179,7 +179,7 @@ mod tests {
                 PeerView {
                     peer_id: remote_id.clone(),
                     name: "Desk".to_owned(),
-                    address: Some("192.0.2.20:7381".to_owned()),
+                    address: Some("192.0.2.20:29381".to_owned()),
                     connected: true,
                 },
                 PeerView {
@@ -419,7 +419,7 @@ mod tests {
             peers: vec![PeerView {
                 peer_id: remote_id.clone(),
                 name: "desk".to_owned(),
-                address: Some("192.0.2.20:7381".to_owned()),
+                address: Some("192.0.2.20:29381".to_owned()),
                 connected: true,
             }],
             ..Status::default()
@@ -433,7 +433,7 @@ mod tests {
         assert!(lines[2].contains("desk"));
         assert!(lines[2].contains(short_id(&remote_id)));
         assert!(!lines[2].contains(&remote_id));
-        assert!(lines[2].contains("192.0.2.20:7381"));
+        assert!(lines[2].contains("192.0.2.20:29381"));
         assert!(lines[2].contains("connected"));
 
         let unnamed = Status {
@@ -453,7 +453,7 @@ mod tests {
             peers: vec![PeerView {
                 peer_id: remote_id.clone(),
                 name: "Desk".to_owned(),
-                address: Some("192.0.2.20:7381".to_owned()),
+                address: Some("192.0.2.20:29381".to_owned()),
                 connected: true,
             }],
             peer_outputs: vec![
@@ -506,7 +506,7 @@ mod tests {
             peers: vec![PeerView {
                 peer_id: remote_id.clone(),
                 name: "desk".to_owned(),
-                address: Some("192.0.2.20:7381".to_owned()),
+                address: Some("192.0.2.20:29381".to_owned()),
                 connected: true,
             }],
             ..Status::default()

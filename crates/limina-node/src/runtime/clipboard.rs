@@ -2,6 +2,8 @@ use super::*;
 
 use std::time::{Duration, Instant};
 
+use crate::bulk::ClipboardGateState;
+
 use limina_proto::{CLIPBOARD_MAX_BYTES, ClipboardKind, ClipboardOffer};
 use tokio::sync::watch;
 
@@ -34,11 +36,12 @@ pub(super) struct ClipboardCoordinator {
     pub(super) mesh: MeshHandle,
     pub(super) enabled: bool,
     pub(super) tx: broadcast::Sender<ClipboardMessage>,
+    pub(super) bulk: Arc<crate::bulk::BulkCoordinator>,
     pub(super) dedupe: ClipboardDedupe,
     pub(super) active: HashMap<[u8; 16], PeerId>,
     pub(super) incoming: HashMap<[u8; 16], PendingRemoteClipboard>,
     active_meta: HashMap<[u8; 16], ActiveTransferMeta>,
-    gate: watch::Sender<u64>,
+    gate: watch::Sender<ClipboardGateState>,
     gate_closed: bool,
 }
 
@@ -48,19 +51,22 @@ impl ClipboardCoordinator {
         mesh: MeshHandle,
         enabled: bool,
         tx: broadcast::Sender<ClipboardMessage>,
-        gate: watch::Sender<u64>,
+        gate: watch::Sender<ClipboardGateState>,
+        bulk: Arc<crate::bulk::BulkCoordinator>,
     ) -> Self {
+        let gate_closed = !gate.borrow().open;
         Self {
             local,
             mesh,
             enabled,
             tx,
+            bulk,
             dedupe: ClipboardDedupe::default(),
             active: HashMap::new(),
             incoming: HashMap::new(),
             active_meta: HashMap::new(),
             gate,
-            gate_closed: true,
+            gate_closed,
         }
     }
 
@@ -142,17 +148,26 @@ impl ClipboardCoordinator {
         self.active_meta.clear();
         self.dedupe.clear();
         self.gate_closed = true;
-        if was_open || had_transfers {
-            self.gate
-                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-            true
-        } else {
-            false
+        let notify = was_open || had_transfers;
+        if notify {
+            self.gate.send_modify(ClipboardGateState::close);
         }
+        self.bulk.abort_all(limina_mesh::CLOSE_GATE_CLOSED);
+        notify
     }
 
     pub(super) fn open_gate(&mut self) {
-        self.gate_closed = false;
+        let state_open = self.gate.borrow().open;
+        if self.gate_closed || !state_open {
+            self.gate_closed = false;
+            if !state_open {
+                self.gate.send_modify(ClipboardGateState::open);
+            }
+        }
+    }
+
+    pub(super) fn gate_receiver(&self) -> watch::Receiver<ClipboardGateState> {
+        self.gate.subscribe()
     }
 
     pub(super) fn expire_incoming(&mut self, now: Instant) {
@@ -217,7 +232,7 @@ impl ClipboardCoordinator {
         if !self.enabled {
             return None;
         }
-        self.gate_closed = false;
+        self.open_gate();
         if !message.validate() {
             let transfer_id = message.transfer_id();
             self.drop_owned_transfer(transfer_id, self.local);
@@ -297,7 +312,7 @@ impl ClipboardCoordinator {
         if !self.enabled {
             return None;
         }
-        self.gate_closed = false;
+        self.open_gate();
         if !message.validate() {
             let transfer_id = message.transfer_id();
             self.drop_owned_transfer(transfer_id, peer);
@@ -436,15 +451,15 @@ mod tests {
             "__inactive__".to_owned(),
             store,
             "127.0.0.1:0".parse().expect("listen address"),
-            0,
             None,
             mesh_tx,
         )
         .await
         .expect("mesh starts on loopback");
         let (tx, _rx) = broadcast::channel(16);
-        let (gate, _gate_rx) = watch::channel(0u64);
-        let coordinator = ClipboardCoordinator::new(local, mesh, true, tx, gate);
+        let (gate, _gate_rx) = watch::channel(ClipboardGateState::opened());
+        let bulk = Arc::new(crate::bulk::BulkCoordinator::new(None));
+        let coordinator = ClipboardCoordinator::new(local, mesh, true, tx, gate, bulk);
         (coordinator, dir, mesh_rx)
     }
 
@@ -676,5 +691,31 @@ mod tests {
                 .is_some(),
             "gate clear must reset dedupe windows"
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_local_and_remote_publish_open_gate_state() {
+        let (mut coordinator, _dir, _mesh_rx) = test_coordinator().await;
+        let mut gate_rx = coordinator.gate.subscribe();
+        coordinator.close_for_gate();
+        let _ = gate_rx.borrow_and_update();
+        assert!(!gate_rx.borrow().open);
+        let local = coordinator.local;
+        let offer = clipboard_offer([0x73; 16], local, ClipboardKind::Text, [0x5b; 32]);
+        assert!(coordinator.prepare_local(offer, Instant::now()).is_some());
+        assert!(gate_rx.has_changed().unwrap_or(false));
+        assert!(gate_rx.borrow_and_update().open);
+
+        coordinator.close_for_gate();
+        let _ = gate_rx.borrow_and_update();
+        let peer = PeerId([0x74; 16]);
+        let remote = clipboard_offer([0x75; 16], peer, ClipboardKind::Text, [0x5c; 32]);
+        assert!(
+            coordinator
+                .process_remote(peer, remote, Instant::now())
+                .is_some()
+        );
+        assert!(gate_rx.has_changed().unwrap_or(false));
+        assert!(gate_rx.borrow_and_update().open);
     }
 }

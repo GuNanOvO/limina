@@ -55,14 +55,19 @@ asset. Detection, RPM layering, and refusal paths are covered by
 
 ## Transport
 
-The control, keyboard, focus, topology, and warp path uses mutual TLS over
-TCP (port 7381). Pointer motion and scroll frames use an authenticated
-ChaCha20-Poly1305 UDP fast path on port 7383. The UDP key is exported from
-the TLS session, is rotated on reconnect, and packets have sequence/replay
-protection. If UDP is unavailable, pointer frames fall back to TCP. Allow
-UDP 7383 on the local firewall for the fast path. When a node is behind
-port forwarding, pass `--udp-advertise-port <public-port>` so peers send
-pointer datagrams to the forwarded port.
+All mesh traffic (control, input, leases, clipboard messages, and Lane 0
+pointer/calibration datagrams) runs over QUIC/TLS 1.3 on **UDP 29381**.
+Pairing uses **TCP 29382**, and LAN discovery uses **UDP 29383**. When the
+default mesh port is unavailable, the node falls back to `29384..=29390`
+(then an ephemeral port) and never uses the discovery port; pairing falls
+back over the same TCP range. Explicit custom ports do not fall back. Allow
+**UDP 29381**, **TCP 29382**, and **UDP 29383** on the local firewall; to
+cover fallback ports on Linux allow `29384..=29390` for UDP mesh and TCP
+pairing (or a program-path rule where the firewall supports it). The Windows
+MSI includes Domain/Private program rules for the node executable as well as
+port rules. When a node is behind port forwarding, pass
+`--advertise-port <public-port>` so discovery, pairing, and `SessionHello`
+advertise the forwarded UDP port.
 
 ## One-line install
 
@@ -180,7 +185,7 @@ Every node uses the same configuration:
 
 ```bash
 LIMINA_TARGET_UID=1000
-LIMINAD_ARGS=--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery
+LIMINAD_ARGS=--listen [::]:29381 --pair-listen [::]:29382 --discovery
 ```
 
 After editing:

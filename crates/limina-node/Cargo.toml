@@ -22,7 +22,7 @@ limina-ipc = { path = "../limina-ipc" }
 limina-layout = { path = "../limina-layout" }
 limina-mesh = { path = "../limina-mesh" }
 limina-pair = { path = "../limina-pair" }
-limina-proto = { path = "../limina-proto" }
+limina-proto = { path = "../limina-proto", features = ["wire"] }
 limina-tls = { path = "../limina-tls" }
 serde.workspace = true
 serde_json.workspace = true
@@ -45,6 +45,7 @@ windows-sys.workspace = true
 embed-resource.workspace = true
 
 [dev-dependencies]
+quinn.workspace = true
 tempfile.workspace = true
 
 [lints]

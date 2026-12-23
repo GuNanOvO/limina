@@ -42,12 +42,13 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 }
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
-/// value rather than interpreting an incompatible request stream. Version 13
-/// adds `PushTrack`, batched helper event frames, and local pointer samples;
-/// version 12 widens `InputBatch.seq` to `u64`; version 11 added the remote
-/// `LockWorkstation` request; older builds fail exact version negotiation and
-/// must be upgraded with the daemon.
-pub const PROTOCOL_VERSION: &str = "13";
+/// value rather than interpreting an incompatible request stream. Version 14
+/// widens `InputBatch.epoch` to `u64`; version 13 adds `PushTrack`, batched
+/// helper event frames, and local pointer samples; version 12 widens
+/// `InputBatch.seq` to `u64`; version 11 added the remote `LockWorkstation`
+/// request; older builds fail exact version negotiation and must be upgraded
+/// with the daemon.
+pub const PROTOCOL_VERSION: &str = "14";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum JSON line accepted from either side of the helper protocol.
 pub const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
@@ -1061,7 +1062,7 @@ mod protocol_version_tests {
         ];
         let line = serde_json::to_string(&Request::ApplyFast {
             batch: InputBatch {
-                epoch: u32::MAX,
+                epoch: u64::from(u32::MAX),
                 seq: u64::from(u32::MAX),
                 events,
             },
@@ -1078,14 +1079,14 @@ mod protocol_version_tests {
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=13;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=14;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_is_rejected_by_exact_comparison() {
-        let old = format!("protocol=12;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "13");
+        let old = format!("protocol=13;package={PACKAGE_VERSION}");
+        assert_eq!(PROTOCOL_VERSION, "14");
         assert_ne!(wire_version(), old);
     }
 

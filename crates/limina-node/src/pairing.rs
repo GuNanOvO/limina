@@ -986,22 +986,12 @@ impl PairingService {
                 .with_param("address", listen.unwrap_or(self.default_listen.as_str()));
             }
         };
-        let listener = match bind_tcp_listener(address).await {
-            Ok(listener) => listener,
+        let (listener, actual) = match bind_pairing_listener(address).await {
+            Ok((listener, actual)) => (listener, actual),
             Err(err) => {
                 return Reply::coded(
                     ReplyCode::PairingListenFailed,
                     format!("pairing listen failed: {err}"),
-                )
-                .with_param("address", address.to_string());
-            }
-        };
-        let actual = match listener.local_addr() {
-            Ok(actual) => actual,
-            Err(err) => {
-                return Reply::coded(
-                    ReplyCode::PairingAddressFailed,
-                    format!("pairing address failed: {err}"),
                 )
                 .with_param("address", address.to_string());
             }
@@ -1751,8 +1741,42 @@ impl PairingService {
     }
 }
 
-/// Bind the pairing listener. Windows reserves the port exclusively so another
-/// local process cannot hijack it with `SO_REUSEADDR`.
+/// Bind the pairing listener with default-port fallback (`29382` ->
+/// `29384..=29390` -> `:0`, skipping discovery `29383`). Explicit custom
+/// ports never fall back. Windows reserves each candidate exclusively so
+/// another local process cannot hijack it with `SO_REUSEADDR`.
+async fn bind_pairing_listener(
+    address: std::net::SocketAddr,
+) -> std::io::Result<(TcpListener, std::net::SocketAddr)> {
+    if address.port() != limina_mesh::DEFAULT_PAIR_PORT {
+        let listener = bind_tcp_listener(address).await?;
+        let actual = listener.local_addr()?;
+        return Ok((listener, actual));
+    }
+    let mut last_unavailable = None;
+    for port in limina_mesh::port_candidates(limina_mesh::DEFAULT_PAIR_PORT) {
+        let candidate = std::net::SocketAddr::new(address.ip(), port);
+        match bind_tcp_listener(candidate).await {
+            Ok(listener) => {
+                let actual = listener.local_addr()?;
+                return Ok((listener, actual));
+            }
+            Err(err) if limina_mesh::is_port_unavailable(&err) => {
+                last_unavailable = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let fallback = std::net::SocketAddr::new(address.ip(), 0);
+    match bind_tcp_listener(fallback).await {
+        Ok(listener) => {
+            let actual = listener.local_addr()?;
+            Ok((listener, actual))
+        }
+        Err(err) => Err(last_unavailable.unwrap_or(err)),
+    }
+}
+
 async fn bind_tcp_listener(address: std::net::SocketAddr) -> std::io::Result<TcpListener> {
     #[cfg(target_os = "windows")]
     {
@@ -1814,7 +1838,7 @@ mod tests {
     fn metadata(network_id: &str, network_name: &str, intent: PairingIntent) -> PairingMetadata {
         PairingMetadata {
             cert: vec![1],
-            session_port: 7381,
+            session_port: 29381,
             network_id: network_id.to_owned(),
             network_name: network_name.to_owned(),
             device_name: "test".to_owned(),
@@ -1826,7 +1850,7 @@ mod tests {
         PairedPeer {
             peer_id: PeerId([2; 16]),
             cert: vec![2],
-            session_port: 7381,
+            session_port: 29381,
             network_id: network_id.to_owned(),
             network_name: network_name.to_owned(),
             device_name: "peer".to_owned(),
@@ -2150,9 +2174,9 @@ mod lifecycle_tests {
     async fn a_failed_connect_starts_a_recoverable_cooldown() {
         let dir = tempfile::tempdir().expect("tempdir");
         let service = service(dir.path()).await;
-        let first = service.connect("127.0.0.1:7382", "bad-code", None).await;
+        let first = service.connect("127.0.0.1:29382", "bad-code", None).await;
         assert_eq!(first.code, Some(ReplyCode::PairingCodeInvalid));
-        let second = service.connect("127.0.0.1:7382", "12345678", None).await;
+        let second = service.connect("127.0.0.1:29382", "12345678", None).await;
         assert_eq!(second.code, Some(ReplyCode::PairingCooldown));
     }
 
@@ -2265,7 +2289,8 @@ mod lifecycle_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut service = service(dir.path()).await;
         let shared = Arc::new(Mutex::new(
-            limina_discovery::Announcement::node(service.local, "Desk", 7381).with_pair_port(7382),
+            limina_discovery::Announcement::node(service.local, "Desk", 29381)
+                .with_pair_port(29382),
         ));
         service.discovery_announcement = Some(shared.clone());
 
@@ -2361,7 +2386,7 @@ mod lifecycle_tests {
         let shared = Arc::new(Mutex::new(limina_discovery::Announcement::node(
             service.local,
             "Desk",
-            7381,
+            29381,
         )));
         service.discovery_announcement = Some(shared.clone());
         let start = service.start(Some("127.0.0.1:0")).await;
@@ -2639,7 +2664,7 @@ mod lifecycle_tests {
         let remote = PairedPeer {
             peer_id: remote_identity.peer_id(),
             cert: remote_identity.tls().cert_der().to_vec(),
-            session_port: 7381,
+            session_port: 29381,
             network_id: String::new(),
             network_name: String::new(),
             device_name: "laptop".to_owned(),

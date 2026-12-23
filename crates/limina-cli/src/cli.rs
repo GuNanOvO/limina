@@ -1415,7 +1415,7 @@ mod tests {
                 "join",
                 "--code-stdin",
                 "--connect",
-                "peer:7382"
+                "peer:29382"
             ]),
             CommandLine::Pair {
                 action: Some(PairCommand::Join {
@@ -1651,7 +1651,7 @@ mod tests {
                 "pair",
                 "connect",
                 "--connect",
-                "127.0.0.1:7382",
+                "127.0.0.1:29382",
                 "--code",
                 "12345678"
             ])
@@ -1662,7 +1662,7 @@ mod tests {
                 "limina",
                 "pair",
                 "--connect",
-                "127.0.0.1:7382",
+                "127.0.0.1:29382",
                 "--code",
                 "12345678"
             ])

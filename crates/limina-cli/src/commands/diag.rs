@@ -106,7 +106,7 @@ fn peer_error_label(error: &limina_proto::LastPeerError) -> String {
     use limina_proto::PeerErrorCode;
     let reason = match error.code {
         PeerErrorCode::VersionMismatch => {
-            "mesh version mismatch; update both nodes to compatible versions"
+            "protocol version mismatch; update both nodes to compatible versions"
         }
         PeerErrorCode::NetworkMismatch => {
             "network mismatch; both devices must be on the same active network"
@@ -163,6 +163,12 @@ fn print_daemon_status(status: Option<&Status>) {
             status.corner_deadzone_px, status.edge_dwell_ms, status.edge_push_px
         );
         println!("peers:              {}", status.peers.len());
+        if status.listen_port != 0 {
+            println!("mesh listen port:   {}", status.listen_port);
+            if let Some(from) = status.port_fallback_from {
+                println!("mesh port fallback: {from} -> {}", status.listen_port);
+            }
+        }
         if let Some(error) = status.last_peer_error.as_ref() {
             println!("last peer error:    {}", peer_error_label(error));
         }
@@ -194,7 +200,7 @@ fn print_daemon_status(status: Option<&Status>) {
                 .input_latency_p99_ms
                 .map_or_else(|| "none".to_owned(), |value| format!("{value} ms"));
             println!(
-                "input receipt:      p50 {p50} ms / p99 {p99} ({} samples; source→target keyboard/button receipt before helper apply; pointer/UDP excluded)",
+                "input receipt:      p50 {p50} ms / p99 {p99} ({} samples; source→target keyboard/button receipt before helper apply; Lane 0 pointer excluded)",
                 status.input_latency_samples
             );
         }
@@ -553,7 +559,7 @@ mod tests {
             pairing_active: true,
             pairing: Some(limina_ipc::PairingInfo {
                 code: "12345678".to_owned(),
-                address: "192.0.2.44:7382".to_owned(),
+                address: "192.0.2.44:29382".to_owned(),
                 network_id: Some("secret-network".to_owned()),
                 network_name: Some("Home".to_owned()),
                 expires_at_unix_ms: None,
@@ -563,7 +569,7 @@ mod tests {
             peers: vec![limina_ipc::PeerView {
                 peer_id: "0123456789abcdef0123456789abcdef".to_owned(),
                 name: "secret-laptop".to_owned(),
-                address: Some("198.51.100.7:7381".to_owned()),
+                address: Some("198.51.100.7:29381".to_owned()),
                 connected: true,
             }],
             last_peer_error: Some(limina_proto::LastPeerError {

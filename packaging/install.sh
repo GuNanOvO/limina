@@ -152,7 +152,7 @@ if [ ! -f /etc/limina/limina.env ]; then
     {
         echo "LIMINA_TARGET_UID=$TARGET_UID"
         echo "LIMINA_SEAT=$SEAT"
-        echo "LIMINAD_ARGS=--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery"
+        echo "LIMINAD_ARGS=--listen [::]:29381 --pair-listen 0.0.0.0:29382 --discovery"
     } | sudo tee /etc/limina/limina.env >/dev/null
     echo "Wrote /etc/limina/limina.env for symmetric node $TARGET_USER."
 fi

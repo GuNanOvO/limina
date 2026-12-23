@@ -35,9 +35,11 @@ still be operated and can hand input back through the edge it entered.
   device joins the whole network through any existing member. Multiple
   networks can be stored, with one active at a time.
 - **End-to-end authenticated transport** — SPAKE2 one-time-code pairing with
-  pinned Ed25519 identities, mutual TLS over TCP 7381, and directional
-  ChaCha20-Poly1305 keys for the UDP pointer fast path (7383). LAN discovery
-  (UDP 7384) is only a candidate hint and never grants trust.
+  pinned Ed25519 identities and mutual TLS 1.3 over QUIC on UDP 29381,
+  carrying the LWP v1 five-lane protocol (Lane 0 pointer/calibration
+  datagrams, Lane 1 input, Lane 2 control, Lane 3/4 bulk streams). Pairing
+  uses TCP 29382 and LAN discovery uses UDP 29383; discovery is only a
+  candidate hint and never grants trust.
 - **Linux, including headless setups** — the node runs as the dedicated
   unprivileged `limina` system user; `limina-helper` runs as the unprivileged
   `limina-helper` user with an empty capability set and owns `evdev`/`uinput`
@@ -189,8 +191,8 @@ Useful CLI commands:
 ```sh
 limina status
 limina discover
-limina pair join 192.0.2.20:7382 12345678
-limina discover --interface tailscale0 --target 100.64.0.2:7384
+limina pair join 192.0.2.20:29382 12345678
+limina discover --interface tailscale0 --target 100.64.0.2:29383
 ```
 
 `192.0.2.0/24` is RFC 5737 documentation space; `100.64.0.2` is an example of
@@ -231,8 +233,8 @@ The Windows MSI's default-enabled `Clipboard` feature appends `--clipboard`
 to the service; deselect it in the interactive feature tree or use feature
 properties for unattended installs. For script or portable installs, clipboard
 sharing is explicit opt-in: pass `-Clipboard` to `install-service.ps1` or start
-the portable node with `--clipboard`. Transfers are chunked over the reliable
-TCP mesh and never use the UDP pointer path.
+the portable node with `--clipboard`. Transfers use reliable LWP stream
+lanes over the QUIC mesh and never use the Lane 0 pointer datagram path.
 
 Linux supports Unicode text, PNG images, and `text/uri-list` files; received
 files stay under a private `$XDG_RUNTIME_DIR/limina/clipboard/` directory with
@@ -263,8 +265,9 @@ requires hardware acceptance, is maintained in [`docs/PLATFORMS.md`](docs/PLATFO
   and rate-limited pairing endpoints; discovery never grants trust.
 - **Every mesh connection is pinned** — mutual TLS requires a valid self-signed
   Ed25519 certificate whose SPKI-derived `PeerId` is a trusted member.
-  UDP pointer frames use TLS-exported role-separated keys and monotonic
-  replay-protected sequence numbers.
+  Mesh sessions use QUIC/TLS 1.3 with disabled 0-RTT/resumption, ALPN
+  `limina/1`, and structured close codes; Lane 0 datagrams inherit the
+  authenticated QUIC protection.
 - **Least privilege on Linux** — `liminad` runs as the dedicated `limina` user;
   `limina-helper` runs as `limina-helper` with no network capability and is
   reachable only through its systemd socket with executable/UID checks. The
@@ -292,13 +295,13 @@ dependencies require):
 
 | Crate | Purpose | Platform |
 |---|---|---|
-| `limina-proto` | Keymap tables, input event frames, clipboard validation | Cross-platform |
+| `limina-proto` | Keymap tables, input event frames, clipboard validation, and the sans-IO LWP v1 wire core | Cross-platform |
 | `limina-tls` | Ed25519 identity, self-signed certificates, pinned mTLS verification | Cross-platform |
 | `limina-pair` | SPAKE2 v2 one-time-code pairing and encrypted metadata exchange | Cross-platform |
 | `limina-config` | Identity/certificate storage, peers, networks, settings, paths | Cross-platform |
 | `limina-layout` | Validated 2D topology, outer-edge projection, seam geometry | Cross-platform |
 | `limina-discovery` | LAN UDP discovery and interface filters | Cross-platform |
-| `limina-mesh` | mTLS/TCP session engine and UDP pointer fast path | Cross-platform |
+| `limina-mesh` | QUIC/TLS 1.3 LWP v1 five-lane session engine | Cross-platform |
 | `limina-ipc` | Control protocol and transports (Unix socket / Windows named pipe) | Cross-platform |
 | `limina-node` | Peer node daemon: capture policy, leases, routing, clipboard, service | Cross-platform |
 | `limina-input` | Input capture/injection and shortcut filtering | Cross-platform |
@@ -318,7 +321,7 @@ returns input locally. The `limina-agent` window and tray use `egui` through a
 - [`docs/PLATFORMS.md`](docs/PLATFORMS.md) — public platform/capability matrix
   and hardware-verification boundaries
 - [`docs/NETWORKS.md`](docs/NETWORKS.md) — networks, pairing flow, leases,
-  topology algorithm, persistence, and compatibility limits
+  topology algorithm, persistence, and transport/protocol limits
 - [`docs/RELEASE-VERIFICATION.md`](docs/RELEASE-VERIFICATION.md) — checksum and
   GitHub build-provenance verification for release artifacts
 - [`packaging/README.md`](packaging/README.md) — Linux packaging, systemd/udev,

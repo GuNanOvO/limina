@@ -44,8 +44,10 @@ supplied by the release pipeline.
   5-second intervals (reset after one day), `LIMINA_LOG_FILE` in the service
   key, a `PermissionEx` service ACL that adds query/start/stop for the
   local Console Logon group while SYSTEM and Administrators keep full
-  control, inbound firewall rules grouped as `Limina` for TCP 7381/7382 and
-  UDP 7383/7384 on Domain + Private only (Public is never opened), a default
+  control, inbound firewall rules grouped as `Limina` for UDP 29381 (QUIC mesh),
+  TCP 29382 (pairing), UDP 29383 (discovery), plus a `limina-node.exe` program
+  rule covering fallback ports 29384..=29390, all on Domain + Private only
+  (Public is never opened), a default
   Start Menu shortcut, an optional desktop shortcut, default per-machine
   autostart under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`, and a
   post-install/upgrade/repair launch of `limina-agent.exe` through the

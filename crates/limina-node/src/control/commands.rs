@@ -17,6 +17,7 @@ use limina_proto::{ClipboardMessage, OutputAnnounce};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::audit::{self, AuditLog};
+use crate::bulk::{BulkCoordinator, BulkUpgrade, ClipboardGateState};
 use crate::events::Event;
 use crate::pairing::PairingService;
 
@@ -29,6 +30,8 @@ pub(super) struct CommandContext {
     pub(super) peer: PeerIdentity,
     pub(super) service_mode: bool,
     pub(super) audit: Option<Arc<AuditLog>>,
+    pub(super) bulk: Arc<BulkCoordinator>,
+    pub(super) clipboard_gate: tokio::sync::watch::Receiver<ClipboardGateState>,
 }
 
 /// How the transport loop finishes a command.
@@ -41,6 +44,8 @@ pub(super) enum Outcome {
     ClipboardSubscription,
     /// Hand the connection to the authoritative status subscription stream.
     StatusSubscription,
+    /// Acknowledge `OpenBulkStream` and relay the upgraded binary connection.
+    BulkUpgrade(Box<BulkUpgrade>),
 }
 
 /// Dispatch one decoded command to its domain handler.
@@ -59,6 +64,9 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
     {
         let (result, code) = match &outcome {
             Outcome::Reply(reply) | Outcome::Close(reply) => (audit::outcome_of(reply), reply.code),
+            Outcome::BulkUpgrade(upgrade) => {
+                (audit::outcome_of(&upgrade.reply), upgrade.reply.code)
+            }
             Outcome::ClipboardSubscription | Outcome::StatusSubscription => ("accepted", None),
         };
         if let Err(err) = log.control_command(operation, result, code) {
@@ -310,6 +318,25 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
         }
         Command::ClipboardLocal { message } => {
             Outcome::Reply(clipboard_local(context, message).await)
+        }
+        Command::OpenBulkStream {
+            transfer_id,
+            role,
+            max_bytes,
+        } => match context
+            .bulk
+            .prepare_open(transfer_id, role, max_bytes, context.clipboard_gate.clone())
+            .await
+        {
+            Ok(upgrade) => Outcome::BulkUpgrade(Box::new(upgrade)),
+            Err(message) => Outcome::Reply(Reply::error(message)),
+        },
+        Command::CancelTransfer { transfer_id } => {
+            context
+                .bulk
+                .cancel_transfer(transfer_id, limina_mesh::CLOSE_USER_CANCELLED)
+                .await;
+            Outcome::Reply(Reply::ok("transfer cancelled", None))
         }
 
         // Receiver-local settings.
@@ -594,6 +621,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{Command, CommandContext, Outcome, execute};
+    use crate::bulk::ClipboardGateState;
     use crate::events::Event;
     use crate::pairing::PairingService;
     use crate::status_feed::StatusFeed;
@@ -616,16 +644,22 @@ mod tests {
             .expect("connect test control");
         let connection = listener.accept().await.expect("accept test control");
         let (clipboard_tx, _) = tokio::sync::broadcast::channel(8);
-        let (_clipboard_gate_tx, clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
+        let (_clipboard_gate_tx, clipboard_gate_rx) =
+            tokio::sync::watch::channel(ClipboardGateState::opened());
         let status = test.context.status.clone();
+        let deps = crate::control::ControlDeps {
+            clipboard_tx,
+            clipboard_gate: clipboard_gate_rx,
+            bulk: test.context.bulk.clone(),
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
         let handler = tokio::spawn(crate::control::handle_control(
             connection,
             status.clone(),
             test.context.layout.clone(),
             test.context.pairing.clone(),
             test.context.events.clone(),
-            clipboard_tx,
-            clipboard_gate_rx,
+            deps,
             test.context.peer.clone(),
             false,
             test.context.audit.clone(),
@@ -692,6 +726,8 @@ mod tests {
             peer: PeerIdentity::default(),
             service_mode: false,
             audit: None,
+            bulk: Arc::new(crate::bulk::BulkCoordinator::new(None)),
+            clipboard_gate: tokio::sync::watch::channel(ClipboardGateState::opened()).1,
         };
         TestControl {
             context,

@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
-pub const DISCOVERY_PORT: u16 = 7384;
+pub const DISCOVERY_PORT: u16 = 29383;
+/// Default pairing TCP port advertised in discovery announcements.
+pub const DEFAULT_PAIR_PORT: u16 = 29382;
 pub const QUERY: &[u8] = b"LIMINA-DISCOVERY-V2";
 pub const PROTOCOL_VERSION: u16 = 2;
 
@@ -76,10 +78,8 @@ pub struct Announcement {
     pub peer_id: PeerId,
     pub name: String,
     pub port: u16,
-    #[serde(default = "default_pair_port")]
     pub pair_port: u16,
     /// True only while this node is actively showing a one-time pairing code.
-    #[serde(default)]
     pub pairing_active: bool,
     /// Random public token published only while a pairing code is displayed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,10 +95,6 @@ pub struct Announcement {
     pub network_name: Option<String>,
 }
 
-fn default_pair_port() -> u16 {
-    7382
-}
-
 impl Announcement {
     pub fn new(peer_id: PeerId, name: impl Into<String>, port: u16) -> Self {
         Self {
@@ -106,7 +102,7 @@ impl Announcement {
             peer_id,
             name: name.into(),
             port,
-            pair_port: default_pair_port(),
+            pair_port: DEFAULT_PAIR_PORT,
             pairing_active: false,
             pairing_session_id: None,
             pairing_expires_in_secs: None,
@@ -499,7 +495,8 @@ pub const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(750);
 pub const PAIRING_PULSE_COPIES: usize = 3;
 const PAIRING_PULSE_GAP: Duration = Duration::from_millis(40);
 
-/// Bind the discovery responder. One daemon per host owns this port.
+/// Bind the discovery responder with shared-bind semantics so multiple local
+/// clients/processes do not conflict on the fixed LAN discovery port.
 pub async fn bind(port: u16) -> std::io::Result<UdpSocket> {
     bind_udp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await
 }
@@ -511,7 +508,13 @@ async fn bind_udp(address: SocketAddr) -> std::io::Result<UdpSocket> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        UdpSocket::bind(address).await
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+        socket.set_reuse_address(true)?;
+        #[cfg(unix)]
+        socket.set_reuse_port(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&address.into())?;
+        UdpSocket::from_std(socket.into())
     }
 }
 
@@ -748,8 +751,7 @@ mod windows {
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, SIO_UDP_CONNRESET, SO_EXCLUSIVEADDRUSE, SOCKADDR_IN, SOCKET_ERROR, SOL_SOCKET,
-        WSAIoctl, setsockopt,
+        AF_INET, SIO_UDP_CONNRESET, SOCKADDR_IN, WSAIoctl,
     };
 
     use super::{InterfaceAddress, subnet_broadcast};
@@ -903,31 +905,12 @@ mod windows {
 
     pub(super) fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
-        set_exclusive_address_use(&socket)?;
+        socket.set_reuse_address(true)?;
         socket.set_nonblocking(true)?;
         socket.bind(&address.into())?;
         let socket = UdpSocket::from_std(socket.into())?;
         disable_udp_connreset(&socket);
         Ok(socket)
-    }
-
-    fn set_exclusive_address_use(socket: &socket2::Socket) -> io::Result<()> {
-        let enabled: u32 = 1;
-        // SAFETY: `socket` owns a live WinSock handle; `enabled` is four bytes
-        // and `setsockopt` copies it synchronously.
-        let result = unsafe {
-            setsockopt(
-                socket.as_raw_socket() as usize,
-                SOL_SOCKET,
-                SO_EXCLUSIVEADDRUSE,
-                (&enabled as *const u32).cast(),
-                size_of::<u32>() as i32,
-            )
-        };
-        if result == SOCKET_ERROR {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
     }
 
     /// Windows reports an ICMP port-unreachable for an earlier datagram as
@@ -1118,9 +1101,9 @@ mod tests {
     #[test]
     fn discovery_target_rejects_ipv6_and_port_zero() {
         assert_eq!(
-            validate_discovery_target(Some(SocketAddr::from(([192, 0, 2, 10], 7384))))
+            validate_discovery_target(Some(SocketAddr::from(([192, 0, 2, 10], 29383))))
                 .expect("ipv4 target"),
-            Some(SocketAddr::from(([192, 0, 2, 10], 7384)))
+            Some(SocketAddr::from(([192, 0, 2, 10], 29383)))
         );
         assert_eq!(validate_discovery_target(None).expect("no target"), None);
         assert_eq!(
@@ -1130,7 +1113,7 @@ mod tests {
             std::io::ErrorKind::InvalidInput
         );
         assert_eq!(
-            validate_discovery_target(Some("[::1]:7384".parse().expect("ipv6")))
+            validate_discovery_target(Some("[::1]:29383".parse().expect("ipv6")))
                 .expect_err("ipv6 target")
                 .kind(),
             std::io::ErrorKind::InvalidInput
@@ -1173,7 +1156,7 @@ mod tests {
         runtime.block_on(async {
             let socket = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind");
             let address = socket.local_addr().expect("addr");
-            let announcement = Announcement::new(PeerId([8; 16]), "stream-peer", 7381);
+            let announcement = Announcement::new(PeerId([8; 16]), "stream-peer", 29381);
             let task = tokio::spawn(serve(socket, announcement.clone()));
             let started = std::time::Instant::now();
             let mut seen = 0usize;
@@ -1206,7 +1189,7 @@ mod tests {
     async fn discovers_responder_on_loopback() {
         let socket = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind");
         let address = socket.local_addr().expect("addr");
-        let announcement = Announcement::new(PeerId([7; 16]), "test-peer", 7381);
+        let announcement = Announcement::new(PeerId([7; 16]), "test-peer", 29381);
         let task = tokio::spawn(serve(socket, announcement.clone()));
         let peers = discover(Duration::from_secs(2), Some(address))
             .await
@@ -1278,8 +1261,8 @@ mod tests {
 
     #[test]
     fn network_metadata_round_trips_and_validates() {
-        let announcement = Announcement::node(PeerId([8; 16]), "node", 7381)
-            .with_pair_port(7382)
+        let announcement = Announcement::node(PeerId([8; 16]), "node", 29381)
+            .with_pair_port(29382)
             .with_network(Some("network-id"), Some("Home Network"));
         let json = serde_json::to_string(&announcement).expect("serialize");
         let parsed: Announcement = serde_json::from_str(&json).expect("deserialize");
@@ -1309,7 +1292,7 @@ mod tests {
         let socket = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind");
         let address = socket.local_addr().expect("addr");
         let shared = Arc::new(Mutex::new(
-            Announcement::node(PeerId([9; 16]), "node", 7381)
+            Announcement::node(PeerId([9; 16]), "node", 29381)
                 .with_network(Some("home-id"), Some("Home")),
         ));
         let task = tokio::spawn(serve_dynamic(socket, shared.clone()));
@@ -1378,9 +1361,9 @@ mod tests {
     #[test]
     fn malicious_first_responder_does_not_mask_same_peer_from_other_source() {
         let peer = PeerId([0x55; 16]);
-        let announcement = Announcement::node(peer, "node", 7381).with_pair_port(7382);
-        let malicious: SocketAddr = "192.0.2.99:7381".parse().expect("malicious source");
-        let real: SocketAddr = "192.0.2.10:7381".parse().expect("real source");
+        let announcement = Announcement::node(peer, "node", 29381).with_pair_port(29382);
+        let malicious: SocketAddr = "192.0.2.99:29381".parse().expect("malicious source");
+        let real: SocketAddr = "192.0.2.10:29381".parse().expect("real source");
         let mut peers = Vec::new();
         push_discovered(&mut peers, announcement.clone(), malicious);
         push_discovered(&mut peers, announcement.clone(), real);
@@ -1400,15 +1383,15 @@ mod tests {
         );
 
         let mut other_port = announcement;
-        other_port.pair_port = 7383;
+        other_port.pair_port = 29384;
         push_discovered(&mut peers, other_port, real);
         assert_eq!(peers.len(), 3, "pair_port is part of the dedupe key");
     }
 
     #[test]
-    fn pairing_announcement_fields_round_trip_and_legacy_defaults() {
+    fn pairing_announcement_fields_round_trip() {
         let mut announcement =
-            Announcement::node(PeerId([0x56; 16]), "node", 7381).with_pair_port(7390);
+            Announcement::node(PeerId([0x56; 16]), "node", 29381).with_pair_port(29384);
         announcement.pairing_active = true;
         announcement.pairing_session_id = Some("0123456789abcdef0123456789abcdef".to_owned());
         announcement.pairing_expires_in_secs = Some(120);
@@ -1424,17 +1407,16 @@ mod tests {
         let parsed: Announcement = serde_json::from_value(value.clone()).expect("deserialize");
         assert_eq!(parsed, announcement);
 
-        let mut legacy = value.clone();
-        let object = legacy.as_object_mut().expect("announcement object");
-        object.remove("pairing_active");
-        object.remove("pairing_session_id");
-        object.remove("pairing_expires_in_secs");
-        object.remove("pair_port");
-        let parsed: Announcement = serde_json::from_value(legacy).expect("legacy decode");
-        assert!(!parsed.pairing_active);
-        assert_eq!(parsed.pairing_session_id, None);
-        assert_eq!(parsed.pairing_expires_in_secs, None);
-        assert_eq!(parsed.pair_port, default_pair_port());
+        let mut missing_pair_port = value.clone();
+        if let Some(object) = missing_pair_port.as_object_mut() {
+            object.remove("pair_port");
+        }
+        assert!(serde_json::from_value::<Announcement>(missing_pair_port).is_err());
+        let mut missing_pairing_active = value.clone();
+        if let Some(object) = missing_pairing_active.as_object_mut() {
+            object.remove("pairing_active");
+        }
+        assert!(serde_json::from_value::<Announcement>(missing_pairing_active).is_err());
 
         let mut bad = announcement.clone();
         bad.pairing_session_id = Some("0".repeat(31));
@@ -1442,6 +1424,10 @@ mod tests {
         let mut bad = announcement.clone();
         bad.pair_port = 0;
         assert!(!bad.valid());
+        let mut inactive_ephemeral = announcement.clone();
+        inactive_ephemeral.pairing_active = false;
+        inactive_ephemeral.pair_port = 0;
+        assert!(inactive_ephemeral.valid());
         let mut active_without_token = announcement;
         active_without_token.pairing_session_id = None;
         assert!(active_without_token.valid());
@@ -1453,7 +1439,7 @@ mod tests {
             .await
             .expect("bind responder");
         let address = responder.local_addr().expect("responder address");
-        let announcement = Announcement::node(PeerId([0x57; 16]), "retry-peer", 7381);
+        let announcement = Announcement::node(PeerId([0x57; 16]), "retry-peer", 29381);
         let server_announcement = announcement.clone();
         let server = tokio::spawn(async move {
             let mut buffer = [0u8; 64];
@@ -1488,7 +1474,7 @@ mod tests {
         let sender = UdpSocket::bind(("127.0.0.1", 0))
             .await
             .expect("bind sender");
-        let announcement = Announcement::node(PeerId([0x58; 16]), "pulse", 7381)
+        let announcement = Announcement::node(PeerId([0x58; 16]), "pulse", 29381)
             .with_network(Some("home"), Some("Home"));
         send_announcement_pulse_to(&sender, &[target], &announcement)
             .await
@@ -1504,5 +1490,20 @@ mod tests {
                 serde_json::from_slice(&buffer[..len]).expect("decode pulse");
             assert_eq!(received, announcement);
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_ports_and_shared_bind_are_stable() {
+        assert_eq!(DISCOVERY_PORT, 29383);
+        assert_eq!(DEFAULT_PAIR_PORT, 29382);
+        let first = bind(0).await.expect("first shared bind");
+        let address = first.local_addr().expect("first addr");
+        let second = bind_udp(address)
+            .await
+            .expect("second shared bind on same port");
+        assert_eq!(
+            second.local_addr().expect("second addr").port(),
+            address.port()
+        );
     }
 }

@@ -185,7 +185,7 @@ try {
     Assert-ServiceAcl
 
     $rules = Get-LiminaRuleSummary
-    foreach ($port in @('7381', '7382', '7383', '7384')) {
+    foreach ($port in @('29381', '29382', '29383')) {
         $matching = @($rules | Where-Object { $_.Port -eq $port })
         if ($matching.Count -ne 2) {
             throw "expected 2 firewall rules for port $port, got $($matching.Count)"
@@ -196,6 +196,20 @@ try {
             if ($rule.Action -ne 'Allow') { throw "firewall rule not allow: $($rule.Name)" }
             if ($rule.Profile -match 'Public') { throw "firewall rule opens Public profile: $($rule.Name)" }
         }
+    }
+
+    $programRules = @(Get-LiminaRules | Where-Object {
+        $app = $_ | Get-NetFirewallApplicationFilter
+        $app.Program -like '*limina-node.exe'
+    })
+    if ($programRules.Count -lt 2) {
+        throw "expected Domain+Private limina-node.exe firewall rules for fallback ports, got $($programRules.Count)"
+    }
+    foreach ($rule in $programRules) {
+        if ($rule.Enabled -ne 'True') { throw "program firewall rule disabled: $($rule.Name)" }
+        if ($rule.Direction -ne 'Inbound') { throw "program firewall rule not inbound: $($rule.Name)" }
+        if ($rule.Action -ne 'Allow') { throw "program firewall rule not allow: $($rule.Name)" }
+        if ($rule.Profile -match 'Public') { throw "program firewall rule opens Public profile: $($rule.Name)" }
     }
 
     # Exercise the same-version major upgrade path with an already-running

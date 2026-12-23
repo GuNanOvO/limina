@@ -10,6 +10,7 @@
 
 mod alignment_store;
 mod audit;
+mod bulk;
 mod cli;
 mod consts;
 mod control;

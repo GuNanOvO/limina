@@ -389,7 +389,7 @@ mod tests {
         let mut store = PeerStore::load(&path).expect("empty");
         assert_eq!(store.iter().count(), 0);
         let first = test_record(1, " laptop ")
-            .with_address("192.0.2.2:7381")
+            .with_address("192.0.2.2:29381")
             .expect("address")
             .with_network("home")
             .expect("network");
@@ -415,7 +415,7 @@ mod tests {
             loaded
                 .get_in("home", first.peer_id)
                 .and_then(|peer| peer.address.as_deref()),
-            Some("192.0.2.2:7381")
+            Some("192.0.2.2:29381")
         );
         assert!(loaded.remove_in("home", first.peer_id).expect("remove"));
         assert!(!loaded.contains_in("home", first.peer_id));
@@ -506,17 +506,17 @@ mod tests {
         let (peer, cert) = test_peer_material(0x71);
         let original = PeerRecord::new_with_cert(peer, "old", cert.clone())
             .expect("record")
-            .with_address("198.51.100.10:7381")
+            .with_address("198.51.100.10:29381")
             .expect("old address")
-            .with_session_port(7381)
+            .with_session_port(29381)
             .with_network("home")
             .expect("network");
         store.upsert(original).expect("upsert");
         let refreshed = PeerRecord::new_with_cert(peer, "new", cert)
             .expect("record")
-            .with_address("198.51.100.20:7382")
+            .with_address("198.51.100.20:29382")
             .expect("new address")
-            .with_session_port(7382)
+            .with_session_port(29382)
             .with_network("home")
             .expect("network");
         assert!(
@@ -526,8 +526,8 @@ mod tests {
         );
         let kept = store.get_in("home", peer).expect("kept record");
         assert_eq!(kept.name, "new");
-        assert_eq!(kept.session_port, 7381);
-        assert_eq!(kept.address.as_deref(), Some("198.51.100.10:7381"));
+        assert_eq!(kept.session_port, 29381);
+        assert_eq!(kept.address.as_deref(), Some("198.51.100.10:29381"));
 
         assert!(
             store
@@ -535,7 +535,7 @@ mod tests {
                 .expect("merge offline")
         );
         let updated = store.get_in("home", peer).expect("updated record");
-        assert_eq!(updated.address.as_deref(), Some("198.51.100.20:7382"));
+        assert_eq!(updated.address.as_deref(), Some("198.51.100.20:29382"));
         assert!(
             !store
                 .merge_snapshot_peer(refreshed, false)

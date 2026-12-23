@@ -6,9 +6,16 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+wire = ["dep:blake3", "dep:ciborium", "dep:lz4_flex", "dep:postcard"]
+
 [dependencies]
 serde.workspace = true
 sha2.workspace = true
+blake3 = { workspace = true, optional = true }
+ciborium = { workspace = true, optional = true }
+lz4_flex = { workspace = true, optional = true }
+postcard = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -2039,9 +2039,9 @@ mod tests {
             announcement: limina_discovery::Announcement::node(
                 limina_proto::PeerId([3; 16]),
                 "Stale peer",
-                7381,
+                29381,
             ),
-            address: "192.0.2.30:7381".parse().expect("address"),
+            address: "192.0.2.30:29381".parse().expect("address"),
         };
         actions_tx
             .send(Action::Discovered {
@@ -2097,7 +2097,7 @@ mod tests {
             view: View::Pairing,
             pairing: Some(PairingInfo {
                 code: "12345678".to_owned(),
-                address: "127.0.0.1:7382".to_owned(),
+                address: "127.0.0.1:29382".to_owned(),
                 network_id: None,
                 network_name: None,
                 expires_at_unix_ms: None,

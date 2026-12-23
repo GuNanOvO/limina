@@ -1797,7 +1797,7 @@ async fn subscribe_once(
     remote_tx: &tokio::sync::mpsc::Sender<ClipboardPayload>,
     io_timeout: Duration,
     event_timeout: Duration,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut client = control_client(socket, io_timeout).await?;
     with_timeout(
         io_timeout,
@@ -1830,10 +1830,24 @@ async fn subscribe_once(
             ));
         }
         let event: ClipboardEvent = serde_json::from_str(line.trim_end())?;
-        if let Some(payload) = assembler.observe(event.message)
-            && remote_tx.send(payload).await.is_err()
-        {
-            return Ok(());
+        match event {
+            ClipboardEvent::Legacy { message } => {
+                if let Some(payload) = assembler.observe(message)
+                    && remote_tx.send(payload).await.is_err()
+                {
+                    return Ok(false);
+                }
+            }
+            ClipboardEvent::BulkServeRequest { transfer_id, .. } => {
+                if let Ok(mut control) = control_client(socket, CONTROL_IO_TIMEOUT).await {
+                    let _ = with_timeout(
+                        CONTROL_IO_TIMEOUT,
+                        control.write_json_line(&Command::CancelTransfer { transfer_id }),
+                    )
+                    .await;
+                }
+            }
+            ClipboardEvent::Shutdown => return Ok(true),
         }
     }
 }
@@ -1844,7 +1858,7 @@ async fn subscription_loop(
     remote_tx: tokio::sync::mpsc::Sender<ClipboardPayload>,
 ) {
     loop {
-        if let Err(err) = subscribe_once(
+        match subscribe_once(
             &socket,
             &remote_tx,
             CONTROL_IO_TIMEOUT,
@@ -1852,9 +1866,13 @@ async fn subscription_loop(
         )
         .await
         {
-            tracing::debug!(%err, "Windows clipboard subscription interrupted; reconnecting");
-            if err.kind() != io::ErrorKind::TimedOut {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(err) => {
+                tracing::debug!(%err, "Windows clipboard subscription interrupted; reconnecting");
+                if err.kind() != io::ErrorKind::TimedOut {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
             }
         }
     }

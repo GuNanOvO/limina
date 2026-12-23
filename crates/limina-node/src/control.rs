@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use limina_layout::Layout;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::audit::AuditLog;
+use crate::bulk::{BulkCoordinator, ClipboardGateState};
 use crate::events::Event;
 use crate::pairing::PairingService;
 #[cfg(unix)]
@@ -72,6 +74,15 @@ pub(crate) fn test_control_path(dir: &Path) -> PathBuf {
 pub(crate) use auth::*;
 use commands::{CommandContext, Outcome};
 use subscription::{clipboard_subscription, status_subscription};
+
+/// Shared bulk-stream rendezvous state and clipboard gate for control I/O.
+#[derive(Clone)]
+pub(crate) struct ControlDeps {
+    pub(crate) clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
+    pub(crate) clipboard_gate: watch::Receiver<ClipboardGateState>,
+    pub(crate) bulk: Arc<BulkCoordinator>,
+    pub(crate) shutdown: Arc<AtomicBool>,
+}
 
 /// Overrides the executable allowlist for development and integration tests.
 /// Absolute paths are merged into the built-in list; relative entries are
@@ -147,8 +158,7 @@ pub(crate) async fn serve_control(
     layout: Arc<Mutex<Layout>>,
     pairing: Arc<PairingService>,
     events: mpsc::Sender<Event>,
-    clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
-    clipboard_gate: watch::Receiver<u64>,
+    deps: ControlDeps,
     audit: Option<Arc<AuditLog>>,
 ) {
     #[cfg(unix)]
@@ -196,6 +206,16 @@ pub(crate) async fn serve_control(
     #[cfg(windows)]
     let _ = (&control_group, allowed_uid);
     let allowlist = Arc::new(control_exe_allowlist());
+    let mut gate_watch = deps.clipboard_gate.clone();
+    let bulk_gate = deps.bulk.clone();
+    tokio::spawn(async move {
+        while gate_watch.changed().await.is_ok() {
+            let state = *gate_watch.borrow();
+            if !state.open {
+                bulk_gate.abort_all(limina_mesh::CLOSE_GATE_CLOSED);
+            }
+        }
+    });
     let mut accept_backoff = Duration::from_millis(50);
     let mut accept_error_logged: Option<Instant> = None;
     loop {
@@ -266,8 +286,7 @@ pub(crate) async fn serve_control(
         let layout = layout.clone();
         let pairing = pairing.clone();
         let events = events.clone();
-        let clipboard_tx = clipboard_tx.clone();
-        let clipboard_gate = clipboard_gate.clone();
+        let deps = deps.clone();
         let audit = audit.clone();
         let service_mode = mode.service_mode;
         tokio::spawn(async move {
@@ -277,8 +296,7 @@ pub(crate) async fn serve_control(
                 layout,
                 pairing,
                 events,
-                clipboard_tx,
-                clipboard_gate,
+                deps,
                 control_peer,
                 service_mode,
                 audit,
@@ -298,8 +316,7 @@ pub(crate) async fn handle_control(
     layout: Arc<Mutex<Layout>>,
     pairing: Arc<PairingService>,
     events: mpsc::Sender<Event>,
-    clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
-    clipboard_gate: watch::Receiver<u64>,
+    deps: ControlDeps,
     peer: PeerIdentity,
     service_mode: bool,
     audit: Option<Arc<AuditLog>>,
@@ -312,6 +329,8 @@ pub(crate) async fn handle_control(
         peer,
         service_mode,
         audit,
+        bulk: deps.bulk.clone(),
+        clipboard_gate: deps.clipboard_gate.clone(),
     };
     // Keep the control connection alive. The desktop bridge deliberately uses
     // one long-lived socket for Approach/Edge; closing after one request made
@@ -393,7 +412,35 @@ pub(crate) async fn handle_control(
                 return Ok(());
             }
             Outcome::ClipboardSubscription => {
-                return clipboard_subscription(connection, clipboard_tx, clipboard_gate).await;
+                return clipboard_subscription(
+                    connection,
+                    deps.clipboard_tx.clone(),
+                    deps.clipboard_gate.clone(),
+                    deps.bulk.clone(),
+                    deps.shutdown.clone(),
+                )
+                .await;
+            }
+            Outcome::BulkUpgrade(upgrade) => {
+                context.status.mark_dirty();
+                let transfer_id = upgrade.transfer_id;
+                if let Err(err) = connection.write_json_line(&upgrade.reply).await {
+                    deps.bulk.remove_active(transfer_id);
+                    upgrade
+                        .stream
+                        .abort(limina_mesh::CLOSE_USER_CANCELLED)
+                        .await;
+                    return Err(err);
+                }
+                let (read, write) = connection.into_split();
+                return crate::bulk::run_upgrade(
+                    read,
+                    write,
+                    *upgrade,
+                    deps.clipboard_gate.clone(),
+                    deps.bulk.clone(),
+                )
+                .await;
             }
             Outcome::StatusSubscription => {
                 let status = context.status.clone();

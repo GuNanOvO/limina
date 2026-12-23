@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use limina_ipc::{ClipboardEvent, Reply};
+use limina_ipc::{ClipboardEvent, Command, Reply};
 use limina_proto::ClipboardMessage;
 use smithay_client_toolkit::reexports::calloop;
 use smithay_client_toolkit::reexports::calloop::channel::Event as ChannelEvent;
@@ -231,7 +231,11 @@ fn subscription_loop(
     let mut reported = false;
     while !stop.load(Ordering::Relaxed) {
         match subscribe_once(socket, tx, stop) {
-            Ok(()) => reported = false,
+            Ok(true) => {
+                stop.store(true, Ordering::Relaxed);
+                return;
+            }
+            Ok(false) => reported = false,
             Err(err) => {
                 if !reported {
                     eprintln!(
@@ -286,7 +290,7 @@ fn subscribe_once(
     socket: &Path,
     tx: &calloop::channel::SyncSender<ClipboardMessage>,
     stop: &AtomicBool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut stream = UnixStream::connect(socket)?;
     stream.set_write_timeout(Some(DAEMON_TIMEOUT))?;
     stream.set_read_timeout(Some(READ_POLL))?;
@@ -297,7 +301,7 @@ fn subscribe_once(
     let deadline = Instant::now() + SUBSCRIBE_ACK_TIMEOUT;
     let ack = loop {
         if stop.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(false);
         }
         match read_control_line(&mut stream, &mut pending, MAX_CONTROL_LINE) {
             Ok(Some(line)) => break line,
@@ -329,25 +333,47 @@ fn subscribe_once(
 
     loop {
         if stop.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(false);
         }
         match read_control_line(&mut stream, &mut pending, MAX_EVENT_LINE) {
             Ok(Some(line)) => {
                 let event: ClipboardEvent = serde_json::from_slice(&line)
                     .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-                if !event.message.validate() {
-                    continue;
+                match event {
+                    ClipboardEvent::Legacy { message } => {
+                        if !message.validate() {
+                            continue;
+                        }
+                        enqueue_remote(tx, message, stop)?;
+                    }
+                    ClipboardEvent::BulkServeRequest { transfer_id, .. } => {
+                        let _ = decline_bulk_request(socket, transfer_id);
+                    }
+                    ClipboardEvent::Shutdown => return Ok(true),
                 }
-                enqueue_remote(tx, event.message, stop)?;
                 if stop.load(Ordering::Relaxed) {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(false),
             Err(err) if is_timeout(&err) => {}
             Err(err) => return Err(err),
         }
     }
+}
+
+fn decline_bulk_request(socket: &Path, transfer_id: [u8; 16]) -> io::Result<()> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_write_timeout(Some(DAEMON_TIMEOUT))?;
+    stream.set_read_timeout(Some(DAEMON_TIMEOUT))?;
+    let mut pending = Vec::new();
+    handshake(&mut stream, &mut pending)?;
+    let mut frame =
+        serde_json::to_vec(&Command::CancelTransfer { transfer_id }).map_err(io::Error::other)?;
+    frame.push(b'\n');
+    stream.write_all(&frame)?;
+    let _ = read_control_line(&mut stream, &mut pending, MAX_CONTROL_LINE)?;
+    Ok(())
 }
 
 fn enqueue_remote(

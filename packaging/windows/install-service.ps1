@@ -96,20 +96,25 @@ function Protect-LiminaDirectory([string]$Path) {
     }
 }
 
-function Set-LiminaFirewallRules {
+function Set-LiminaFirewallRules([string]$NodePath) {
     Get-NetFirewallRule -Group "Limina" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     Get-NetFirewallRule -DisplayName "Limina *" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     $rules = @(
-        @{ Description = "Limina mesh"; Protocol = "TCP"; Port = 7381 },
-        @{ Description = "Limina pairing"; Protocol = "TCP"; Port = 7382 },
-        @{ Description = "Limina pointer fast path"; Protocol = "UDP"; Port = 7383 },
-        @{ Description = "Limina discovery"; Protocol = "UDP"; Port = 7384 }
+        @{ Description = "Limina QUIC mesh"; Protocol = "UDP"; Port = 29381 },
+        @{ Description = "Limina pairing"; Protocol = "TCP"; Port = 29382 },
+        @{ Description = "Limina discovery"; Protocol = "UDP"; Port = 29383 }
     )
     foreach ($rule in $rules) {
         # Domain and Private only: the Public profile is never opened.
         New-NetFirewallRule -DisplayName "$($rule.Description) ($($rule.Protocol) $($rule.Port))" `
             -Group "Limina" -Direction Inbound -Action Allow -Protocol $rule.Protocol `
             -LocalPort $rule.Port -Profile Domain,Private -Enabled True | Out-Null
+    }
+    # Program-path rule keeps fallback QUIC ports 29384..=29390 reachable.
+    if ($NodePath -and (Test-Path -LiteralPath $NodePath)) {
+        New-NetFirewallRule -DisplayName "Limina node (limina-node.exe, mesh/fallback)" `
+            -Group "Limina" -Direction Inbound -Action Allow -Program $NodePath `
+            -Profile Domain,Private -Enabled True | Out-Null
     }
 }
 
@@ -227,7 +232,7 @@ $serviceSddl = 'D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRC
 & sc.exe sdset $ServiceName $serviceSddl | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "could not set the service security descriptor" }
 
-Set-LiminaFirewallRules
+Set-LiminaFirewallRules $resolved
 
 Start-Service -Name $ServiceName
 if (-not (Wait-ServiceState $ServiceName "Running" 30)) {
@@ -239,7 +244,7 @@ Write-Output "image:   $imagePath"
 Write-Output "config:  $configDir"
 Write-Output "runtime: $runtimeDir"
 Write-Output "log:     $logFile"
-Write-Output "firewall: inbound TCP 7381/7382 and UDP 7383/7384 on Domain + Private only"
+Write-Output "firewall: inbound UDP 29381, TCP 29382, UDP 29383 plus limina-node.exe fallback rule on Domain + Private only"
 Write-Output "service ACL: console users may query/start/stop; SYSTEM and Administrators retain full control"
 Write-Output "clipboard: $(if ($Clipboard) { 'enabled (opt-in)' } else { 'disabled (opt-in with -Clipboard)' })"
 Write-Output "lock-screen/UAC input: opt-in via 'limina admin-windows on' and 'limina remote-unlock on' (installed service only)"

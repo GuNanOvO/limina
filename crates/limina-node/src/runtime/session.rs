@@ -391,7 +391,7 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
             runtime
                 .reject_input(
                     lease.source,
-                    lease.epoch as u32,
+                    lease.epoch,
                     0,
                     RejectReason::SessionUnavailable,
                 )

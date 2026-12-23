@@ -347,10 +347,10 @@ mod tests {
     #[test]
     fn error_text_interpolates_params() {
         set_lang(Lang::En);
-        let params = BTreeMap::from([("address".to_owned(), "peer.example:7382".to_owned())]);
+        let params = BTreeMap::from([("address".to_owned(), "peer.example:29382".to_owned())]);
         assert_eq!(
             error_text(ReplyCode::PairingConnectTimeout, &params),
-            "Connecting to peer.example:7382 timed out. Make sure the device is online and try again."
+            "Connecting to peer.example:29382 timed out. Make sure the device is online and try again."
         );
     }
 
@@ -361,8 +361,8 @@ mod tests {
         let address = format_lang(
             Lang::En,
             Key::PairingListeningOn,
-            &[("address", "peer.example:7382")],
+            &[("address", "peer.example:29382")],
         );
-        assert_eq!(address, "Waiting at peer.example:7382");
+        assert_eq!(address, "Waiting at peer.example:29382");
     }
 }

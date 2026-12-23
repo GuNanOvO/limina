@@ -367,7 +367,7 @@ impl Runtime {
                     self.edge_state
                         .cancel_target_handoff_for_lease(lease.source, lease.epoch);
                     self.release_inbound_source_input(lease.source).await;
-                    self.reject_input(lease.source, lease.epoch as u32, 0, reason)
+                    self.reject_input(lease.source, lease.epoch, 0, reason)
                         .await;
                 }
                 if self.leases.inbounds().is_empty() {

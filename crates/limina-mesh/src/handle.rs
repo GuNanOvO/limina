@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use limina_proto::{InputBatch, PeerId};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::protocol::MeshMessage;
+use crate::protocol::{MeshError, MeshMessage};
+use crate::transport::BulkStream;
 
 pub(crate) enum Command {
     Send(PeerId, MeshMessage, Option<u64>),
@@ -15,9 +16,14 @@ pub(crate) enum Command {
     Pointer(PeerId, InputBatch),
     Reload,
     Reconnect,
-    RotateSessions(u64),
     SetNetwork(String),
     Disconnect(PeerId),
+    OpenBulk {
+        peer: PeerId,
+        lane: u8,
+        meta: Vec<u8>,
+        reply: oneshot::Sender<Result<BulkStream, MeshError>>,
+    },
 }
 
 impl Command {
@@ -28,9 +34,9 @@ impl Command {
             Self::Pointer(..) => "pointer",
             Self::Reload => "reload",
             Self::Reconnect => "reconnect",
-            Self::RotateSessions(..) => "rotate-sessions",
             Self::SetNetwork(..) => "set-network",
             Self::Disconnect(..) => "disconnect",
+            Self::OpenBulk { .. } => "open-bulk",
         }
     }
 }
@@ -54,8 +60,8 @@ pub struct MeshHandle {
     pub(crate) network: Arc<Mutex<String>>,
     pub(crate) commands: mpsc::Sender<Command>,
     pub(crate) clipboard_epoch: Arc<AtomicU64>,
-    pub(crate) next_id: Arc<AtomicU64>,
-    pub(crate) rotation_state: Arc<Mutex<u64>>,
+    pub(crate) listen_port: u16,
+    pub(crate) port_fallback_from: Option<u16>,
     pub(crate) deferred: Arc<DeferredCommands>,
 }
 
@@ -102,8 +108,8 @@ impl MeshHandle {
         }
     }
 
-    /// Send pointer-only input over the authenticated UDP fast path, or fall
-    /// back through the same ordered command lane as every other message.
+    /// Send pointer-only input over the authenticated Lane 0 datagram path,
+    /// or fall through the ordered command lane when a datagram cannot be used.
     pub async fn send_pointer(&self, target: PeerId, batch: InputBatch) {
         // Pointer traffic is lossy under backpressure: blocking the runtime
         // loop on a full shared command lane can deadlock the session writer.
@@ -124,20 +130,12 @@ impl MeshHandle {
         self.clipboard_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Rotate every currently installed session and return the barrier
-    /// generation. A new session installed after this call gets a higher id
-    /// and fresh TLS/UDP keys; the mesh emits `SessionsRotated` once all
-    /// pre-rotation sessions have stopped.
-    pub fn rotate_sessions(&self) -> u64 {
-        let mut cutoff = self
-            .rotation_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let generation = self.next_id.fetch_add(1, Ordering::SeqCst);
-        *cutoff = (*cutoff).max(generation);
-        drop(cutoff);
-        self.enqueue_control(Command::RotateSessions(generation));
-        generation
+    pub fn listen_port(&self) -> u16 {
+        self.listen_port
+    }
+
+    pub fn port_fallback_from(&self) -> Option<u16> {
+        self.port_fallback_from
     }
 
     pub fn reload(&self) {
@@ -151,6 +149,28 @@ impl MeshHandle {
     /// Close one peer's authenticated session without disturbing other peers.
     pub fn disconnect(&self, target: PeerId) {
         self.enqueue_control(Command::Disconnect(target));
+    }
+
+    /// Open an outbound Lane 3 (`lane == 3`) or Lane 4 (`lane == 4`) stream.
+    pub async fn open_bulk_stream(
+        &self,
+        peer: PeerId,
+        lane: u8,
+        meta: Vec<u8>,
+    ) -> Result<BulkStream, MeshError> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(Command::OpenBulk {
+                peer,
+                lane,
+                meta,
+                reply,
+            })
+            .await
+            .map_err(|_| MeshError::Protocol("mesh command channel closed".into()))?;
+        response
+            .await
+            .map_err(|_| MeshError::Protocol("bulk stream open cancelled".into()))?
     }
 
     /// Hold one overflow command in a single ordered queue. Reliable mesh
@@ -338,8 +358,8 @@ mod tests {
             network: Arc::new(Mutex::new("network".to_owned())),
             commands,
             clipboard_epoch: Arc::new(AtomicU64::new(0)),
-            next_id: Arc::new(AtomicU64::new(1)),
-            rotation_state: Arc::new(Mutex::new(0)),
+            listen_port: 29381,
+            port_fallback_from: None,
             deferred: Arc::new(DeferredCommands::default()),
         }
     }
