@@ -18,6 +18,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use limina_clipboard::cache;
+use limina_clipboard::file_transfer::{
+    LocalFileOffer, capture_files, receive_offer, serve_lane4_request,
+};
 use limina_clipboard::ipc_client::ClipboardClient;
 use limina_clipboard::loop_guard::{ContentFingerprints, LoopGuard};
 use limina_clipboard::policy::{
@@ -49,6 +53,7 @@ struct LocalSnapshot {
     text: Option<Zeroizing<Vec<u8>>>,
     html: Option<Zeroizing<Vec<u8>>>,
     png: Option<Zeroizing<Vec<u8>>>,
+    files: Option<LocalFileOffer>,
 }
 
 impl LocalSnapshot {
@@ -75,7 +80,7 @@ fn base_mime(mime: &str) -> String {
 }
 
 enum MainEvent {
-    Fetch(FetchDone),
+    Fetch(Box<FetchDone>),
     Clipboard(ClipboardEvent),
     Status(Box<Status>),
     Disconnected,
@@ -111,6 +116,8 @@ struct RemoteData {
     html: Option<Zeroizing<Vec<u8>>>,
     plain: Option<Zeroizing<Vec<u8>>>,
     png: Option<Zeroizing<Vec<u8>>>,
+    files: Vec<PathBuf>,
+    files_fingerprint: Option<ContentFingerprints>,
 }
 
 struct Worker {
@@ -125,6 +132,7 @@ struct Worker {
     mode: ClipboardMode,
     enabled: bool,
     auto_file_mib: u32,
+    max_file_mib: u32,
     sync: SyncEngine,
     guard: LoopGuard,
     local_seq: u64,
@@ -156,6 +164,7 @@ pub(super) async fn run(
         mode: ClipboardMode::Off,
         enabled: false,
         auto_file_mib: limina_proto::CLIPBOARD_AUTO_FILE_MIB_DEFAULT,
+        max_file_mib: limina_proto::CLIPBOARD_MAX_FILE_MIB_DEFAULT,
         sync: SyncEngine::new(),
         guard: LoopGuard::new(),
         local_seq: 0,
@@ -182,7 +191,7 @@ pub(super) async fn run(
             }
             Some(event) = main_rx.recv() => {
                 match event {
-                    MainEvent::Fetch(done) => worker.on_fetch_done(done).await,
+                    MainEvent::Fetch(done) => worker.on_fetch_done(*done).await,
                     MainEvent::Clipboard(event) => worker.on_clipboard_event(event).await,
                     MainEvent::Status(status) => worker.on_status(*status).await,
                     MainEvent::Disconnected => worker.on_disconnected(),
@@ -218,11 +227,15 @@ impl Worker {
 
     fn cancel_non_inline(&mut self) {
         let mut keep = Vec::new();
+        let cache_root = cache::default_cache_root();
         for (offer_id, inflight) in self.in_flight.drain() {
             if inflight.tier == OfferTier::Inline {
                 keep.push((offer_id, inflight));
             } else {
                 inflight.handle.abort();
+                if let Some(root) = cache_root.as_deref() {
+                    let _ = cache::remove_offer_parts_in(root, &offer_id);
+                }
             }
         }
         for (offer_id, inflight) in keep {
@@ -239,6 +252,7 @@ impl Worker {
         self.mode = status.clipboard_mode;
         self.enabled = status.clipboard_enabled && !status.clipboard_mode.is_off();
         self.auto_file_mib = status.clipboard_auto_file_mib;
+        self.max_file_mib = status.clipboard_max_file_mib;
         if let Some(peer) = parse_peer_id_hex(&status.local_peer_id) {
             self.local_peer = Some(peer);
         }
@@ -264,6 +278,9 @@ impl Worker {
             self.local = None;
             self.cancel_all_fetches();
             self.pending_announces.clear();
+            if let Some(root) = cache::default_cache_root() {
+                let _ = cache::remove_all_parts_in(&root);
+            }
         }
         self.evaluate_pending().await;
     }
@@ -363,6 +380,7 @@ impl Worker {
                 self.guard.demote_active(Instant::now());
             }
             BackendInput::Local(capture) => self.on_local_capture(capture).await,
+            BackendInput::LocalFiles(paths) => self.on_local_files(paths).await,
         }
     }
 
@@ -542,6 +560,7 @@ impl Worker {
             text: built.4,
             html: built.5,
             png: built.6,
+            files: None,
         });
         if let Some(client) = self.client() {
             match client.announce(announce).await {
@@ -615,7 +634,7 @@ impl Worker {
     }
 
     fn spawn_serve(&self, transfer_id: [u8; 16], offer_id: [u8; 16], lane: u8, meta_cbor: Vec<u8>) {
-        if lane != 3 {
+        if lane != 3 && lane != 4 {
             return;
         }
         let Some(client) = self.client() else {
@@ -623,6 +642,23 @@ impl Worker {
         };
         let snapshot = self.local.clone();
         let enabled = self.enabled && !self.mode.is_off();
+        if lane == 4 {
+            tokio::spawn(async move {
+                let Some(local) = enabled
+                    .then_some(snapshot.as_ref())
+                    .flatten()
+                    .and_then(|local| local.files.as_ref())
+                else {
+                    return;
+                };
+                if let Err(err) =
+                    serve_lane4_request(&client, transfer_id, &meta_cbor, local, false).await
+                {
+                    tracing::warn!(%err, "file clipboard serve failed");
+                }
+            });
+            return;
+        }
         tokio::spawn(async move {
             let Ok(header) = lw::ClipboardFetchHeader::decode_meta(&meta_cbor) else {
                 return;
@@ -712,12 +748,12 @@ impl Worker {
             let handle = tokio::spawn(async move {
                 let result = fetch_remote(&client, &announce_for_task).await;
                 let _ = tx
-                    .send(MainEvent::Fetch(FetchDone {
+                    .send(MainEvent::Fetch(Box::new(FetchDone {
                         announce: announce_for_task,
                         tier,
                         generation,
                         result,
-                    }))
+                    })))
                     .await;
             });
             self.in_flight.insert(
@@ -731,6 +767,75 @@ impl Worker {
         }
         self.pending_announces
             .retain(|_, (_, announce)| !self.sync.consumed().contains(announce.offer_id));
+    }
+
+    async fn on_local_files(&mut self, paths: Vec<PathBuf>) {
+        if !self.enabled {
+            return;
+        }
+        let Some(origin) = self.local_peer else {
+            return;
+        };
+        let now = Instant::now();
+        let Ok(offer_id) = new_offer_id() else {
+            return;
+        };
+        let max_bytes = u64::from(self.max_file_mib).saturating_mul(1024 * 1024);
+        let Ok(offer) = capture_files(offer_id, &paths, max_bytes) else {
+            self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                .await;
+            self.guard.demote_active(now);
+            return;
+        };
+        let summary = offer.summary();
+        let entries: Vec<(String, u64)> = offer
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.entry_kind == lw::BulkEntryKind::File)
+            .map(|entry| (entry.rel_path.clone(), entry.size))
+            .collect();
+        let Ok(fingerprint) = ContentFingerprints::files(&entries) else {
+            return;
+        };
+        if !self.guard.observe_local(fingerprint, now) {
+            return;
+        }
+        self.local_generation = self.local_generation.wrapping_add(1);
+        self.cancel_all_fetches();
+        self.local_seq = self.local_seq.saturating_add(1).max(1);
+        let Some(announce) = build_announce(AnnounceMeta {
+            offer_id,
+            origin,
+            seq: self.local_seq,
+            content_hash: fingerprint.combined_hash,
+            kind: ClipboardKind::Files,
+            total_bytes: summary.total_bytes,
+            file_summary: Some(summary),
+        }) else {
+            self.guard.clear_active();
+            return;
+        };
+        let snapshot = Arc::new(LocalSnapshot {
+            announce: announce.clone(),
+            text: None,
+            html: None,
+            png: None,
+            files: Some(offer),
+        });
+        if let Some(client) = self.client() {
+            match client.announce(announce).await {
+                Ok(reply) if reply.ok => self.local = Some(snapshot),
+                Ok(reply) => {
+                    tracing::warn!(message = %reply.message, "local file announce rejected");
+                    self.guard.clear_active();
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "local file announce failed");
+                    self.guard.clear_active();
+                }
+            }
+        }
     }
 
     async fn on_fetch_done(&mut self, done: FetchDone) {
@@ -756,7 +861,12 @@ impl Worker {
             return;
         }
         let now = Instant::now();
-        let fingerprint = if let Some(png) = data.png.as_ref() {
+        let fingerprint = if !data.files.is_empty() {
+            match data.files_fingerprint {
+                Some(fingerprint) => Ok(fingerprint),
+                None => return,
+            }
+        } else if let Some(png) = data.png.as_ref() {
             ContentFingerprints::image_png(png.as_slice())
         } else if let (Some(html), Some(plain)) = (data.html.as_ref(), data.plain.as_ref()) {
             match (std::str::from_utf8(html), std::str::from_utf8(plain)) {
@@ -785,6 +895,7 @@ impl Worker {
             html: data.html,
             plain: data.plain,
             png: data.png,
+            files: data.files,
         }));
     }
 }
@@ -814,6 +925,8 @@ async fn fetch_remote(
             html: None,
             plain: None,
             png: Some(Zeroizing::new(png)),
+            files: Vec::new(),
+            files_fingerprint: None,
         })
     } else if announce.kind_flags == (CLIPBOARD_HAS_TEXT | CLIPBOARD_HAS_HTML) {
         let html_raw = client
@@ -845,6 +958,8 @@ async fn fetch_remote(
             html: Some(Zeroizing::new(html)),
             plain: Some(Zeroizing::new(plain)),
             png: None,
+            files: Vec::new(),
+            files_fingerprint: None,
         })
     } else if announce.kind_flags == CLIPBOARD_HAS_TEXT {
         let raw = client
@@ -866,6 +981,35 @@ async fn fetch_remote(
             html: None,
             plain: Some(Zeroizing::new(plain)),
             png: None,
+            files: Vec::new(),
+            files_fingerprint: None,
+        })
+    } else if announce.has_files() {
+        let root = cache::default_cache_root().ok_or("clipboard cache root unavailable")?;
+        let received = receive_offer(
+            client,
+            &root,
+            announce.origin,
+            announce.offer_id,
+            announce.total_bytes,
+            announce.total_bytes,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let entries: Vec<(String, u64)> = received
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.entry_kind == lw::BulkEntryKind::File)
+            .map(|entry| (entry.rel_path.clone(), entry.size))
+            .collect();
+        let fingerprint = ContentFingerprints::files(&entries).map_err(|err| err.to_owned())?;
+        Ok(RemoteData {
+            html: None,
+            plain: None,
+            png: None,
+            files: received.paths,
+            files_fingerprint: Some(fingerprint),
         })
     } else {
         Err("unsupported remote clipboard representation".to_owned())

@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 
 pub(super) enum BackendInput {
     Local(LocalCapture),
+    LocalFiles(Vec<PathBuf>),
     Sensitive,
     Ignored,
 }
@@ -43,6 +44,7 @@ pub(super) struct RemotePayload {
     pub(super) html: Option<Zeroizing<Vec<u8>>>,
     pub(super) plain: Option<Zeroizing<Vec<u8>>>,
     pub(super) png: Option<Zeroizing<Vec<u8>>>,
+    pub(super) files: Vec<PathBuf>,
 }
 
 pub(super) enum UiCommand {

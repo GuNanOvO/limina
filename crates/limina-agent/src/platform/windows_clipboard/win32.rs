@@ -14,10 +14,13 @@
 )]
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use limina_clipboard::cache;
+use limina_clipboard::loop_guard::is_under_received_roots;
 use limina_clipboard::policy::{
     ClipboardClassification, classify_formats, decode_png_rgba, decode_utf16_text, dib_to_png,
     encode_cf_html, encode_dib_from_rgba, encode_utf16_text,
@@ -68,6 +71,7 @@ const LARGE_IMAGE_BYTES: usize = 256 * 1024;
 struct Formats {
     png: u32,
     html: u32,
+    preferred_drop_effect: u32,
     exclude_monitor: u32,
     viewer_ignore: u32,
     can_include: u32,
@@ -89,6 +93,7 @@ impl Formats {
         Self {
             png: register_format("PNG"),
             html: register_format("HTML Format"),
+            preferred_drop_effect: register_format("Preferred DropEffect"),
             exclude_monitor: register_format("ExcludeClipboardContentFromMonitorProcessing"),
             viewer_ignore: register_format("Clipboard Viewer Ignore"),
             can_include: register_format("CanIncludeInClipboardHistory"),
@@ -274,6 +279,102 @@ fn decode_text_format(max_bytes: usize) -> Option<Vec<u8>> {
     Some(text.into_bytes())
 }
 
+fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    let array: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(array))
+}
+
+fn decode_hdrop(bytes: &[u8]) -> Option<Vec<PathBuf>> {
+    if bytes.len() < 20 || bytes.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let offset = usize::try_from(le_u32(bytes, 0)?).ok()?;
+    if offset < 20 || offset > bytes.len() {
+        return None;
+    }
+    let wide = le_u32(bytes, 16)? != 0;
+    let data = bytes.get(offset..)?;
+    let mut paths = Vec::new();
+    if wide {
+        let mut index = 0usize;
+        while index + 2 <= data.len() && paths.len() < 10_000 {
+            let mut units = Vec::new();
+            loop {
+                let slice = data.get(index..index + 2)?;
+                let unit = u16::from_le_bytes(slice.try_into().ok()?);
+                index += 2;
+                if unit == 0 {
+                    break;
+                }
+                units.push(unit);
+            }
+            if units.is_empty() {
+                if paths.is_empty() {
+                    return None;
+                }
+                break;
+            }
+            let text = String::from_utf16(&units).ok()?;
+            if text.len() > 4096 || text.contains('\0') {
+                return None;
+            }
+            paths.push(PathBuf::from(text));
+        }
+    } else {
+        let mut start = 0usize;
+        while start < data.len() && paths.len() < 10_000 {
+            let end = data.get(start..)?.iter().position(|byte| *byte == 0)? + start;
+            if end == start {
+                if paths.is_empty() {
+                    return None;
+                }
+                break;
+            }
+            let text = std::str::from_utf8(data.get(start..end)?).ok()?;
+            if text.len() > 4096 {
+                return None;
+            }
+            paths.push(PathBuf::from(text));
+            start = end + 1;
+        }
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+fn encode_hdrop(paths: &[PathBuf]) -> Option<Vec<u8>> {
+    if paths.is_empty() || paths.len() > 10_000 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    for path in paths {
+        let text = path.to_string_lossy();
+        if text.contains('\0') || text.len() > 4096 {
+            return None;
+        }
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Some(out)
+}
+
+fn write_motw(paths: &[PathBuf]) {
+    for path in paths {
+        let mut stream = path.clone().into_os_string();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+}
+
 fn read_open_clipboard(formats: &Formats) -> BackendInput {
     if sensitive_formats_present(formats) {
         return BackendInput::Sensitive;
@@ -349,6 +450,18 @@ fn read_open_clipboard(formats: &Formats) -> BackendInput {
             }
         }
         ClipboardClassification::FilesCandidate | ClipboardClassification::Ignored => {
+            if format_present(CF_HDROP_STANDARD)
+                && let Some(bytes) = read_format_bytes(CF_HDROP_STANDARD, 8 * 1024 * 1024)
+                && let Some(paths) = decode_hdrop(&bytes)
+            {
+                let roots: Vec<PathBuf> = cache::default_cache_root().into_iter().collect();
+                if !paths
+                    .iter()
+                    .any(|path| is_under_received_roots(path, &roots))
+                {
+                    return BackendInput::LocalFiles(paths);
+                }
+            }
             BackendInput::Ignored
         }
     }
@@ -484,6 +597,18 @@ impl Win32State {
             buffers.push((self.formats.png, png));
             buffers.push((CF_DIB_STANDARD, Zeroizing::new(dib)));
         }
+        let mut motw_paths = Vec::new();
+        if !payload.files.is_empty()
+            && let Some(hdrop) = encode_hdrop(&payload.files)
+        {
+            large_image = true;
+            motw_paths = payload.files;
+            buffers.push((CF_HDROP_STANDARD, Zeroizing::new(hdrop)));
+            buffers.push((
+                self.formats.preferred_drop_effect,
+                Zeroizing::new(1u32.to_le_bytes().to_vec()),
+            ));
+        }
         if buffers.is_empty() {
             return;
         }
@@ -527,6 +652,7 @@ impl Win32State {
         }
         // SAFETY: Win32 clipboard/window API called with valid handles and bounded buffers.
         let _ = unsafe { CloseClipboard() };
+        write_motw(&motw_paths);
         // SAFETY: Win32 clipboard/window API called with valid handles and bounded buffers.
         self.skip_sequence = Some(unsafe { GetClipboardSequenceNumber() });
         self.debounce_deadline = None;
