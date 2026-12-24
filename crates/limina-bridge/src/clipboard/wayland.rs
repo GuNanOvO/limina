@@ -18,11 +18,15 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use limina_clipboard::file_transfer::{encode_gnome_copied_files, encode_uri_list};
+use limina_clipboard::cache;
+use limina_clipboard::file_transfer::{
+    decode_file_paths, encode_gnome_copied_files, encode_uri_list,
+};
 use limina_clipboard::policy::{ClipboardClassification, classify_formats};
 use limina_proto::{
     GNOME_COPIED_FILES_MIME, IMAGE_PNG_MIME, LIMINA_ORIGIN_MIME, TEXT_HTML_MIME, TEXT_PLAIN_MIME,
@@ -58,6 +62,7 @@ type WlrSource = zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
 type WlrOffer = zwlr_data_control_offer_v1::ZwlrDataControlOfferV1;
 
 const DEBOUNCE: Duration = Duration::from_millis(80);
+const MAX_FILE_LIST_READ: usize = 4 * 1024 * 1024;
 const MAX_OFFERS: usize = 32;
 const MAX_MIMES: usize = 512;
 const MAX_MIME_LEN: usize = 256;
@@ -617,7 +622,17 @@ impl WaylandState {
                 let _ = self.input_tx.blocking_send(BackendInput::Sensitive);
                 return;
             }
-            ClipboardClassification::FilesCandidate | ClipboardClassification::Ignored => {
+            ClipboardClassification::FilesCandidate => {
+                match find_mime(&pending.mimes, &[GNOME_COPIED_FILES_MIME, URI_LIST_MIME]) {
+                    Some(mime) => vec![(mime, MAX_FILE_LIST_READ)],
+                    None => {
+                        pending.offer.destroy();
+                        let _ = self.input_tx.blocking_send(BackendInput::Ignored);
+                        return;
+                    }
+                }
+            }
+            ClipboardClassification::Ignored => {
                 pending.offer.destroy();
                 let _ = self.input_tx.blocking_send(BackendInput::Ignored);
                 return;
@@ -674,6 +689,10 @@ fn read_capture(streams: &[(String, usize, UnixStream)]) -> Option<BackendInput>
                 return None;
             }
         };
+        if base == URI_LIST_MIME || base == GNOME_COPIED_FILES_MIME {
+            let roots: Vec<PathBuf> = cache::default_cache_root().into_iter().collect();
+            return decode_file_paths(mime, &bytes, &roots).map(BackendInput::LocalFiles);
+        }
         if base == "image/png"
             || base == "image/webp"
             || base == "image/jpeg"

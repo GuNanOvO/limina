@@ -14,10 +14,14 @@
 )]
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use limina_clipboard::file_transfer::{encode_gnome_copied_files, encode_uri_list};
+use limina_clipboard::cache;
+use limina_clipboard::file_transfer::{
+    decode_file_paths, encode_gnome_copied_files, encode_uri_list,
+};
 use limina_clipboard::policy::{ClipboardClassification, classify_formats};
 use limina_proto::{
     GNOME_COPIED_FILES_MIME, IMAGE_PNG_MIME, TEXT_HTML_MIME, TEXT_PLAIN_MIME, URI_LIST_MIME,
@@ -50,6 +54,7 @@ const INCR_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_TARGETS: usize = 512;
 const MAX_TARGET_NAME: usize = 256;
 const MAX_IMAGE_READ: usize = 64 * 1024 * 1024;
+const MAX_FILE_LIST_READ: usize = 4 * 1024 * 1024;
 const MAX_TEXT_READ: usize = 8 * 1024 * 1024;
 const MAX_OUTBOUND_INCR: usize = 4;
 const OUTBOUND_INCR_IDLE: Duration = Duration::from_secs(10);
@@ -753,9 +758,24 @@ fn capture_selection() -> Option<BackendInput> {
             }
         }
         ClipboardClassification::Sensitive => BackendInput::Sensitive,
-        ClipboardClassification::FilesCandidate | ClipboardClassification::Ignored => {
-            BackendInput::Ignored
+        ClipboardClassification::FilesCandidate => {
+            let Some((mime, atom)) =
+                find_target(&targets, &[GNOME_COPIED_FILES_MIME, URI_LIST_MIME])
+            else {
+                return Some(BackendInput::Ignored);
+            };
+            match read_target(&connection, &atoms, window, atom, MAX_FILE_LIST_READ) {
+                Ok(bytes) => {
+                    let roots: Vec<PathBuf> = cache::default_cache_root().into_iter().collect();
+                    match decode_file_paths(&mime, &bytes, &roots) {
+                        Some(paths) => BackendInput::LocalFiles(paths),
+                        None => BackendInput::Ignored,
+                    }
+                }
+                Err(_) => BackendInput::Ignored,
+            }
         }
+        ClipboardClassification::Ignored => BackendInput::Ignored,
     };
     Some(outcome)
 }

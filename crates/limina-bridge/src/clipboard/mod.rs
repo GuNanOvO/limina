@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
-use limina_clipboard::file_transfer::receive_offer;
+use limina_clipboard::file_transfer::{
+    LocalFileOffer, capture_files, receive_offer, serve_lane4_request,
+};
 use limina_clipboard::ipc_client::ClipboardClient;
 use limina_clipboard::loop_guard::{ContentFingerprints, LoopGuard};
 use limina_clipboard::policy::{
@@ -50,6 +52,7 @@ const TICK: Duration = Duration::from_millis(25);
 
 pub(crate) enum BackendInput {
     Local(LocalCapture),
+    LocalFiles(Vec<PathBuf>),
     Sensitive,
     Ignored,
 }
@@ -125,6 +128,7 @@ struct LocalSnapshot {
     text: Option<Zeroizing<Vec<u8>>>,
     html: Option<Zeroizing<Vec<u8>>>,
     png: Option<Zeroizing<Vec<u8>>>,
+    files: Option<LocalFileOffer>,
 }
 
 impl LocalSnapshot {
@@ -204,6 +208,7 @@ struct Worker {
     mode: ClipboardMode,
     enabled: bool,
     auto_file_mib: u32,
+    max_file_mib: u32,
     sync: SyncEngine,
     guard: LoopGuard,
     local_seq: u64,
@@ -234,6 +239,7 @@ async fn run_worker(
         mode: ClipboardMode::Off,
         enabled: false,
         auto_file_mib: limina_proto::CLIPBOARD_AUTO_FILE_MIB_DEFAULT,
+        max_file_mib: limina_proto::CLIPBOARD_MAX_FILE_MIB_DEFAULT,
         sync: SyncEngine::new(),
         guard: LoopGuard::new(),
         local_seq: 0,
@@ -313,6 +319,7 @@ impl Worker {
         self.mode = status.clipboard_mode;
         self.enabled = status.clipboard_enabled && !status.clipboard_mode.is_off();
         self.auto_file_mib = status.clipboard_auto_file_mib;
+        self.max_file_mib = status.clipboard_max_file_mib;
         if let Some(peer) = parse_peer_id_hex(&status.local_peer_id) {
             self.local_peer = Some(peer);
         }
@@ -459,6 +466,7 @@ impl Worker {
                 self.guard.demote_active(Instant::now());
             }
             BackendInput::Local(capture) => self.on_local_capture(capture).await,
+            BackendInput::LocalFiles(paths) => self.on_local_files(paths).await,
         }
     }
 
@@ -638,6 +646,7 @@ impl Worker {
             text: built.4,
             html: built.5,
             png: built.6,
+            files: None,
         });
         if let Some(client) = self.client() {
             match client.announce(announce).await {
@@ -711,7 +720,7 @@ impl Worker {
     }
 
     fn spawn_serve(&self, transfer_id: [u8; 16], offer_id: [u8; 16], lane: u8, meta_cbor: Vec<u8>) {
-        if lane != 3 {
+        if lane != 3 && lane != 4 {
             return;
         }
         let Some(client) = self.client() else {
@@ -719,6 +728,58 @@ impl Worker {
         };
         let snapshot = self.local.clone();
         let enabled = self.enabled && !self.mode.is_off();
+        if lane == 4 {
+            tokio::spawn(async move {
+                if !enabled {
+                    let header = lw::BulkFetchHeader::decode_meta(&meta_cbor);
+                    if let Ok(header) = header {
+                        let frame = lw::encode_bulk_reply(
+                            &lw::BulkFetchReply::Rejected {
+                                code: lw::BulkRejectCode::PolicyDenied,
+                                detail: "clipboard sharing is disabled".to_owned(),
+                            },
+                            &header,
+                        );
+                        if let Ok(frame) = frame
+                            && let Ok((_read, mut write)) =
+                                client.open_lane4_serve(transfer_id, offer_id, 0).await
+                        {
+                            use tokio::io::AsyncWriteExt as _;
+                            let _ = write.write_all(&frame).await;
+                            let _ = write.flush().await;
+                        }
+                    }
+                    return;
+                }
+                let Some(local) = snapshot.as_ref().and_then(|local| local.files.as_ref()) else {
+                    let header = lw::BulkFetchHeader::decode_meta(&meta_cbor);
+                    if let Ok(header) = header {
+                        let frame = lw::encode_bulk_reply(
+                            &lw::BulkFetchReply::Rejected {
+                                code: lw::BulkRejectCode::OfferExpired,
+                                detail: "local file offer is unavailable".to_owned(),
+                            },
+                            &header,
+                        );
+                        if let Ok(frame) = frame
+                            && let Ok((_read, mut write)) =
+                                client.open_lane4_serve(transfer_id, offer_id, 0).await
+                        {
+                            use tokio::io::AsyncWriteExt as _;
+                            let _ = write.write_all(&frame).await;
+                            let _ = write.flush().await;
+                        }
+                    }
+                    return;
+                };
+                if let Err(err) =
+                    serve_lane4_request(&client, transfer_id, &meta_cbor, local, false).await
+                {
+                    eprintln!("limina-bridge: file clipboard serve failed: {err}");
+                }
+            });
+            return;
+        }
         tokio::spawn(async move {
             let Ok(header) = lw::ClipboardFetchHeader::decode_meta(&meta_cbor) else {
                 return;
@@ -827,6 +888,80 @@ impl Worker {
         }
         self.pending_announces
             .retain(|_, (_, announce)| !self.sync.consumed().contains(announce.offer_id));
+    }
+
+    async fn on_local_files(&mut self, paths: Vec<PathBuf>) {
+        if !self.enabled {
+            return;
+        }
+        let Some(origin) = self.local_peer else {
+            return;
+        };
+        let now = Instant::now();
+        let Ok(offer_id) = new_offer_id() else {
+            return;
+        };
+        let max_bytes = u64::from(self.max_file_mib).saturating_mul(1024 * 1024);
+        let Ok(offer) = capture_files(offer_id, &paths, max_bytes) else {
+            self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                .await;
+            self.guard.demote_active(now);
+            return;
+        };
+        let summary = offer.summary();
+        let entries: Vec<(String, u64)> = offer
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.entry_kind == lw::BulkEntryKind::File)
+            .map(|entry| (entry.rel_path.clone(), entry.size))
+            .collect();
+        let Ok(fingerprint) = ContentFingerprints::files(&entries) else {
+            return;
+        };
+        if !self.guard.observe_local(fingerprint, now) {
+            return;
+        }
+        self.local_generation = self.local_generation.wrapping_add(1);
+        self.cancel_all_fetches();
+        self.local_seq = self.local_seq.saturating_add(1).max(1);
+        let Some(announce) = build_announce(AnnounceMeta {
+            offer_id,
+            origin,
+            seq: self.local_seq,
+            content_hash: fingerprint.combined_hash,
+            kind: ClipboardKind::Files,
+            total_bytes: summary.total_bytes,
+            file_summary: Some(summary),
+        }) else {
+            self.guard.clear_active();
+            return;
+        };
+        let snapshot = Arc::new(LocalSnapshot {
+            announce: announce.clone(),
+            text: None,
+            html: None,
+            png: None,
+            files: Some(offer),
+        });
+        if let Some(client) = self.client() {
+            match client.announce(announce).await {
+                Ok(reply) if reply.ok => {
+                    self.local = Some(snapshot);
+                }
+                Ok(reply) => {
+                    eprintln!(
+                        "limina-bridge: local file announce rejected: {}",
+                        reply.message
+                    );
+                    self.guard.clear_active();
+                }
+                Err(err) => {
+                    eprintln!("limina-bridge: local file announce failed: {err}");
+                    self.guard.clear_active();
+                }
+            }
+        }
     }
 
     async fn on_fetch_done(&mut self, done: FetchDone) {
@@ -1063,6 +1198,7 @@ mod tests {
             text: Some(Zeroizing::new(b"plain".to_vec())),
             html: Some(Zeroizing::new(b"<b>rich</b>".to_vec())),
             png: Some(Zeroizing::new(vec![0x89, b'P', b'N', b'G'])),
+            files: None,
         };
         assert_eq!(
             snapshot.payload_for("text/plain"),
