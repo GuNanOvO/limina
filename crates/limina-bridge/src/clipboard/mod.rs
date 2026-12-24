@@ -68,6 +68,7 @@ pub(crate) struct RemotePayload {
 
 pub(crate) enum BackendCommand {
     Publish(RemotePayload),
+    SetEnabled(bool),
 }
 
 pub(crate) fn start(socket: PathBuf) {
@@ -170,11 +171,13 @@ impl Connected {
 struct InFlightFetch {
     handle: JoinHandle<()>,
     tier: OfferTier,
+    origin: PeerId,
 }
 
 struct FetchDone {
     announce: ClipboardAnnounce,
     tier: OfferTier,
+    generation: u64,
     result: Result<RemoteData, String>,
 }
 
@@ -202,6 +205,9 @@ struct Worker {
     local: Option<Arc<LocalSnapshot>>,
     pending_announces: HashMap<PeerId, (u64, ClipboardAnnounce)>,
     in_flight: HashMap<[u8; 16], InFlightFetch>,
+    latest_remote_seqs: HashMap<PeerId, u64>,
+    local_generation: u64,
+    backend_enabled: bool,
 }
 
 async fn run_worker(
@@ -228,6 +234,9 @@ async fn run_worker(
         local: None,
         pending_announces: HashMap::new(),
         in_flight: HashMap::new(),
+        latest_remote_seqs: HashMap::new(),
+        local_generation: 0,
+        backend_enabled: false,
     };
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -259,6 +268,9 @@ impl Worker {
         self.local = None;
         self.cancel_all_fetches();
         self.pending_announces.clear();
+        self.latest_remote_seqs.clear();
+        self.backend_enabled = false;
+        let _ = self.backend_tx.try_send(BackendCommand::SetEnabled(false));
         self.prev_status = None;
         self.status = None;
         self.local_peer = None;
@@ -298,6 +310,13 @@ impl Worker {
             self.local_peer = Some(peer);
         }
         self.status = Some(status);
+        if self.backend_enabled != self.enabled {
+            self.backend_enabled = self.enabled;
+            let _ = self
+                .backend_tx
+                .send(BackendCommand::SetEnabled(self.enabled))
+                .await;
+        }
         if tick_value == FocusTick::Cancelled {
             self.cancel_non_inline();
         }
@@ -392,14 +411,33 @@ impl Worker {
     }
 
     async fn on_backend_input(&mut self, input: BackendInput) {
+        self.local_generation = self.local_generation.wrapping_add(1);
+        self.cancel_all_fetches();
         match input {
             BackendInput::Sensitive => self.on_local_sensitive().await,
             BackendInput::Ignored => {
-                self.local = None;
+                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
                 self.guard.clear_active();
-                self.pending_announces.clear();
             }
             BackendInput::Local(capture) => self.on_local_capture(capture).await,
+        }
+    }
+
+    async fn withdraw_local(&mut self, reason: ClipboardRevokeReason) {
+        let Some(previous) = self.local.take() else {
+            return;
+        };
+        let Some(client) = self.client() else {
+            return;
+        };
+        let revoke = ClipboardRevoke {
+            offer_id: previous.announce.offer_id,
+            origin: previous.announce.origin,
+            reason,
+        };
+        if let Err(err) = client.revoke(revoke).await {
+            eprintln!("limina-bridge: clipboard revoke failed: {err}");
         }
     }
 
@@ -409,19 +447,8 @@ impl Worker {
 
     async fn on_local_sensitive(&mut self) {
         self.guard.clear_active();
-        let previous = self.local.take();
-        if let Some(previous) = previous
-            && let Some(client) = self.client()
-        {
-            let revoke = ClipboardRevoke {
-                offer_id: previous.announce.offer_id,
-                origin: previous.announce.origin,
-                reason: ClipboardRevokeReason::PolicyChanged,
-            };
-            if let Err(err) = client.revoke(revoke).await {
-                eprintln!("limina-bridge: clipboard sensitive revoke failed: {err}");
-            }
-        }
+        self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+            .await;
     }
 
     async fn on_local_capture(&mut self, capture: LocalCapture) {
@@ -582,10 +609,25 @@ impl Worker {
                 if !self.enabled || announce.visible_in_mode(self.mode).is_none() {
                     return;
                 }
-                if let Some((seq, _)) = self.pending_announces.get(&announce.origin)
-                    && *seq >= announce.seq
+                if self
+                    .latest_remote_seqs
+                    .get(&announce.origin)
+                    .is_some_and(|seq| *seq >= announce.seq)
                 {
                     return;
+                }
+                self.latest_remote_seqs
+                    .insert(announce.origin, announce.seq);
+                let stale: Vec<[u8; 16]> = self
+                    .in_flight
+                    .iter()
+                    .filter(|(_, inflight)| inflight.origin == announce.origin)
+                    .map(|(offer_id, _)| *offer_id)
+                    .collect();
+                for offer_id in stale {
+                    if let Some(inflight) = self.in_flight.remove(&offer_id) {
+                        inflight.handle.abort();
+                    }
                 }
                 self.pending_announces
                     .insert(announce.origin, (announce.seq, announce));
@@ -704,12 +746,15 @@ impl Worker {
             let client = client.clone();
             let announce_for_task = announce.clone();
             let tier = action.tier;
+            let generation = self.local_generation;
+            let origin = announce.origin;
             let handle = tokio::spawn(async move {
                 let result = fetch_remote(&client, &announce_for_task).await;
                 let _ = tx
                     .send(MainEvent::Fetch(FetchDone {
                         announce: announce_for_task,
                         tier,
+                        generation,
                         result,
                     }))
                     .await;
@@ -719,6 +764,7 @@ impl Worker {
                 InFlightFetch {
                     handle,
                     tier: action.tier,
+                    origin,
                 },
             );
         }
@@ -728,7 +774,14 @@ impl Worker {
 
     async fn on_fetch_done(&mut self, done: FetchDone) {
         self.in_flight.remove(&done.announce.offer_id);
-        if !self.enabled {
+        if !self.enabled || done.generation != self.local_generation {
+            return;
+        }
+        if self
+            .latest_remote_seqs
+            .get(&done.announce.origin)
+            .is_some_and(|seq| done.announce.seq < *seq)
+        {
             return;
         }
         let Ok(data) = done.result else {
@@ -761,7 +814,8 @@ impl Worker {
         if !self.guard.observe_remote(fingerprint, now) {
             return;
         }
-        self.local = None;
+        self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+            .await;
         let command = BackendCommand::Publish(RemotePayload {
             origin: done.announce.origin,
             seq: done.announce.seq,

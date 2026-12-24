@@ -1,8 +1,19 @@
 //! Node runtime adapters and gate helpers for clipboard coordination.
 
+#![deny(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::wildcard_enum_match_arm
+)]
+
 use std::sync::Arc;
 
 use limina_config::LocalSettings;
+use limina_ipc::SettingsPatch;
 use limina_ipc::{ClipboardPendingOfferView, ClipboardTransferView, Reply, Status};
 use limina_mesh::MeshHandle;
 use limina_node::hex;
@@ -191,4 +202,59 @@ pub(crate) fn new_coordinator(
         gate_tx,
         bulk,
     )
+}
+
+pub(crate) fn apply_settings_patch(
+    settings: &mut LocalSettings,
+    patch: &SettingsPatch,
+) -> Result<(), String> {
+    if let Some(mode) = patch.clipboard_mode {
+        settings.clipboard_mode = mode;
+    }
+    if let Some(auto) = patch.clipboard_auto_file_mib {
+        if auto > limina_proto::CLIPBOARD_AUTO_FILE_MIB_MAX {
+            return Err("clipboard_auto_file_mib must be <= 256".to_owned());
+        }
+        settings.clipboard_auto_file_mib = auto;
+    }
+    if let Some(max) = patch.clipboard_max_file_mib {
+        if !(limina_proto::CLIPBOARD_MAX_FILE_MIB_MIN..=limina_proto::CLIPBOARD_MAX_FILE_MIB_LIMIT)
+            .contains(&max)
+        {
+            return Err("clipboard_max_file_mib must be 16..=16384".to_owned());
+        }
+        settings.clipboard_max_file_mib = max;
+    }
+    if settings.clipboard_auto_file_mib > settings.clipboard_max_file_mib {
+        return Err("clipboard_auto_file_mib must be <= clipboard_max_file_mib".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limina_proto::ClipboardMode;
+
+    #[test]
+    fn settings_patch_applies_clipboard_limits_and_mode() {
+        let mut settings = LocalSettings::default();
+        let patch = SettingsPatch {
+            clipboard_mode: Some(ClipboardMode::TextAndImage),
+            clipboard_auto_file_mib: Some(64),
+            clipboard_max_file_mib: Some(512),
+            ..Default::default()
+        };
+        apply_settings_patch(&mut settings, &patch).expect("valid clipboard patch");
+        assert_eq!(settings.clipboard_mode, ClipboardMode::TextAndImage);
+        assert_eq!(settings.clipboard_auto_file_mib, 64);
+        assert_eq!(settings.clipboard_max_file_mib, 512);
+
+        let bad = SettingsPatch {
+            clipboard_auto_file_mib: Some(1024),
+            clipboard_max_file_mib: Some(128),
+            ..Default::default()
+        };
+        assert!(apply_settings_patch(&mut settings, &bad).is_err());
+    }
 }

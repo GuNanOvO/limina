@@ -202,13 +202,41 @@ impl ClipboardCoordinator {
             self.clear_pending();
             self.transfer = None;
             self.remote_announces.clear();
-        } else if self
-            .local_announce
-            .as_ref()
-            .is_some_and(|announce| announce.has_files() && !mode.allows_files())
-        {
-            self.revoke_local(ClipboardRevokeReason::PolicyChanged)
-                .await;
+        } else if !mode.allows_files() {
+            if self
+                .local_announce
+                .as_ref()
+                .is_some_and(|announce| announce.has_files())
+            {
+                self.revoke_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
+            }
+            let peers: Vec<PeerId> = self
+                .remote_announces
+                .iter()
+                .filter(|(_, announce)| announce.has_files())
+                .map(|(peer, _)| *peer)
+                .collect();
+            for peer in peers {
+                if let Some(previous) = self.remote_announces.remove(&peer) {
+                    self.bulk
+                        .abort_peer_offer(peer, previous.offer_id, CLOSE_USER_CANCELLED);
+                    if self
+                        .pending_offer
+                        .as_ref()
+                        .is_some_and(|pending| pending.offer_id == previous.offer_id)
+                    {
+                        self.pending_offer = None;
+                    }
+                }
+            }
+            if self.transfer.as_ref().is_some_and(|transfer| {
+                self.remote_announces
+                    .values()
+                    .all(|announce| announce.offer_id != transfer.offer_id)
+            }) {
+                self.transfer = None;
+            }
             self.clear_pending();
         }
         self.project_status();
@@ -240,9 +268,9 @@ impl ClipboardCoordinator {
                 self.gate.send_modify(ClipboardGateState::open);
             }
             for announce in self.remote_announces.values() {
-                self.emit(ClipboardEvent::RemoteAnnounce {
-                    announce: announce.clone(),
-                });
+                if let Some(visible) = announce.visible_in_mode(self.mode) {
+                    self.emit(ClipboardEvent::RemoteAnnounce { announce: visible });
+                }
             }
         }
     }
@@ -263,8 +291,13 @@ impl ClipboardCoordinator {
         if announce.origin != self.local {
             return Err("announcement origin is not local");
         }
-        if announce.seq <= self.local_seq {
-            return Err("stale local clipboard sequence");
+        if announce.seq <= self.local_seq
+            && self
+                .local_announce
+                .as_ref()
+                .is_some_and(|current| current.offer_id == announce.offer_id)
+        {
+            return Ok(());
         }
         self.local_seq = announce.seq;
         if let Some(previous) = self.local_announce.replace(announce.clone()) {
@@ -297,6 +330,35 @@ impl ClipboardCoordinator {
         self.broadcast(MeshMessage::ClipboardRevoke { revoke })
             .await;
         Ok(())
+    }
+
+    pub(crate) async fn on_peer_disconnected(&mut self, peer: PeerId) {
+        self.last_remote_seq.remove(&peer);
+        let Some(previous) = self.remote_announces.remove(&peer) else {
+            return;
+        };
+        self.bulk
+            .abort_peer_offer(peer, previous.offer_id, CLOSE_USER_CANCELLED);
+        if self
+            .pending_offer
+            .as_ref()
+            .is_some_and(|pending| pending.offer_id == previous.offer_id)
+        {
+            self.pending_offer = None;
+        }
+        if self.transfer.as_ref().is_some_and(|transfer| {
+            transfer.peer_id == peer && transfer.offer_id == previous.offer_id
+        }) {
+            self.transfer = None;
+        }
+        self.project_status();
+        self.emit(ClipboardEvent::RemoteRevoke {
+            revoke: ClipboardRevoke {
+                offer_id: previous.offer_id,
+                origin: peer,
+                reason: ClipboardRevokeReason::Disconnected,
+            },
+        });
     }
 
     pub(crate) async fn on_remote_announce(

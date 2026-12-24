@@ -47,6 +47,7 @@ pub(super) struct RemotePayload {
 
 pub(super) enum UiCommand {
     Publish(RemotePayload),
+    SetEnabled(bool),
     Shutdown,
 }
 

@@ -206,6 +206,7 @@ struct X11State {
     pending_local: Option<PendingLocal>,
     published: Option<Published>,
     outbound: HashMap<(Window, Atom), OutboundIncr>,
+    enabled: bool,
 }
 
 pub(super) fn run(
@@ -267,12 +268,25 @@ pub(super) fn run(
         pending_local: None,
         published: None,
         outbound: HashMap::new(),
+        enabled: false,
     };
     eprintln!("limina-bridge: clipboard via X11 selection");
     loop {
         while let Ok(command) = command_rx.try_recv() {
-            let BackendCommand::Publish(payload) = command;
-            state.publish(payload)?;
+            match command {
+                BackendCommand::Publish(payload) => {
+                    if state.enabled {
+                        state.publish(payload)?;
+                    }
+                }
+                BackendCommand::SetEnabled(enabled) => {
+                    state.enabled = enabled;
+                    if !enabled {
+                        state.generation = state.generation.saturating_add(1);
+                        state.pending_local = None;
+                    }
+                }
+            }
         }
         loop {
             match state.connection.poll_for_event() {
@@ -377,6 +391,9 @@ impl X11State {
         self.generation = self.generation.saturating_add(1);
         self.pending_local = None;
         self.published = None;
+        if !self.enabled {
+            return;
+        }
         if event.owner == NONE {
             let _ = self.input_tx.blocking_send(BackendInput::Ignored);
             return;
@@ -389,6 +406,11 @@ impl X11State {
     }
 
     fn publish(&mut self, payload: RemotePayload) -> X11Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.generation = self.generation.saturating_add(1);
+        self.pending_local = None;
         let selection_time = self.server_time.max(1);
         let Some(published) = Published::from_payload(&self.atoms, payload, selection_time) else {
             return Ok(());

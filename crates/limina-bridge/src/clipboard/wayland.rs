@@ -194,6 +194,7 @@ struct WaylandState {
     remote: Option<RemoteSource>,
     self_echo_until: Option<Instant>,
     stopping: bool,
+    enabled: bool,
 }
 
 pub(super) fn run(
@@ -251,14 +252,27 @@ pub(super) fn run(
         remote: None,
         self_echo_until: None,
         stopping: false,
+        enabled: false,
     };
     loop {
         if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(8)), &mut state) {
             return Err(format!("Wayland event loop failed: {err}"));
         }
         while let Ok(command) = command_rx.try_recv() {
-            let BackendCommand::Publish(payload) = command;
-            state.publish(payload);
+            match command {
+                BackendCommand::Publish(payload) => {
+                    if state.enabled {
+                        state.publish(payload);
+                    }
+                }
+                BackendCommand::SetEnabled(enabled) => {
+                    state.enabled = enabled;
+                    if !enabled {
+                        state.generation = state.generation.saturating_add(1);
+                        state.cancel_pending();
+                    }
+                }
+            }
         }
         state.poll_captures();
         state.tick(Instant::now());
@@ -325,6 +339,20 @@ impl WaylandState {
     }
 
     fn on_selection(&mut self, offer: Option<OfferHandle>) {
+        if !self.enabled {
+            if let Some(event_offer) = offer {
+                let id = event_offer.id();
+                if let Some((stored, _)) = self.offers.remove(&id) {
+                    stored.destroy();
+                } else {
+                    event_offer.destroy();
+                }
+                self.offer_order.retain(|existing| existing != &id);
+            }
+            self.destroy_other_offers();
+            self.cancel_pending();
+            return;
+        }
         let Some(event_offer) = offer else {
             if self.remote.is_some()
                 && self
@@ -413,6 +441,11 @@ impl WaylandState {
     }
 
     fn publish(&mut self, payload: RemotePayload) {
+        if !self.enabled {
+            return;
+        }
+        self.generation = self.generation.saturating_add(1);
+        self.cancel_pending();
         let published = Arc::new(PublishedPayload {
             plain: payload.plain.map(Arc::new),
             html: payload.html.map(Arc::new),
@@ -495,6 +528,10 @@ impl WaylandState {
     }
 
     fn start_capture(&mut self, pending: PendingLocal) {
+        if !self.enabled {
+            pending.offer.destroy();
+            return;
+        }
         let classification = classify_formats(&pending.mimes, None);
         if classification == ClipboardClassification::Sensitive {
             pending.offer.destroy();

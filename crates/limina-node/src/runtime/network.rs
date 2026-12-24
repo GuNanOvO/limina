@@ -1078,6 +1078,7 @@ impl Runtime {
             suppress::clear(self);
         }
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh disconnected");
+        self.clipboard.on_peer_disconnected(peer).await;
         if self
             .pending_lease
             .as_ref()
@@ -1256,7 +1257,6 @@ impl Runtime {
         .await
         .map_err(|(_, err)| err)?;
         self.network.refresh_discovery_announcement();
-
         self.session_state.local_capture = false;
         self.release_all_leases(RejectReason::Unreachable).await;
         if let Some(previous) = previous.filter(|previous| previous != id) {
@@ -1319,7 +1319,6 @@ impl Runtime {
             &self.focus_state.focus_generation_path,
         );
         self.refresh_runtime_status();
-
         self.network.connected.clear();
         self.last_input.clear();
         self.network.peer_outputs.clear();

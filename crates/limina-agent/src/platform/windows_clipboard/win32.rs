@@ -366,6 +366,7 @@ struct Win32State {
     hwnd: isize,
     debounce_deadline: Option<Instant>,
     skip_sequence: Option<u32>,
+    enabled: bool,
 }
 
 impl Win32State {
@@ -381,26 +382,42 @@ impl Win32State {
             hwnd: 0,
             debounce_deadline: None,
             skip_sequence: None,
+            enabled: false,
         }
     }
 
     fn on_clipboard_update(&mut self) {
+        if !self.enabled {
+            self.debounce_deadline = None;
+            return;
+        }
         self.debounce_deadline = Some(Instant::now() + DEBOUNCE);
     }
 
     fn on_timer(&mut self) -> bool {
         while let Ok(command) = self.ui_rx.try_recv() {
             match command {
-                UiCommand::Publish(payload) => self.publish(payload),
+                UiCommand::Publish(payload) => {
+                    if self.enabled {
+                        self.publish(payload);
+                    }
+                }
+                UiCommand::SetEnabled(enabled) => {
+                    self.enabled = enabled;
+                    if !enabled {
+                        self.debounce_deadline = None;
+                    }
+                }
                 UiCommand::Shutdown => {
                     self.shutdown();
                     return true;
                 }
             }
         }
-        if self
-            .debounce_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        if self.enabled
+            && self
+                .debounce_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
         {
             self.debounce_deadline = None;
             self.capture();
@@ -419,6 +436,9 @@ impl Win32State {
     }
 
     fn capture(&mut self) {
+        if !self.enabled {
+            return;
+        }
         // SAFETY: Win32 clipboard/window API called with valid handles and bounded buffers.
         let sequence = unsafe { GetClipboardSequenceNumber() };
         if self.skip_sequence == Some(sequence) {
@@ -437,6 +457,9 @@ impl Win32State {
     }
 
     fn publish(&mut self, payload: RemotePayload) {
+        if !self.enabled {
+            return;
+        }
         let mut buffers: Vec<(u32, Zeroizing<Vec<u8>>)> = Vec::new();
         let mut large_image = false;
         if let Some(plain) = payload.plain

@@ -18,6 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::formats::{decode_dib_to_rgba, decode_png_rgba, parse_cf_html};
+use zeroize::{Zeroize, Zeroizing};
 
 pub const RECENT_SUPERSEDED_WINDOW: Duration = Duration::from_secs(3);
 pub const MAX_RECENT_SUPERSEDED: usize = 4;
@@ -37,9 +38,18 @@ pub fn normalize_plain_text(text: &str) -> String {
 /// Normalize an HTML fragment for fingerprint comparison. Accepts a raw
 /// fragment or a CF_HTML payload; strips BOM and normalizes newlines.
 pub fn normalize_html_fragment(text: &str) -> String {
-    let decoded = match parse_cf_html(text.as_bytes()) {
-        Ok(parsed) => parsed.fragment,
-        Err(_) => text.to_owned(),
+    let looks_like_cf_html = text.starts_with("Version:")
+        && text
+            .lines()
+            .take(8)
+            .any(|line| line.starts_with("StartHTML:"));
+    let decoded = if looks_like_cf_html {
+        match parse_cf_html(text.as_bytes()) {
+            Ok(parsed) => parsed.fragment,
+            Err(_) => text.to_owned(),
+        }
+    } else {
+        text.to_owned()
     };
     let decoded = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
     normalize_plain_text(decoded).trim().to_owned()
@@ -64,13 +74,13 @@ pub struct ContentFingerprints {
 
 impl ContentFingerprints {
     pub fn text(plain: &str) -> Self {
-        let normalized = normalize_plain_text(plain);
+        let normalized = Zeroizing::new(normalize_plain_text(plain));
         let plain_hash = hash_bytes(normalized.as_bytes());
-        let mut combined = Vec::with_capacity(normalized.len() + 32);
+        let mut combined = Zeroizing::new(Vec::with_capacity(normalized.len() + 32));
         combined.extend_from_slice(b"limina-clipboard-v2:text\0");
         combined.extend_from_slice(normalized.as_bytes());
         Self {
-            combined_hash: hash_bytes(&combined),
+            combined_hash: hash_bytes(combined.as_slice()),
             plain_hash: Some(plain_hash),
             html_hash: None,
             pixel_hash: None,
@@ -79,17 +89,19 @@ impl ContentFingerprints {
     }
 
     pub fn rich_text(html: &str, plain: &str) -> Self {
-        let normalized_plain = normalize_plain_text(plain);
-        let normalized_html = normalize_html_fragment(html);
+        let normalized_plain = Zeroizing::new(normalize_plain_text(plain));
+        let normalized_html = Zeroizing::new(normalize_html_fragment(html));
         let plain_hash = hash_bytes(normalized_plain.as_bytes());
         let html_hash = hash_bytes(normalized_html.as_bytes());
-        let mut combined = Vec::with_capacity(normalized_plain.len() + normalized_html.len() + 32);
+        let mut combined = Zeroizing::new(Vec::with_capacity(
+            normalized_plain.len() + normalized_html.len() + 32,
+        ));
         combined.extend_from_slice(b"limina-clipboard-v2:rich\0");
         combined.extend_from_slice(normalized_html.as_bytes());
         combined.push(0);
         combined.extend_from_slice(normalized_plain.as_bytes());
         Self {
-            combined_hash: hash_bytes(&combined),
+            combined_hash: hash_bytes(combined.as_slice()),
             plain_hash: Some(plain_hash),
             html_hash: Some(html_hash),
             pixel_hash: None,
@@ -121,13 +133,13 @@ impl ContentFingerprints {
         hasher.update(&width.to_le_bytes());
         hasher.update(&height.to_le_bytes());
         if alpha_all_zero(rgba) {
-            let mut normalized = rgba.to_vec();
-            for pixel in normalized.as_chunks_mut::<4>().0 {
+            let mut normalized = Zeroizing::new(rgba.to_vec());
+            for pixel in normalized.as_mut_slice().as_chunks_mut::<4>().0 {
                 if let Some(alpha) = pixel.get_mut(3) {
                     *alpha = 255;
                 }
             }
-            hasher.update(&normalized);
+            hasher.update(normalized.as_slice());
         } else {
             hasher.update(rgba);
         }
@@ -142,13 +154,17 @@ impl ContentFingerprints {
     }
 
     pub fn image_png(png: &[u8]) -> Result<Self, &'static str> {
-        let image = decode_png_rgba(png)?;
-        Self::image_rgba(image.width, image.height, &image.rgba)
+        let mut image = decode_png_rgba(png)?;
+        let fingerprint = Self::image_rgba(image.width, image.height, &image.rgba);
+        image.rgba.zeroize();
+        fingerprint
     }
 
     pub fn image_dib(dib: &[u8]) -> Result<Self, &'static str> {
-        let image = decode_dib_to_rgba(dib)?;
-        Self::image_rgba(image.width, image.height, &image.rgba)
+        let mut image = decode_dib_to_rgba(dib)?;
+        let fingerprint = Self::image_rgba(image.width, image.height, &image.rgba);
+        image.rgba.zeroize();
+        fingerprint
     }
 
     /// Fingerprint a sorted file/folder offer by `(relative path, size)`.

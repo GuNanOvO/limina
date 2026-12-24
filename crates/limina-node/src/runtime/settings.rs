@@ -68,6 +68,7 @@ pub(super) fn apply_settings_patch_for(
                 .insert(peer.to_ascii_lowercase(), milli);
         }
     }
+    crate::clipboard_runtime::apply_settings_patch(&mut settings, patch)?;
     if let Some(shortcut) = patch.edge_suppress_shortcut.as_ref() {
         settings.edge_suppress_shortcut = shortcut.trim().to_owned();
     }

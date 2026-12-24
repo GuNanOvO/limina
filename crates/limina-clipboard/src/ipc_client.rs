@@ -275,7 +275,7 @@ impl ClipboardClient {
     pub async fn send_command(&self, command: &Command) -> io::Result<Reply> {
         let inner = self.inner.clone();
         let command = command.clone();
-        tokio::time::timeout(COMMAND_TIMEOUT, async move {
+        let result = tokio::time::timeout(COMMAND_TIMEOUT, async move {
             let mut guard = inner.command.lock().await;
             if guard.is_none() {
                 *guard = Some(open_handshaken(&inner.socket, &inner.app_version).await?);
@@ -295,8 +295,17 @@ impl ClipboardClient {
                 }
             }
         })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control command timed out"))?
+        .await;
+        match result {
+            Ok(reply) => reply,
+            Err(_) => {
+                *self.inner.command.lock().await = None;
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "control command timed out",
+                ))
+            }
+        }
     }
 
     pub async fn announce(&self, announce: ClipboardAnnounce) -> io::Result<Reply> {
