@@ -128,7 +128,7 @@
 
     <!-- Default-enabled clipboard sharing. Checked installs no extra service
          argument (sharing on by default); clearing the feature adds
-         --no-clipboard to the service command line. -->
+         the no-clipboard switch to the service command line. -->
     <Feature Id="Clipboard"
              Title="Clipboard sharing"
              Description="Share copied text, rich text, and images between devices. Clear to disable clipboard sharing."
