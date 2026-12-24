@@ -60,13 +60,16 @@ pixels and converts them with `OutputAnnounce.scale_milli` to logical size.
 while `aligned=false` uses proportional along-edge mapping.
 
 Clipboard sync carries copied text, rich text, and images over LWP Lane 3
-self-delimited bulk streams while input, input acknowledgements, and output
-reports stay isolated on Lane 1. Clipboard sharing is enabled by default and
-can be set to All content, Text and images, or Off in Settings; `liminad
---no-clipboard` hard-disables it for a run. The legacy `--clipboard` switch,
-Lane 2 clipboard chunks, and the `limina-bridge --clipboard` worker have been
-removed. File/folder clipboard transfer is not advertised in this build; the
-automatic and maximum file thresholds are retained in settings for it.
+self-delimited bulk streams, and files or folders over Lane 4 with BLAKE3
+verification and resumable partial files, while input acknowledgements and
+output reports stay isolated on Lane 1. Clipboard sharing is enabled by
+default and can be set to All content, Text and images, or Off in Settings;
+`liminad --no-clipboard` hard-disables it for a run. The legacy `--clipboard`
+switch, Lane 2 clipboard chunks, and the `limina-bridge --clipboard` worker are
+no longer accepted. Offers within the automatic file threshold transfer after
+focus dwell; larger offers wait for explicit confirmation through native
+notifications, the desktop UI, or `limina clipboard accept`. The automatic and
+maximum file thresholds are configurable in settings.
 
 Diagnostic input latency measures source-to-target receipt for keyboard and
 button events (`InputApplied` acknowledged before helper injection), not
@@ -240,8 +243,8 @@ verification pending.
   in the interactive session and a kill-on-close job object. Clearing the MSI
   `Clipboard` feature or passing `install-service.ps1 -NoClipboard` appends
   `--no-clipboard` to disable clipboard sharing. Text, rich text, and image
-  clipboard transfer use in-memory native formats; `CF_HDROP` file transfer is
-  not yet implemented.
+  clipboard transfer use in-memory native formats and `CF_HDROP` plus
+  Zone.Identifier marking for files.
 - Clipboard-worker behavior with external Windows clipboard managers remains a
   real-desktop validation boundary for the rebuilt v2 pipeline.
 - **Explicitly unsupported:** isolation from other same-user programs, and

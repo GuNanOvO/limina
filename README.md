@@ -60,12 +60,12 @@ still be operated and can hand input back through the edge it entered.
   keyboard and mouse may leave it; it does not block inbound input or the
   return edge. Per-target leases, conflict modes, emergency watchdog, and a
   configurable edge-suppress shortcut keep multi-machine setups recoverable.
-- **Opt-in clipboard configuration** — clipboard transfer is being rebuilt on
-  a shared v2 pipeline; current builds retain the opt-in service/worker
-  switches and packaging feature, but do not yet ship text, image, or file
-  clipboard transfer. Clipboard transports remain off by default on Linux,
-  portable, and script installs and can be excluded from the Windows MSI
-  feature tree.
+- **Default-on clipboard sharing** — copied text, rich text, images, and files
+  synchronize over the shared v2 pipeline. Files and folders up to the
+  automatic threshold transfer after focus dwell; larger offers wait for an
+  explicit receive action in the native notification, desktop UI, or
+  `limina clipboard accept`. Clipboard sharing is disabled only with
+  `--no-clipboard` / `-NoClipboard` or the Off mode.
 - **Tray UI and CLI** — a light/dark `egui` desktop UI covers pairing,
   networks, topology, status, diagnostics, settings, and shortcuts; `limina`
   exposes status, discovery, pairing, topology, leases, and diagnostics.
@@ -224,15 +224,17 @@ lease semantics, topology convergence, and persistence.
 ### Clipboard
 
 Clipboard sharing is enabled by default and synchronizes copied text, rich
-text, and images between devices on the active network. Settings offers All
-content, Text and images, or Off; configurable automatic and maximum file
-thresholds are reserved for file transfer. `liminad --no-clipboard`
-hard-disables clipboard sharing for that run, and the legacy `--clipboard`
-option and `limina-bridge --clipboard` worker have been removed. The Windows
-MSI's default-enabled `Clipboard` feature keeps sharing enabled without extra
-service arguments; clearing it, or running `install-service.ps1 -NoClipboard`,
-appends `--no-clipboard`. Clipboard sync stays gated to an active network, an
-allowed session, and no lock-down or sleep state; see
+text, images, and files between devices on the active network. Settings offers
+All content, Text and images, or Off; file and folder offers up to the
+automatic threshold transfer after focus dwell, while larger offers prompt for
+an explicit receive via the native notification, desktop UI, or
+`limina clipboard accept`. `liminad --no-clipboard` hard-disables clipboard
+sharing for that run, and the legacy `--clipboard` option and
+`limina-bridge --clipboard` worker are no longer accepted. The Windows MSI's
+default-enabled `Clipboard` feature keeps sharing enabled without extra service
+arguments; clearing it, or running `install-service.ps1 -NoClipboard`, appends
+`--no-clipboard`. Clipboard sync stays gated to an active network, an allowed
+session, and no lock-down or sleep state; see
 [`docs/PLATFORMS.md`](docs/PLATFORMS.md) for the platform matrix and validation
 boundaries.
 
@@ -268,8 +270,8 @@ requires hardware acceptance, is maintained in [`docs/PLATFORMS.md`](docs/PLATFO
   both installed service mode and explicit local opt-ins.
 - **No keystroke logging** — logs, diagnostics, and persisted configuration do
   not record typed key contents or clipboard payloads.
-- **Clipboard is gated and opt-in** — sensitive offers are dropped before
-  reading; transfer size and path validation are enforced.
+-- **Clipboard is gated** — sensitive offers are dropped before reading;
+  transfer size, path, and hash validation are enforced.
 
 Report vulnerabilities privately through GitHub Security Advisories; see
 [`SECURITY.md`](SECURITY.md). The detailed trust model and platform

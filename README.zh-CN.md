@@ -31,7 +31,7 @@ Limina 是一款面向 Linux 与 Windows 的对称、点对点软件 KVM。一�
 - **Linux，包括无头环境** — 节点以专用且无特权的 `limina` 系统用户运行；`limina-helper` 以无网络能力、空 capability 集合的专用 `limina-helper` 用户运行，并通过 udev 获取 `evdev`/`uinput` 权限。KDE Plasma（KWin 脚本）、GNOME Wayland（Shell 扩展 + bridge）、X11 以及 wlroots/兼容合成器由运行时选择的 `limina-bridge` 支持。没有键盘的 SSH 主机也可以通过 CLI 完成配置。
 - **Windows** — MSI 会安装 `LiminaNode` 服务（Session 0，LocalSystem）、每会话 `limina-helper` 和带按机器自启的中等完整性级别托盘 agent。随 ZIP 提供的 `install-service.ps1` 脚本会注册相同的服务与每会话 helper 布局，但不会安装或自启托盘 agent。便携模式（不传 `--service` 直接运行 `limina-node.exe`）会把普通用户 helper 内嵌到节点进程中。UIPI 与安全桌面边界默认 Fail-Closed；锁屏与 UAC 安全桌面输入只在已安装服务模式下由用户显式开启。
 - **对称捕获模型** — “捕获”只决定本机键鼠是否可以离开本机，不阻止他人入站和回切边缘。按目标租约、冲突模式、紧急看门狗以及可配置的边缘切换临时暂停快捷键，保证多机环境始终可恢复。
-- **可选剪贴板配置** — 剪贴板传输正在共享 v2 管线上重建；当前构建保留可选服务/worker 开关与打包功能，但尚未提供文本、图片或文件剪贴板传输。Linux、便携与脚本安装默认关闭剪贴板传输，Windows MSI 默认启用可在功能树中取消的 `Clipboard` 功能。
+- **默认开启的剪贴板同步** — 共享 v2 管线同步复制的纯文本、富文本、图片与文件。自动阈值内的文件/文件夹在聚焦停留后自动传输；更大的内容通过原生通知、桌面界面或 `limina clipboard accept` 显式接收。仅 `--no-clipboard` / `-NoClipboard` 或关闭模式可禁用剪贴板同步。
 - **托盘界面与 CLI** — 浅色/深色 `egui` 桌面界面覆盖配对、网络、拓扑、状态、诊断、设置与快捷键；`limina` 提供状态、发现、配对、拓扑、租约和诊断命令。
 
 ## 界面预览
@@ -123,7 +123,7 @@ limina discover --interface tailscale0 --target 100.64.0.2:29383
 
 ### 剪贴板
 
-剪贴板同步默认开启，可在同一网络的设备之间同步复制的纯文本、富文本与图片。设置页提供“全部内容”“文本和图片”“关闭”三种模式；自动文件阈值和最大文件阈值用于后续文件传输。`liminad --no-clipboard` 可在本次运行中强制关闭剪贴板同步，旧的 `--clipboard` 参数与 `limina-bridge --clipboard` worker 已移除。Windows MSI 默认勾选的 `Clipboard` 功能不添加额外服务参数（保持开启）；取消勾选，或运行 `install-service.ps1 -NoClipboard`，会追加 `--no-clipboard` 以关闭同步。剪贴板同步仍只在网络活跃、会话允许且没有锁定或休眠时放行。完整平台矩阵和验证边界见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
+剪贴板同步默认开启，可在同一网络的设备之间同步复制的纯文本、富文本、图片与文件。设置页提供“全部内容”“文本和图片”“关闭”三种模式；自动文件阈值以内的文件/文件夹在聚焦停留后自动传输，更大的文件/文件夹通过原生通知、桌面界面或 `limina clipboard accept` 显式接收。`liminad --no-clipboard` 可在本次运行中强制关闭剪贴板同步，旧的 `--clipboard` 参数与 `limina-bridge --clipboard` worker 已不再接受。Windows MSI 默认勾选的 `Clipboard` 功能不添加额外服务参数（保持开启）；取消勾选，或运行 `install-service.ps1 -NoClipboard`，会追加 `--no-clipboard` 以关闭同步。剪贴板同步仍只在网络活跃、会话允许且没有锁定或休眠时放行。完整平台矩阵和验证边界见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
 
 ## 平台支持
 

@@ -1070,6 +1070,11 @@ impl Worker {
         let data = match done.result {
             Ok(data) => data,
             Err(err) => {
+                if done.tier == OfferTier::Files
+                    && let Some(root) = cache::default_cache_root()
+                {
+                    let _ = cache::remove_offer_parts_in(&root, &done.announce.offer_id);
+                }
                 tracing::warn!(%err, "remote clipboard fetch failed");
                 return;
             }
