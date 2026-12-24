@@ -335,9 +335,10 @@ impl Worker {
     }
 
     async fn on_cancel_offer(&mut self, offer_id: [u8; 16]) {
-        if let Some(inflight) = self.in_flight.remove(&offer_id) {
-            inflight.handle.abort();
-        }
+        let Some(inflight) = self.in_flight.remove(&offer_id) else {
+            return;
+        };
+        inflight.handle.abort();
         self.pending_announces
             .retain(|_, (_, announce)| announce.offer_id != offer_id);
         if let Some(root) = cache::default_cache_root() {
@@ -885,7 +886,9 @@ impl Worker {
     }
 
     async fn on_fetch_done(&mut self, done: FetchDone) {
-        self.in_flight.remove(&done.announce.offer_id);
+        if self.in_flight.remove(&done.announce.offer_id).is_none() {
+            return;
+        }
         if !self.enabled || done.generation != self.local_generation {
             return;
         }

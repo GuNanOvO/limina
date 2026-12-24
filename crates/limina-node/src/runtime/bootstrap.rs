@@ -830,7 +830,6 @@ pub(super) async fn run_inner(
         topology_sent: Vec::new(),
     };
     runtime.edge_state.suppress.configure(suppress_rule);
-    crate::clipboard_runtime::enforce_clipboard_gate(&mut runtime).await;
     let result = runtime.run_loop(helper_restart).await;
     #[cfg(windows)]
     if let Some(worker) = portable_clipboard_worker.take() {

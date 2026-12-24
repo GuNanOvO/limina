@@ -198,12 +198,16 @@ pub(crate) fn authorize_windows_peer(
     require_signature: bool,
     current_user_control: bool,
 ) -> Result<(), ControlReject> {
-    let session = if current_user_control {
-        limina_ipc::current_session_id()
-    } else {
-        limina_ipc::active_session_id()
-    };
-    authorize_windows_peer_for_session(peer, session, allowlist, require_signature)
+    if current_user_control {
+        return authorize_windows_peer_for_session(
+            peer,
+            limina_ipc::current_session_id(),
+            allowlist,
+            require_signature,
+        );
+    }
+    let sessions = limina_ipc::active_sessions();
+    authorize_windows_peer_for_sessions(peer, &sessions, allowlist, require_signature)
 }
 
 /// Session and executable policy for a Windows control peer. Separate from
@@ -216,17 +220,27 @@ pub(crate) fn authorize_windows_peer_for_session(
     allowlist: &[PathBuf],
     require_signature: bool,
 ) -> Result<(), ControlReject> {
+    let sessions: Vec<u32> = active_session.into_iter().collect();
+    authorize_windows_peer_for_sessions(peer, &sessions, allowlist, require_signature)
+}
+
+#[cfg(windows)]
+fn authorize_windows_peer_for_sessions(
+    peer: &PeerIdentity,
+    active_sessions: &[u32],
+    allowlist: &[PathBuf],
+    require_signature: bool,
+) -> Result<(), ControlReject> {
     let pid = peer.pid.ok_or(ControlReject::PidUnavailable { uid: 0 })?;
     let exe = peer
         .exe
         .as_deref()
         .ok_or(ControlReject::ExeUnavailable { uid: 0, pid })?;
-    // Fail closed on unknown identity: only a known, equal, non-zero session
-    // on both sides passes. `(None, None)` must not compare equal here.
-    let session_allowed = matches!(
-        (peer.session_id, active_session),
-        (Some(session), Some(active)) if session != 0 && session == active
-    );
+    // Fail closed on unknown identity: only a known, non-zero active session
+    // passes.
+    let session_allowed = peer
+        .session_id
+        .is_some_and(|session| session != 0 && active_sessions.contains(&session));
     if !session_allowed {
         return Err(ControlReject::ExeNotAllowed {
             uid: 0,
