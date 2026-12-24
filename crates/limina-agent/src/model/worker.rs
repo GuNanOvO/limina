@@ -46,6 +46,8 @@ enum ControlJob {
         generation: u64,
         auto_resume: bool,
     },
+    ClipboardAcceptOffer([u8; 16]),
+    ClipboardDeclineOffer([u8; 16]),
 }
 
 #[derive(Debug, Clone)]
@@ -438,6 +440,40 @@ async fn run_control_task(
             }
             ControlJob::UpdateSettings(patch) => {
                 update_settings(&socket, &model, patch).await;
+            }
+            ControlJob::ClipboardAcceptOffer(offer_id) => {
+                let result = control(
+                    &socket,
+                    &Command::ClipboardAcceptOffer {
+                        offer_id: Some(offer_id),
+                    },
+                )
+                .await;
+                if let Ok(mut model) = model.lock() {
+                    match result {
+                        Ok(reply) if reply.ok => model.error = None,
+                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                        Err(err) => model.error = Some(err),
+                    }
+                }
+                refresh(&socket, &model).await;
+            }
+            ControlJob::ClipboardDeclineOffer(offer_id) => {
+                let result = control(
+                    &socket,
+                    &Command::ClipboardDeclineOffer {
+                        offer_id: Some(offer_id),
+                    },
+                )
+                .await;
+                if let Ok(mut model) = model.lock() {
+                    match result {
+                        Ok(reply) if reply.ok => model.error = None,
+                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                        Err(err) => model.error = Some(err),
+                    }
+                }
+                refresh(&socket, &model).await;
             }
             ControlJob::SetDeviceName(name) => {
                 set_device_name(&socket, &model, name).await;
@@ -857,6 +893,8 @@ impl Worker {
             | Action::NetworkRename(_)
             | Action::NetworkRemoveMember { .. }
             | Action::UpdateSettings(_)
+            | Action::ClipboardAcceptOffer(_)
+            | Action::ClipboardDeclineOffer(_)
             | Action::PendingControlDone) => self.handle_control(action).await,
             action @ (Action::CalibrationOpen { .. }
             | Action::CalibrationDraft { .. }
@@ -1614,6 +1652,18 @@ impl Worker {
                 let _ = self
                     .control_tx
                     .send(ControlJob::UpdateSettings(patch))
+                    .await;
+            }
+            Action::ClipboardAcceptOffer(offer_id) => {
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::ClipboardAcceptOffer(offer_id))
+                    .await;
+            }
+            Action::ClipboardDeclineOffer(offer_id) => {
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::ClipboardDeclineOffer(offer_id))
                     .await;
             }
             Action::PendingControlDone => {}

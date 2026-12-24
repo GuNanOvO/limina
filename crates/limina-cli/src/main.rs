@@ -12,7 +12,9 @@ use clap::Parser;
 use limina_ipc::Command;
 
 use cli::{Cli, CommandLine, FocusCommand, ToggleAction};
-use commands::{diag, discover, focus, network, pair, reset, settings, setup, status, topology};
+use commands::{
+    clipboard, diag, discover, focus, network, pair, reset, settings, setup, status, topology,
+};
 use support::{fail_for, resolve_socket, send_reply};
 
 #[tokio::main]
@@ -131,6 +133,7 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
         CommandLine::SuppressShortcut { action } => {
             settings::suppress_shortcut_command(&socket, action)
         }
+        CommandLine::Clipboard { action } => clipboard::clipboard_command(&socket, action),
         CommandLine::Diag { json } => diag::diag_command(Some(&socket), json),
         CommandLine::Shutdown { .. }
         | CommandLine::Discover { .. }

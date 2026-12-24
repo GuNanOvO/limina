@@ -1403,6 +1403,8 @@ pub enum Action {
     Refresh,
     OpenNetworkSettings,
     Reconnect,
+    ClipboardAcceptOffer([u8; 16]),
+    ClipboardDeclineOffer([u8; 16]),
     Operate(String),
     ReleaseTarget,
     TakeFocus,

@@ -24,6 +24,7 @@ use limina_clipboard::file_transfer::{
 };
 use limina_clipboard::ipc_client::ClipboardClient;
 use limina_clipboard::loop_guard::{ContentFingerprints, LoopGuard};
+use limina_clipboard::pending;
 use limina_clipboard::policy::{
     AnnounceMeta, ClipboardKind, build_announce, normalize_html_bytes,
     normalize_local_image_to_png, normalize_plain_bytes, representation_hash, rich_content_hash,
@@ -85,7 +86,14 @@ enum MainEvent {
     Clipboard(ClipboardEvent),
     Status(Box<Status>),
     CancelOffer([u8; 16]),
+    AcceptOffer([u8; 16]),
+    DeclineOffer([u8; 16]),
     Disconnected,
+}
+
+struct PendingOffer {
+    announce: ClipboardAnnounce,
+    notice: Option<notify::ProgressNotice>,
 }
 
 struct Connected {
@@ -147,6 +155,7 @@ struct Worker {
     local_seq: u64,
     local: Option<Arc<LocalSnapshot>>,
     pending_announces: HashMap<PeerId, (u64, ClipboardAnnounce)>,
+    pending_offer: Option<PendingOffer>,
     in_flight: HashMap<[u8; 16], InFlightFetch>,
     latest_remote_seqs: HashMap<PeerId, u64>,
     local_generation: u64,
@@ -179,6 +188,7 @@ pub(super) async fn run(
         local_seq: 0,
         local: None,
         pending_announces: HashMap::new(),
+        pending_offer: None,
         in_flight: HashMap::new(),
         latest_remote_seqs: HashMap::new(),
         local_generation: 0,
@@ -204,6 +214,12 @@ pub(super) async fn run(
                     MainEvent::Clipboard(event) => worker.on_clipboard_event(event).await,
                     MainEvent::Status(status) => worker.on_status(*status).await,
                     MainEvent::CancelOffer(offer_id) => worker.on_cancel_offer(offer_id).await,
+                    MainEvent::AcceptOffer(offer_id) => {
+                        worker.request_accept_offer(offer_id).await
+                    }
+                    MainEvent::DeclineOffer(offer_id) => {
+                        worker.request_decline_offer(offer_id).await
+                    }
                     MainEvent::Disconnected => worker.on_disconnected(),
                 }
             }
@@ -220,6 +236,7 @@ impl Worker {
         self.local = None;
         self.cancel_all_fetches();
         self.pending_announces.clear();
+        self.pending_offer = None;
         self.latest_remote_seqs.clear();
         self.ui_enabled = false;
         let _ = self.ui_tx.send(UiCommand::SetEnabled(false));
@@ -288,11 +305,103 @@ impl Worker {
             self.local = None;
             self.cancel_all_fetches();
             self.pending_announces.clear();
+            self.pending_offer = None;
             if let Some(root) = cache::default_cache_root() {
                 let _ = cache::remove_all_parts_in(&root);
             }
         }
         self.evaluate_pending().await;
+    }
+
+    async fn clear_pending_offer(&mut self) {
+        if self.pending_offer.take().is_none() {
+            return;
+        }
+        if let Some(client) = self.client() {
+            let _ = client.pending_offer(None).await;
+        }
+    }
+
+    async fn request_accept_offer(&mut self, offer_id: [u8; 16]) {
+        if let Some(client) = self.client() {
+            let _ = client.accept_offer(Some(offer_id)).await;
+        }
+    }
+
+    async fn request_decline_offer(&mut self, offer_id: [u8; 16]) {
+        if self
+            .pending_offer
+            .as_ref()
+            .is_some_and(|pending| pending.announce.offer_id == offer_id)
+        {
+            self.pending_offer = None;
+        }
+        if let Some(client) = self.client() {
+            let _ = client.decline_offer(Some(offer_id)).await;
+        }
+    }
+
+    async fn on_offer_accepted(&mut self, offer_id: [u8; 16]) {
+        let Some(pending) = self.pending_offer.take() else {
+            return;
+        };
+        if pending.announce.offer_id != offer_id {
+            self.pending_offer = Some(pending);
+            return;
+        }
+        drop(pending.notice);
+        self.pending_announces.remove(&pending.announce.origin);
+        if !self.enabled || self.in_flight.contains_key(&offer_id) {
+            return;
+        }
+        if let Some(client) = self.client() {
+            self.spawn_fetch(client, pending.announce, OfferTier::Files);
+        }
+    }
+
+    async fn on_offer_declined(&mut self, offer_id: [u8; 16]) {
+        if self
+            .pending_offer
+            .as_ref()
+            .is_some_and(|pending| pending.announce.offer_id == offer_id)
+        {
+            self.pending_offer = None;
+        }
+    }
+
+    fn spawn_fetch(
+        &mut self,
+        client: ClipboardClient,
+        announce: ClipboardAnnounce,
+        tier: OfferTier,
+    ) {
+        let tx = self.main_tx.clone();
+        let announce_for_task = announce.clone();
+        let generation = self.local_generation;
+        let origin = announce.origin;
+        let offer_id = announce.offer_id;
+        let handle = tokio::spawn(async move {
+            let result = fetch_remote(&client, &announce_for_task).await;
+            let _ = tx
+                .send(MainEvent::Fetch(Box::new(FetchDone {
+                    announce: announce_for_task,
+                    tier,
+                    generation,
+                    result,
+                })))
+                .await;
+        });
+        self.in_flight.insert(
+            offer_id,
+            InFlightFetch {
+                handle,
+                tier,
+                origin,
+                started_at: Instant::now(),
+                notified: false,
+                notice: None,
+            },
+        );
     }
 
     async fn on_tick(&mut self) {
@@ -459,6 +568,7 @@ impl Worker {
         if !self.enabled {
             return;
         }
+        self.clear_pending_offer().await;
         let Some(origin) = self.local_peer else {
             return;
         };
@@ -626,6 +736,12 @@ impl Worker {
     async fn on_clipboard_event(&mut self, event: ClipboardEvent) {
         match event {
             ClipboardEvent::RemoteAnnounce { announce } => {
+                if self.pending_offer.as_ref().is_some_and(|pending| {
+                    pending.announce.origin == announce.origin
+                        && pending.announce.offer_id != announce.offer_id
+                }) {
+                    self.pending_offer = None;
+                }
                 if !self.enabled || announce.visible_in_mode(self.mode).is_none() {
                     return;
                 }
@@ -654,6 +770,13 @@ impl Worker {
                 self.evaluate_pending().await;
             }
             ClipboardEvent::RemoteRevoke { revoke } => {
+                if self
+                    .pending_offer
+                    .as_ref()
+                    .is_some_and(|pending| pending.announce.offer_id == revoke.offer_id)
+                {
+                    self.pending_offer = None;
+                }
                 self.pending_announces.remove(&revoke.origin);
                 self.latest_remote_seqs.remove(&revoke.origin);
                 if let Some(inflight) = self.in_flight.remove(&revoke.offer_id) {
@@ -667,9 +790,9 @@ impl Worker {
                 meta_cbor,
                 ..
             } => self.spawn_serve(transfer_id, offer_id, lane, meta_cbor),
-            ClipboardEvent::OfferAccepted { .. }
-            | ClipboardEvent::OfferDeclined { .. }
-            | ClipboardEvent::TransferCancelled { .. } => {}
+            ClipboardEvent::OfferAccepted { offer_id } => self.on_offer_accepted(offer_id).await,
+            ClipboardEvent::OfferDeclined { offer_id } => self.on_offer_declined(offer_id).await,
+            ClipboardEvent::TransferCancelled { .. } => {}
             ClipboardEvent::Shutdown => {
                 self.stop = true;
                 self.on_disconnected();
@@ -773,6 +896,40 @@ impl Worker {
             else {
                 continue;
             };
+            if action.kind == SyncActionKind::Confirm {
+                let Some(view) = pending::view_for_announce(&announce, &status) else {
+                    continue;
+                };
+                self.pending_announces.remove(&announce.origin);
+                self.pending_offer = None;
+                if let Ok(reply) = client.pending_offer(Some(view.clone())).await {
+                    if !reply.ok {
+                        tracing::warn!(message = %reply.message, "pending clipboard offer rejected");
+                        continue;
+                    }
+                    let tx = self.main_tx.clone();
+                    let offer_id = announce.offer_id;
+                    let accept_tx = tx.clone();
+                    let decline_tx = tx;
+                    let title = format!("Files from {}", view.peer_name);
+                    let body = pending::notice_body(&view);
+                    let notice = notify::spawn_offer(
+                        &title,
+                        &body,
+                        move || {
+                            let _ = accept_tx.try_send(MainEvent::AcceptOffer(offer_id));
+                        },
+                        move || {
+                            let _ = decline_tx.try_send(MainEvent::DeclineOffer(offer_id));
+                        },
+                    );
+                    self.pending_offer = Some(PendingOffer {
+                        announce,
+                        notice: Some(notice),
+                    });
+                }
+                continue;
+            }
             if action.kind != SyncActionKind::Fetch {
                 continue;
             }
@@ -783,34 +940,7 @@ impl Worker {
             if action.tier != OfferTier::Inline && !local_holds_focus(&status) {
                 continue;
             }
-            let tx = self.main_tx.clone();
-            let client = client.clone();
-            let announce_for_task = announce.clone();
-            let tier = action.tier;
-            let generation = self.local_generation;
-            let origin = announce.origin;
-            let handle = tokio::spawn(async move {
-                let result = fetch_remote(&client, &announce_for_task).await;
-                let _ = tx
-                    .send(MainEvent::Fetch(Box::new(FetchDone {
-                        announce: announce_for_task,
-                        tier,
-                        generation,
-                        result,
-                    })))
-                    .await;
-            });
-            self.in_flight.insert(
-                announce.offer_id,
-                InFlightFetch {
-                    handle,
-                    tier: action.tier,
-                    origin,
-                    started_at: Instant::now(),
-                    notified: false,
-                    notice: None,
-                },
-            );
+            self.spawn_fetch(client.clone(), announce, action.tier);
         }
         self.pending_announces
             .retain(|_, (_, announce)| !self.sync.consumed().contains(announce.offer_id));
@@ -820,6 +950,7 @@ impl Worker {
         if !self.enabled {
             return;
         }
+        self.clear_pending_offer().await;
         let Some(origin) = self.local_peer else {
             return;
         };
@@ -940,6 +1071,20 @@ impl Worker {
         }
         self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
             .await;
+        if done.tier == OfferTier::Files {
+            let body = done
+                .announce
+                .file_summary
+                .map(|summary| {
+                    format!(
+                        "{} items, {}",
+                        summary.entries,
+                        pending::format_size(summary.total_bytes)
+                    )
+                })
+                .unwrap_or_default();
+            notify::spawn_ready("Files ready to paste", &body);
+        }
         let _ = self.ui_tx.send(UiCommand::Publish(RemotePayload {
             html: data.html,
             plain: data.plain,

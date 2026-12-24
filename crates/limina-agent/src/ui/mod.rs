@@ -76,6 +76,21 @@ pub struct AgentApp {
     last_edge_suppress_notice: Option<u64>,
 }
 
+fn format_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 pub(crate) fn canvas_clear_color() -> [f32; 4] {
     let color = theme::canvas();
     [
@@ -899,6 +914,40 @@ impl AgentApp {
                         }
                         if AgentApp::compact_button(ui, t(Key::SettingsCommuteDismiss)).clicked() {
                             model.commute_hint_dismissed = Some(signature.clone());
+                        }
+                    });
+                });
+        }
+        if let Some(offer) = model.server.status.clipboard_pending_offer.clone() {
+            egui::TopBottomPanel::top("limina-clipboard-offer")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::topbar())
+                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(type_text(
+                            theme::TypeRole::BodyMuted,
+                            crate::i18n::format(
+                                Key::SettingsClipboardOffer,
+                                &[
+                                    ("peer", &offer.peer_name),
+                                    ("entries", &offer.entries.to_string()),
+                                    ("size", &format_size(offer.total_bytes)),
+                                ],
+                            ),
+                        ));
+                        if AgentApp::compact_button(ui, t(Key::SettingsClipboardAccept)).clicked() {
+                            let _ = self
+                                .actions
+                                .send(Action::ClipboardAcceptOffer(offer.offer_id));
+                        }
+                        if AgentApp::compact_button(ui, t(Key::SettingsClipboardDecline)).clicked()
+                        {
+                            let _ = self
+                                .actions
+                                .send(Action::ClipboardDeclineOffer(offer.offer_id));
                         }
                     });
                 });

@@ -19,5 +19,6 @@ pub mod formats;
 pub mod fs_safe;
 pub mod ipc_client;
 pub mod loop_guard;
+pub mod pending;
 pub mod policy;
 pub mod sync_engine;

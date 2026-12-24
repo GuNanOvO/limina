@@ -19,17 +19,18 @@ use std::ptr;
 use std::sync::LazyLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIF_INFO, NIF_MESSAGE, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE,
-    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    KillTimer, MSG, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, WM_APP,
-    WM_DESTROY, WM_TIMER, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
+    PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, WM_APP, WM_DESTROY, WM_TIMER,
+    WNDCLASSW,
 };
 
 const NOTICE_CALLBACK_MESSAGE: u32 = WM_APP + 1;
@@ -41,6 +42,8 @@ const NOTICE_CLASS_NAME: &str = "LiminaClipboardProgressNotice";
 struct NoticeState {
     stop: Receiver<()>,
     on_click: Option<Box<dyn FnOnce() + Send>>,
+    on_timeout: Option<Box<dyn FnOnce() + Send>>,
+    deadline: Option<Instant>,
 }
 
 thread_local! {
@@ -68,12 +71,60 @@ pub(super) fn spawn(
     body: &str,
     on_click: impl FnOnce() + Send + 'static,
 ) -> ProgressNotice {
+    spawn_with(title, body, on_click, None, None)
+}
+
+pub(super) fn spawn_offer(
+    title: &str,
+    body: &str,
+    on_click: impl FnOnce() + Send + 'static,
+    on_timeout: impl FnOnce() + Send + 'static,
+) -> ProgressNotice {
+    spawn_with(title, body, on_click, Some(Box::new(on_timeout)), None)
+}
+
+pub(super) fn spawn_ready(title: &str, body: &str) {
+    let _ = thread::Builder::new()
+        .name("limina-clipboard-ready".to_owned())
+        .spawn({
+            let title = title.to_owned();
+            let body = body.to_owned();
+            move || {
+                let (_stop_tx, stop_rx) = mpsc::channel();
+                run_notice(
+                    stop_rx,
+                    &title,
+                    &body,
+                    Some(Box::new(|| {})),
+                    None,
+                    Some(Instant::now() + Duration::from_secs(6)),
+                );
+            }
+        });
+}
+
+fn spawn_with(
+    title: &str,
+    body: &str,
+    on_click: impl FnOnce() + Send + 'static,
+    on_timeout: Option<Box<dyn FnOnce() + Send>>,
+    deadline: Option<Instant>,
+) -> ProgressNotice {
     let (stop_tx, stop_rx) = mpsc::channel();
     let title = title.to_owned();
     let body = body.to_owned();
     let thread = thread::Builder::new()
         .name("limina-clipboard-notice".to_owned())
-        .spawn(move || run_notice(stop_rx, &title, &body, on_click))
+        .spawn(move || {
+            run_notice(
+                stop_rx,
+                &title,
+                &body,
+                Some(Box::new(on_click)),
+                on_timeout,
+                deadline,
+            )
+        })
         .ok();
     if thread.is_some() {
         ProgressNotice {
@@ -166,11 +217,18 @@ unsafe extern "system" fn notice_window_proc(
 ) -> LRESULT {
     match message {
         NOTICE_CALLBACK_MESSAGE => {
-            if isize::try_from(NIN_BALLOONUSERCLICK).ok() == Some(lparam) {
+            let clicked = isize::try_from(NIN_BALLOONUSERCLICK).ok() == Some(lparam);
+            let timed_out = isize::try_from(NIN_BALLOONTIMEOUT).ok() == Some(lparam)
+                || isize::try_from(NIN_BALLOONHIDE).ok() == Some(lparam);
+            if clicked || timed_out {
                 let callback = NOTICE_STATE.with(|cell| {
-                    cell.borrow_mut()
-                        .as_mut()
-                        .and_then(|state| state.on_click.take())
+                    cell.borrow_mut().as_mut().and_then(|state| {
+                        if clicked {
+                            state.on_click.take()
+                        } else {
+                            state.on_timeout.take()
+                        }
+                    })
                 });
                 if let Some(callback) = callback {
                     callback();
@@ -181,12 +239,24 @@ unsafe extern "system" fn notice_window_proc(
             0
         }
         WM_TIMER => {
-            let stopped = NOTICE_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .is_some_and(|state| state.stop.try_recv().is_ok())
+            let action = NOTICE_STATE.with(|cell| {
+                cell.borrow_mut().as_mut().and_then(|state| {
+                    if state.stop.try_recv().is_ok() {
+                        return Some(None);
+                    }
+                    if state
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        return Some(state.on_timeout.take());
+                    }
+                    None
+                })
             });
-            if stopped {
+            if let Some(callback) = action {
+                if let Some(callback) = callback {
+                    callback();
+                }
                 // SAFETY: PostQuitMessage posts to the current notice thread queue.
                 unsafe { PostQuitMessage(0) };
             }
@@ -206,7 +276,9 @@ fn run_notice(
     stop: Receiver<()>,
     title: &str,
     body: &str,
-    on_click: impl FnOnce() + Send + 'static,
+    on_click: Option<Box<dyn FnOnce() + Send>>,
+    on_timeout: Option<Box<dyn FnOnce() + Send>>,
+    deadline: Option<Instant>,
 ) {
     let Ok(class_name) = notice_class_name() else {
         return;
@@ -216,9 +288,9 @@ fn run_notice(
     if module.is_null() {
         return;
     }
-    let window_title = wide("Limina clipboard progress");
+    let window_title = wide("Limina clipboard notification");
     // SAFETY: the class and window names are NUL-terminated and outlive the call;
-    // the window is a hidden message-only window with no parent or menu.
+    // the window is a hidden top-level window with no parent or menu.
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -229,7 +301,7 @@ fn run_notice(
             0,
             0,
             0,
-            HWND_MESSAGE,
+            ptr::null_mut(),
             ptr::null_mut(),
             module,
             ptr::null(),
@@ -241,7 +313,9 @@ fn run_notice(
     NOTICE_STATE.with(|cell| {
         *cell.borrow_mut() = Some(NoticeState {
             stop,
-            on_click: Some(Box::new(on_click)),
+            on_click,
+            on_timeout,
+            deadline,
         });
     });
     // SAFETY: hwnd is a live window owned by this thread and the timer id is unique.
