@@ -362,7 +362,10 @@ pub fn decode_clipboard_text_bytes(bytes: &[u8]) -> Result<String, &'static str>
         }
         decode_utf16_text(&swapped)?
     } else {
-        let rest = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        let mut rest = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        while let Some(stripped) = rest.strip_suffix(&[0]) {
+            rest = stripped;
+        }
         let text = std::str::from_utf8(rest).map_err(|_| "clipboard text is not UTF-8")?;
         text.to_owned()
     };
@@ -499,7 +502,7 @@ pub fn representation_hash(bytes: &[u8]) -> [u8; 32] {
 /// Canonical digest convention for a rich-text pair (HTML + plain).
 pub fn rich_content_hash(html: &[u8], plain: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"limina-clipboard-v2:rich ");
+    hasher.update(b"limina-clipboard-v2:rich\0");
     hasher.update(&u32::try_from(html.len()).unwrap_or(u32::MAX).to_le_bytes());
     hasher.update(html);
     hasher.update(&u32::try_from(plain.len()).unwrap_or(u32::MAX).to_le_bytes());
@@ -707,5 +710,15 @@ mod tests {
         .expect("files");
         assert_eq!(files.kind_flags, CLIPBOARD_HAS_FILES);
         assert!(build_announce(meta(ClipboardKind::Files, None)).is_none());
+    }
+
+    #[test]
+    fn decode_clipboard_text_strips_trailing_nul_but_rejects_embedded_nul() {
+        assert_eq!(
+            decode_clipboard_text_bytes(b"hello\0\0").expect("trailing nul"),
+            "hello"
+        );
+        assert!(decode_clipboard_text_bytes(b"he\0llo").is_err());
+        assert!(decode_clipboard_text_bytes(b"\0").is_err());
     }
 }

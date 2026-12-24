@@ -236,6 +236,16 @@ impl LoopGuard {
         self.active = None;
     }
 
+    pub fn demote_active(&mut self, now: Instant) {
+        if let Some(previous) = self.active.take() {
+            self.recent.push_back(SupersededEntry {
+                fingerprints: previous,
+                expires_at: now + RECENT_SUPERSEDED_WINDOW,
+            });
+            self.prune(now);
+        }
+    }
+
     fn prune(&mut self, now: Instant) {
         while self
             .recent
@@ -288,6 +298,18 @@ impl LoopGuard {
     /// Observe a remote clipboard value before publishing it locally.
     pub fn observe_remote(&mut self, incoming: ContentFingerprints, now: Instant) -> bool {
         self.prune(now);
+        if let Some(active) = self.active.as_ref()
+            && active.html_hash.is_none()
+            && active.pixel_hash.is_none()
+            && active.files_hash.is_none()
+            && incoming.html_hash.is_some()
+            && incoming.pixel_hash.is_none()
+            && incoming.files_hash.is_none()
+            && option_eq(active.plain_hash, incoming.plain_hash)
+        {
+            self.active = Some(incoming);
+            return true;
+        }
         if self.is_echo(&incoming, now) {
             return false;
         }
@@ -545,5 +567,33 @@ mod tests {
             total_bytes: 1,
             file_summary: None,
         });
+    }
+
+    #[test]
+    fn demote_active_preserves_short_echo_window() {
+        let mut guard = LoopGuard::new();
+        let start = Instant::now();
+        let fp = ContentFingerprints::text("kde connect text");
+        assert!(guard.observe_remote(fp, start));
+        guard.demote_active(start + Duration::from_millis(50));
+        assert!(guard.active().is_none());
+        assert!(!guard.observe_local(fp, start + Duration::from_millis(100)));
+        assert!(guard.observe_local(
+            fp,
+            start + RECENT_SUPERSEDED_WINDOW + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn remote_rich_text_upgrades_plain_active_without_looping() {
+        let mut guard = LoopGuard::new();
+        let start = Instant::now();
+        let plain = ContentFingerprints::text("hello world");
+        let rich = ContentFingerprints::rich_text("<b>hello world</b>", "hello world");
+        assert!(guard.observe_local(plain, start));
+        assert!(guard.observe_remote(rich, start + Duration::from_millis(80)));
+        assert_eq!(guard.active(), Some(&rich));
+        assert!(!guard.observe_local(plain, start + Duration::from_millis(120)));
+        assert!(!guard.observe_local(rich, start + Duration::from_millis(150)));
     }
 }

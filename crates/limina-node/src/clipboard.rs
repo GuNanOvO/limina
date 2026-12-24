@@ -277,7 +277,7 @@ impl ClipboardCoordinator {
 
     pub(crate) async fn on_local_announce(
         &mut self,
-        announce: ClipboardAnnounce,
+        mut announce: ClipboardAnnounce,
     ) -> Result<(), &'static str> {
         if !self.enabled {
             return Err("clipboard sharing is disabled");
@@ -299,7 +299,9 @@ impl ClipboardCoordinator {
         {
             return Ok(());
         }
-        self.local_seq = announce.seq;
+        let next_seq = self.local_seq.saturating_add(1).max(announce.seq);
+        announce.seq = next_seq;
+        self.local_seq = next_seq;
         if let Some(previous) = self.local_announce.replace(announce.clone()) {
             self.bulk
                 .abort_offer(previous.offer_id, CLOSE_USER_CANCELLED);
@@ -369,11 +371,15 @@ impl ClipboardCoordinator {
         if !announce.validate() || announce.origin != peer {
             return Err("invalid remote clipboard announcement");
         }
-        if self
-            .last_remote_seq
-            .get(&peer)
-            .is_some_and(|seq| announce.seq <= *seq)
+        if let Some(&last_seq) = self.last_remote_seq.get(&peer)
+            && announce.seq <= last_seq
         {
+            tracing::debug!(
+                peer = ?peer,
+                seq = announce.seq,
+                last_seq,
+                "dropping stale remote clipboard announcement"
+            );
             return Ok(());
         }
         self.last_remote_seq.insert(peer, announce.seq);
@@ -678,5 +684,23 @@ mod tests {
         let settings = LocalSettings::default();
         assert_eq!(effective_mode(&settings, false), ClipboardMode::All);
         assert_eq!(effective_mode(&settings, true), ClipboardMode::Off);
+    }
+
+    #[tokio::test]
+    async fn restarted_worker_local_seq_stays_monotonic() {
+        let (mut c, _, _) = coordinator(ClipboardMode::All, false);
+        c.open_gate();
+        c.on_local_announce(sample_announce([1; 16], 5))
+            .await
+            .expect("first announce");
+        assert_eq!(c.local_seq, 5);
+        c.on_local_announce(sample_announce([2; 16], 1))
+            .await
+            .expect("restarted worker announce");
+        assert_eq!(c.local_seq, 6);
+        assert_eq!(
+            c.local_announce.as_ref().map(|announce| announce.seq),
+            Some(6)
+        );
     }
 }
