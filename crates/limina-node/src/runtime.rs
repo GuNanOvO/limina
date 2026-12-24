@@ -29,6 +29,7 @@ use limina_node::input_state::{
 };
 use limina_node::network::NetworkState;
 use limina_node::session::{LogindState, SessionGate, remote_lock_input_allowed};
+use limina_proto::wire as lw;
 use limina_proto::{
     ClipboardDedupe, ClipboardMessage, InputBatch, InputEvent, NodePresence, OutputAnnounce,
     PeerId, Side, TopologyAnnounce, clipboard_offer_is_sensitive,
@@ -690,6 +691,12 @@ impl InboundShortcutFilter {
     }
 }
 
+#[derive(Default)]
+struct InputPeerState {
+    last: (u64, u64),
+    reorder: lw::DiscreteReorderBuffer,
+}
+
 struct Runtime {
     network: network_state::NetworkRuntimeState,
     local: PeerId,
@@ -703,7 +710,7 @@ struct Runtime {
     focus_state: focus::FocusWatchdogCoordinator,
     seq: u64,
     pending: Vec<InputEvent>,
-    last_input: HashMap<PeerId, (u64, u64)>,
+    last_input: HashMap<PeerId, InputPeerState>,
     watchdog: tokio::time::Interval,
     focus_announce: tokio::time::Interval,
     outputs_announce: tokio::time::Interval,
@@ -7795,6 +7802,111 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn inbound_tail_fills_first_key_and_release_invalidates_reorder() {
+        let FakeHelper {
+            handle, mut apply, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let network = create_active_network(runtime, "tail-network");
+        let peer = PeerId([0xb1; 16]);
+        let source = hex(&peer.0);
+        let local = hex(&runtime.local.0);
+        runtime.network.connected.insert(peer);
+        runtime
+            .on_lease_claim(
+                peer,
+                local.clone(),
+                source.clone(),
+                30,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        let tail_key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        let entry = lw::DiscreteTailEntry {
+            discrete_seq: 1,
+            event: tail_key(30, 1),
+        };
+        super::input::on_input_tail(runtime, peer, &network, 30, &[entry]).await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("tail key must apply before the Lane 1 copy");
+        };
+        assert_eq!(batch.seq, 1);
+        assert!(
+            batch
+                .events
+                .iter()
+                .any(|event| event.kind == 1 && event.code == 30 && event.value == 1)
+        );
+        runtime
+            .on_input_message(
+                peer,
+                source.clone(),
+                30,
+                1,
+                vec![
+                    tail_key(30, 1),
+                    InputEvent {
+                        kind: 0,
+                        code: 0,
+                        value: 0,
+                    },
+                ],
+            )
+            .await;
+        assert!(
+            apply.try_recv().is_err(),
+            "late Lane 1 copy after a tail fill must not apply twice"
+        );
+
+        runtime
+            .on_lease_release(peer, local.clone(), source.clone(), 30, None)
+            .await;
+        assert_eq!(
+            runtime
+                .last_input
+                .get(&peer)
+                .and_then(|state| state.reorder.active_epoch()),
+            None,
+            "lease release must invalidate the discrete reorder epoch"
+        );
+        super::input::on_input_tail(runtime, peer, &network, 30, &[entry]).await;
+        assert!(
+            apply.try_recv().is_err(),
+            "stale tail after release must be ignored"
+        );
+
+        runtime
+            .on_lease_claim(peer, local, source, 31, None, 0, 0, 0, 0, false)
+            .await;
+        let next_entry = lw::DiscreteTailEntry {
+            discrete_seq: 1,
+            event: tail_key(31, 1),
+        };
+        super::input::on_input_tail(runtime, peer, &network, 31, &[next_entry]).await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("new lease epoch tail must apply");
+        };
+        assert_eq!(batch.seq, 1);
+        assert!(
+            batch
+                .events
+                .iter()
+                .any(|event| event.kind == 1 && event.code == 31 && event.value == 1)
+        );
+    }
+
+    #[tokio::test]
     async fn complete_win_l_tap_in_one_batch_triggers_lock_workstation() {
         let _target = super::input::RemoteLockTestTarget::set(true);
         let FakeHelper {
@@ -13414,11 +13526,17 @@ mod runtime_event_tests {
         runtime
             .on_input_message(peer, hex(&peer.0), 7, high, events.clone())
             .await;
-        assert_eq!(runtime.last_input.get(&peer).copied(), Some((7, high)));
+        assert_eq!(
+            runtime.last_input.get(&peer).map(|state| state.last),
+            Some((7, high))
+        );
         runtime
             .on_input_message(peer, hex(&peer.0), 7, high + 1, events)
             .await;
-        assert_eq!(runtime.last_input.get(&peer).copied(), Some((7, high + 1)));
+        assert_eq!(
+            runtime.last_input.get(&peer).map(|state| state.last),
+            Some((7, high + 1))
+        );
     }
 
     #[cfg(not(windows))]

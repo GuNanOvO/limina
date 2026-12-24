@@ -380,6 +380,9 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
     runtime.session_state.local_capture = false;
     runtime.stop_outbound().await;
     let inbounds = runtime.leases.clear_inbounds();
+    for lease in &inbounds {
+        super::input::invalidate_input_reorder(runtime, lease.source);
+    }
     runtime.inbound_held.clear();
     runtime.input_telemetry.sas_armed.clear();
     runtime.input_telemetry.lock_armed.clear();

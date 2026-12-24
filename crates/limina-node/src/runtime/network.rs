@@ -224,6 +224,7 @@ pub(super) async fn forget_local_member(runtime: &mut Runtime, peer: PeerId) {
     if let Some(lease) = runtime.leases.inbound_for(peer) {
         affected = true;
         runtime.leases.clear_inbound_if(peer, lease.epoch);
+        super::input::invalidate_input_reorder(runtime, peer);
         runtime
             .edge_state
             .cancel_target_handoff_for_lease(peer, lease.epoch);
@@ -1163,6 +1164,7 @@ impl Runtime {
         }
         if let Some(lease) = self.leases.inbound_for(peer) {
             self.leases.clear_inbound_if(peer, lease.epoch);
+            super::input::invalidate_input_reorder(self, peer);
             self.edge_state
                 .cancel_target_handoff_for_lease(peer, lease.epoch);
             self.edge_state.clear_entry_edge_for(peer);
@@ -1381,6 +1383,9 @@ impl Runtime {
             | MeshEvent::Pointer {
                 peer, generation, ..
             }
+            | MeshEvent::InputTail {
+                peer, generation, ..
+            }
             | MeshEvent::IncomingBulk {
                 peer, generation, ..
             }
@@ -1463,6 +1468,15 @@ impl Runtime {
                 events,
                 generation: _,
             } => self.on_pointer(peer, &network, epoch, seq, events).await,
+            MeshEvent::InputTail {
+                peer,
+                network,
+                epoch,
+                entries,
+                generation: _,
+            } => {
+                super::input::on_input_tail(self, peer, &network, epoch, &entries).await;
+            }
             MeshEvent::Message {
                 peer,
                 network,
@@ -1607,6 +1621,7 @@ impl Runtime {
             }
             if let Some(lease) = self.leases.inbound_for(target) {
                 self.leases.clear_inbound_if(target, lease.epoch);
+                super::input::invalidate_input_reorder(self, target);
                 self.edge_state
                     .cancel_target_handoff_for_lease(target, lease.epoch);
                 self.edge_state.clear_entry_edge_for(target);

@@ -1,7 +1,7 @@
 {
   "version": 1,
   "comment": "Only-down architecture budget checked by `python3 tools/arch_report.py --check`. Production lines exclude test-only cfg modules and count inner file-level `#![allow(...)]` attributes. Future changes must lower or explicitly justify a raise.",
-  "justification": "Source-owned pointer lease policy with live updates, remote edge push/dwell attribution and cancellation, RFC6298 RTT/adaptive timeout tracking including warp timeouts, Ping/Pong loss hints feeding adaptive pointer coalescing, cached UDP session helpers with replay tombstones, batched Helper-to-Runtime input delivery, and session RTT diagnostics expand Runtime modules (runtime.rs production lines 1294 -> 1330, impl_methods 129 -> 144, allow_too_many_arguments 30 -> 32, runtime_production_lines 13618 -> 14450). All other ratchet metrics stay flat or lower.",
+  "justification": "Source-owned pointer lease policy with live updates, remote edge push/dwell attribution and cancellation, RFC6298 RTT/adaptive timeout tracking including warp timeouts, Ping/Pong loss hints feeding adaptive pointer coalescing, cached UDP session helpers with replay tombstones, batched Helper-to-Runtime input delivery, and session RTT diagnostics expand Runtime modules (runtime.rs production lines 1294 -> 1330, impl_methods 129 -> 144, allow_too_many_arguments 30 -> 32, runtime_production_lines 13618 -> 14450). M2 H-2 moves Lane 0 discrete tail reordering and lease/gate-validated apply into the node input runtime (runtime_production_lines 14450 -> 14560; Runtime fields and impl methods remain unchanged at 45 and 144). All other ratchet metrics stay flat or lower.",
   "metrics": {
     "production_lines:crates/limina-node/src/runtime.rs": 1330,
     "struct_fields:Runtime": 45,
@@ -9,7 +9,7 @@
     "allow_too_many_arguments": 32,
     "allow_dead_code": 9,
     "function_lines_max": 493,
-    "runtime_production_lines": 14450,
+    "runtime_production_lines": 14560,
     "lock_expects": 0,
     "unbounded_channels": 1
   }
