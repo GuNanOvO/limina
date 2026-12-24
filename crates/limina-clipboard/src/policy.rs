@@ -177,7 +177,7 @@ pub fn classify_inventory(inventory: &MimeInventory) -> ClipboardClassification 
     if inventory.has_image {
         return ClipboardClassification::Image;
     }
-    if inventory.has_uri_list && !(inventory.has_html || inventory.has_text) {
+    if inventory.has_uri_list && !inventory.has_html {
         return ClipboardClassification::FilesCandidate;
     }
     if inventory.has_html && inventory.has_text {
@@ -616,6 +616,11 @@ mod tests {
         let uri_only = mimes(&[URI_LIST_MIME]);
         assert_eq!(
             classify_formats(&uri_only, None),
+            ClipboardClassification::FilesCandidate
+        );
+        let uri_with_text = mimes(&[URI_LIST_MIME, TEXT_PLAIN_MIME]);
+        assert_eq!(
+            classify_formats(&uri_with_text, None),
             ClipboardClassification::FilesCandidate
         );
         let pure_html = mimes(&[TEXT_HTML_MIME, TEXT_PLAIN_MIME]);

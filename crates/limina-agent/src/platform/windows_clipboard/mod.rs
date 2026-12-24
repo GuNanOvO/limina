@@ -16,6 +16,7 @@
     clippy::allow_attributes_without_reason
 )]
 
+mod notify;
 mod win32;
 mod worker;
 
