@@ -26,7 +26,7 @@ limina-ipc = { path = "../limina-ipc" }
 limina-config = { path = "../limina-config" }
 limina-layout = { path = "../limina-layout" }
 limina-input = { path = "../limina-input" }
-limina-proto = { path = "../limina-proto" }
+limina-proto = { path = "../limina-proto", features = ["wire"] }
 limina-discovery = { path = "../limina-discovery" }
 serde.workspace = true
 serde_json.workspace = true
@@ -36,6 +36,8 @@ webpki-roots.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 egui-winit = { workspace = true, features = ["wayland", "x11"] }
@@ -48,6 +50,7 @@ wayland-protocols = { workspace = true, features = ["client", "unstable"] }
 wayland-backend.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+limina-clipboard = { path = "../limina-clipboard" }
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",

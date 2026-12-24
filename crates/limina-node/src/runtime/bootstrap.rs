@@ -304,7 +304,7 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         topology,
         presence,
     } = init;
-    Status {
+    let mut status = Status {
         local_peer_id: hex(&local.0),
         mode: "Focus: self".to_owned(),
         lock: "Unknown".to_owned(),
@@ -313,7 +313,6 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         enabled: false,
         calibration_session: None,
         calibration_error: None,
-        clipboard_enabled: args.clipboard,
         visual_cues: settings.visual_cues,
         connected: false,
         listen_port,
@@ -386,7 +385,10 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         local_name: Some(name.to_owned()),
         pairing_peer_name: None,
         pairing_peer_fingerprint: None,
-    }
+        ..Status::default()
+    };
+    crate::clipboard_runtime::apply_initial_status(&mut status, settings, args.no_clipboard);
+    status
 }
 
 pub(super) async fn run_inner(
@@ -493,6 +495,16 @@ pub(super) async fn run_inner(
     let (clipboard_gate_tx, clipboard_gate_rx) =
         tokio::sync::watch::channel(crate::bulk::ClipboardGateState::closed());
     let bulk = Arc::new(crate::bulk::BulkCoordinator::new(Some(mesh.clone())));
+    let clipboard = crate::clipboard_runtime::new_coordinator(
+        &settings,
+        args.no_clipboard,
+        local,
+        status.clone(),
+        Some(mesh.clone()),
+        clipboard_gate_tx,
+        bulk.clone(),
+    );
+    let clipboard_events = clipboard.events_sender();
     let shutdown_flag = shutdown
         .clone()
         .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
@@ -538,17 +550,18 @@ pub(super) async fn run_inner(
     #[cfg(not(windows))]
     let mode = ControlMode::new(false, false);
     #[cfg(windows)]
-    let mut portable_clipboard_worker = if !args.service && args.clipboard {
-        match crate::windows_service::PortableClipboardWorker::spawn(&socket) {
-            Ok(worker) => Some(worker),
-            Err(err) => {
-                tracing::warn!(%err, "portable clipboard worker unavailable");
-                None
+    let mut portable_clipboard_worker =
+        if !args.service && !args.no_clipboard && !settings.clipboard_mode.is_off() {
+            match crate::windows_service::PortableClipboardWorker::spawn(&socket) {
+                Ok(worker) => Some(worker),
+                Err(err) => {
+                    tracing::warn!(%err, "portable clipboard worker unavailable");
+                    None
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     tokio::spawn(serve_control(
         socket,
         mode,
@@ -560,6 +573,7 @@ pub(super) async fn run_inner(
         events_tx.clone(),
         ControlDeps {
             clipboard_gate: clipboard_gate_rx.clone(),
+            clipboard_events: clipboard_events.clone(),
             bulk: bulk.clone(),
             shutdown: shutdown_flag.clone(),
         },
@@ -784,11 +798,7 @@ pub(super) async fn run_inner(
         conflict_cooldown_ms: settings.conflict_cooldown_ms,
         conflict_pointer_preempts: settings.conflict_pointer_preempts,
         conflict_mode: settings.conflict_mode,
-        clipboard: crate::clipboard::ClipboardCoordinator::new(
-            args.clipboard,
-            clipboard_gate_tx,
-            bulk,
-        ),
+        clipboard,
         calibration: calibration::CalibrationCoordinator::default(),
         shutdown_requested: false,
         shutdown: Some(shutdown_flag),

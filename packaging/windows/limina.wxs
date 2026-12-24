@@ -52,13 +52,13 @@
     <Property Id="LIMINA_PURGE_DATA" Value="0" Secure="yes" />
     <SetProperty Action="SetClipboardArgsEnabled"
                  Id="LiminaClipboardArgs"
-                 Value="--clipboard"
+                 Value=" "
                  Condition="(&amp;Clipboard = 3) OR (!Clipboard = 3 AND NOT (&amp;Clipboard = 2))"
                  Sequence="execute"
                  Before="InstallServices" />
     <SetProperty Action="SetClipboardArgsDisabled"
                  Id="LiminaClipboardArgs"
-                 Value=" "
+                 Value="--no-clipboard"
                  Condition="NOT ((&amp;Clipboard = 3) OR (!Clipboard = 3 AND NOT (&amp;Clipboard = 2)))"
                  Sequence="execute"
                  Before="InstallServices" />
@@ -126,12 +126,12 @@
       <ComponentRef Id="AgentAutostart" />
     </Feature>
 
-    <!-- Default-enabled service clipboard opt-in: adds the clipboard switch to
-         the service command line to supervise a per-session clipboard worker;
-         current builds do not yet advertise clipboard transfer. -->
+    <!-- Default-enabled clipboard sharing. Checked installs no extra service
+         argument (sharing on by default); clearing the feature adds
+         --no-clipboard to the service command line. -->
     <Feature Id="Clipboard"
-             Title="Clipboard worker"
-             Description="Enables per-session clipboard worker supervision; text, image, and file clipboard transfer are not yet available."
+             Title="Clipboard sharing"
+             Description="Share copied text, rich text, and images between devices. Clear to disable clipboard sharing."
              Level="1">
       <ComponentRef Id="ServiceClipboardMarker" />
     </Feature>

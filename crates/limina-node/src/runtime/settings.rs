@@ -393,6 +393,7 @@ impl Runtime {
         if let Ok(mut status) = self.shared_status.lock() {
             status.remote_unlock = settings.remote_unlock;
             status.allow_admin_windows = settings.allow_admin_windows;
+            crate::clipboard_runtime::project_settings_status(&mut status, &settings);
         }
         if !self.session_state.session.remote_lock_allowed
             && self.session_state.session.logind_lockdown
@@ -403,6 +404,7 @@ impl Runtime {
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             self.edge_state.clear_transient_input();
         }
+        crate::clipboard_runtime::after_settings_change(self).await;
         let _ = reply.send(Reply::ok("settings updated", None));
     }
 }

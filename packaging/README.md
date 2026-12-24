@@ -219,7 +219,7 @@ Uninstall stops/disables the target user's agent/bridge units, removes the
 copied KWin script/configuration, and reloads/triggers udev for input and misc
 devices so `/dev/input/event*` and `/dev/uinput` permissions recover without a
 reboot. `limina-setup` preserves existing `/etc/limina/limina.env` values such
-as `--clipboard` and fixes `/run/limina-helper` ownership. The KWin script
+as `--no-clipboard` and fixes `/run/limina-helper` ownership. The KWin script
 cache occasionally survives even `unloadScript`; log out and back in once if
 the edge behavior does not change. The GNOME Shell extension files are
 replaced by the package and load at the next login.
@@ -346,8 +346,8 @@ does not register a service. The MSI template installs `limina-node` as the
 `LiminaNode` service, selects Start Menu/Autostart/Clipboard by default,
 leaves Desktop optional in the feature tree, adds the install directory to
 the system PATH, writes per-machine autostart under HKLM Run, and groups
-Domain/Private firewall rules as `Limina`. Clipboard remains an explicit
-`install-service.ps1 -Clipboard` opt-in for script installs. The four Windows
+Domain/Private firewall rules as `Limina`. Clipboard sharing is enabled by default;
+`install-service.ps1 -NoClipboard` appends `--no-clipboard` to disable it. The four Windows
 binaries embed English and Simplified Chinese `VERSIONINFO` descriptions;
 `tools/check_windows_resources.py` verifies the built `.exe` resources. UAC/UIPI
 behavior still depends on the signed binary and service account policy. No

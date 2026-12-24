@@ -11,44 +11,7 @@ fn set_local_input_presence(runtime: &mut Runtime, present: Option<bool>) {
     runtime.shared_status.mark_dirty();
 }
 
-fn clipboard_gate_allowed(
-    network_presence: NetworkPresence,
-    platform_session: PlatformSession,
-    logind_lockdown: bool,
-    sleeping: bool,
-) -> bool {
-    network_presence == NetworkPresence::Active
-        && platform_session == PlatformSession::Allowed
-        && !logind_lockdown
-        && !sleeping
-}
-
-/// Clipboard may cross the mesh only while this node is active, the platform
-/// session is allowed, and neither logind lockdown nor sleep is latched.
-pub(super) fn clipboard_allowed(runtime: &Runtime) -> bool {
-    clipboard_gate_allowed(
-        runtime.network.network_presence,
-        runtime.session_state.session.platform_session,
-        runtime.session_state.session.logind_lockdown,
-        runtime.session_state.session.sleeping(),
-    )
-}
-
-/// Discard every in-flight clipboard transfer and purge queued clipboard
-/// egress/subscription traffic without broadcasting anything.
-pub(super) fn clear_clipboard_in_flight(runtime: &mut Runtime) {
-    runtime.clipboard.close_for_gate();
-}
-
-/// Re-check the clipboard gate after a session/network state change and drop
-/// any transfer that can no longer be allowed to complete.
-pub(super) fn enforce_clipboard_gate(runtime: &mut Runtime) {
-    if !clipboard_allowed(runtime) {
-        clear_clipboard_in_flight(runtime);
-    } else {
-        runtime.clipboard.open_gate();
-    }
-}
+use crate::clipboard_runtime::{self as clip, enforce_clipboard_gate};
 
 fn next_revision(current: &mut u64) -> u64 {
     let revision = current.saturating_add(1);
@@ -445,12 +408,30 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         } => runtime.on_capture_on(reply).await,
         Event::PrepareQuit { reply } => session::prepare_quit(runtime, reply).await,
         Event::Shutdown { reply } => runtime.on_shutdown(reply).await,
+        Event::ClipboardLocalAnnounce { announce, reply } => {
+            clip::on_local_announce(runtime, announce, reply).await
+        }
+        Event::ClipboardLocalRevoke { revoke, reply } => {
+            clip::on_local_revoke(runtime, revoke, reply).await
+        }
+        Event::ClipboardPendingOffer { pending, reply } => {
+            clip::on_pending_offer(runtime, pending, reply)
+        }
+        Event::ClipboardAcceptOffer { offer_id, reply } => {
+            clip::on_accept_offer(runtime, offer_id, reply)
+        }
+        Event::ClipboardDeclineOffer { offer_id, reply } => {
+            clip::on_decline_offer(runtime, offer_id, reply)
+        }
+        Event::ClipboardTransferProgress { progress, reply } => {
+            clip::on_transfer_progress(runtime, progress, reply)
+        }
         Event::TakeFocus { reply } => runtime.on_take_focus(reply).await,
         Event::Operate { target, reply } => runtime.on_operate(target, reply).await,
         Event::ReleaseTarget { reply } => runtime.on_release_target(reply).await,
     }
     if enforces_clipboard_gate {
-        enforce_clipboard_gate(runtime);
+        enforce_clipboard_gate(runtime).await;
     }
 }
 
@@ -599,6 +580,7 @@ pub(super) async fn on_outputs_tick(runtime: &mut Runtime) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard_runtime::clipboard_gate_allowed;
 
     #[test]
     fn clipboard_gate_requires_every_precondition() {

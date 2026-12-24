@@ -83,7 +83,7 @@ Linux 软件包会创建专用的 `limina` 系统用户与 `limina-helper` 用�
 
 请从 [GitHub Releases](https://github.com/GuNanOvO/limina/releases) 下载 MSI 或便携 ZIP。当前公开构建是**未签名的开发包**（除非对应 Release 已配置签名）；Windows 代码签名不是运行应用的必要条件，但未签名下载可能触发 SmartScreen 提示。
 
-MSI 会把 `limina-node.exe` 安装为 `LiminaNode` 服务，创建 Domain/Private 防火墙规则、开始菜单快捷方式、按机器自启，以及可选剪贴板功能（交互式功能树中默认勾选 `Clipboard`，可以取消）。交互式安装或升级完成后，它会通过 Explorer 拉起中等完整性级别的 agent。关闭窗口遵循本地“隐藏/询问/完全退出”设置；**退出 Limina** 会释放捕获并停止服务、helper 与 bridge。登录自启开关也会调整服务启动类型，并在关闭时移除旧的机器级 Run 项。便携 ZIP 可以不安装服务，直接运行相同的四个二进制；其中附带的 `scripts/install-service.ps1` 会注册与 MSI 相同的 LocalSystem 服务和每会话 helper 布局，并接受 `-Clipboard`，但不会安装或自启托盘 agent。未签名的开发 ZIP 需在检查二进制后向脚本传入 `-RequireSignature:$false`；已签名发布使用默认签名校验。便携与脚本安装默认关闭剪贴板共享。WiX/manifest 细节见 [`packaging/windows/README.md`](packaging/windows/README.md)。
+MSI 会把 `limina-node.exe` 安装为 `LiminaNode` 服务，创建 Domain/Private 防火墙规则、开始菜单快捷方式、按机器自启，以及默认开启的剪贴板同步（交互式功能树中默认勾选 `Clipboard`，取消勾选即关闭）。交互式安装或升级完成后，它会通过 Explorer 拉起中等完整性级别的 agent。关闭窗口遵循本地“隐藏/询问/完全退出”设置；**退出 Limina** 会释放捕获并停止服务、helper 与 bridge。登录自启开关也会调整服务启动类型，并在关闭时移除旧的机器级 Run 项。便携 ZIP 可以不安装服务，直接运行相同的四个二进制；其中附带的 `scripts/install-service.ps1` 可用 `-NoClipboard` 关闭剪贴板同步，并注册与 MSI 相同的 LocalSystem 服务和每会话 helper 布局，并接受 `-Clipboard`，但不会安装或自启托盘 agent。未签名的开发 ZIP 需在检查二进制后向脚本传入 `-RequireSignature:$false`；已签名发布使用默认签名校验。便携与脚本安装默认关闭剪贴板共享。WiX/manifest 细节见 [`packaging/windows/README.md`](packaging/windows/README.md)。
 
 ### 校验发布产物
 
@@ -123,7 +123,7 @@ limina discover --interface tailscale0 --target 100.64.0.2:29383
 
 ### 剪贴板
 
-剪贴板传输正在共享 v2 管线上重建。当前构建保留可选开关与打包功能，Windows 服务可监督每个会话的剪贴板 worker，但尚未对外提供文本、图片或文件剪贴板同步。旧的 `limina-bridge --clipboard` worker 与遗留 Lane 2 剪贴板协议路径已移除。Windows MSI 默认勾选的 `Clipboard` 功能与 `-Clipboard` / `--clipboard` 开关保留给重建后的 worker；剪贴板传输仍将只在网络活跃、会话允许且没有锁定或休眠时放行。完整平台矩阵和验证边界见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
+剪贴板同步默认开启，可在同一网络的设备之间同步复制的纯文本、富文本与图片。设置页提供“全部内容”“文本和图片”“关闭”三种模式；自动文件阈值和最大文件阈值用于后续文件传输。`liminad --no-clipboard` 可在本次运行中强制关闭剪贴板同步，旧的 `--clipboard` 参数与 `limina-bridge --clipboard` worker 已移除。Windows MSI 默认勾选的 `Clipboard` 功能不添加额外服务参数（保持开启）；取消勾选，或运行 `install-service.ps1 -NoClipboard`，会追加 `--no-clipboard` 以关闭同步。剪贴板同步仍只在网络活跃、会话允许且没有锁定或休眠时放行。完整平台矩阵和验证边界见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
 
 ## 平台支持
 

@@ -314,7 +314,7 @@ fn run_service(
         },
     )
     .map_err(windows_service::Error::Winapi)?;
-    let clipboard_supervisor = if !args.clipboard {
+    let clipboard_supervisor = if args.no_clipboard {
         None
     } else {
         let clipboard_stop = Arc::clone(&stop);

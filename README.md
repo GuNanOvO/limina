@@ -141,8 +141,8 @@ SmartScreen may warn on an unsigned download.
 
 The MSI installs `limina-node.exe` as the `LiminaNode` service with
 Domain/Private firewall rules, a Start Menu shortcut, per-machine autostart,
-and an optional clipboard feature (`Clipboard` is selected by default in the
-interactive feature tree and can be deselected). It launches the
+and clipboard sharing (the `Clipboard` feature is selected by default in the
+interactive feature tree; clearing it disables sharing). It launches the
 medium-integrity agent through Explorer after interactive installation or
 upgrade. Closing the window follows the local hide/ask/quit setting; **Quit
 Limina** releases capture and stops the service, helper, and bridge. The login
@@ -150,10 +150,11 @@ autostart switch also changes the service start type and removes a legacy
 machine Run entry when disabled. The portable ZIP can run the same four binaries directly without
 installing a service. Its bundled `scripts/install-service.ps1` registers the same
 LocalSystem service and per-session helper layout as the MSI and accepts
-`-Clipboard`; it does not install or autostart the tray agent. For an unsigned
+`-NoClipboard` to disable clipboard sharing; it does not install or autostart
+the tray agent. For an unsigned
 development ZIP, pass `-RequireSignature:$false` to the script after reviewing
-the binaries; signed releases use the default signature check. Portable and
-script installs default to clipboard sharing off. See
+the binaries; signed releases use the default signature check. Clipboard
+sharing is enabled by default for portable and script installs too. See
 [`packaging/windows/README.md`](packaging/windows/README.md) for
 WiX/manifest details.
 
@@ -222,16 +223,18 @@ lease semantics, topology convergence, and persistence.
 
 ### Clipboard
 
-Clipboard transfer is being rebuilt on a shared v2 pipeline. Current builds
-keep the opt-in switches and packaging feature, and the Windows service can
-supervise a per-session clipboard worker, but text, image, and file clipboard
-synchronization is not yet advertised. The previous
-`limina-bridge --clipboard` worker and legacy Lane 2 clipboard protocol path
-have been removed. The Windows MSI's default-enabled `Clipboard` feature and the
-`-Clipboard` / `--clipboard` opt-in remain reserved for the rebuilt worker.
-Clipboard transfer will stay gated to an active network, an allowed session,
-and no lock-down or sleep state; see [`docs/PLATFORMS.md`](docs/PLATFORMS.md)
-for the platform matrix and validation boundaries.
+Clipboard sharing is enabled by default and synchronizes copied text, rich
+text, and images between devices on the active network. Settings offers All
+content, Text and images, or Off; configurable automatic and maximum file
+thresholds are reserved for file transfer. `liminad --no-clipboard`
+hard-disables clipboard sharing for that run, and the legacy `--clipboard`
+option and `limina-bridge --clipboard` worker have been removed. The Windows
+MSI's default-enabled `Clipboard` feature keeps sharing enabled without extra
+service arguments; clearing it, or running `install-service.ps1 -NoClipboard`,
+appends `--no-clipboard`. Clipboard sync stays gated to an active network, an
+allowed session, and no lock-down or sleep state; see
+[`docs/PLATFORMS.md`](docs/PLATFORMS.md) for the platform matrix and validation
+boundaries.
 
 ## Platform support
 

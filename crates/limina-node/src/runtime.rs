@@ -695,8 +695,8 @@ struct InputPeerState {
     reorder: lw::DiscreteReorderBuffer,
 }
 
-struct Runtime {
-    network: network_state::NetworkRuntimeState,
+pub(crate) struct Runtime {
+    pub(crate) network: network_state::NetworkRuntimeState,
     local: PeerId,
     shared_status: Arc<StatusFeed>,
     mesh: MeshHandle,
@@ -714,7 +714,7 @@ struct Runtime {
     outputs_announce: tokio::time::Interval,
     pub(crate) edge_state: edge::EdgeCoordinator,
     inbound_held: HashMap<PeerId, HeldInput>,
-    session_state: session_state::SessionGateCoordinator,
+    pub(crate) session_state: session_state::SessionGateCoordinator,
     leases: LeaseBook,
     last_input_reject: Option<(PeerId, u64, String)>,
     #[cfg_attr(windows, allow(dead_code))]
@@ -722,13 +722,13 @@ struct Runtime {
     conflict_cooldown_ms: u64,
     conflict_pointer_preempts: bool,
     conflict_mode: limina_config::ConflictMode,
-    clipboard: crate::clipboard::ClipboardCoordinator,
+    pub(crate) clipboard: crate::clipboard::ClipboardCoordinator,
     calibration: calibration::CalibrationCoordinator,
     shutdown_requested: bool,
     shutdown: Option<Arc<AtomicBool>>,
     drained: Option<Arc<AtomicBool>>,
     settings_path: PathBuf,
-    settings: LocalSettings,
+    pub(crate) settings: LocalSettings,
     shortcut_filter: InboundShortcutFilter,
     pointer_scaler: PointerScaler,
     peer_pointer_scalers: HashMap<PeerId, PointerScaler>,
@@ -1605,6 +1605,9 @@ mod local_settings_tests {
             conflict_cooldown_ms: Some(2200),
             conflict_pointer_preempts: Some(true),
             conflict_mode: Some("blend".to_owned()),
+            clipboard_mode: Some(limina_proto::ClipboardMode::TextAndImage),
+            clipboard_auto_file_mib: Some(32),
+            clipboard_max_file_mib: Some(1024),
         };
         let (settings, rules) =
             apply_settings_patch(LocalSettings::default(), &patch).expect("valid settings patch");
@@ -1893,7 +1896,7 @@ mod runtime_event_tests {
             _input_keepalive: input_tx,
             focus_state: focus::FocusWatchdogCoordinator::new(
                 local,
-                status,
+                status.clone(),
                 1,
                 focus_generation_path,
                 FocusWatchdog::default(),
@@ -1914,7 +1917,11 @@ mod runtime_event_tests {
             conflict_pointer_preempts: settings.conflict_pointer_preempts,
             conflict_mode: settings.conflict_mode,
             clipboard: crate::clipboard::ClipboardCoordinator::new(
+                limina_proto::ClipboardMode::Off,
                 false,
+                local,
+                status.clone(),
+                Some(mesh.clone()),
                 clipboard_gate_tx,
                 Arc::new(crate::bulk::BulkCoordinator::new(None)),
             ),
@@ -12563,7 +12570,7 @@ mod runtime_event_tests {
             "platform session must not stay Allowed without confirmation"
         );
         assert!(
-            !dispatch::clipboard_allowed(runtime),
+            !crate::clipboard_runtime::clipboard_allowed(runtime),
             "clipboard gate must be closed after unconfirmed wake"
         );
         assert!(

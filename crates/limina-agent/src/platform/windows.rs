@@ -666,8 +666,7 @@ pub(crate) fn shutdown_pipe_action(line: &str) -> ShutdownPipeAction {
     use limina_ipc::ClipboardEvent;
     match serde_json::from_str::<ClipboardEvent>(line.trim()) {
         Ok(ClipboardEvent::Shutdown) => ShutdownPipeAction::Shutdown,
-        Ok(ClipboardEvent::BulkServeRequest { .. }) => ShutdownPipeAction::Ignore,
-        Err(_) => ShutdownPipeAction::Ignore,
+        Ok(_) | Err(_) => ShutdownPipeAction::Ignore,
     }
 }
 

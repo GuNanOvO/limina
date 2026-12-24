@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::bulk::ClipboardGateState;
-use limina_ipc::{BoundedLine, MAX_CONTROL_LINE_BYTES, read_bounded_line};
+use limina_ipc::{BoundedLine, ClipboardEvent, MAX_CONTROL_LINE_BYTES, read_bounded_line};
 use tokio::io::AsyncBufRead;
 
 pub(super) async fn read_discarded_line<R>(
@@ -56,10 +56,12 @@ pub(super) async fn status_subscription(
 pub(super) async fn clipboard_subscription(
     mut connection: ControlConnection,
     mut gate: tokio::sync::watch::Receiver<ClipboardGateState>,
+    clipboard_events: tokio::sync::broadcast::Sender<ClipboardEvent>,
     bulk: Arc<crate::bulk::BulkCoordinator>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
     let mut bulk_rx = bulk.subscribe();
+    let mut event_rx = clipboard_events.subscribe();
     connection
         .write_json_line(&Reply::ok("clipboard subscribed", None))
         .await?;
@@ -104,6 +106,19 @@ pub(super) async fn clipboard_subscription(
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "bulk serve subscriber lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    Ok(_) => {}
+                }
+            }
+            event = event_rx.recv() => {
+                let gate_open = gate.borrow().open;
+                match event {
+                    Ok(event) if gate_open => {
+                        write.write_json_line(&event).await?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "clipboard subscriber lagged");
                     }
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     Ok(_) => {}
@@ -170,9 +185,11 @@ mod tests {
         let connection = listener.accept().await.expect("accept control");
         let (_gate_tx, gate_rx) = tokio::sync::watch::channel(ClipboardGateState::opened());
         let bulk = Arc::new(crate::bulk::BulkCoordinator::new(None));
+        let (clipboard_events, _) = tokio::sync::broadcast::channel(8);
         let task = tokio::spawn(clipboard_subscription(
             connection,
             gate_rx,
+            clipboard_events,
             bulk.clone(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ));
@@ -217,9 +234,11 @@ mod tests {
         let (_gate_tx, gate_rx) = tokio::sync::watch::channel(ClipboardGateState::opened());
         let bulk = Arc::new(crate::bulk::BulkCoordinator::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let (clipboard_events, _) = tokio::sync::broadcast::channel(8);
         let task = tokio::spawn(clipboard_subscription(
             connection,
             gate_rx,
+            clipboard_events,
             bulk,
             shutdown.clone(),
         ));

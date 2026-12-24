@@ -16,9 +16,39 @@
     clippy::allow_attributes_without_reason
 )]
 
+mod win32;
+mod worker;
+
 use std::fs::OpenOptions;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+pub(super) enum BackendInput {
+    Local(LocalCapture),
+    Sensitive,
+    Ignored,
+}
+
+pub(super) struct LocalCapture {
+    pub(super) html: Option<Vec<u8>>,
+    pub(super) plain: Option<Vec<u8>>,
+    pub(super) image: Option<(String, Vec<u8>)>,
+}
+
+pub(super) struct RemotePayload {
+    pub(super) html: Option<Zeroizing<Vec<u8>>>,
+    pub(super) plain: Option<Zeroizing<Vec<u8>>>,
+    pub(super) png: Option<Zeroizing<Vec<u8>>>,
+}
+
+pub(super) enum UiCommand {
+    Publish(RemotePayload),
+    Shutdown,
+}
 
 pub(crate) fn run(
     control_socket: Option<PathBuf>,
@@ -32,29 +62,42 @@ pub(crate) fn run(
             std::process::exit(code);
         }
     };
-    if crate::platform::resolve_clipboard_worker_socket(control_socket).is_none() {
+    let Some(socket) = crate::platform::resolve_clipboard_worker_socket(control_socket) else {
         tracing::error!("clipboard worker could not resolve a control endpoint");
         return Ok(());
-    }
-    let Some(shutdown_pipe) = shutdown_pipe else {
-        return Ok(());
     };
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+    let (input_tx, input_rx) = mpsc::channel(32);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let ui_thread = std::thread::Builder::new()
+        .name("limina-win32-clipboard".to_owned())
+        .spawn(move || win32::run(ui_rx, input_tx, ready_tx))?;
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::error!(%err, "clipboard Win32 window failed to start");
+            return Err(err.into());
+        }
+        Err(err) => {
+            tracing::error!(%err, "clipboard Win32 window startup timed out");
+            return Err(Box::new(err));
+        }
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker_ui_tx = ui_tx.clone();
     runtime.block_on(async move {
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-        let keepalive = shutdown_tx.clone();
-        super::windows::shutdown_pipe::spawn(Some(shutdown_pipe), move || {
-            let _ = shutdown_tx.send(true);
-        });
-        while !*shutdown_rx.borrow() {
-            if shutdown_rx.changed().await.is_err() {
-                break;
-            }
+        if let Some(shutdown_pipe) = shutdown_pipe {
+            super::windows::shutdown_pipe::spawn(Some(shutdown_pipe), move || {
+                let _ = shutdown_tx.send(true);
+            });
         }
-        drop(keepalive);
+        worker::run(socket, worker_ui_tx, input_rx, shutdown_rx).await;
     });
+    let _ = ui_tx.send(UiCommand::Shutdown);
+    let _ = ui_thread.join();
     Ok(())
 }
 

@@ -24,7 +24,7 @@ use crate::protocol::{
 pub(crate) const LOCAL_CAPABILITIES: u64 = lw::CAP_INPUT_V1
     | lw::CAP_KEY_REDUNDANT_TAIL
     | lw::CAP_CALIBRATION_V1
-    | lw::CAP_CLIPBOARD_LAZY_V1
+    | lw::CAP_CLIPBOARD_V2
     | lw::CAP_FILES_BULK_V1
     | lw::CAP_LZ4_CHUNK;
 
@@ -530,6 +530,12 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
         })),
         MeshMessage::Ping { seq } => Ok(lw::WireMessage::DiagPing(lw::DiagPing { seq: *seq })),
         MeshMessage::Pong { seq } => Ok(lw::WireMessage::DiagPong(lw::DiagPong { seq: *seq })),
+        MeshMessage::ClipboardAnnounce { announce } => {
+            Ok(lw::WireMessage::ClipboardAnnounce(announce.clone()))
+        }
+        MeshMessage::ClipboardRevoke { revoke } => {
+            Ok(lw::WireMessage::ClipboardRevoke(revoke.clone()))
+        }
     }
 }
 
@@ -710,6 +716,10 @@ pub(crate) fn wire_to_mesh(
         }),
         lw::WireMessage::DiagPing(message) => Ok(MeshMessage::Ping { seq: message.seq }),
         lw::WireMessage::DiagPong(message) => Ok(MeshMessage::Pong { seq: message.seq }),
+        lw::WireMessage::ClipboardAnnounce(announce) => {
+            Ok(MeshMessage::ClipboardAnnounce { announce })
+        }
+        lw::WireMessage::ClipboardRevoke(revoke) => Ok(MeshMessage::ClipboardRevoke { revoke }),
     }
 }
 
@@ -836,7 +846,9 @@ pub(crate) fn message_lane(message: &MeshMessage) -> Result<lw::StreamKind, Stri
         | MeshMessage::NetworkMemberPresence { .. }
         | MeshMessage::NetworkMemberLeft { .. }
         | MeshMessage::NetworkClosed { .. }
-        | MeshMessage::IdentifyScreen { .. } => Ok(lw::StreamKind::Control),
+        | MeshMessage::IdentifyScreen { .. }
+        | MeshMessage::ClipboardAnnounce { .. }
+        | MeshMessage::ClipboardRevoke { .. } => Ok(lw::StreamKind::Control),
     }
 }
 

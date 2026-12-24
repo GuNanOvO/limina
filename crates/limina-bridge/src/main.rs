@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod clipboard;
 mod control;
 mod gnome;
 mod kwin;
@@ -179,6 +180,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .socket
         .clone()
         .or_else(limina_ipc::default_control_socket);
+    if let Some(socket) = socket.as_ref() {
+        clipboard::start(socket.clone());
+    }
     if resolution.backend == EffectiveBackend::None {
         log_none_backend(
             resolution,

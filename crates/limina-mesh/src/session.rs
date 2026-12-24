@@ -1432,7 +1432,9 @@ async fn process_stream_frame(
         | lw::WireMessage::CalibrationDraft(_)
         | lw::WireMessage::CalibrationClose(_)
         | lw::WireMessage::DiagPing(_)
-        | lw::WireMessage::DiagPong(_)) => {
+        | lw::WireMessage::DiagPong(_)
+        | lw::WireMessage::ClipboardAnnounce(_)
+        | lw::WireMessage::ClipboardRevoke(_)) => {
             let message = lwp::wire_to_mesh(message, ctx.peer, &ctx.network).map_err(|err| {
                 tracing::warn!(%err, "LWP message conversion failed");
                 CLOSE_PROTOCOL_VIOLATION
@@ -1729,6 +1731,14 @@ async fn write_control_message(
         tracing::debug!("dropping calibration frame for peer without CAP_CALIBRATION_V1");
         return Ok(());
     }
+    if matches!(
+        message,
+        MeshMessage::ClipboardAnnounce { .. } | MeshMessage::ClipboardRevoke { .. }
+    ) && !capabilities.contains(lw::CAP_CLIPBOARD_V2)
+    {
+        tracing::debug!("dropping clipboard frame for peer without CAP_CLIPBOARD_V2");
+        return Ok(());
+    }
     let (lane, frame) = lwp::encode_message_frame(message).map_err(MeshError::Protocol)?;
     if lane != lw::StreamKind::Control {
         return Err(MeshError::Protocol(
@@ -1930,7 +1940,7 @@ async fn run_aux_accept(ctx: Arc<AuxCtx>, mut stop: watch::Receiver<StopCommand>
                         stream.abort(CLOSE_QUOTA_OR_SPACE);
                         return;
                     };
-                    if !ctx.capabilities.contains(lw::CAP_CLIPBOARD_LAZY_V1) {
+                    if !ctx.capabilities.contains(lw::CAP_CLIPBOARD_V2) {
                         let reply = lw::ClipboardFetchReply::Rejected {
                             code: lw::ClipboardRejectCode::PolicyDenied,
                             detail: "clipboard streams are not supported by this protocol version"
@@ -2391,7 +2401,7 @@ async fn run_command_loop(
                     continue;
                 };
                 let required = if lane == 3 {
-                    lw::CAP_CLIPBOARD_LAZY_V1
+                    lw::CAP_CLIPBOARD_V2
                 } else {
                     lw::CAP_FILES_BULK_V1
                 };
@@ -3660,7 +3670,7 @@ mod tests {
     async fn negotiated_lane3_and_lane4_emit_bulk_streams() {
         let (mut server, client_identity, server_peer, server_addr, transport) =
             raw_transport_pair().await;
-        let caps = lw::CAP_INPUT_V1 | lw::CAP_CLIPBOARD_LAZY_V1 | lw::CAP_FILES_BULK_V1;
+        let caps = lw::CAP_INPUT_V1 | lw::CAP_CLIPBOARD_V2 | lw::CAP_FILES_BULK_V1;
         let (session, _control, _input, reject) = raw_handshake(
             &transport,
             server_addr,
@@ -3787,7 +3797,7 @@ mod tests {
             "127.0.0.1:0".parse().expect("b addr"),
         )
         .expect("b transport");
-        let caps = lw::CAP_INPUT_V1 | lw::CAP_CLIPBOARD_LAZY_V1 | lw::CAP_FILES_BULK_V1;
+        let caps = lw::CAP_INPUT_V1 | lw::CAP_CLIPBOARD_V2 | lw::CAP_FILES_BULK_V1;
         let (session_a, _control_a, _input_a, reject) = raw_handshake(
             &transport_a,
             server_addr,

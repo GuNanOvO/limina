@@ -66,7 +66,7 @@ ENV_FILE=/etc/limina/limina.env
 
 install -d -m755 /etc/limina
 # Preserve an existing configuration so user-selected options such as
-# --clipboard in LIMINAD_ARGS survive re-running setup. Only create missing
+# --no-clipboard in LIMINAD_ARGS survive re-running setup. Only create missing
 # mandatory fields or replace empty/invalid ones.
 if [ ! -f "$ENV_FILE" ]; then
     {

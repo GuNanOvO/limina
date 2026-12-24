@@ -13,6 +13,7 @@ mod audit;
 mod bulk;
 mod cli;
 mod clipboard;
+mod clipboard_runtime;
 mod consts;
 mod control;
 mod edge_position;

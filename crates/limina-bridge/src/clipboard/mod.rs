@@ -1,0 +1,927 @@
+//! Linux desktop clipboard worker: real-value capture, sync, and publication.
+
+#![deny(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::wildcard_enum_match_arm,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason
+)]
+
+mod wayland;
+mod x11;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use limina_clipboard::ipc_client::ClipboardClient;
+use limina_clipboard::loop_guard::{ContentFingerprints, LoopGuard};
+use limina_clipboard::policy::{
+    AnnounceMeta, ClipboardKind, build_announce, normalize_html_bytes,
+    normalize_local_image_to_png, normalize_plain_bytes, representation_hash, rich_content_hash,
+};
+use limina_clipboard::sync_engine::{
+    FocusTick, OfferContext, OfferTier, SyncActionKind, SyncEngine, local_holds_focus,
+};
+use limina_ipc::{ClipboardEvent, Status};
+use limina_proto::wire as lw;
+use limina_proto::{
+    CLIPBOARD_HAS_HTML, CLIPBOARD_HAS_TEXT, CLIPBOARD_TEXT_MAX_BYTES, ClipboardAnnounce,
+    ClipboardMode, ClipboardRevoke, ClipboardRevokeReason, IMAGE_PNG_MIME, PeerId, TEXT_HTML_MIME,
+    TEXT_PLAIN_MIME, parse_peer_id_hex,
+};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
+
+const BACKEND_CHANNEL: usize = 32;
+const WORKER_EVENT_CHANNEL: usize = 256;
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const TICK: Duration = Duration::from_millis(25);
+
+pub(crate) enum BackendInput {
+    Local(LocalCapture),
+    Sensitive,
+    Ignored,
+}
+
+pub(crate) struct LocalCapture {
+    pub(crate) html: Option<Vec<u8>>,
+    pub(crate) plain: Option<Vec<u8>>,
+    pub(crate) image: Option<(String, Vec<u8>)>,
+}
+
+pub(crate) struct RemotePayload {
+    pub(crate) origin: PeerId,
+    pub(crate) seq: u64,
+    pub(crate) html: Option<Zeroizing<Vec<u8>>>,
+    pub(crate) plain: Option<Zeroizing<Vec<u8>>>,
+    pub(crate) png: Option<Zeroizing<Vec<u8>>>,
+}
+
+pub(crate) enum BackendCommand {
+    Publish(RemotePayload),
+}
+
+pub(crate) fn start(socket: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("limina-clipboard".to_owned())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    eprintln!("limina-bridge: clipboard runtime failed: {err}");
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let (backend_tx, backend_rx) = mpsc::channel(BACKEND_CHANNEL);
+                let (input_tx, input_rx) = mpsc::channel(BACKEND_CHANNEL);
+                let _backend = std::thread::Builder::new()
+                    .name("limina-clipboard-backend".to_owned())
+                    .spawn(move || backend_main(backend_rx, input_tx));
+                run_worker(socket, backend_tx, input_rx).await;
+            });
+        });
+}
+
+fn backend_main(
+    mut command_rx: mpsc::Receiver<BackendCommand>,
+    input_tx: mpsc::Sender<BackendInput>,
+) {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && !std::env::var("XDG_SESSION_TYPE").is_ok_and(|value| value.eq_ignore_ascii_case("x11"))
+    {
+        match wayland::run(&mut command_rx, input_tx.clone()) {
+            Ok(()) => return,
+            Err(err) => eprintln!("limina-bridge: Wayland clipboard unavailable: {err}"),
+        }
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        if let Err(err) = x11::run(&mut command_rx, input_tx) {
+            eprintln!("limina-bridge: X11 clipboard backend stopped: {err}");
+        }
+    } else {
+        eprintln!("limina-bridge: no Wayland data-control or X11 clipboard backend available");
+    }
+}
+
+struct LocalSnapshot {
+    announce: ClipboardAnnounce,
+    text: Option<Zeroizing<Vec<u8>>>,
+    html: Option<Zeroizing<Vec<u8>>>,
+    png: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl LocalSnapshot {
+    fn payload_for(&self, requested_mime: &str) -> Option<&[u8]> {
+        let requested = base_mime(requested_mime);
+        if requested == base_mime(TEXT_PLAIN_MIME) {
+            self.text.as_deref().map(|bytes| bytes.as_slice())
+        } else if requested == base_mime(TEXT_HTML_MIME) {
+            self.html.as_deref().map(|bytes| bytes.as_slice())
+        } else if requested == IMAGE_PNG_MIME {
+            self.png.as_deref().map(|bytes| bytes.as_slice())
+        } else {
+            None
+        }
+    }
+}
+
+fn base_mime(mime: &str) -> String {
+    mime.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+enum MainEvent {
+    Fetch(FetchDone),
+    Input(BackendInput),
+    Clipboard(ClipboardEvent),
+    Status(Box<Status>),
+    Disconnected,
+}
+
+struct Connected {
+    client: ClipboardClient,
+    clipboard_task: JoinHandle<()>,
+    status_task: JoinHandle<()>,
+}
+
+impl Connected {
+    fn abort(self) {
+        self.clipboard_task.abort();
+        self.status_task.abort();
+    }
+}
+
+struct InFlightFetch {
+    handle: JoinHandle<()>,
+    tier: OfferTier,
+}
+
+struct FetchDone {
+    announce: ClipboardAnnounce,
+    tier: OfferTier,
+    result: Result<RemoteData, String>,
+}
+
+struct RemoteData {
+    html: Option<Zeroizing<Vec<u8>>>,
+    plain: Option<Zeroizing<Vec<u8>>>,
+    png: Option<Zeroizing<Vec<u8>>>,
+}
+
+struct Worker {
+    socket: PathBuf,
+    main_tx: mpsc::Sender<MainEvent>,
+    backend_tx: mpsc::Sender<BackendCommand>,
+    connected: Option<Connected>,
+    next_connect: Instant,
+    prev_status: Option<Status>,
+    status: Option<Status>,
+    local_peer: Option<PeerId>,
+    mode: ClipboardMode,
+    enabled: bool,
+    auto_file_mib: u32,
+    sync: SyncEngine,
+    guard: LoopGuard,
+    local_seq: u64,
+    local: Option<Arc<LocalSnapshot>>,
+    pending_announces: HashMap<PeerId, (u64, ClipboardAnnounce)>,
+    in_flight: HashMap<[u8; 16], InFlightFetch>,
+}
+
+async fn run_worker(
+    socket: PathBuf,
+    backend_tx: mpsc::Sender<BackendCommand>,
+    mut backend_rx: mpsc::Receiver<BackendInput>,
+) {
+    let (main_tx, mut main_rx) = mpsc::channel::<MainEvent>(WORKER_EVENT_CHANNEL);
+    let mut worker = Worker {
+        socket,
+        main_tx: main_tx.clone(),
+        backend_tx,
+        connected: None,
+        next_connect: Instant::now(),
+        prev_status: None,
+        status: None,
+        local_peer: None,
+        mode: ClipboardMode::Off,
+        enabled: false,
+        auto_file_mib: limina_proto::CLIPBOARD_AUTO_FILE_MIB_DEFAULT,
+        sync: SyncEngine::new(),
+        guard: LoopGuard::new(),
+        local_seq: 0,
+        local: None,
+        pending_announces: HashMap::new(),
+        in_flight: HashMap::new(),
+    };
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            Some(input) = backend_rx.recv() => {
+                let _ = main_tx.send(MainEvent::Input(input)).await;
+            }
+            Some(event) = main_rx.recv() => {
+                match event {
+                    MainEvent::Fetch(done) => worker.on_fetch_done(done).await,
+                    MainEvent::Input(input) => worker.on_backend_input(input).await,
+                    MainEvent::Clipboard(event) => worker.on_clipboard_event(event).await,
+                    MainEvent::Status(status) => worker.on_status(*status).await,
+                    MainEvent::Disconnected => worker.on_disconnected(),
+                }
+            }
+        }
+        worker.on_tick().await;
+    }
+}
+
+impl Worker {
+    fn on_disconnected(&mut self) {
+        if let Some(connected) = self.connected.take() {
+            connected.abort();
+        }
+        self.local = None;
+        self.cancel_all_fetches();
+        self.pending_announces.clear();
+        self.prev_status = None;
+        self.status = None;
+        self.local_peer = None;
+        self.next_connect = Instant::now() + RECONNECT_DELAY;
+    }
+
+    fn cancel_all_fetches(&mut self) {
+        for (_, inflight) in self.in_flight.drain() {
+            inflight.handle.abort();
+        }
+    }
+
+    fn cancel_non_inline(&mut self) {
+        let mut keep = Vec::new();
+        for (offer_id, inflight) in self.in_flight.drain() {
+            if inflight.tier == OfferTier::Inline {
+                keep.push((offer_id, inflight));
+            } else {
+                inflight.handle.abort();
+            }
+        }
+        for (offer_id, inflight) in keep {
+            self.in_flight.insert(offer_id, inflight);
+        }
+    }
+
+    async fn on_status(&mut self, status: Status) {
+        let now = Instant::now();
+        let tick_value = self
+            .sync
+            .update_status(self.prev_status.as_ref(), &status, now);
+        self.prev_status = Some(status.clone());
+        self.mode = status.clipboard_mode;
+        self.enabled = status.clipboard_enabled && !status.clipboard_mode.is_off();
+        self.auto_file_mib = status.clipboard_auto_file_mib;
+        if let Some(peer) = parse_peer_id_hex(&status.local_peer_id) {
+            self.local_peer = Some(peer);
+        }
+        self.status = Some(status);
+        if tick_value == FocusTick::Cancelled {
+            self.cancel_non_inline();
+        }
+        if !self.enabled {
+            self.local = None;
+            self.cancel_all_fetches();
+            self.pending_announces.clear();
+        }
+        self.evaluate_pending().await;
+    }
+
+    async fn on_tick(&mut self) {
+        let now = Instant::now();
+        if self.connected.is_none() && now >= self.next_connect {
+            self.next_connect = now + RECONNECT_DELAY;
+            self.try_connect().await;
+        }
+        if let Some(status) = self.status.as_ref() {
+            let polled = self.sync.poll(status, now);
+            if polled == FocusTick::Cancelled {
+                self.cancel_non_inline();
+            }
+        }
+        if self.enabled {
+            self.evaluate_pending().await;
+        }
+    }
+
+    async fn try_connect(&mut self) {
+        let socket = self.socket.clone();
+        let result = tokio::time::timeout(Duration::from_millis(800), async move {
+            let client = ClipboardClient::connect(&socket, env!("CARGO_PKG_VERSION"))
+                .await
+                .map_err(|err| err.to_string())?;
+            let (initial, status_rx) = client
+                .subscribe_status()
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok::<_, String>((client, initial, status_rx))
+        })
+        .await;
+        let Ok(Ok((client, initial, status_rx))) = result else {
+            return;
+        };
+        let clipboard_rx = client.subscribe();
+        let clipboard_task = {
+            let tx = self.main_tx.clone();
+            let mut rx = clipboard_rx;
+            tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(event) => {
+                            if tx.send(MainEvent::Clipboard(event)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => {
+                            let _ = tx.send(MainEvent::Disconnected).await;
+                            break;
+                        }
+                    }
+                }
+            })
+        };
+        let status_task = {
+            let tx = self.main_tx.clone();
+            let mut rx = status_rx;
+            tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(status) => {
+                            if tx.send(MainEvent::Status(Box::new(status))).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => {
+                            let _ = tx.send(MainEvent::Disconnected).await;
+                            break;
+                        }
+                    }
+                }
+            })
+        };
+        self.connected = Some(Connected {
+            client,
+            clipboard_task,
+            status_task,
+        });
+        self.on_status(initial).await;
+    }
+
+    async fn on_backend_input(&mut self, input: BackendInput) {
+        match input {
+            BackendInput::Sensitive => self.on_local_sensitive().await,
+            BackendInput::Ignored => {
+                self.local = None;
+                self.guard.clear_active();
+                self.pending_announces.clear();
+            }
+            BackendInput::Local(capture) => self.on_local_capture(capture).await,
+        }
+    }
+
+    fn client(&self) -> Option<ClipboardClient> {
+        self.connected.as_ref().map(|conn| conn.client.clone())
+    }
+
+    async fn on_local_sensitive(&mut self) {
+        self.guard.clear_active();
+        let previous = self.local.take();
+        if let Some(previous) = previous
+            && let Some(client) = self.client()
+        {
+            let revoke = ClipboardRevoke {
+                offer_id: previous.announce.offer_id,
+                origin: previous.announce.origin,
+                reason: ClipboardRevokeReason::PolicyChanged,
+            };
+            if let Err(err) = client.revoke(revoke).await {
+                eprintln!("limina-bridge: clipboard sensitive revoke failed: {err}");
+            }
+        }
+    }
+
+    async fn on_local_capture(&mut self, capture: LocalCapture) {
+        if !self.enabled {
+            return;
+        }
+        let Some(origin) = self.local_peer else {
+            return;
+        };
+        let now = Instant::now();
+        let LocalCapture {
+            html: mut capture_html,
+            plain: mut capture_plain,
+            image: capture_image,
+        } = capture;
+        type Built = (
+            ClipboardKind,
+            [u8; 32],
+            u64,
+            ContentFingerprints,
+            Option<Zeroizing<Vec<u8>>>,
+            Option<Zeroizing<Vec<u8>>>,
+            Option<Zeroizing<Vec<u8>>>,
+        );
+        let built: Built = if let Some((mime, bytes)) = capture_image {
+            let Ok(png) = normalize_local_image_to_png(&mime, bytes) else {
+                self.local = None;
+                return;
+            };
+            let Ok(fp) = ContentFingerprints::image_png(&png) else {
+                self.local = None;
+                return;
+            };
+            let hash = representation_hash(&png);
+            let len = png.len() as u64;
+            (
+                ClipboardKind::Image,
+                hash,
+                len,
+                fp,
+                None,
+                None,
+                Some(Zeroizing::new(png)),
+            )
+        } else if capture_html.is_some() && capture_plain.is_some() {
+            let (Some(html_raw), Some(plain_raw)) = (capture_html.take(), capture_plain.take())
+            else {
+                self.local = None;
+                return;
+            };
+            let Ok(html) = normalize_html_bytes(&html_raw) else {
+                self.local = None;
+                return;
+            };
+            let Ok(plain) = normalize_plain_bytes(&plain_raw) else {
+                self.local = None;
+                return;
+            };
+            if html.is_empty()
+                || plain.is_empty()
+                || html.len().saturating_add(plain.len()) > CLIPBOARD_TEXT_MAX_BYTES
+            {
+                self.local = None;
+                return;
+            }
+            let (Ok(html_str), Ok(plain_str)) =
+                (std::str::from_utf8(&html), std::str::from_utf8(&plain))
+            else {
+                self.local = None;
+                return;
+            };
+            let fp = ContentFingerprints::rich_text(html_str, plain_str);
+            let hash = rich_content_hash(&html, &plain);
+            let len = (html.len() + plain.len()) as u64;
+            (
+                ClipboardKind::RichText,
+                hash,
+                len,
+                fp,
+                Some(Zeroizing::new(plain)),
+                Some(Zeroizing::new(html)),
+                None,
+            )
+        } else if let Some(plain_raw) = capture_plain.take() {
+            let Ok(plain) = normalize_plain_bytes(&plain_raw) else {
+                self.local = None;
+                return;
+            };
+            let Ok(plain_str) = std::str::from_utf8(&plain) else {
+                self.local = None;
+                return;
+            };
+            let fp = ContentFingerprints::text(plain_str);
+            let hash = representation_hash(&plain);
+            let len = plain.len() as u64;
+            (
+                ClipboardKind::Text,
+                hash,
+                len,
+                fp,
+                Some(Zeroizing::new(plain)),
+                None,
+                None,
+            )
+        } else {
+            self.local = None;
+            self.guard.clear_active();
+            return;
+        };
+        if !self.guard.observe_local(built.3, now) {
+            return;
+        }
+        let Ok(offer_id) = new_offer_id() else {
+            return;
+        };
+        self.local_seq = self.local_seq.saturating_add(1).max(1);
+        let Some(announce) = build_announce(AnnounceMeta {
+            offer_id,
+            origin,
+            seq: self.local_seq,
+            content_hash: built.1,
+            kind: built.0,
+            total_bytes: built.2,
+            file_summary: None,
+        }) else {
+            self.guard.clear_active();
+            return;
+        };
+        let snapshot = Arc::new(LocalSnapshot {
+            announce: announce.clone(),
+            text: built.4,
+            html: built.5,
+            png: built.6,
+        });
+        if let Some(client) = self.client() {
+            match client.announce(announce).await {
+                Ok(reply) if reply.ok => {
+                    self.local = Some(snapshot);
+                }
+                Ok(reply) => {
+                    eprintln!(
+                        "limina-bridge: local clipboard announce rejected: {}",
+                        reply.message
+                    );
+                    self.guard.clear_active();
+                }
+                Err(err) => {
+                    eprintln!("limina-bridge: local clipboard announce failed: {err}");
+                    self.guard.clear_active();
+                }
+            }
+        }
+    }
+
+    async fn on_clipboard_event(&mut self, event: ClipboardEvent) {
+        match event {
+            ClipboardEvent::RemoteAnnounce { announce } => {
+                if !self.enabled || announce.visible_in_mode(self.mode).is_none() {
+                    return;
+                }
+                if let Some((seq, _)) = self.pending_announces.get(&announce.origin)
+                    && *seq >= announce.seq
+                {
+                    return;
+                }
+                self.pending_announces
+                    .insert(announce.origin, (announce.seq, announce));
+                self.evaluate_pending().await;
+            }
+            ClipboardEvent::RemoteRevoke { revoke } => {
+                self.pending_announces.remove(&revoke.origin);
+                if let Some(inflight) = self.in_flight.remove(&revoke.offer_id) {
+                    inflight.handle.abort();
+                }
+            }
+            ClipboardEvent::BulkServeRequest {
+                transfer_id,
+                offer_id,
+                lane,
+                meta_cbor,
+                ..
+            } => self.spawn_serve(transfer_id, offer_id, lane, meta_cbor),
+            ClipboardEvent::OfferAccepted { .. }
+            | ClipboardEvent::OfferDeclined { .. }
+            | ClipboardEvent::TransferCancelled { .. } => {}
+            ClipboardEvent::Shutdown => self.on_disconnected(),
+        }
+    }
+
+    fn spawn_serve(&self, transfer_id: [u8; 16], offer_id: [u8; 16], lane: u8, meta_cbor: Vec<u8>) {
+        if lane != 3 {
+            return;
+        }
+        let Some(client) = self.client() else {
+            return;
+        };
+        let snapshot = self.local.clone();
+        let enabled = self.enabled && !self.mode.is_off();
+        tokio::spawn(async move {
+            let Ok(header) = lw::ClipboardFetchHeader::decode_meta(&meta_cbor) else {
+                return;
+            };
+            if header.offer_id != offer_id {
+                return;
+            }
+            let payload = if !enabled {
+                limina_clipboard::ipc_client::ServePayload::rejected(
+                    lw::ClipboardRejectCode::PolicyDenied,
+                    "clipboard sharing is disabled",
+                )
+            } else {
+                match snapshot.as_ref() {
+                    Some(local) if local.announce.offer_id == offer_id => {
+                        match local.payload_for(&header.requested_mime) {
+                            Some(bytes) => {
+                                limina_clipboard::ipc_client::ServePayload::Ok(bytes.to_vec())
+                            }
+                            None => limina_clipboard::ipc_client::ServePayload::rejected(
+                                lw::ClipboardRejectCode::FormatUnavailable,
+                                "requested clipboard format is unavailable",
+                            ),
+                        }
+                    }
+                    _ => limina_clipboard::ipc_client::ServePayload::rejected(
+                        lw::ClipboardRejectCode::OfferExpired,
+                        "local clipboard offer is unavailable",
+                    ),
+                }
+            };
+            if let Err(err) = client
+                .serve_lane3(transfer_id, offer_id, meta_cbor, payload)
+                .await
+            {
+                eprintln!("limina-bridge: clipboard serve failed: {err}");
+            }
+        });
+    }
+
+    async fn evaluate_pending(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let Some(status) = self.status.clone() else {
+            return;
+        };
+        let Some(client) = self.client() else {
+            return;
+        };
+        let connected_peers = status.peers.iter().filter(|peer| peer.connected).count();
+        let candidates: Vec<ClipboardAnnounce> = self
+            .pending_announces
+            .values()
+            .map(|(_, announce)| announce.clone())
+            .collect();
+        for announce in candidates {
+            let context = OfferContext {
+                now: Instant::now(),
+                status: &status,
+                connected_peers,
+                mode: self.mode,
+                auto_file_mib: self.auto_file_mib,
+            };
+            let Some(action) = self
+                .sync
+                .consider_offer(&announce, &context, &self.guard, None)
+            else {
+                continue;
+            };
+            if action.kind != SyncActionKind::Fetch {
+                continue;
+            }
+            self.pending_announces.remove(&announce.origin);
+            if self.in_flight.contains_key(&announce.offer_id) {
+                continue;
+            }
+            if action.tier != OfferTier::Inline && !local_holds_focus(&status) {
+                continue;
+            }
+            let tx = self.main_tx.clone();
+            let client = client.clone();
+            let announce_for_task = announce.clone();
+            let tier = action.tier;
+            let handle = tokio::spawn(async move {
+                let result = fetch_remote(&client, &announce_for_task).await;
+                let _ = tx
+                    .send(MainEvent::Fetch(FetchDone {
+                        announce: announce_for_task,
+                        tier,
+                        result,
+                    }))
+                    .await;
+            });
+            self.in_flight.insert(
+                announce.offer_id,
+                InFlightFetch {
+                    handle,
+                    tier: action.tier,
+                },
+            );
+        }
+        self.pending_announces
+            .retain(|_, (_, announce)| !self.sync.consumed().contains(announce.offer_id));
+    }
+
+    async fn on_fetch_done(&mut self, done: FetchDone) {
+        self.in_flight.remove(&done.announce.offer_id);
+        if !self.enabled {
+            return;
+        }
+        let Ok(data) = done.result else {
+            return;
+        };
+        if done.tier != OfferTier::Inline && !self.status.as_ref().is_some_and(local_holds_focus) {
+            return;
+        }
+        let now = Instant::now();
+        let fingerprint = if let Some(png) = data.png.as_ref() {
+            ContentFingerprints::image_png(png.as_slice())
+        } else if let (Some(html), Some(plain)) = (data.html.as_ref(), data.plain.as_ref()) {
+            match (std::str::from_utf8(html), std::str::from_utf8(plain)) {
+                (Ok(html_str), Ok(plain_str)) => {
+                    Ok(ContentFingerprints::rich_text(html_str, plain_str))
+                }
+                _ => return,
+            }
+        } else if let Some(plain) = data.plain.as_ref() {
+            match std::str::from_utf8(plain) {
+                Ok(plain_str) => Ok(ContentFingerprints::text(plain_str)),
+                Err(_) => return,
+            }
+        } else {
+            return;
+        };
+        let Ok(fingerprint) = fingerprint else {
+            return;
+        };
+        if !self.guard.observe_remote(fingerprint, now) {
+            return;
+        }
+        self.local = None;
+        let command = BackendCommand::Publish(RemotePayload {
+            origin: done.announce.origin,
+            seq: done.announce.seq,
+            html: data.html,
+            plain: data.plain,
+            png: data.png,
+        });
+        let _ = self.backend_tx.send(command).await;
+    }
+}
+
+async fn fetch_remote(
+    client: &ClipboardClient,
+    announce: &ClipboardAnnounce,
+) -> Result<RemoteData, String> {
+    if announce.has_image() {
+        let bytes = client
+            .fetch_lane3(
+                announce.origin,
+                announce.offer_id,
+                IMAGE_PNG_MIME,
+                announce.total_bytes,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        let png = normalize_local_image_to_png(IMAGE_PNG_MIME, bytes.to_vec())
+            .map_err(|err| err.to_owned())?;
+        if png.len() as u64 != announce.total_bytes
+            || representation_hash(&png) != announce.content_hash
+        {
+            return Err("remote image verification failed".to_owned());
+        }
+        Ok(RemoteData {
+            html: None,
+            plain: None,
+            png: Some(Zeroizing::new(png)),
+        })
+    } else if announce.kind_flags == (CLIPBOARD_HAS_TEXT | CLIPBOARD_HAS_HTML) {
+        let html_raw = client
+            .fetch_lane3(
+                announce.origin,
+                announce.offer_id,
+                TEXT_HTML_MIME,
+                announce.total_bytes,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        let plain_raw = client
+            .fetch_lane3(
+                announce.origin,
+                announce.offer_id,
+                TEXT_PLAIN_MIME,
+                announce.total_bytes,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        let html = normalize_html_bytes(&html_raw).map_err(|err| err.to_owned())?;
+        let plain = normalize_plain_bytes(&plain_raw).map_err(|err| err.to_owned())?;
+        if html.len().saturating_add(plain.len()) as u64 != announce.total_bytes
+            || rich_content_hash(&html, &plain) != announce.content_hash
+        {
+            return Err("remote rich text verification failed".to_owned());
+        }
+        Ok(RemoteData {
+            html: Some(Zeroizing::new(html)),
+            plain: Some(Zeroizing::new(plain)),
+            png: None,
+        })
+    } else if announce.kind_flags == CLIPBOARD_HAS_TEXT {
+        let raw = client
+            .fetch_lane3(
+                announce.origin,
+                announce.offer_id,
+                TEXT_PLAIN_MIME,
+                announce.total_bytes,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        let plain = normalize_plain_bytes(&raw).map_err(|err| err.to_owned())?;
+        if plain.len() as u64 != announce.total_bytes
+            || representation_hash(&plain) != announce.content_hash
+        {
+            return Err("remote text verification failed".to_owned());
+        }
+        Ok(RemoteData {
+            html: None,
+            plain: Some(Zeroizing::new(plain)),
+            png: None,
+        })
+    } else {
+        Err("unsupported remote clipboard representation".to_owned())
+    }
+}
+
+fn new_offer_id() -> Result<[u8; 16], getrandom::Error> {
+    for _ in 0..8 {
+        let mut id = [0u8; 16];
+        getrandom::getrandom(&mut id)?;
+        if id != [0u8; 16] {
+            return Ok(id);
+        }
+    }
+    Ok([1u8; 16])
+}
+
+pub(crate) fn origin_bytes(origin: PeerId, seq: u64) -> [u8; 24] {
+    let mut bytes = [0u8; 24];
+    if let Some(head) = bytes.get_mut(..16) {
+        head.copy_from_slice(&origin.0);
+    }
+    if let Some(tail) = bytes.get_mut(16..) {
+        tail.copy_from_slice(&seq.to_le_bytes());
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limina_proto::CLIPBOARD_HAS_IMAGE;
+
+    #[test]
+    fn origin_bytes_layout_is_origin_then_seq_le() {
+        let origin = PeerId([0xab; 16]);
+        let bytes = origin_bytes(origin, 0x0102_0304_0506_0708);
+        assert_eq!(bytes.first(), Some(&0xab));
+        assert_eq!(bytes.get(16), Some(&0x08));
+        assert_eq!(bytes.last(), Some(&0x01));
+    }
+
+    #[test]
+    fn local_snapshot_payload_selection_is_canonical() {
+        let announce = ClipboardAnnounce {
+            offer_id: [1; 16],
+            origin: PeerId([2; 16]),
+            seq: 1,
+            content_hash: [3; 32],
+            total_bytes: 4,
+            kind_flags: CLIPBOARD_HAS_TEXT | CLIPBOARD_HAS_HTML | CLIPBOARD_HAS_IMAGE,
+            formats: Vec::new(),
+            file_summary: None,
+        };
+        let snapshot = LocalSnapshot {
+            announce,
+            text: Some(Zeroizing::new(b"plain".to_vec())),
+            html: Some(Zeroizing::new(b"<b>rich</b>".to_vec())),
+            png: Some(Zeroizing::new(vec![0x89, b'P', b'N', b'G'])),
+        };
+        assert_eq!(
+            snapshot.payload_for("text/plain"),
+            Some(b"plain".as_slice())
+        );
+        assert_eq!(
+            snapshot.payload_for("text/html;charset=utf-8"),
+            Some(b"<b>rich</b>".as_slice())
+        );
+        assert_eq!(
+            snapshot.payload_for("image/png"),
+            Some(&[0x89, b'P', b'N', b'G'][..])
+        );
+        assert!(snapshot.payload_for("image/jpeg").is_none());
+    }
+}

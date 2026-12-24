@@ -8,7 +8,7 @@ use crate::wire::stream::{
 };
 use crate::wire::{WireReject, WireResult};
 
-pub const MAX_CLIPBOARD_STREAM_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_CLIPBOARD_STREAM_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_PREFETCH_BYTES: u64 = 65_536;
 pub const MAX_REPLY_HEADER_BYTES: usize = 4096;
 
@@ -28,7 +28,7 @@ impl ClipboardFetchHeader {
         }
         if self.max_bytes > MAX_CLIPBOARD_STREAM_BYTES {
             return Err(WireReject::InvalidLimit(
-                "clipboard max_bytes exceeds 64 MiB",
+                "clipboard max_bytes exceeds 16 MiB",
             ));
         }
         Ok(())

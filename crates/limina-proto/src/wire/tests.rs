@@ -5,8 +5,9 @@ use super::*;
 use crate::wire::cbor::{ByteBuf, decode_cbor, encode_cbor};
 use crate::wire::session::{NegotiationError, negotiate_session};
 use crate::{
-    InputEvent, PeerErrorCode, PeerId, SeamCalibration, SeamEnd, SeamKey, Side, TopologyAnnounce,
-    TopologyEdge, TopologyNode,
+    ClipboardAnnounce, ClipboardRevoke, ClipboardRevokeReason, InputEvent, PeerErrorCode, PeerId,
+    SeamCalibration, SeamEnd, SeamKey, Side, TEXT_PLAIN_MIME, TopologyAnnounce, TopologyEdge,
+    TopologyNode,
 };
 
 fn peer(byte: u8) -> PeerId {
@@ -320,6 +321,21 @@ fn sample_messages() -> Vec<WireMessage> {
         WireMessage::DiagPong(DiagPong {
             seq: 0x0807060504030201,
         }),
+        WireMessage::ClipboardAnnounce(ClipboardAnnounce {
+            offer_id: [0x41; 16],
+            origin: source,
+            seq: 7,
+            content_hash: [0x42; 32],
+            total_bytes: 11,
+            kind_flags: crate::CLIPBOARD_HAS_TEXT,
+            formats: vec![TEXT_PLAIN_MIME.to_owned()],
+            file_summary: None,
+        }),
+        WireMessage::ClipboardRevoke(ClipboardRevoke {
+            offer_id: [0x41; 16],
+            origin: source,
+            reason: ClipboardRevokeReason::GateClosed,
+        }),
     ]
 }
 
@@ -373,13 +389,13 @@ fn stream_headers_are_big_endian_and_validate_flags_and_meta() {
 
 #[test]
 fn legacy_message_map_covers_all_mesh_variants_once() {
-    assert_eq!(LEGACY_MESSAGE_MAP.len(), 28);
-    assert_eq!(MESSAGE_SPECS.len(), 27);
+    assert_eq!(LEGACY_MESSAGE_MAP.len(), 30);
+    assert_eq!(MESSAGE_SPECS.len(), 29);
     let names: BTreeSet<&str> = LEGACY_MESSAGE_MAP
         .iter()
         .map(|entry| entry.legacy_name)
         .collect();
-    assert_eq!(names.len(), 28);
+    assert_eq!(names.len(), 30);
     let mut mapped_frames = BTreeSet::new();
     let mut lane0 = None;
     for entry in &LEGACY_MESSAGE_MAP {

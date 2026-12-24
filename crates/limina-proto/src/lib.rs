@@ -5,10 +5,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clipboard_policy;
 pub mod keymap;
 pub mod monitor;
 #[cfg(feature = "wire")]
 pub mod wire;
+
+pub use clipboard_policy::*;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

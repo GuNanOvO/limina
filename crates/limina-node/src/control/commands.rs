@@ -316,6 +316,48 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
                 Outcome::Reply(clipboard_disabled())
             }
         }
+        Command::ClipboardAnnounce { announce } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardLocalAnnounce {
+                announce,
+                reply,
+            })
+            .await,
+        ),
+        Command::ClipboardRevoke { revoke } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardLocalRevoke {
+                revoke,
+                reply,
+            })
+            .await,
+        ),
+        Command::ClipboardPendingOffer { pending } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardPendingOffer {
+                pending,
+                reply,
+            })
+            .await,
+        ),
+        Command::ClipboardAcceptOffer { offer_id } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardAcceptOffer {
+                offer_id,
+                reply,
+            })
+            .await,
+        ),
+        Command::ClipboardDeclineOffer { offer_id } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardDeclineOffer {
+                offer_id,
+                reply,
+            })
+            .await,
+        ),
+        Command::ClipboardTransferProgress { progress } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardTransferProgress {
+                progress,
+                reply,
+            })
+            .await,
+        ),
         Command::OpenBulkStream {
             transfer_id,
             role,
@@ -624,8 +666,10 @@ mod tests {
         let (_clipboard_gate_tx, clipboard_gate_rx) =
             tokio::sync::watch::channel(ClipboardGateState::opened());
         let status = test.context.status.clone();
+        let (clipboard_events, _) = tokio::sync::broadcast::channel(8);
         let deps = crate::control::ControlDeps {
             clipboard_gate: clipboard_gate_rx,
+            clipboard_events,
             bulk: test.context.bulk.clone(),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };

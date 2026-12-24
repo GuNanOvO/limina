@@ -3581,12 +3581,18 @@ impl Runtime {
                         .await
                 }
             }
+            MeshMessage::ClipboardAnnounce { announce } => {
+                crate::clipboard_runtime::on_mesh_announce(self, peer, announce).await;
+            }
+            MeshMessage::ClipboardRevoke { revoke } => {
+                crate::clipboard_runtime::on_mesh_revoke(self, peer, revoke).await;
+            }
             MeshMessage::Ping { .. }
             | MeshMessage::Pong { .. }
             | MeshMessage::Hello { .. }
             | MeshMessage::Reject { .. } => {}
         }
-        dispatch::enforce_clipboard_gate(self);
+        crate::clipboard_runtime::enforce_clipboard_gate(self).await;
     }
 
     pub(super) async fn on_peer_paired(&mut self, peer: PeerId, network: String, inviter: bool) {
@@ -4202,7 +4208,7 @@ mod tests {
             },
             local,
             shared_status: status.clone(),
-            mesh,
+            mesh: mesh.clone(),
             helper: None,
             events_rx,
             mesh_rx,
@@ -4210,7 +4216,7 @@ mod tests {
             _input_keepalive: input_tx,
             focus_state: focus::FocusWatchdogCoordinator::new(
                 local,
-                status,
+                status.clone(),
                 1,
                 dir.path().join("focus.generation"),
                 FocusWatchdog::default(),
@@ -4231,7 +4237,11 @@ mod tests {
             conflict_pointer_preempts: settings.conflict_pointer_preempts,
             conflict_mode: settings.conflict_mode,
             clipboard: crate::clipboard::ClipboardCoordinator::new(
+                limina_proto::ClipboardMode::Off,
                 false,
+                local,
+                status.clone(),
+                Some(mesh.clone()),
                 clipboard_gate_tx,
                 Arc::new(crate::bulk::BulkCoordinator::new(None)),
             ),

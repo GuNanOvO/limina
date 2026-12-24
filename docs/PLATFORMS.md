@@ -59,12 +59,14 @@ pixels and converts them with `OutputAnnounce.scale_milli` to logical size.
 `TopologyAnnounce.aligned=true` uses exact coordinates on one logical canvas,
 while `aligned=false` uses proportional along-edge mapping.
 
-Clipboard transfer is being rebuilt on a shared v2 pipeline and current builds
-do not advertise text, image, or file clipboard formats. LWP Lane 3/4
-self-delimited bulk streams provide the clipboard/file fetch path while input,
-input acknowledgements, and output reports stay isolated on Lane 1. The legacy
-Lane 2 clipboard chunks and the Wayland `limina-bridge --clipboard` worker
-have been removed.
+Clipboard sync carries copied text, rich text, and images over LWP Lane 3
+self-delimited bulk streams while input, input acknowledgements, and output
+reports stay isolated on Lane 1. Clipboard sharing is enabled by default and
+can be set to All content, Text and images, or Off in Settings; `liminad
+--no-clipboard` hard-disables it for a run. The legacy `--clipboard` switch,
+Lane 2 clipboard chunks, and the `limina-bridge --clipboard` worker have been
+removed. File/folder clipboard transfer is not advertised in this build; the
+automatic and maximum file thresholds are retained in settings for it.
 
 Diagnostic input latency measures source-to-target receipt for keyboard and
 button events (`InputApplied` acknowledged before helper injection), not
@@ -219,8 +221,9 @@ verification pending.
   Autostart and Clipboard to Level 1, keeps the desktop shortcut at Level 2,
   adds the install directory to system `PATH`, writes per-machine autostart
   under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` (the tray
-  setting can later remove it with controlled elevation), preserves
-  `--clipboard` on Modify/Repair while selected, launches the non-elevated
+  setting can later remove it with controlled elevation), keeps clipboard
+  sharing enabled by default and appends `--no-clipboard` when the Clipboard
+  feature is cleared (preserved on Modify/Repair), launches the non-elevated
   agent through Explorer after interactive install/upgrade/repair, and groups
   its Domain/Private firewall rules under `Limina` with 5-second service
   restart intervals matching `install-service.ps1`. Cross-compile and resource
@@ -232,11 +235,13 @@ verification pending.
   WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) and allocate drawing resources only
   while a cue is active. Cross-target compilation and unit tests pass; live
   Windows rendering remains unverified.
-- The Windows service retains opt-in per-session clipboard worker supervision
-  (`--clipboard` / MSI `Clipboard` feature), including a headless
-  `limina-agent.exe --clipboard-worker` process launched in the interactive
-  session and a kill-on-close job object. Text, image, and `CF_HDROP` file
-  clipboard transfer are not yet implemented on the rebuilt v2 pipeline.
+- The Windows service supervises a per-session clipboard worker by default,
+  including a headless `limina-agent.exe --clipboard-worker` process launched
+  in the interactive session and a kill-on-close job object. Clearing the MSI
+  `Clipboard` feature or passing `install-service.ps1 -NoClipboard` appends
+  `--no-clipboard` to disable clipboard sharing. Text, rich text, and image
+  clipboard transfer use in-memory native formats; `CF_HDROP` file transfer is
+  not yet implemented.
 - Clipboard-worker behavior with external Windows clipboard managers remains a
   real-desktop validation boundary for the rebuilt v2 pipeline.
 - **Explicitly unsupported:** isolation from other same-user programs, and

@@ -1,4 +1,4 @@
-//! Reusable filesystem primitives for clipboard file transfers.
+//! Shared clipboard classification, fingerprint, focus, IPC, and filesystem helpers.
 
 #![deny(
     clippy::expect_used,
@@ -13,4 +13,9 @@
     clippy::allow_attributes_without_reason
 )]
 
+pub mod formats;
 pub mod fs_safe;
+pub mod ipc_client;
+pub mod loop_guard;
+pub mod policy;
+pub mod sync_engine;
