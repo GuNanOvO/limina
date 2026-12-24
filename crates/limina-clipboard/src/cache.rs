@@ -51,16 +51,44 @@ pub fn legacy_clipboard_root_from(
     app_cache_dir(xdg_cache_home, home).map(|base| base.join("clipboard"))
 }
 
+#[cfg(any(windows, test))]
+fn windows_cache_base(
+    local_appdata: Option<&Path>,
+    user_profile: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(local) = local_appdata.filter(|path| !path.as_os_str().is_empty()) {
+        return Some(local.join("limina"));
+    }
+    if let Some(profile) = user_profile.filter(|path| !path.as_os_str().is_empty()) {
+        return Some(profile.join("AppData").join("Local").join("limina"));
+    }
+    home.filter(|path| !path.as_os_str().is_empty())
+        .map(|home| home.join(".cache").join("limina"))
+}
+
+fn default_cache_base() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        windows_cache_base(local.as_deref(), profile.as_deref(), home.as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        let cache_home = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        app_cache_dir(cache_home.as_deref(), home.as_deref())
+    }
+}
+
 pub fn default_cache_root() -> Option<PathBuf> {
-    let cache_home = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    cache_root_from(cache_home.as_deref(), home.as_deref())
+    default_cache_base().map(|base| base.join("received"))
 }
 
 pub fn default_legacy_clipboard_root() -> Option<PathBuf> {
-    let cache_home = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    legacy_clipboard_root_from(cache_home.as_deref(), home.as_deref())
+    default_cache_base().map(|base| base.join("clipboard"))
 }
 
 pub fn offer_dir_name(offer_id: &[u8; 16]) -> String {
@@ -397,6 +425,25 @@ pub fn startup_maintenance(max_file_mib: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_cache_base_prefers_local_appdata() {
+        use super::windows_cache_base;
+        use std::path::Path;
+        let base = windows_cache_base(
+            Some(Path::new("C:/Users/a/AppData/Local")),
+            Some(Path::new("C:/Users/a")),
+            Some(Path::new("C:/msys/home")),
+        );
+        assert_eq!(
+            base,
+            Some(Path::new("C:/Users/a/AppData/Local/limina").to_path_buf())
+        );
+        let profile = windows_cache_base(None, Some(Path::new("C:/Users/a")), None);
+        assert_eq!(
+            profile,
+            Some(Path::new("C:/Users/a/AppData/Local/limina").to_path_buf())
+        );
+    }
     use super::*;
     use std::fs::OpenOptions;
 
