@@ -65,6 +65,7 @@ async fn reject_claim_for_focus_recovery(
         )
         .await;
     runtime.leases.clear_inbound_if(source, epoch);
+    super::input::invalidate_input_reorder(runtime, source);
     runtime.edge_state.clear_entry_edge_for(source);
     runtime.edge_state.clear_warp_state();
     runtime.edge_state.early_pointer.clear();
@@ -104,6 +105,9 @@ impl Runtime {
 
     pub(super) async fn clear_leases_and_reject_inbounds(&mut self, reason: RejectReason) {
         let inbounds = self.leases.clear_inbounds();
+        for lease in &inbounds {
+            super::input::invalidate_input_reorder(self, lease.source);
+        }
         self.leases.clear_leases();
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
@@ -160,6 +164,9 @@ impl Runtime {
         suppress::clear(self);
         let focus_before = self.focus_state.focus;
         let inbounds = self.leases.clear_inbounds();
+        for lease in &inbounds {
+            super::input::invalidate_input_reorder(self, lease.source);
+        }
         let had_inbound = !inbounds.is_empty();
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
@@ -320,6 +327,7 @@ impl Runtime {
             return;
         };
         self.leases.clear_inbound_if(target, lease.epoch);
+        super::input::invalidate_input_reorder(self, target);
         self.edge_state.clear_warp_state();
         self.edge_state
             .cancel_target_handoff_for_lease(target, lease.epoch);
@@ -1068,6 +1076,7 @@ impl Runtime {
             reject_claim_for_focus_recovery(self, peer, source, epoch).await;
             return;
         }
+        super::input::start_input_reorder(self, source, epoch);
         self.edge_state.set_inbound_policy(source, epoch, policy);
         self.clear_rejection();
         if self.session_state.local_capture || self.session_state.helper_release_grace {
@@ -1308,6 +1317,7 @@ impl Runtime {
             let Some(lease) = self.leases.clear_inbound_if(source, epoch) else {
                 return;
             };
+            super::input::invalidate_input_reorder(self, source);
             self.cancel_remote_edge_pending_for(source, epoch, "inbound lease released");
             if self.edge_state.warp_source == Some(source) {
                 self.edge_state.clear_warp_state();

@@ -324,6 +324,14 @@ pub enum MeshEvent {
         events: Vec<InputEvent>,
         generation: u64,
     },
+    /// Redundant discrete key entries carried by a Lane 0 pointer datagram.
+    InputTail {
+        peer: PeerId,
+        network: String,
+        epoch: u64,
+        entries: Vec<limina_proto::wire::DiscreteTailEntry>,
+        generation: u64,
+    },
     /// Latest sampled QUIC path RTT, jitter, and loss estimate.
     Rtt {
         peer: PeerId,

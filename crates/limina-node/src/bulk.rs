@@ -28,7 +28,8 @@ use limina_proto::wire as lw;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, watch};
 
-pub(crate) const BULK_RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BULK_RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const BULK_IO_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 type PromoteResult =
     Result<(PendingServe, watch::Receiver<Option<u32>>), (&'static str, Option<PendingServe>)>;
@@ -66,9 +67,13 @@ impl ClipboardGateState {
     }
 }
 
-pub(crate) async fn wait_gate_closed(gate: &mut watch::Receiver<ClipboardGateState>) {
+pub(crate) async fn wait_gate_closed(
+    gate: &mut watch::Receiver<ClipboardGateState>,
+    gate_epoch: u64,
+) {
     loop {
-        if !gate.borrow().open {
+        let state = *gate.borrow();
+        if !state.open || state.epoch != gate_epoch {
             return;
         }
         if gate.changed().await.is_err() {
@@ -398,7 +403,7 @@ impl BulkCoordinator {
                 let mut gate_watch = gate.clone();
                 let opened = tokio::select! {
                     result = tokio::time::timeout(
-                        Duration::from_secs(5),
+                        BULK_RENDEZVOUS_TIMEOUT,
                         mesh.open_bulk_stream(peer_id, lane, meta_cbor.clone()),
                     ) => match result {
                         Ok(result) => result,
@@ -411,7 +416,7 @@ impl BulkCoordinator {
                         self.remove_active(transfer_id);
                         return Err("bulk transfer cancelled");
                     }
-                    _ = wait_gate_closed(&mut gate_watch) => {
+                    _ = wait_gate_closed(&mut gate_watch, gate_epoch) => {
                         self.remove_active(transfer_id);
                         return Err("clipboard gate is closed");
                     }
@@ -623,11 +628,10 @@ struct IpcSource {
 
 impl BulkSource for IpcSource {
     async fn read_some(&mut self, buf: &mut [u8]) -> Result<Option<usize>, u32> {
-        self.read
-            .read(buf)
-            .await
-            .map(Some)
-            .map_err(|_| CLOSE_USER_CANCELLED)
+        match self.read.read(buf).await {
+            Ok(0) | Err(_) => Err(CLOSE_USER_CANCELLED),
+            Ok(n) => Ok(Some(n)),
+        }
     }
 }
 
@@ -684,20 +688,23 @@ impl BulkSink for MeshSink<'_> {
 struct RelayCancel {
     cancel: watch::Receiver<Option<u32>>,
     gate: watch::Receiver<ClipboardGateState>,
+    gate_epoch: u64,
 }
 
 impl RelayCancel {
     async fn run<T, F: Future<Output = T>>(&mut self, future: F) -> Result<T, u32> {
+        let cancel_now = *self.cancel.borrow();
+        if let Some(code) = cancel_now {
+            return Err(code);
+        }
+        let gate_now = *self.gate.borrow();
+        if !gate_now.open || gate_now.epoch != self.gate_epoch {
+            return Err(CLOSE_GATE_CLOSED);
+        }
         tokio::select! {
             value = future => Ok(value),
-            changed = self.cancel.changed() => {
-                if changed.is_ok() {
-                    Err(self.cancel.borrow().unwrap_or(CLOSE_USER_CANCELLED))
-                } else {
-                    Err(CLOSE_USER_CANCELLED)
-                }
-            }
-            _ = wait_gate_closed(&mut self.gate) => Err(CLOSE_GATE_CLOSED),
+            code = wait_cancel(&mut self.cancel) => Err(code),
+            _ = wait_gate_closed(&mut self.gate, self.gate_epoch) => Err(CLOSE_GATE_CLOSED),
         }
     }
 }
@@ -714,10 +721,25 @@ async fn read_exact_bytes<S: BulkSource>(
     buf: &mut [u8],
     cancel: &mut RelayCancel,
 ) -> Result<(), u32> {
+    read_exact_bytes_idle(source, buf, cancel, BULK_IO_IDLE_TIMEOUT).await
+}
+
+async fn read_exact_bytes_idle<S: BulkSource>(
+    source: &mut S,
+    buf: &mut [u8],
+    cancel: &mut RelayCancel,
+    idle: Duration,
+) -> Result<(), u32> {
     let mut offset = 0usize;
     while offset < buf.len() {
         let slice = buf.get_mut(offset..).ok_or(CLOSE_PROTOCOL_VIOLATION)?;
-        let read = cancel.run(source.read_some(slice)).await??;
+        let read = cancel
+            .run(async {
+                tokio::time::timeout(idle, source.read_some(slice))
+                    .await
+                    .map_err(|_| CLOSE_PROTOCOL_VIOLATION)?
+            })
+            .await??;
         match read {
             Some(0) | None => return Err(CLOSE_PROTOCOL_VIOLATION),
             Some(n) => {
@@ -736,7 +758,40 @@ async fn write_bytes<T: BulkSink>(
     bytes: &[u8],
     cancel: &mut RelayCancel,
 ) -> Result<(), u32> {
-    cancel.run(sink.write_all_bytes(bytes)).await?
+    write_bytes_idle(sink, bytes, cancel, BULK_IO_IDLE_TIMEOUT).await
+}
+
+async fn write_bytes_idle<T: BulkSink>(
+    sink: &mut T,
+    bytes: &[u8],
+    cancel: &mut RelayCancel,
+    idle: Duration,
+) -> Result<(), u32> {
+    cancel
+        .run(async {
+            tokio::time::timeout(idle, sink.write_all_bytes(bytes))
+                .await
+                .map_err(|_| CLOSE_PROTOCOL_VIOLATION)?
+        })
+        .await?
+}
+
+async fn finish_sink<T: BulkSink>(sink: &mut T, cancel: &mut RelayCancel) -> Result<(), u32> {
+    finish_sink_idle(sink, cancel, BULK_IO_IDLE_TIMEOUT).await
+}
+
+async fn finish_sink_idle<T: BulkSink>(
+    sink: &mut T,
+    cancel: &mut RelayCancel,
+    idle: Duration,
+) -> Result<(), u32> {
+    cancel
+        .run(async {
+            tokio::time::timeout(idle, sink.finish())
+                .await
+                .map_err(|_| CLOSE_PROTOCOL_VIOLATION)?
+        })
+        .await?
 }
 
 async fn copy_exact_data<S: BulkSource, T: BulkSink>(
@@ -820,7 +875,7 @@ async fn relay_clipboard<S: BulkSource, T: BulkSink>(
             .map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
         write_bytes(sink, &digest, cancel).await?;
     }
-    sink.finish().await
+    finish_sink(sink, cancel).await
 }
 
 async fn relay_bulk<S: BulkSource, T: BulkSink>(
@@ -986,7 +1041,7 @@ async fn relay_bulk<S: BulkSource, T: BulkSink>(
             }
         }
     }
-    sink.finish().await
+    finish_sink(sink, cancel).await
 }
 
 async fn relay_response<S: BulkSource, T: BulkSink>(
@@ -1034,7 +1089,11 @@ pub(crate) async fn run_upgrade(
         bulk.remove_active(transfer_id);
         return Ok(());
     }
-    let mut relay_cancel = RelayCancel { cancel, gate };
+    let mut relay_cancel = RelayCancel {
+        cancel,
+        gate,
+        gate_epoch,
+    };
     let result = match direction {
         BulkUpgradeDirection::ServeOffer { lane, meta } => {
             let mut source = IpcSource { read };
@@ -1245,7 +1304,7 @@ mod tests {
         let mut out = Vec::new();
         let mut buffer = [0u8; 1024];
         loop {
-            match tokio::time::timeout(Duration::from_secs(8), stream.read(&mut buffer)).await {
+            match tokio::time::timeout(Duration::from_secs(20), stream.read(&mut buffer)).await {
                 Ok(Ok(Some(read))) => {
                     let slice = buffer.get(..read).expect("buffer slice");
                     out.extend_from_slice(slice);
@@ -1589,7 +1648,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rendezvous_times_out_after_five_seconds() {
+    async fn rendezvous_times_out_after_fifteen_seconds() {
         let mut pair = connected_meshes().await;
         let bulk_b = Arc::new(BulkCoordinator::new(Some(pair.b_mesh.clone())));
         let _subscriber = bulk_b.subscribe();
@@ -1620,7 +1679,7 @@ mod tests {
             &bulk_b,
         )
         .await;
-        let raw = tokio::time::timeout(Duration::from_secs(7), read_stream_to_end(&a_stream))
+        let raw = tokio::time::timeout(Duration::from_secs(18), read_stream_to_end(&a_stream))
             .await
             .expect("timeout rejection missing");
         let (decoded, _) =
@@ -1707,6 +1766,7 @@ mod tests {
         let mut cancel = RelayCancel {
             cancel: cancel_rx,
             gate: gate_rx,
+            gate_epoch: 0,
         };
         let stream = file_range_stream(&header, total_bytes, &data, digest);
         let mut source = BytesSource {
@@ -1790,6 +1850,7 @@ mod tests {
         let mut cancel = RelayCancel {
             cancel: cancel_rx,
             gate: gate_rx,
+            gate_epoch: 0,
         };
         let mut source = BytesSource {
             bytes: stream.clone(),
@@ -1848,6 +1909,7 @@ mod tests {
         let mut cancel = RelayCancel {
             cancel: cancel_rx,
             gate: gate_rx,
+            gate_epoch: 0,
         };
         let error = relay_bulk(&mut source, &mut sink, &meta, 0, false, &mut cancel)
             .await
@@ -1997,6 +2059,84 @@ mod tests {
             .expect("control result");
     }
 
+    #[tokio::test]
+    async fn control_fetch_file_range_relays_chunks_without_half_close() {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        const CHUNKS: usize = 4;
+        let mut pair = connected_meshes().await;
+        let bulk = Arc::new(BulkCoordinator::new(Some(pair.a_mesh.clone())));
+        let (_gate_tx, gate_rx) = watch::channel(ClipboardGateState::opened());
+        let (_dir, mut client, control_task) = spawn_control(bulk.clone(), gate_rx).await;
+        let hello = client.handshake("test").await.expect("hello");
+        assert!(hello.ok);
+        let offer_id = [0x83; 16];
+        let header = lw::BulkFetchHeader {
+            offer_id,
+            mode: lw::BulkFetchMode::FileRange {
+                file_index: 0,
+                start_offset: 0,
+            },
+        };
+        let meta = header.encode_meta().expect("meta");
+        let total = (CHUNK_BYTES * CHUNKS) as u64;
+        client
+            .write_json_line(&limina_ipc::Command::OpenBulkStream {
+                transfer_id: [0x84; 16],
+                role: BulkStreamRole::FetchFromPeer {
+                    peer_id: pair.b_peer,
+                    offer_id,
+                    lane: 4,
+                    meta_cbor: meta.clone(),
+                },
+                max_bytes: total,
+            })
+            .await
+            .expect("write open bulk");
+        let mut line = String::new();
+        assert!(client.read_line(&mut line).await.expect("reply line") > 0);
+        let reply: Reply = serde_json::from_str(line.trim()).expect("reply json");
+        assert!(reply.ok, "open bulk rejected: {}", reply.message);
+        let (_peer, incoming_offer, incoming_meta, b_stream) =
+            wait_incoming(&mut pair.b_events, 4).await;
+        assert_eq!(incoming_offer, offer_id);
+        assert_eq!(incoming_meta, meta);
+        let block = vec![0x6b; CHUNK_BYTES];
+        let mut hasher = lw::StreamHasher::new(total);
+        for _ in 0..CHUNKS {
+            hasher.update(&block).expect("hash source");
+        }
+        let digest = hasher.finalize();
+        let mut expected =
+            lw::encode_bulk_reply(&lw::BulkFetchReply::Ok { total_bytes: total }, &header)
+                .expect("bulk reply");
+        for index in 0..CHUNKS {
+            let final_chunk = index + 1 == CHUNKS;
+            let chunk = lw::FileRangeChunk::from_data(
+                &block,
+                final_chunk,
+                final_chunk.then_some(digest),
+                false,
+            )
+            .expect("file range chunk");
+            expected.extend_from_slice(&lw::encode_file_range_chunk(&chunk).expect("encode chunk"));
+        }
+        let wire = expected.clone();
+        let writer = tokio::spawn(async move {
+            b_stream.write_all(&wire).await.expect("write response");
+            b_stream.finish_send().await.expect("finish response");
+            b_stream
+        });
+        let (mut read, _write) = client.into_split();
+        let mut received = vec![0u8; expected.len()];
+        read.read_exact(&mut received).await.expect("read binary");
+        assert_eq!(received, expected);
+        writer.await.expect("writer task");
+        control_task
+            .await
+            .expect("control task")
+            .expect("control result");
+    }
+
     struct FileRangeSource {
         prefix: Vec<u8>,
         prefix_pos: usize,
@@ -2119,6 +2259,7 @@ mod tests {
         let mut cancel = RelayCancel {
             cancel: cancel_rx,
             gate: gate_rx,
+            gate_epoch: 0,
         };
         let started = Instant::now();
         relay_bulk(
@@ -2385,6 +2526,7 @@ mod tests {
         let mut cancel = RelayCancel {
             cancel: cancel_rx,
             gate: gate_rx,
+            gate_epoch: 0,
         };
         let mut source = BytesSource {
             bytes: stream.clone(),
@@ -2407,5 +2549,125 @@ mod tests {
             u64::try_from(reply.len() + data.len()).expect("forwarded len"),
             "only reply and payload may be forwarded before digest verification"
         );
+    }
+
+    struct StallSource;
+
+    impl BulkSource for StallSource {
+        async fn read_some(&mut self, _buf: &mut [u8]) -> Result<Option<usize>, u32> {
+            std::future::pending().await
+        }
+    }
+
+    struct StallSink;
+
+    impl BulkSink for StallSink {
+        async fn write_all_bytes(&mut self, _bytes: &[u8]) -> Result<(), u32> {
+            std::future::pending().await
+        }
+
+        async fn finish(&mut self) -> Result<(), u32> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_io_idle_timeout_and_cancellable_finish() {
+        let mut source = StallSource;
+        let mut sink = StallSink;
+        let (_cancel_tx, cancel_rx) = watch::channel(None);
+        let (_gate_tx, gate_rx) = watch::channel(ClipboardGateState::opened());
+        let mut cancel = RelayCancel {
+            cancel: cancel_rx,
+            gate: gate_rx,
+            gate_epoch: 0,
+        };
+        let mut byte = [0u8; 1];
+        let error = tokio::time::timeout(
+            Duration::from_millis(500),
+            read_exact_bytes_idle(
+                &mut source,
+                &mut byte,
+                &mut cancel,
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .expect("idle timeout must fire")
+        .expect_err("stalled source must time out");
+        assert_eq!(error, CLOSE_PROTOCOL_VIOLATION);
+        let error = tokio::time::timeout(
+            Duration::from_millis(500),
+            write_bytes_idle(&mut sink, &byte, &mut cancel, Duration::from_millis(20)),
+        )
+        .await
+        .expect("idle timeout must fire")
+        .expect_err("stalled sink must time out");
+        assert_eq!(error, CLOSE_PROTOCOL_VIOLATION);
+
+        let (gate_tx, gate_rx) = watch::channel(ClipboardGateState::opened());
+        let (_cancel_tx, cancel_rx) = watch::channel(None);
+        let mut cancel = RelayCancel {
+            cancel: cancel_rx,
+            gate: gate_rx,
+            gate_epoch: 0,
+        };
+        let close_gate = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            gate_tx.send_modify(ClipboardGateState::close);
+        };
+        let finish = finish_sink(&mut sink, &mut cancel);
+        let (result, ()) = tokio::join!(finish, close_gate);
+        assert_eq!(
+            result.expect_err("gate close must cancel finish"),
+            CLOSE_GATE_CLOSED
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_cancel_checks_pending_cancel_and_gate_epoch() {
+        let (_cancel_tx, cancel_rx) = watch::channel(None);
+        let (gate_tx, gate_rx) = watch::channel(ClipboardGateState::opened());
+        let mut cancel = RelayCancel {
+            cancel: cancel_rx,
+            gate: gate_rx,
+            gate_epoch: 0,
+        };
+        gate_tx.send_modify(ClipboardGateState::close);
+        gate_tx.send_modify(ClipboardGateState::open);
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            cancel.run(std::future::pending::<()>()),
+        )
+        .await
+        .expect("epoch mismatch must abort immediately");
+        assert_eq!(result.expect_err("epoch changed"), CLOSE_GATE_CLOSED);
+
+        let (_cancel_tx, cancel_rx) = watch::channel(Some(CLOSE_USER_CANCELLED));
+        let (_gate_tx, gate_rx) = watch::channel(ClipboardGateState::opened());
+        let mut cancel = RelayCancel {
+            cancel: cancel_rx,
+            gate: gate_rx,
+            gate_epoch: 0,
+        };
+        let result = cancel
+            .run(std::future::pending::<()>())
+            .await
+            .expect_err("pre-set cancel must abort");
+        assert_eq!(result, CLOSE_USER_CANCELLED);
+    }
+
+    #[tokio::test]
+    async fn ipc_source_clean_eof_maps_to_user_cancelled() {
+        let (_dir, server_read, _server_write, client_read, client_write) = ipc_halves().await;
+        drop(client_write);
+        drop(client_read);
+        let mut source = IpcSource { read: server_read };
+        let mut buf = [0u8; 16];
+        let error = source
+            .read_some(&mut buf)
+            .await
+            .expect_err("clean EOF is a local cancellation");
+        assert_eq!(error, CLOSE_USER_CANCELLED);
     }
 }

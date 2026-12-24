@@ -29,6 +29,7 @@ use limina_node::input_state::{
 };
 use limina_node::network::NetworkState;
 use limina_node::session::{LogindState, SessionGate, remote_lock_input_allowed};
+use limina_proto::wire as lw;
 use limina_proto::{
     ClipboardDedupe, ClipboardMessage, InputBatch, InputEvent, NodePresence, OutputAnnounce,
     PeerId, Side, TopologyAnnounce, clipboard_offer_is_sensitive,
@@ -690,6 +691,12 @@ impl InboundShortcutFilter {
     }
 }
 
+#[derive(Default)]
+struct InputPeerState {
+    last: (u64, u64),
+    reorder: lw::DiscreteReorderBuffer,
+}
+
 struct Runtime {
     network: network_state::NetworkRuntimeState,
     local: PeerId,
@@ -703,7 +710,7 @@ struct Runtime {
     focus_state: focus::FocusWatchdogCoordinator,
     seq: u64,
     pending: Vec<InputEvent>,
-    last_input: HashMap<PeerId, (u64, u64)>,
+    last_input: HashMap<PeerId, InputPeerState>,
     watchdog: tokio::time::Interval,
     focus_announce: tokio::time::Interval,
     outputs_announce: tokio::time::Interval,
@@ -7795,6 +7802,220 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn inbound_tail_fills_first_key_and_release_invalidates_reorder() {
+        let FakeHelper {
+            handle, mut apply, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let network = create_active_network(runtime, "tail-network");
+        let peer = PeerId([0xb1; 16]);
+        let source = hex(&peer.0);
+        let local = hex(&runtime.local.0);
+        runtime.network.connected.insert(peer);
+        runtime
+            .on_lease_claim(
+                peer,
+                local.clone(),
+                source.clone(),
+                30,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        let tail_key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        let entry = lw::DiscreteTailEntry {
+            discrete_seq: 1,
+            event: tail_key(30, 1),
+        };
+        runtime
+            .on_mesh_event(MeshEvent::InputTail {
+                peer,
+                network: network.clone(),
+                epoch: 30,
+                entries: vec![entry],
+                generation: 1,
+            })
+            .await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("tail key must apply before the Lane 1 copy");
+        };
+        assert_eq!(batch.seq, 1);
+        assert!(
+            batch
+                .events
+                .iter()
+                .any(|event| event.kind == 1 && event.code == 30 && event.value == 1)
+        );
+        runtime
+            .on_mesh_event(MeshEvent::Message {
+                peer,
+                network: network.clone(),
+                generation: 1,
+                message: MeshMessage::Input {
+                    source: source.clone(),
+                    epoch: 30,
+                    seq: 1,
+                    events: vec![
+                        tail_key(30, 1),
+                        InputEvent {
+                            kind: 0,
+                            code: 0,
+                            value: 0,
+                        },
+                    ],
+                },
+            })
+            .await;
+        assert!(
+            apply.try_recv().is_err(),
+            "late Lane 1 copy after a tail fill must not apply twice"
+        );
+
+        runtime
+            .on_lease_release(peer, local.clone(), source.clone(), 30, None)
+            .await;
+        assert_eq!(
+            runtime
+                .last_input
+                .get(&peer)
+                .and_then(|state| state.reorder.active_epoch()),
+            None,
+            "lease release must invalidate the discrete reorder epoch"
+        );
+        runtime
+            .on_mesh_event(MeshEvent::InputTail {
+                peer,
+                network: network.clone(),
+                epoch: 30,
+                entries: vec![entry],
+                generation: 1,
+            })
+            .await;
+        assert!(
+            apply.try_recv().is_err(),
+            "stale tail after release must be ignored"
+        );
+
+        runtime
+            .on_lease_claim(peer, local, source, 31, None, 0, 0, 0, 0, false)
+            .await;
+        let next_entry = lw::DiscreteTailEntry {
+            discrete_seq: 1,
+            event: tail_key(31, 1),
+        };
+        runtime
+            .on_mesh_event(MeshEvent::InputTail {
+                peer,
+                network,
+                epoch: 31,
+                entries: vec![next_entry],
+                generation: 1,
+            })
+            .await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("new lease epoch tail must apply");
+        };
+        assert_eq!(batch.seq, 1);
+        assert!(
+            batch
+                .events
+                .iter()
+                .any(|event| event.kind == 1 && event.code == 31 && event.value == 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn real_mesh_session_tail_reaches_runtime() {
+        let (a_node, mut b_node, _c_node, network) = three_connected_nodes("runtime-tail").await;
+        let a_peer = a_node.runtime.local;
+        let b_peer = b_node.runtime.local;
+        let local = hex(&b_peer.0);
+        let source = hex(&a_peer.0);
+        b_node
+            .runtime
+            .on_lease_claim(a_peer, local, source.clone(), 7, None, 0, 0, 0, 0, false)
+            .await;
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        a_node
+            .runtime
+            .mesh
+            .send(
+                b_peer,
+                MeshMessage::Input {
+                    source: source.clone(),
+                    epoch: 7,
+                    seq: 1,
+                    events: vec![
+                        key(30, 1),
+                        InputEvent {
+                            kind: 0,
+                            code: 0,
+                            value: 0,
+                        },
+                    ],
+                },
+            )
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tail_seen = 0usize;
+        while Instant::now() < deadline {
+            let applied = b_node
+                .runtime
+                .last_input
+                .get(&a_peer)
+                .is_some_and(|state| state.last == (7, 1));
+            if applied && tail_seen > 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, b_node.runtime.mesh_rx.recv()).await {
+                Ok(Some(event)) => {
+                    if matches!(
+                        &event,
+                        MeshEvent::InputTail {
+                            epoch: 7,
+                            network: event_network,
+                            ..
+                        } if event_network == &network
+                    ) {
+                        tail_seen = tail_seen.saturating_add(1);
+                    }
+                    b_node.runtime.on_mesh_event(event).await;
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            b_node
+                .runtime
+                .last_input
+                .get(&a_peer)
+                .map(|state| state.last),
+            Some((7, 1)),
+            "real mesh session input must apply through the runtime"
+        );
+        assert!(
+            tail_seen > 0,
+            "real mesh session must forward redundant tail events to the runtime"
+        );
+    }
+
+    #[tokio::test]
     async fn complete_win_l_tap_in_one_batch_triggers_lock_workstation() {
         let _target = super::input::RemoteLockTestTarget::set(true);
         let FakeHelper {
@@ -13414,11 +13635,17 @@ mod runtime_event_tests {
         runtime
             .on_input_message(peer, hex(&peer.0), 7, high, events.clone())
             .await;
-        assert_eq!(runtime.last_input.get(&peer).copied(), Some((7, high)));
+        assert_eq!(
+            runtime.last_input.get(&peer).map(|state| state.last),
+            Some((7, high))
+        );
         runtime
             .on_input_message(peer, hex(&peer.0), 7, high + 1, events)
             .await;
-        assert_eq!(runtime.last_input.get(&peer).copied(), Some((7, high + 1)));
+        assert_eq!(
+            runtime.last_input.get(&peer).map(|state| state.last),
+            Some((7, high + 1))
+        );
     }
 
     #[cfg(not(windows))]

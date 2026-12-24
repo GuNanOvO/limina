@@ -1342,144 +1342,22 @@ impl Runtime {
                 .await;
             return;
         }
-        if events.iter().any(is_pointer_motion) {
-            self.last_remote_pointer_at = Some(Instant::now());
-            self.edge_state.last_remote_pointer_source = Some(source);
-        }
-        let remote_button_pressed_in_batch = events.iter().any(|event| {
-            event.kind == 1 && limina_input::is_button(event.code) && event.value != 0
-        });
-        if remote_button_pressed_in_batch && self.edge_state.pending_remote_push.is_some() {
-            self.cancel_pending_remote_push(Reply::coded(
-                ReplyCode::EdgeSuppressed,
-                "remote mouse button is down",
-            ));
-        }
-        let remote_dwell_matches = self
-            .edge_state
-            .pending_remote_dwell
-            .is_some_and(|(_, owner, own_epoch)| owner == source && own_epoch == lease.epoch);
-        if remote_dwell_matches
-            && (remote_button_pressed_in_batch || events.iter().any(is_pointer_motion))
-        {
-            self.cancel_pending_edge();
-        }
-        if self
-            .observe_remote_push_motion(source, lease.epoch, &events)
-            .await
-        {
+        ensure_input_reorder_epoch(self, source, epoch, input_seq);
+        let result = self
+            .last_input
+            .get_mut(&source)
+            .expect("input state inserted")
+            .reorder
+            .receive_lane1(epoch, input_seq, events);
+        if let Err(err) = result {
+            if !matches!(err, lw::WireReject::StaleEpoch) {
+                self.reject_input(peer, epoch, input_seq, RejectReason::InvalidInput)
+                    .await;
+            }
             return;
         }
-        self.leases
-            .refresh_inbound(source, lease.epoch, now, LEASE_TTL_MS);
-        self.clear_rejection();
-        let pure_pointer = pure_pointer_batch(&events);
-        if !pure_pointer {
-            self.mesh
-                .send(
-                    peer,
-                    MeshMessage::InputApplied {
-                        target: hex(&self.local.0),
-                        source: hex(&source.0),
-                        epoch: lease.epoch,
-                        seq: input_seq,
-                    },
-                )
-                .await;
-        }
-        let mut events = self.shortcut_filter.filter(source, &events);
-        self.apply_peer_pointer_scale(source, &mut events);
-        self.observe_inbound_motion(source, &events);
-        if self.edge_state.warp_pending
-            && events
-                .iter()
-                .all(|event| event.kind == 0 || event.kind == 2)
-        {
-            let room = 2048usize.saturating_sub(self.edge_state.deferred_pointer.len());
-            self.edge_state
-                .deferred_pointer
-                .extend(events.into_iter().take(room));
-            return;
-        }
-        let last = self.last_input.entry(source).or_insert((epoch, 0));
-        if last.0 == epoch && input_seq <= last.1 {
-            return;
-        }
-        *last = (epoch, input_seq);
-        if !pure_pointer {
-            if !self.inbound_held.contains_key(&source) {
-                // A fresh source has no held chord; drop any stale dedup
-                // marker left by an earlier lease/source teardown.
-                self.input_telemetry.lock_armed.remove(&source);
-            }
-            let lock_triggered = lock_chord_trigger(self.inbound_held.get(&source), &events);
-            self.observe_inbound_held(source, &events);
-            let remote_buttons_held = self
-                .inbound_held
-                .get(&source)
-                .is_some_and(|held| held.buttons().next().is_some());
-            if remote_buttons_held && self.edge_state.pending_remote_push.is_some() {
-                self.cancel_pending_remote_push(Reply::coded(
-                    ReplyCode::EdgeSuppressed,
-                    "remote mouse button is down",
-                ));
-            }
-            if !remote_buttons_held && self.edge_state.helper_edge_held {
-                self.edge_state.helper_edge_held = false;
-                self.reset_helper_edge_latch(true);
-            }
-            let sas_triggered = prepare_remote_sas(self, source);
-            let chord_held = self.inbound_held.get(&source).is_some_and(lock_chord_held);
-            let send_lock = remote_lock_should_send(
-                remote_lock_target_is_windows(),
-                self.session_state.session.platform_session == PlatformSession::Locked,
-                &mut self.input_telemetry.lock_armed,
-                source,
-                lock_triggered,
-                chord_held,
-            );
-            let events = self.filter_shared_inbound_releases(source, Self::now_ms(), events);
-            if events.is_empty() {
-                if send_lock {
-                    send_helper(&self.helper, HelperCommand::LockWorkstation).await;
-                }
-                if sas_triggered {
-                    send_default_remote_sas(self).await;
-                }
-                return;
-            }
-            send_helper(
-                &self.helper,
-                HelperCommand::Apply(InputBatch {
-                    epoch,
-                    seq: input_seq,
-                    events,
-                }),
-            )
-            .await;
-            if send_lock {
-                // `send_helper` queues this after the Apply batch; the helper
-                // releases the injected Win/L modifiers and locks.
-                send_helper(&self.helper, HelperCommand::LockWorkstation).await;
-            }
-            if sas_triggered {
-                // Ordered ReleaseAll sits behind the Apply batch above and
-                // SendSAS only runs after the helper acknowledges it.
-                send_default_remote_sas(self).await;
-            }
-        } else if !events.is_empty() {
-            // Fallback delivery for pure motion/EV_SYN batches must match the
-            // Lane 0 datagram path: no InputApplied ack, no held-input
-            // allocation, and no shared-release scan on every pointer frame.
-            send_helper(
-                &self.helper,
-                HelperCommand::Apply(InputBatch {
-                    epoch,
-                    seq: input_seq,
-                    events,
-                }),
-            )
-            .await;
+        for (seq, events) in drain_input_reorder(self, source) {
+            apply_inbound_frame(self, peer, source, epoch, seq, events).await;
         }
     }
 
@@ -1650,7 +1528,255 @@ impl Runtime {
             self.input_telemetry.pointer_owner = None;
         }
     }
+}
 
+fn ensure_input_reorder_epoch(runtime: &mut Runtime, source: PeerId, epoch: u64, first_seq: u64) {
+    let state = runtime.last_input.entry(source).or_default();
+    if state.reorder.active_epoch() == Some(epoch) {
+        return;
+    }
+    if first_seq > 1 {
+        let _ = state.reorder.start_epoch_at(epoch, first_seq);
+    } else {
+        state.reorder.start_epoch(epoch);
+    }
+}
+
+pub(super) fn start_input_reorder(runtime: &mut Runtime, source: PeerId, epoch: u64) {
+    runtime
+        .last_input
+        .entry(source)
+        .or_default()
+        .reorder
+        .start_epoch(epoch);
+}
+
+pub(super) fn invalidate_input_reorder(runtime: &mut Runtime, source: PeerId) {
+    if let Some(state) = runtime.last_input.get_mut(&source) {
+        state.reorder.invalidate_epoch();
+    }
+}
+
+fn drain_input_reorder(runtime: &mut Runtime, source: PeerId) -> Vec<(u64, Vec<InputEvent>)> {
+    let Some(state) = runtime.last_input.get_mut(&source) else {
+        return Vec::new();
+    };
+    let mut ready = Vec::new();
+    state.reorder.drain_ready(|seq, events| {
+        ready.push((seq, events.to_vec()));
+        true
+    });
+    ready
+}
+
+pub(super) async fn on_input_tail(
+    runtime: &mut Runtime,
+    peer: PeerId,
+    network: &str,
+    epoch: u64,
+    entries: &[lw::DiscreteTailEntry],
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let active_matches = runtime
+        .network
+        .network_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active()
+        == Some(network);
+    if !active_matches || !runtime.network.connected.contains(&peer) {
+        return;
+    }
+    let syn = InputEvent {
+        kind: 0,
+        code: 0,
+        value: 0,
+    };
+    if entries.iter().any(|entry| {
+        entry.discrete_seq == 0
+            || entry.event.kind != 1
+            || !(0..=2).contains(&entry.event.value)
+            || !inbound_input_allowed(&[entry.event, syn])
+    }) {
+        return;
+    }
+    if !runtime
+        .session_state
+        .session
+        .inbound_allowed(runtime.network.network_presence)
+    {
+        return;
+    }
+    let now = Runtime::now_ms();
+    let Some(lease) = runtime.leases.inbound_for(peer) else {
+        return;
+    };
+    if lease.is_expired(now) || lease.epoch != epoch {
+        return;
+    }
+    let first_seq = entries.first().map_or(1, |entry| entry.discrete_seq);
+    ensure_input_reorder_epoch(runtime, peer, lease.epoch, first_seq);
+    let receive = runtime
+        .last_input
+        .get_mut(&peer)
+        .expect("input state inserted")
+        .reorder
+        .receive_tail(lease.epoch, entries);
+    if receive.is_err() {
+        return;
+    }
+    for (seq, events) in drain_input_reorder(runtime, peer) {
+        apply_inbound_frame(runtime, peer, peer, lease.epoch, seq, events).await;
+    }
+}
+
+async fn apply_inbound_frame(
+    runtime: &mut Runtime,
+    peer: PeerId,
+    source: PeerId,
+    epoch: u64,
+    input_seq: u64,
+    events: Vec<InputEvent>,
+) {
+    if events.iter().any(is_pointer_motion) {
+        runtime.last_remote_pointer_at = Some(Instant::now());
+        runtime.edge_state.last_remote_pointer_source = Some(source);
+    }
+    let remote_button_pressed_in_batch = events
+        .iter()
+        .any(|event| event.kind == 1 && limina_input::is_button(event.code) && event.value != 0);
+    if remote_button_pressed_in_batch && runtime.edge_state.pending_remote_push.is_some() {
+        runtime.cancel_pending_remote_push(Reply::coded(
+            ReplyCode::EdgeSuppressed,
+            "remote mouse button is down",
+        ));
+    }
+    let remote_dwell_matches = runtime
+        .edge_state
+        .pending_remote_dwell
+        .is_some_and(|(_, owner, own_epoch)| owner == source && own_epoch == epoch);
+    if remote_dwell_matches
+        && (remote_button_pressed_in_batch || events.iter().any(is_pointer_motion))
+    {
+        runtime.cancel_pending_edge();
+    }
+    if runtime
+        .observe_remote_push_motion(source, epoch, &events)
+        .await
+    {
+        return;
+    }
+    runtime
+        .leases
+        .refresh_inbound(source, epoch, Runtime::now_ms(), LEASE_TTL_MS);
+    runtime.clear_rejection();
+    let pure_pointer = pure_pointer_batch(&events);
+    if !pure_pointer {
+        runtime
+            .mesh
+            .send(
+                peer,
+                MeshMessage::InputApplied {
+                    target: hex(&runtime.local.0),
+                    source: hex(&source.0),
+                    epoch,
+                    seq: input_seq,
+                },
+            )
+            .await;
+    }
+    let mut events = runtime.shortcut_filter.filter(source, &events);
+    runtime.apply_peer_pointer_scale(source, &mut events);
+    runtime.observe_inbound_motion(source, &events);
+    if runtime.edge_state.warp_pending
+        && events
+            .iter()
+            .all(|event| event.kind == 0 || event.kind == 2)
+    {
+        let room = 2048usize.saturating_sub(runtime.edge_state.deferred_pointer.len());
+        runtime
+            .edge_state
+            .deferred_pointer
+            .extend(events.into_iter().take(room));
+        return;
+    }
+    if let Some(state) = runtime.last_input.get_mut(&source) {
+        state.last = (epoch, input_seq);
+    }
+    if !pure_pointer {
+        if !runtime.inbound_held.contains_key(&source) {
+            runtime.input_telemetry.lock_armed.remove(&source);
+        }
+        let lock_triggered = lock_chord_trigger(runtime.inbound_held.get(&source), &events);
+        runtime.observe_inbound_held(source, &events);
+        let remote_buttons_held = runtime
+            .inbound_held
+            .get(&source)
+            .is_some_and(|held| held.buttons().next().is_some());
+        if remote_buttons_held && runtime.edge_state.pending_remote_push.is_some() {
+            runtime.cancel_pending_remote_push(Reply::coded(
+                ReplyCode::EdgeSuppressed,
+                "remote mouse button is down",
+            ));
+        }
+        if !remote_buttons_held && runtime.edge_state.helper_edge_held {
+            runtime.edge_state.helper_edge_held = false;
+            runtime.reset_helper_edge_latch(true);
+        }
+        let sas_triggered = prepare_remote_sas(runtime, source);
+        let chord_held = runtime
+            .inbound_held
+            .get(&source)
+            .is_some_and(lock_chord_held);
+        let send_lock = remote_lock_should_send(
+            remote_lock_target_is_windows(),
+            runtime.session_state.session.platform_session == PlatformSession::Locked,
+            &mut runtime.input_telemetry.lock_armed,
+            source,
+            lock_triggered,
+            chord_held,
+        );
+        let events = runtime.filter_shared_inbound_releases(source, Runtime::now_ms(), events);
+        if events.is_empty() {
+            if send_lock {
+                send_helper(&runtime.helper, HelperCommand::LockWorkstation).await;
+            }
+            if sas_triggered {
+                send_default_remote_sas(runtime).await;
+            }
+            return;
+        }
+        send_helper(
+            &runtime.helper,
+            HelperCommand::Apply(InputBatch {
+                epoch,
+                seq: input_seq,
+                events,
+            }),
+        )
+        .await;
+        if send_lock {
+            send_helper(&runtime.helper, HelperCommand::LockWorkstation).await;
+        }
+        if sas_triggered {
+            send_default_remote_sas(runtime).await;
+        }
+    } else if !events.is_empty() {
+        send_helper(
+            &runtime.helper,
+            HelperCommand::Apply(InputBatch {
+                epoch,
+                seq: input_seq,
+                events,
+            }),
+        )
+        .await;
+    }
+}
+
+impl Runtime {
     pub(super) async fn on_pointer_flush(&mut self) {
         if let Some((target, epoch)) = self.input_telemetry.pointer_owner {
             self.flush_outbound_pointer(false, target, epoch).await;

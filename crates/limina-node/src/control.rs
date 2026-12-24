@@ -208,12 +208,14 @@ pub(crate) async fn serve_control(
     let allowlist = Arc::new(control_exe_allowlist());
     let mut gate_watch = deps.clipboard_gate.clone();
     let bulk_gate = deps.bulk.clone();
+    let mut seen_gate_epoch = gate_watch.borrow().epoch;
     tokio::spawn(async move {
         while gate_watch.changed().await.is_ok() {
             let state = *gate_watch.borrow();
-            if !state.open {
+            if !state.open || state.epoch != seen_gate_epoch {
                 bulk_gate.abort_all(limina_mesh::CLOSE_GATE_CLOSED);
             }
+            seen_gate_epoch = state.epoch;
         }
     });
     let mut accept_backoff = Duration::from_millis(50);

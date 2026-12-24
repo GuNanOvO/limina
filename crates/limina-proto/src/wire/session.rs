@@ -33,15 +33,9 @@ pub struct SessionHello {
 }
 
 impl SessionHello {
-    pub fn validate(&self) -> WireResult<()> {
-        if self.protocol_major != PROTOCOL_MAJOR {
-            return Err(WireReject::InvalidMessage("unsupported protocol major"));
-        }
+    pub fn validate_structure(&self) -> WireResult<()> {
         if self.min_supported_minor > self.protocol_minor {
             return Err(WireReject::InvalidMessage("invalid minor version range"));
-        }
-        if self.capabilities & CAP_INPUT_V1 == 0 {
-            return Err(WireReject::InvalidMessage("CAP_INPUT_V1 is required"));
         }
         let app_len = self.app_version.len();
         if app_len == 0 || app_len > MAX_APP_VERSION_BYTES {
@@ -54,6 +48,17 @@ impl SessionHello {
         let device_len = self.device_name.len();
         if device_len == 0 || device_len > MAX_DEVICE_NAME_BYTES {
             return Err(WireReject::InvalidMessage("invalid device_name length"));
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> WireResult<()> {
+        self.validate_structure()?;
+        if self.protocol_major != PROTOCOL_MAJOR {
+            return Err(WireReject::InvalidMessage("unsupported protocol major"));
+        }
+        if self.capabilities & CAP_INPUT_V1 == 0 {
+            return Err(WireReject::InvalidMessage("CAP_INPUT_V1 is required"));
         }
         Ok(())
     }

@@ -243,6 +243,9 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 runtime.released_outbounds.push((lease.target, lease.epoch));
             }
             let inbounds = runtime.leases.clear_inbounds();
+            for lease in &inbounds {
+                super::input::invalidate_input_reorder(runtime, lease.source);
+            }
             runtime.leases.clear_leases();
             runtime.inbound_held.clear();
             runtime.input_telemetry.sas_armed.clear();

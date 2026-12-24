@@ -5,8 +5,8 @@ use crate::model::{Action, DeviceDirectory, Model, close_prompt_copy, input_poli
 use crate::platform;
 
 use super::views::status::{
-    capture_label, effective_label, inbounds_label, lock_access_label, outbound_label,
-    participation_label, peer_error_label, reject_label, session_label,
+    capture_label, effective_label, inbounds_label, lock_access_label, mesh_port_label,
+    outbound_label, participation_label, peer_error_label, reject_label, session_label,
 };
 
 use super::AgentApp;
@@ -232,6 +232,10 @@ fn diagnostics_fields(
             participation_label(&status.presence).to_owned(),
         ),
         (t(Key::DiagnosticsNetwork).to_owned(), network),
+        (
+            t(Key::DiagnosticsListenPort).to_owned(),
+            mesh_port_label(status).unwrap_or_else(|| t(Key::CommonNotReported).to_owned()),
+        ),
         (
             t(Key::DiagnosticsCaptureRequest).to_owned(),
             capture_label(&status.capture).to_owned(),
