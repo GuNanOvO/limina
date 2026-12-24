@@ -352,6 +352,70 @@ fn percent_encode_path(path: &str) -> String {
     out
 }
 
+/// Decode a local clipboard file list (`text/uri-list` or GNOME copied-files)
+/// into existing local paths outside every managed receive root.
+pub fn decode_file_paths(
+    mime: &str,
+    bytes: &[u8],
+    received_roots: &[PathBuf],
+) -> Option<Vec<PathBuf>> {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let paths = if base == limina_proto::URI_LIST_MIME {
+        {
+            let uris = crate::policy::parse_uri_list(bytes).ok()?;
+            crate::policy::local_file_paths(&uris)?
+        }
+    } else if base == limina_proto::GNOME_COPIED_FILES_MIME {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let mut lines = text.lines();
+        let action = lines.next()?.trim();
+        if !action.eq_ignore_ascii_case("copy") {
+            return None;
+        }
+        let mut paths = Vec::new();
+        for raw in lines {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let path = if line.starts_with("file://") {
+                crate::policy::file_uri_to_path(line)
+            } else {
+                None
+            };
+            let path = path.or_else(|| {
+                if line.starts_with('/') {
+                    Some(PathBuf::from(line))
+                } else {
+                    None
+                }
+            })?;
+            if !path.exists() {
+                return None;
+            }
+            paths.push(path);
+        }
+        if paths.is_empty() {
+            return None;
+        }
+        paths
+    } else {
+        return None;
+    };
+    if paths
+        .iter()
+        .any(|path| crate::loop_guard::is_under_received_roots(path, received_roots))
+    {
+        return None;
+    }
+    Some(paths)
+}
+
 /// Encode received absolute paths as a `text/uri-list` clipboard payload.
 pub fn encode_uri_list(paths: &[PathBuf]) -> Vec<u8> {
     let mut out = String::new();
@@ -873,5 +937,43 @@ mod tests {
         );
         assert!(!cache::partial_offer_dir(&cache_root, &offer_id).exists());
         server.await.expect("server");
+    }
+    #[test]
+    fn decode_file_paths_parses_uri_and_gnome_lists_and_rejects_received_roots() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("a b.txt");
+        std::fs::write(&file, b"x").expect("file");
+        let uri = format!(
+            "file://{}\r\n",
+            percent_encode_path(&file.to_string_lossy())
+        );
+        assert_eq!(
+            decode_file_paths(
+                limina_proto::URI_LIST_MIME,
+                uri.as_bytes(),
+                &[temp.path().join("received")]
+            ),
+            Some(vec![file.clone()])
+        );
+        let gnome = format!(
+            "copy\nfile://{}\n",
+            percent_encode_path(&file.to_string_lossy())
+        );
+        assert_eq!(
+            decode_file_paths(
+                limina_proto::GNOME_COPIED_FILES_MIME,
+                gnome.as_bytes(),
+                &[temp.path().to_path_buf()]
+            ),
+            None
+        );
+        assert_eq!(
+            decode_file_paths(
+                limina_proto::GNOME_COPIED_FILES_MIME,
+                gnome.as_bytes(),
+                &[temp.path().join("received")]
+            ),
+            Some(vec![file])
+        );
     }
 }
