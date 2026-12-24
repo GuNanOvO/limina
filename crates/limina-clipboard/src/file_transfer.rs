@@ -339,6 +339,47 @@ async fn serve_file_range(
     finish_timed(&mut write).await
 }
 
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Encode received absolute paths as a `text/uri-list` clipboard payload.
+pub fn encode_uri_list(paths: &[PathBuf]) -> Vec<u8> {
+    let mut out = String::new();
+    for path in paths {
+        let text = path.to_string_lossy();
+        if text.starts_with('/') {
+            out.push_str("file://");
+            out.push_str(&percent_encode_path(&text));
+        } else {
+            out.push_str("file:///");
+            out.push_str(&percent_encode_path(&text.replace('\\', "/")));
+        }
+        out.push_str("\r\n");
+    }
+    out.into_bytes()
+}
+
+/// Encode received absolute paths as `x-special/gnome-copied-files`.
+pub fn encode_gnome_copied_files(paths: &[PathBuf]) -> Vec<u8> {
+    let mut out = String::from("copy\n");
+    for path in paths {
+        out.push_str("file://");
+        out.push_str(&percent_encode_path(&path.to_string_lossy()));
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
 /// One received file offer materialized under the managed cache root.
 #[derive(Debug, Clone)]
 pub struct ReceivedFileOffer {

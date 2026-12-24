@@ -17,8 +17,12 @@ use std::collections::HashMap;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use limina_clipboard::file_transfer::{encode_gnome_copied_files, encode_uri_list};
 use limina_clipboard::policy::{ClipboardClassification, classify_formats};
-use limina_proto::{IMAGE_PNG_MIME, TEXT_HTML_MIME, TEXT_PLAIN_MIME, is_sensitive_clipboard_mime};
+use limina_proto::{
+    GNOME_COPIED_FILES_MIME, IMAGE_PNG_MIME, TEXT_HTML_MIME, TEXT_PLAIN_MIME, URI_LIST_MIME,
+    is_sensitive_clipboard_mime,
+};
 use tokio::sync::mpsc;
 use x11rb::CURRENT_TIME;
 use x11rb::NONE;
@@ -61,6 +65,8 @@ struct Atoms {
     text_html_utf8: Atom,
     text_html: Atom,
     image_png: Atom,
+    uri_list: Atom,
+    gnome_copied_files: Atom,
     origin: Atom,
     capture_prop: Atom,
 }
@@ -85,6 +91,8 @@ impl Atoms {
             text_html_utf8: intern(connection, TEXT_HTML_MIME)?,
             text_html: intern(connection, "text/html")?,
             image_png: intern(connection, IMAGE_PNG_MIME)?,
+            uri_list: intern(connection, URI_LIST_MIME)?,
+            gnome_copied_files: intern(connection, GNOME_COPIED_FILES_MIME)?,
             origin: intern(connection, limina_proto::LIMINA_ORIGIN_MIME)?,
             capture_prop: if capture_prop {
                 intern(connection, "_LIMINA_CLIPBOARD_CAPTURE")?
@@ -100,6 +108,8 @@ enum DataKind {
     Plain,
     Html,
     Png,
+    UriList,
+    GnomeFiles,
     Origin,
 }
 
@@ -107,6 +117,8 @@ struct Published {
     plain: Option<Zeroizing<Vec<u8>>>,
     html: Option<Zeroizing<Vec<u8>>>,
     png: Option<Zeroizing<Vec<u8>>>,
+    uri_list: Option<Zeroizing<Vec<u8>>>,
+    gnome_files: Option<Zeroizing<Vec<u8>>>,
     origin: [u8; 24],
     selection_time: u32,
     targets: Vec<(Atom, DataKind)>,
@@ -115,6 +127,10 @@ struct Published {
 impl Published {
     fn from_payload(atoms: &Atoms, payload: RemotePayload, selection_time: u32) -> Option<Self> {
         let origin = origin_bytes(payload.origin, payload.seq);
+        let uri_list =
+            (!payload.files.is_empty()).then(|| Zeroizing::new(encode_uri_list(&payload.files)));
+        let gnome_files = (!payload.files.is_empty())
+            .then(|| Zeroizing::new(encode_gnome_copied_files(&payload.files)));
         let mut targets = Vec::new();
         let mut push = |atom: Atom, kind: DataKind| {
             if !targets.iter().any(|(existing, _)| *existing == atom) {
@@ -133,6 +149,10 @@ impl Published {
         if payload.png.is_some() {
             push(atoms.image_png, DataKind::Png);
         }
+        if uri_list.is_some() {
+            push(atoms.uri_list, DataKind::UriList);
+            push(atoms.gnome_copied_files, DataKind::GnomeFiles);
+        }
         push(atoms.origin, DataKind::Origin);
         if targets.is_empty() {
             return None;
@@ -141,6 +161,8 @@ impl Published {
             plain: payload.plain,
             html: payload.html,
             png: payload.png,
+            uri_list,
+            gnome_files,
             origin,
             selection_time,
             targets,
@@ -152,6 +174,12 @@ impl Published {
             DataKind::Plain => self.plain.as_deref().map(Vec::as_slice).unwrap_or(&[]),
             DataKind::Html => self.html.as_deref().map(Vec::as_slice).unwrap_or(&[]),
             DataKind::Png => self.png.as_deref().map(Vec::as_slice).unwrap_or(&[]),
+            DataKind::UriList => self.uri_list.as_deref().map(Vec::as_slice).unwrap_or(&[]),
+            DataKind::GnomeFiles => self
+                .gnome_files
+                .as_deref()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
             DataKind::Origin => &self.origin,
         }
     }

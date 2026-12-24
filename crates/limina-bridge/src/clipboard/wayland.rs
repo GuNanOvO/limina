@@ -22,8 +22,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use limina_clipboard::file_transfer::{encode_gnome_copied_files, encode_uri_list};
 use limina_clipboard::policy::{ClipboardClassification, classify_formats};
-use limina_proto::{IMAGE_PNG_MIME, LIMINA_ORIGIN_MIME, TEXT_HTML_MIME, TEXT_PLAIN_MIME};
+use limina_proto::{
+    GNOME_COPIED_FILES_MIME, IMAGE_PNG_MIME, LIMINA_ORIGIN_MIME, TEXT_HTML_MIME, TEXT_PLAIN_MIME,
+    URI_LIST_MIME,
+};
 use smithay_client_toolkit::reexports::calloop;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use tokio::sync::mpsc;
@@ -158,6 +162,8 @@ struct PublishedPayload {
     plain: Option<Arc<Zeroizing<Vec<u8>>>>,
     html: Option<Arc<Zeroizing<Vec<u8>>>>,
     png: Option<Arc<Zeroizing<Vec<u8>>>>,
+    uri_list: Option<Arc<Zeroizing<Vec<u8>>>>,
+    gnome_files: Option<Arc<Zeroizing<Vec<u8>>>>,
 }
 
 struct RemoteSource {
@@ -454,10 +460,16 @@ impl WaylandState {
         }
         self.generation = self.generation.saturating_add(1);
         self.cancel_pending();
+        let uri_list = (!payload.files.is_empty())
+            .then(|| Arc::new(Zeroizing::new(encode_uri_list(&payload.files))));
+        let gnome_files = (!payload.files.is_empty())
+            .then(|| Arc::new(Zeroizing::new(encode_gnome_copied_files(&payload.files))));
         let published = Arc::new(PublishedPayload {
             plain: payload.plain.map(Arc::new),
             html: payload.html.map(Arc::new),
             png: payload.png.map(Arc::new),
+            uri_list,
+            gnome_files,
         });
         let origin = origin_bytes(payload.origin, payload.seq);
         let source = self.manager.create_source(&self.qh);
@@ -477,6 +489,10 @@ impl WaylandState {
         }
         if published.png.is_some() {
             add(IMAGE_PNG_MIME);
+        }
+        if published.uri_list.is_some() {
+            add(URI_LIST_MIME);
+            add(GNOME_COPIED_FILES_MIME);
         }
         add(LIMINA_ORIGIN_MIME);
         self.device.set_selection(&source);
@@ -520,6 +536,10 @@ impl WaylandState {
             remote.payload.html.clone()
         } else if base == "image/png" {
             remote.payload.png.clone()
+        } else if base == URI_LIST_MIME {
+            remote.payload.uri_list.clone()
+        } else if base == GNOME_COPIED_FILES_MIME {
+            remote.payload.gnome_files.clone()
         } else {
             None
         };
@@ -743,6 +763,10 @@ fn mimes_match_remote(mimes: &[String], remote: &Option<RemoteSource>) -> bool {
     }
     if offered.png.is_some() {
         right.push(IMAGE_PNG_MIME.to_owned());
+    }
+    if offered.uri_list.is_some() {
+        right.push(URI_LIST_MIME.to_owned());
+        right.push(GNOME_COPIED_FILES_MIME.to_owned());
     }
     right.push(LIMINA_ORIGIN_MIME.to_owned());
     right.sort();

@@ -21,6 +21,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use limina_clipboard::cache;
+use limina_clipboard::file_transfer::receive_offer;
 use limina_clipboard::ipc_client::ClipboardClient;
 use limina_clipboard::loop_guard::{ContentFingerprints, LoopGuard};
 use limina_clipboard::policy::{
@@ -64,6 +66,7 @@ pub(crate) struct RemotePayload {
     pub(crate) html: Option<Zeroizing<Vec<u8>>>,
     pub(crate) plain: Option<Zeroizing<Vec<u8>>>,
     pub(crate) png: Option<Zeroizing<Vec<u8>>>,
+    pub(crate) files: Vec<PathBuf>,
 }
 
 pub(crate) enum BackendCommand {
@@ -148,7 +151,7 @@ fn base_mime(mime: &str) -> String {
 }
 
 enum MainEvent {
-    Fetch(FetchDone),
+    Fetch(Box<FetchDone>),
     Input(BackendInput),
     Clipboard(ClipboardEvent),
     Status(Box<Status>),
@@ -185,6 +188,8 @@ struct RemoteData {
     html: Option<Zeroizing<Vec<u8>>>,
     plain: Option<Zeroizing<Vec<u8>>>,
     png: Option<Zeroizing<Vec<u8>>>,
+    files: Vec<PathBuf>,
+    files_fingerprint: Option<ContentFingerprints>,
 }
 
 struct Worker {
@@ -250,7 +255,7 @@ async fn run_worker(
             }
             Some(event) = main_rx.recv() => {
                 match event {
-                    MainEvent::Fetch(done) => worker.on_fetch_done(done).await,
+                    MainEvent::Fetch(done) => worker.on_fetch_done(*done).await,
                     MainEvent::Input(input) => worker.on_backend_input(input).await,
                     MainEvent::Clipboard(event) => worker.on_clipboard_event(event).await,
                     MainEvent::Status(status) => worker.on_status(*status).await,
@@ -803,12 +808,12 @@ impl Worker {
             let handle = tokio::spawn(async move {
                 let result = fetch_remote(&client, &announce_for_task).await;
                 let _ = tx
-                    .send(MainEvent::Fetch(FetchDone {
+                    .send(MainEvent::Fetch(Box::new(FetchDone {
                         announce: announce_for_task,
                         tier,
                         generation,
                         result,
-                    }))
+                    })))
                     .await;
             });
             self.in_flight.insert(
@@ -847,7 +852,12 @@ impl Worker {
             return;
         }
         let now = Instant::now();
-        let fingerprint = if let Some(png) = data.png.as_ref() {
+        let fingerprint = if !data.files.is_empty() {
+            match data.files_fingerprint {
+                Some(fingerprint) => Ok(fingerprint),
+                None => return,
+            }
+        } else if let Some(png) = data.png.as_ref() {
             ContentFingerprints::image_png(png.as_slice())
         } else if let (Some(html), Some(plain)) = (data.html.as_ref(), data.plain.as_ref()) {
             match (std::str::from_utf8(html), std::str::from_utf8(plain)) {
@@ -878,6 +888,7 @@ impl Worker {
             html: data.html,
             plain: data.plain,
             png: data.png,
+            files: data.files,
         });
         let _ = self.backend_tx.send(command).await;
     }
@@ -908,6 +919,8 @@ async fn fetch_remote(
             html: None,
             plain: None,
             png: Some(Zeroizing::new(png)),
+            files: Vec::new(),
+            files_fingerprint: None,
         })
     } else if announce.kind_flags == (CLIPBOARD_HAS_TEXT | CLIPBOARD_HAS_HTML) {
         let html_raw = client
@@ -939,6 +952,8 @@ async fn fetch_remote(
             html: Some(Zeroizing::new(html)),
             plain: Some(Zeroizing::new(plain)),
             png: None,
+            files: Vec::new(),
+            files_fingerprint: None,
         })
     } else if announce.kind_flags == CLIPBOARD_HAS_TEXT {
         let raw = client
@@ -960,6 +975,35 @@ async fn fetch_remote(
             html: None,
             plain: Some(Zeroizing::new(plain)),
             png: None,
+            files: Vec::new(),
+            files_fingerprint: None,
+        })
+    } else if announce.has_files() {
+        let root = cache::default_cache_root().ok_or("clipboard cache root unavailable")?;
+        let received = receive_offer(
+            client,
+            &root,
+            announce.origin,
+            announce.offer_id,
+            announce.total_bytes,
+            announce.total_bytes,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+        let entries: Vec<(String, u64)> = received
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.entry_kind == lw::BulkEntryKind::File)
+            .map(|entry| (entry.rel_path.clone(), entry.size))
+            .collect();
+        let fingerprint = ContentFingerprints::files(&entries).map_err(|err| err.to_owned())?;
+        Ok(RemoteData {
+            html: None,
+            plain: None,
+            png: None,
+            files: received.paths,
+            files_fingerprint: Some(fingerprint),
         })
     } else {
         Err("unsupported remote clipboard representation".to_owned())
