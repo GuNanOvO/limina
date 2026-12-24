@@ -363,6 +363,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pointer_lane_does_not_block_on_full_control_channel() {
+        let (commands, _commands_rx) = mpsc::channel(1);
+        commands
+            .try_send(Command::Reload)
+            .expect("prime control lane");
+        let (pointer_commands, mut pointer_rx) = mpsc::channel(2);
+        let handle = MeshHandle {
+            local: PeerId([0x11; 16]),
+            name: Arc::new(Mutex::new("node".to_owned())),
+            network: Arc::new(Mutex::new("network".to_owned())),
+            commands,
+            pointer_commands,
+            clipboard_epoch: Arc::new(AtomicU64::new(0)),
+            listen_port: 29381,
+            port_fallback_from: None,
+            deferred: Arc::new(DeferredCommands::default()),
+        };
+        let target = PeerId([0x22; 16]);
+        let batch = InputBatch {
+            epoch: 1,
+            seq: 1,
+            events: Vec::new(),
+        };
+        handle.send_pointer(target, batch.clone()).await;
+        let received = pointer_rx.recv().await.expect("pointer command");
+        assert_eq!(received.0, target);
+        assert_eq!(received.1, batch);
+        handle.send_pointer(target, batch.clone()).await;
+        handle.send_pointer(target, batch.clone()).await;
+        handle.send_pointer(target, batch).await;
+        let second = pointer_rx.recv().await.expect("second pointer command");
+        assert_eq!(second.0, target);
+        assert!(
+            pointer_rx.try_recv().is_ok(),
+            "queued pointer command remains"
+        );
+        assert!(
+            pointer_rx.try_recv().is_err(),
+            "full pointer lane drops overflow instead of blocking control"
+        );
+    }
+
+    #[tokio::test]
     async fn full_command_lane_backpressures_instead_of_dropping() {
         let (commands, mut rx) = mpsc::channel(1);
         commands.try_send(Command::Reload).expect("prime lane");

@@ -197,16 +197,19 @@ fn bind_udp_socket_exact(address: SocketAddr) -> std::io::Result<(UdpSocket, u16
     Ok((socket, port))
 }
 
-fn bind_quic_candidate(address: SocketAddr) -> std::io::Result<(UdpSocket, u16)> {
+fn bind_quic_candidate<T, F>(address: SocketAddr, mut bind: F) -> std::io::Result<(T, u16)>
+where
+    F: FnMut(SocketAddr) -> std::io::Result<(T, u16)>,
+{
     if address.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
-        match bind_udp_socket_exact(address) {
+        match bind(address) {
             Ok(bound) => Ok(bound),
             Err(v6_error) => {
                 if !ipv4_fallback_allowed(&v6_error) {
                     return Err(v6_error);
                 }
                 let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), address.port());
-                match bind_udp_socket_exact(v4) {
+                match bind(v4) {
                     Ok(bound) => Ok(bound),
                     Err(v4_error) => {
                         if is_port_unavailable(&v4_error) {
@@ -219,7 +222,7 @@ fn bind_quic_candidate(address: SocketAddr) -> std::io::Result<(UdpSocket, u16)>
             }
         }
     } else {
-        bind_udp_socket_exact(address)
+        bind(address)
     }
 }
 
@@ -229,12 +232,9 @@ fn ipv4_fallback_allowed(error: &std::io::Error) -> bool {
 
 /// Bind the server QUIC socket with the default port fallback policy.
 pub(crate) fn bind_quic_socket(address: SocketAddr) -> std::io::Result<BoundSocket<UdpSocket>> {
-    bind_with_fallback(
-        address,
-        MESH_PORT,
-        cfg!(target_os = "windows"),
-        bind_quic_candidate,
-    )
+    bind_with_fallback(address, MESH_PORT, cfg!(target_os = "windows"), |address| {
+        bind_quic_candidate(address, bind_udp_socket_exact)
+    })
 }
 
 fn transport_config() -> Result<Arc<TransportConfig>, MeshError> {
@@ -1477,6 +1477,70 @@ mod tests {
             state
                 .limit_bps
                 .is_some_and(|limit| limit >= LANE4_MIN_LIMIT_BPS)
+        );
+    }
+
+    #[test]
+    fn dual_stack_port_conflict_tries_next_dual_stack_port() {
+        let mut attempts = Vec::new();
+        let bound = bind_with_fallback::<u16, _>(
+            "[::]:29381".parse().expect("addr"),
+            MESH_PORT,
+            false,
+            |address| {
+                attempts.push(address);
+                bind_quic_candidate(address, |candidate| {
+                    if candidate.port() == MESH_PORT {
+                        Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "busy"))
+                    } else {
+                        Ok((1u16, candidate.port()))
+                    }
+                })
+            },
+        )
+        .expect("next dual-stack fallback");
+        assert_eq!(bound.port, 29384);
+        assert_eq!(bound.fallback_from, Some(MESH_PORT));
+        assert_eq!(
+            attempts,
+            vec![
+                "[::]:29381".parse::<SocketAddr>().expect("default"),
+                "[::]:29384".parse::<SocketAddr>().expect("fallback"),
+            ]
+        );
+        assert!(attempts.iter().all(SocketAddr::is_ipv6));
+    }
+
+    #[test]
+    fn dual_stack_unavailable_family_falls_back_to_ipv4_on_same_port() {
+        let mut attempts = Vec::new();
+        let bound = bind_with_fallback::<u16, _>(
+            "[::]:29381".parse().expect("addr"),
+            MESH_PORT,
+            false,
+            |address| {
+                bind_quic_candidate(address, |candidate| {
+                    attempts.push(candidate);
+                    if candidate.is_ipv6() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "AF_INET6 unavailable",
+                        ))
+                    } else {
+                        Ok((1u16, candidate.port()))
+                    }
+                })
+            },
+        )
+        .expect("ipv4 same-port fallback");
+        assert_eq!(bound.port, 29381);
+        assert_eq!(bound.fallback_from, None);
+        assert_eq!(
+            attempts,
+            vec![
+                "[::]:29381".parse::<SocketAddr>().expect("v6 default"),
+                "0.0.0.0:29381".parse::<SocketAddr>().expect("v4 fallback"),
+            ]
         );
     }
 
