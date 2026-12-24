@@ -13,19 +13,23 @@
     clippy::allow_attributes_without_reason
 )]
 
-use std::io::{self, Read};
-use std::path::PathBuf;
-use std::time::Duration;
-
 use limina_proto::FileOfferSummary;
 use limina_proto::wire::{
     self as lw, BulkEntryKind, BulkFetchHeader, BulkFetchMode, BulkFetchReply, BulkManifest,
     BulkRejectCode, FileRangeChunk, MAX_FILE_CHUNK_BYTES,
 };
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+#[cfg(not(unix))]
+use std::time::UNIX_EPOCH;
 use tokio::io::AsyncWriteExt;
 
+use crate::cache;
 use crate::fs_safe::{self, ScannedOffer, ScannedSource};
-use crate::ipc_client::ClipboardClient;
+use crate::ipc_client::{ClipboardClient, FetchError};
 
 const STREAM_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -335,6 +339,313 @@ async fn serve_file_range(
     finish_timed(&mut write).await
 }
 
+/// One received file offer materialized under the managed cache root.
+#[derive(Debug, Clone)]
+pub struct ReceivedFileOffer {
+    pub offer_id: [u8; 16],
+    pub directory: PathBuf,
+    pub paths: Vec<PathBuf>,
+    pub manifest: BulkManifest,
+}
+
+#[derive(Debug)]
+pub enum ReceiveError {
+    Rejected(String),
+    Protocol(&'static str),
+    InvalidManifest(&'static str),
+    Disk(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for ReceiveError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(detail) => write!(formatter, "file offer rejected: {detail}"),
+            Self::Protocol(detail) => write!(formatter, "file transfer protocol: {detail}"),
+            Self::InvalidManifest(detail) => write!(formatter, "invalid file manifest: {detail}"),
+            Self::Disk(detail) => write!(formatter, "file receive disk: {detail}"),
+            Self::Io(err) => write!(formatter, "file receive I/O: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for ReceiveError {}
+
+impl From<FetchError> for ReceiveError {
+    fn from(err: FetchError) -> Self {
+        match err {
+            FetchError::Rejected(detail) => Self::Rejected(detail),
+            FetchError::Protocol(detail) => Self::Protocol(detail),
+            FetchError::Io(err) => Self::Io(err),
+        }
+    }
+}
+
+impl From<io::Error> for ReceiveError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+fn new_transfer_id() -> Result<[u8; 16], ReceiveError> {
+    let mut id = [0u8; 16];
+    getrandom::getrandom(&mut id)
+        .map_err(|_| ReceiveError::Io(io::Error::other("random source unavailable")))?;
+    Ok(id)
+}
+
+fn ensure_partial_dir(root: &Path, relative: &str) -> Result<(), ReceiveError> {
+    #[cfg(unix)]
+    {
+        fs_safe::open_or_create_receive_dir(root, relative)
+            .map(|_| ())
+            .map_err(|_| ReceiveError::InvalidManifest("unsafe directory"))
+    }
+    #[cfg(not(unix))]
+    {
+        fs_safe::ensure_relative_dir(root, relative)
+            .map(|_| ())
+            .map_err(|_| ReceiveError::InvalidManifest("unsafe directory"))
+    }
+}
+
+fn ensure_final_dir(root: &Path, relative: &str) -> Result<(), ReceiveError> {
+    ensure_partial_dir(root, relative)
+}
+
+fn open_part_file(
+    partial_root: &Path,
+    relative: &str,
+    expected_size: u64,
+) -> Result<(File, u64), ReceiveError> {
+    #[cfg(unix)]
+    {
+        fs_safe::open_receive_part(partial_root, relative, expected_size)
+            .map_err(|_| ReceiveError::InvalidManifest("unsafe partial path"))
+    }
+    #[cfg(not(unix))]
+    {
+        let path = fs_safe::safe_join_relative(partial_root, relative)?;
+        fs_safe::open_part_for_append(&path, expected_size).map_err(ReceiveError::Io)
+    }
+}
+
+fn finish_part_file(
+    partial_root: &Path,
+    part_relative: &str,
+    final_root: &Path,
+    final_relative: &str,
+    entry: &lw::BulkEntry,
+    digest: &[u8; 32],
+) -> Result<(), ReceiveError> {
+    let size = entry.size;
+    let mtime_unix = entry.mtime_unix;
+    let executable = entry.executable;
+    #[cfg(unix)]
+    {
+        fs_safe::rename_between(partial_root, part_relative, final_root, final_relative)
+            .map_err(|_| ReceiveError::InvalidManifest("unsafe final path"))?;
+        let final_path = final_root.join(final_relative);
+        let file = fs_safe::open_regular_readonly(&final_path)
+            .map_err(|_| ReceiveError::Io(io::Error::other("received file reopen failed")))?;
+        fs_safe::set_file_metadata(&file.file, mtime_unix, executable)?;
+        let _ = size;
+        let _ = digest;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let part_path = fs_safe::safe_join_relative(partial_root, part_relative)?;
+        let final_path = fs_safe::safe_join_relative(final_root, final_relative)?;
+        fs_safe::promote_part_new(&part_path, &final_path, size, digest)?;
+        if mtime_unix >= 0 {
+            let seconds = u64::try_from(mtime_unix).unwrap_or(0);
+            let modified = UNIX_EPOCH
+                .checked_add(Duration::from_secs(seconds))
+                .unwrap_or(UNIX_EPOCH);
+            let file = File::options().read(true).open(&final_path)?;
+            let _ = file.set_modified(modified);
+        }
+        let _ = executable;
+        Ok(())
+    }
+}
+
+async fn download_file(
+    client: &ClipboardClient,
+    peer_id: limina_proto::PeerId,
+    offer_id: [u8; 16],
+    partial_root: &Path,
+    final_root: &Path,
+    file_index: usize,
+    entry: &lw::BulkEntry,
+) -> Result<(), ReceiveError> {
+    let part_relative = format!("{}.limina.part", entry.rel_path);
+    if let Some(parent) = part_relative.rsplit_once('/').map(|(parent, _)| parent) {
+        ensure_partial_dir(partial_root, parent)?;
+    }
+    let (mut file, mut offset) = open_part_file(partial_root, &part_relative, entry.size)?;
+    if offset > entry.size {
+        return Err(ReceiveError::InvalidManifest(
+            "partial file exceeds entry size",
+        ));
+    }
+    let mut hasher = lw::StreamHasher::new(entry.size);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(0))?;
+        let mut remaining = offset;
+        let mut buffer = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let take = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(0);
+            let Some(slice) = buffer.get_mut(..take) else {
+                return Err(ReceiveError::Protocol("hash buffer overflow"));
+            };
+            file.read_exact(slice)?;
+            hasher
+                .update(slice)
+                .map_err(|_| ReceiveError::Protocol("file hash overflow"))?;
+            remaining = remaining.saturating_sub(take as u64);
+        }
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    let file_index_u32 =
+        u32::try_from(file_index).map_err(|_| ReceiveError::Protocol("file index overflow"))?;
+    let transfer_id = new_transfer_id()?;
+    let max_bytes = entry.size.saturating_sub(offset);
+    let mut fetch = client
+        .open_lane4_fetch(
+            peer_id,
+            offer_id,
+            transfer_id,
+            lw::BulkFetchMode::FileRange {
+                file_index: file_index_u32,
+                start_offset: offset,
+            },
+            max_bytes,
+        )
+        .await?;
+    if fetch.total_bytes() != entry.size {
+        return Err(ReceiveError::Protocol("file size mismatch"));
+    }
+    loop {
+        let chunk = fetch.read_chunk().await?;
+        let payload = chunk
+            .decoded_payload()
+            .map_err(|_| ReceiveError::Protocol("invalid chunk payload"))?;
+        let len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        let next = offset
+            .checked_add(len)
+            .ok_or(ReceiveError::Protocol("file length overflow"))?;
+        if next > entry.size {
+            return Err(ReceiveError::Protocol("file chunk exceeds entry size"));
+        }
+        if !payload.is_empty() {
+            file.write_all(&payload)?;
+        }
+        hasher
+            .update(&payload)
+            .map_err(|_| ReceiveError::Protocol("file hash overflow"))?;
+        offset = next;
+        if chunk.final_chunk {
+            let digest = chunk
+                .digest
+                .ok_or(ReceiveError::Protocol("missing file digest"))?;
+            if offset != entry.size {
+                return Err(ReceiveError::Protocol("file length mismatch"));
+            }
+            if hasher.hashed_bytes() != entry.size || hasher.finalize() != digest {
+                return Err(ReceiveError::Protocol("file digest mismatch"));
+            }
+            drop(file);
+            finish_part_file(
+                partial_root,
+                &part_relative,
+                final_root,
+                &entry.rel_path,
+                entry,
+                &digest,
+            )?;
+            return Ok(());
+        }
+    }
+}
+
+/// Fetch, validate, and materialize a remote file offer into the managed
+/// receive cache. Returns the real local paths that should be placed on the
+/// system clipboard.
+pub async fn receive_offer(
+    client: &ClipboardClient,
+    cache_root: &Path,
+    peer_id: limina_proto::PeerId,
+    offer_id: [u8; 16],
+    expected_total_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<ReceivedFileOffer, ReceiveError> {
+    cache::prepare_root(cache_root)?;
+    let manifest_transfer = new_transfer_id()?;
+    let mut manifest_fetch = client
+        .open_lane4_fetch(
+            peer_id,
+            offer_id,
+            manifest_transfer,
+            lw::BulkFetchMode::ManifestOnly,
+            u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES),
+        )
+        .await?;
+    let manifest = manifest_fetch.read_manifest().await?;
+    if manifest.offer_id != offer_id || manifest.entries.is_empty() {
+        return Err(ReceiveError::InvalidManifest(
+            "manifest offer or entries invalid",
+        ));
+    }
+    fs_safe::validate_received_manifest(&manifest, max_total_bytes)
+        .map_err(ReceiveError::InvalidManifest)?;
+    let total_bytes = fs_safe::manifest_total_bytes(&manifest)
+        .ok_or(ReceiveError::InvalidManifest("manifest total overflow"))?;
+    if total_bytes != expected_total_bytes {
+        return Err(ReceiveError::InvalidManifest("manifest total mismatch"));
+    }
+    let (available, volume_total) = available_and_total_space(cache_root)?;
+    if !disk_space_sufficient(available, volume_total, total_bytes) {
+        return Err(ReceiveError::Disk("not enough free disk space".to_owned()));
+    }
+    let partial_root = cache::prepare_partial_offer_dir(cache_root, &offer_id)?;
+    let final_root = cache::prepare_offer_dir(cache_root, &offer_id)?;
+    for (index, entry) in manifest.entries.iter().enumerate() {
+        if entry.entry_kind == BulkEntryKind::File {
+            download_file(
+                client,
+                peer_id,
+                offer_id,
+                &partial_root,
+                &final_root,
+                index,
+                entry,
+            )
+            .await?;
+        }
+    }
+    for entry in &manifest.entries {
+        if entry.entry_kind == BulkEntryKind::Dir {
+            ensure_final_dir(&final_root, &entry.rel_path)?;
+        }
+    }
+    let _ = cache::remove_offer_parts_in(cache_root, &offer_id);
+    let _ = cache::touch_offer(&final_root);
+    let mut paths = Vec::new();
+    for entry in &manifest.entries {
+        if !entry.rel_path.contains('/') {
+            paths.push(final_root.join(&entry.rel_path));
+        }
+    }
+    Ok(ReceivedFileOffer {
+        offer_id,
+        directory: final_root,
+        paths,
+        manifest,
+    })
+}
+
 /// Compute whether the volume has room for a transfer plus its safety reserve.
 pub fn disk_space_sufficient(available: u64, total: u64, needed: u64) -> bool {
     let reserve = (total / 20).max(1024 * 1024 * 1024);
@@ -397,5 +708,129 @@ mod tests {
             std::os::unix::fs::symlink(&file, &link).expect("symlink");
             assert!(capture_files([5u8; 16], &[link], 1024).is_err());
         }
+    }
+    #[tokio::test]
+    async fn receive_offer_materializes_manifest_and_file_under_received_cache() {
+        use limina_ipc::{BulkStreamRole, Command, ControlConnection, Reply};
+        use limina_proto::PeerId;
+        use tokio::io::AsyncWriteExt;
+
+        async fn accept_hello(listener: &mut limina_ipc::ControlListener) -> ControlConnection {
+            let mut connection = listener.accept().await.expect("accept");
+            let mut line = String::new();
+            assert!(connection.read_line(&mut line).await.expect("read") > 0);
+            assert!(matches!(
+                serde_json::from_str::<Command>(line.trim()),
+                Ok(Command::Hello { .. })
+            ));
+            connection
+                .write_json_line(&Reply::ok("hello", None))
+                .await
+                .expect("reply");
+            connection
+        }
+        async fn read_command(connection: &mut ControlConnection) -> Option<Command> {
+            let mut line = String::new();
+            match connection.read_line(&mut line).await {
+                Ok(0) | Err(_) => None,
+                Ok(_) => serde_json::from_str(line.trim()).ok(),
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let socket = temp.path().join("control.sock");
+        let cache_root = temp.path().join("received");
+        let mut listener = limina_ipc::bind(&socket).await.expect("bind");
+        let offer_id = [7u8; 16];
+        let manifest = lw::BulkManifest {
+            offer_id,
+            entries: vec![lw::BulkEntry {
+                rel_path: "a.txt".to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 5,
+                mtime_unix: 0,
+                executable: false,
+            }],
+            skipped_symlinks: 0,
+        };
+        let encoded_manifest = lw::encode_manifest_only(&manifest, false).expect("manifest");
+        let manifest_len = u64::from(encoded_manifest.uncompressed_len);
+        let manifest_bytes = encoded_manifest.bytes;
+        let chunk =
+            FileRangeChunk::from_data(b"hello", true, Some(lw::blake3_digest(b"hello")), false)
+                .expect("chunk");
+        let chunk_bytes = lw::encode_file_range_chunk(&chunk).expect("chunk bytes");
+        let server = tokio::spawn(async move {
+            let _command = accept_hello(&mut listener).await;
+            let mut subscription = accept_hello(&mut listener).await;
+            assert!(matches!(
+                read_command(&mut subscription).await,
+                Some(Command::ClipboardSubscribe)
+            ));
+            subscription
+                .write_json_line(&Reply::ok("subscribed", None))
+                .await
+                .expect("ack");
+            for is_manifest in [true, false] {
+                let mut bulk = accept_hello(&mut listener).await;
+                let Some(Command::OpenBulkStream {
+                    role:
+                        BulkStreamRole::FetchFromPeer {
+                            lane: 4, meta_cbor, ..
+                        },
+                    ..
+                }) = read_command(&mut bulk).await
+                else {
+                    panic!("missing bulk fetch");
+                };
+                let header = lw::BulkFetchHeader::decode_meta(&meta_cbor).expect("header");
+                bulk.write_json_line(&Reply::ok("ready", None))
+                    .await
+                    .expect("ready");
+                let (mut read, mut write) = bulk.into_split();
+                let _ = &mut read;
+                if is_manifest {
+                    let reply = lw::encode_bulk_reply(
+                        &lw::BulkFetchReply::Ok {
+                            total_bytes: manifest_len,
+                        },
+                        &header,
+                    )
+                    .expect("reply");
+                    write.write_all(&reply).await.expect("reply write");
+                    write
+                        .write_all(&manifest_bytes)
+                        .await
+                        .expect("manifest write");
+                } else {
+                    let reply =
+                        lw::encode_bulk_reply(&lw::BulkFetchReply::Ok { total_bytes: 5 }, &header)
+                            .expect("reply");
+                    write.write_all(&reply).await.expect("reply write");
+                    write.write_all(&chunk_bytes).await.expect("chunk write");
+                }
+                write.flush().await.expect("flush");
+            }
+        });
+        let client = ClipboardClient::connect(&socket, "test")
+            .await
+            .expect("connect");
+        let received = receive_offer(
+            &client,
+            &cache_root,
+            PeerId([6u8; 16]),
+            offer_id,
+            5,
+            1024 * 1024,
+        )
+        .await
+        .expect("receive");
+        assert_eq!(received.paths, vec![received.directory.join("a.txt")]);
+        assert_eq!(
+            std::fs::read(received.paths.first().expect("path")).expect("read"),
+            b"hello"
+        );
+        assert!(!cache::partial_offer_dir(&cache_root, &offer_id).exists());
+        server.await.expect("server");
     }
 }
