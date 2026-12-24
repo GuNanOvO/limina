@@ -7837,7 +7837,15 @@ mod runtime_event_tests {
             discrete_seq: 1,
             event: tail_key(30, 1),
         };
-        super::input::on_input_tail(runtime, peer, &network, 30, &[entry]).await;
+        runtime
+            .on_mesh_event(MeshEvent::InputTail {
+                peer,
+                network: network.clone(),
+                epoch: 30,
+                entries: vec![entry],
+                generation: 1,
+            })
+            .await;
         let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
             panic!("tail key must apply before the Lane 1 copy");
         };
@@ -7849,20 +7857,24 @@ mod runtime_event_tests {
                 .any(|event| event.kind == 1 && event.code == 30 && event.value == 1)
         );
         runtime
-            .on_input_message(
+            .on_mesh_event(MeshEvent::Message {
                 peer,
-                source.clone(),
-                30,
-                1,
-                vec![
-                    tail_key(30, 1),
-                    InputEvent {
-                        kind: 0,
-                        code: 0,
-                        value: 0,
-                    },
-                ],
-            )
+                network: network.clone(),
+                generation: 1,
+                message: MeshMessage::Input {
+                    source: source.clone(),
+                    epoch: 30,
+                    seq: 1,
+                    events: vec![
+                        tail_key(30, 1),
+                        InputEvent {
+                            kind: 0,
+                            code: 0,
+                            value: 0,
+                        },
+                    ],
+                },
+            })
             .await;
         assert!(
             apply.try_recv().is_err(),
@@ -7880,7 +7892,15 @@ mod runtime_event_tests {
             None,
             "lease release must invalidate the discrete reorder epoch"
         );
-        super::input::on_input_tail(runtime, peer, &network, 30, &[entry]).await;
+        runtime
+            .on_mesh_event(MeshEvent::InputTail {
+                peer,
+                network: network.clone(),
+                epoch: 30,
+                entries: vec![entry],
+                generation: 1,
+            })
+            .await;
         assert!(
             apply.try_recv().is_err(),
             "stale tail after release must be ignored"
@@ -7893,7 +7913,15 @@ mod runtime_event_tests {
             discrete_seq: 1,
             event: tail_key(31, 1),
         };
-        super::input::on_input_tail(runtime, peer, &network, 31, &[next_entry]).await;
+        runtime
+            .on_mesh_event(MeshEvent::InputTail {
+                peer,
+                network,
+                epoch: 31,
+                entries: vec![next_entry],
+                generation: 1,
+            })
+            .await;
         let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
             panic!("new lease epoch tail must apply");
         };
@@ -7903,6 +7931,87 @@ mod runtime_event_tests {
                 .events
                 .iter()
                 .any(|event| event.kind == 1 && event.code == 31 && event.value == 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn real_mesh_session_tail_reaches_runtime() {
+        let (a_node, mut b_node, _c_node, network) = three_connected_nodes("runtime-tail").await;
+        let a_peer = a_node.runtime.local;
+        let b_peer = b_node.runtime.local;
+        let local = hex(&b_peer.0);
+        let source = hex(&a_peer.0);
+        b_node
+            .runtime
+            .on_lease_claim(a_peer, local, source.clone(), 7, None, 0, 0, 0, 0, false)
+            .await;
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        a_node
+            .runtime
+            .mesh
+            .send(
+                b_peer,
+                MeshMessage::Input {
+                    source: source.clone(),
+                    epoch: 7,
+                    seq: 1,
+                    events: vec![
+                        key(30, 1),
+                        InputEvent {
+                            kind: 0,
+                            code: 0,
+                            value: 0,
+                        },
+                    ],
+                },
+            )
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tail_seen = 0usize;
+        while Instant::now() < deadline {
+            let applied = b_node
+                .runtime
+                .last_input
+                .get(&a_peer)
+                .is_some_and(|state| state.last == (7, 1));
+            if applied && tail_seen > 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, b_node.runtime.mesh_rx.recv()).await {
+                Ok(Some(event)) => {
+                    if matches!(
+                        &event,
+                        MeshEvent::InputTail {
+                            epoch: 7,
+                            network: event_network,
+                            ..
+                        } if event_network == &network
+                    ) {
+                        tail_seen = tail_seen.saturating_add(1);
+                    }
+                    b_node.runtime.on_mesh_event(event).await;
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            b_node
+                .runtime
+                .last_input
+                .get(&a_peer)
+                .map(|state| state.last),
+            Some((7, 1)),
+            "real mesh session input must apply through the runtime"
+        );
+        assert!(
+            tail_seen > 0,
+            "real mesh session must forward redundant tail events to the runtime"
         );
     }
 
