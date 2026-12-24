@@ -246,7 +246,7 @@ verification pending.
   clipboard transfer use in-memory native formats and `CF_HDROP` plus
   Zone.Identifier marking for files.
 - Clipboard-worker behavior with external Windows clipboard managers remains a
-  real-desktop validation boundary for the rebuilt v2 pipeline.
+  real-desktop validation boundary for clipboard synchronization.
 - **Explicitly unsupported:** isolation from other same-user programs, and
   claiming physical-hardware acceptance before those checks are recorded.
 - A disposable QEMU Windows 10 VM passed the unsigned development MSI

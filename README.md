@@ -61,7 +61,7 @@ still be operated and can hand input back through the edge it entered.
   return edge. Per-target leases, conflict modes, emergency watchdog, and a
   configurable edge-suppress shortcut keep multi-machine setups recoverable.
 - **Default-on clipboard sharing** — copied text, rich text, images, and files
-  synchronize over the shared v2 pipeline. Files and folders up to the
+  synchronize across devices. Files and folders up to the
   automatic threshold transfer after focus dwell; larger offers wait for an
   explicit receive action in the native notification, desktop UI, or
   `limina clipboard accept`. Clipboard sharing is disabled only with
