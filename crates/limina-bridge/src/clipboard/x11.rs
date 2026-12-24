@@ -183,7 +183,6 @@ impl OutboundIncr {
 }
 
 struct PendingLocal {
-    owner: Window,
     deadline: Instant,
     generation: u64,
 }
@@ -320,11 +319,10 @@ impl X11State {
             };
             let tx = self.capture_tx.clone();
             let generation = pending.generation;
-            let owner = pending.owner;
             let _ = thread::Builder::new()
                 .name("limina-x11-capture".to_owned())
                 .spawn(move || {
-                    let outcome = capture_selection(owner).unwrap_or(BackendInput::Ignored);
+                    let outcome = capture_selection().unwrap_or(BackendInput::Ignored);
                     let _ = tx.send(CaptureResult {
                         generation,
                         outcome,
@@ -399,7 +397,6 @@ impl X11State {
             return;
         }
         self.pending_local = Some(PendingLocal {
-            owner: event.owner,
             deadline: Instant::now() + DEBOUNCE,
             generation: self.generation,
         });
@@ -617,7 +614,7 @@ impl X11State {
     }
 }
 
-fn capture_selection(owner: Window) -> Option<BackendInput> {
+fn capture_selection() -> Option<BackendInput> {
     let (connection, _screen) = x11rb::connect(None).ok()?;
     let atoms = Atoms::load(&connection, true).ok()?;
     let window = connection.generate_id().ok()?;
@@ -641,7 +638,6 @@ fn capture_selection(owner: Window) -> Option<BackendInput> {
         &connection,
         &atoms,
         window,
-        owner,
         atoms.targets,
         MAX_TARGETS.saturating_mul(4).max(4096),
     )
@@ -685,7 +681,7 @@ fn capture_selection(owner: Window) -> Option<BackendInput> {
             ) else {
                 return Some(BackendInput::Ignored);
             };
-            match read_target(&connection, &atoms, window, owner, atom, MAX_IMAGE_READ) {
+            match read_target(&connection, &atoms, window, atom, MAX_IMAGE_READ) {
                 Ok(bytes) => BackendInput::Local(LocalCapture {
                     html: None,
                     plain: None,
@@ -703,15 +699,8 @@ fn capture_selection(owner: Window) -> Option<BackendInput> {
             else {
                 return Some(BackendInput::Ignored);
             };
-            let html = read_target(&connection, &atoms, window, owner, html_atom, MAX_TEXT_READ);
-            let plain = read_target(
-                &connection,
-                &atoms,
-                window,
-                owner,
-                plain_atom,
-                MAX_TEXT_READ,
-            );
+            let html = read_target(&connection, &atoms, window, html_atom, MAX_TEXT_READ);
+            let plain = read_target(&connection, &atoms, window, plain_atom, MAX_TEXT_READ);
             match (html, plain) {
                 (Ok(html), Ok(plain)) => BackendInput::Local(LocalCapture {
                     html: Some(html),
@@ -727,14 +716,7 @@ fn capture_selection(owner: Window) -> Option<BackendInput> {
             else {
                 return Some(BackendInput::Ignored);
             };
-            match read_target(
-                &connection,
-                &atoms,
-                window,
-                owner,
-                plain_atom,
-                MAX_TEXT_READ,
-            ) {
+            match read_target(&connection, &atoms, window, plain_atom, MAX_TEXT_READ) {
                 Ok(plain) => BackendInput::Local(LocalCapture {
                     html: None,
                     plain: Some(plain),
@@ -767,12 +749,17 @@ fn read_target(
     connection: &RustConnection,
     atoms: &Atoms,
     window: Window,
-    owner: Window,
     target: Atom,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     connection
-        .convert_selection(window, owner, target, atoms.capture_prop, CURRENT_TIME)
+        .convert_selection(
+            window,
+            atoms.clipboard,
+            target,
+            atoms.capture_prop,
+            CURRENT_TIME,
+        )
         .map_err(|err| err.to_string())?;
     connection.flush().map_err(|err| err.to_string())?;
     let notify = wait_selection_notify(connection, window, atoms, target, TARGET_TIMEOUT)?;
@@ -842,7 +829,8 @@ fn read_target(
         }
         Ok(out)
     } else {
-        if reply.format != 8 {
+        let expected_format = if target == atoms.targets { 32 } else { 8 };
+        if reply.format != expected_format {
             return Err("selection property has wrong format".to_owned());
         }
         if reply.value.is_empty() || reply.value.len() > max_bytes {

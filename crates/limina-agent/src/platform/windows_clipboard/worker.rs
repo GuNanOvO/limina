@@ -572,6 +572,7 @@ impl Worker {
             }
             ClipboardEvent::RemoteRevoke { revoke } => {
                 self.pending_announces.remove(&revoke.origin);
+                self.latest_remote_seqs.remove(&revoke.origin);
                 if let Some(inflight) = self.in_flight.remove(&revoke.offer_id) {
                     inflight.handle.abort();
                 }
