@@ -19,9 +19,11 @@
 //! `quinn` types stay inside this module; session and node code only see
 //! `PeerTransport`, `PeerSession`, and `LaneStream`.
 
+use std::collections::VecDeque;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use limina_proto::PeerId;
@@ -77,6 +79,17 @@ const MTU_UPPER_BOUND: u16 = 1452;
 const MAX_BIDI_STREAMS: u32 = 32;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(500);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(6);
+pub(crate) const LANE4_SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
+const LANE4_RTT_BASE_WINDOW: Duration = Duration::from_secs(60);
+const LANE4_RTT_CONGESTION_MS: f64 = 15.0;
+const LANE4_RTT_RECOVERY_MS: f64 = 7.5;
+const LANE4_MIN_LIMIT_BPS: f64 = 256.0 * 1024.0;
+const LANE4_REDUCE_COOLDOWN: Duration = Duration::from_millis(500);
+const LANE4_RECOVERY_STEP: Duration = Duration::from_millis(200);
+const LANE4_RECOVERY_GAIN: f64 = 0.05;
+const LANE4_RECOVERY_FLOOR_BPS: f64 = 64.0 * 1024.0;
+const LANE4_MEASURE_WINDOW: Duration = Duration::from_secs(1);
+pub(crate) const AUX_HEADER_LIMIT: usize = 16;
 
 /// Candidate listen ports for a default port: the default followed by
 /// `29384..=29390`, never including the discovery port.
@@ -166,7 +179,7 @@ fn domain(address: SocketAddr) -> socket2::Domain {
 
 fn bind_udp_socket_exact(address: SocketAddr) -> std::io::Result<(UdpSocket, u16)> {
     let socket = socket2::Socket::new(domain(address), socket2::Type::DGRAM, None)?;
-    if address.is_ipv6() {
+    if address.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
         socket.set_only_v6(false)?;
     }
     #[cfg(target_os = "windows")]
@@ -189,16 +202,17 @@ fn bind_quic_candidate(address: SocketAddr) -> std::io::Result<(UdpSocket, u16)>
         match bind_udp_socket_exact(address) {
             Ok(bound) => Ok(bound),
             Err(v6_error) => {
+                if !ipv4_fallback_allowed(&v6_error) {
+                    return Err(v6_error);
+                }
                 let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), address.port());
                 match bind_udp_socket_exact(v4) {
                     Ok(bound) => Ok(bound),
                     Err(v4_error) => {
                         if is_port_unavailable(&v4_error) {
                             Err(v4_error)
-                        } else if is_port_unavailable(&v6_error) {
-                            Err(v6_error)
                         } else {
-                            Err(v4_error)
+                            Err(v6_error)
                         }
                     }
                 }
@@ -207,6 +221,10 @@ fn bind_quic_candidate(address: SocketAddr) -> std::io::Result<(UdpSocket, u16)>
     } else {
         bind_udp_socket_exact(address)
     }
+}
+
+fn ipv4_fallback_allowed(error: &std::io::Error) -> bool {
+    !is_port_unavailable(error) && error.kind() != std::io::ErrorKind::PermissionDenied
 }
 
 /// Bind the server QUIC socket with the default port fallback policy.
@@ -243,6 +261,30 @@ fn transport_config() -> Result<Arc<TransportConfig>, MeshError> {
 
 fn connection_error(error: impl std::fmt::Display) -> MeshError {
     MeshError::Protocol(format!("QUIC: {error}"))
+}
+
+fn stream_read_error(error: quinn::ReadExactError) -> MeshError {
+    match error {
+        quinn::ReadExactError::FinishedEarly(bytes) => {
+            MeshError::Protocol(format!("QUIC stream ended early after {bytes} bytes"))
+        }
+        quinn::ReadExactError::ReadError(error) => stream_read_some_error(error),
+    }
+}
+
+fn stream_read_some_error(error: quinn::ReadError) -> MeshError {
+    match error {
+        quinn::ReadError::ConnectionLost(_) => MeshError::Io(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "QUIC connection closed",
+        )),
+        error @ (quinn::ReadError::Reset(_)
+        | quinn::ReadError::ClosedStream
+        | quinn::ReadError::IllegalOrderedRead
+        | quinn::ReadError::ZeroRttRejected) => {
+            MeshError::Protocol(format!("QUIC stream reset: {error}"))
+        }
+    }
 }
 
 fn validate_alpn(connection: &Connection) -> Result<(), MeshError> {
@@ -522,6 +564,17 @@ impl LaneStream {
     pub(crate) fn reset(&mut self, code: u32) {
         let _ = self.send.reset(VarInt::from_u32(code));
     }
+
+    pub(crate) fn abort(&mut self, code: u32) {
+        self.reset(code);
+        let _ = self.recv.stop(VarInt::from_u32(code));
+    }
+
+    pub(crate) fn set_priority(&mut self, kind: StreamKind) -> Result<(), MeshError> {
+        self.send
+            .set_priority(kind.priority())
+            .map_err(connection_error)
+    }
 }
 
 /// Outbound half of a bidirectional lane stream.
@@ -558,11 +611,11 @@ impl LaneReader {
     }
 
     pub(crate) async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, MeshError> {
-        self.recv.read(buf).await.map_err(connection_error)
+        self.recv.read(buf).await.map_err(stream_read_some_error)
     }
 
     pub(crate) async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), MeshError> {
-        self.recv.read_exact(buf).await.map_err(connection_error)
+        self.recv.read_exact(buf).await.map_err(stream_read_error)
     }
 
     pub(crate) fn stop(&mut self, code: u32) {
@@ -577,6 +630,7 @@ pub struct BulkStream {
     recv: Arc<tokio::sync::Mutex<LaneReader>>,
     _keepalive: Arc<Vec<tokio::sync::OwnedSemaphorePermit>>,
     capabilities: u64,
+    rate_limiter: Option<Arc<Lane4RateLimiter>>,
 }
 
 impl std::fmt::Debug for BulkStream {
@@ -590,6 +644,7 @@ impl BulkStream {
         stream: LaneStream,
         keepalive: Vec<tokio::sync::OwnedSemaphorePermit>,
         capabilities: u64,
+        rate_limiter: Option<Arc<Lane4RateLimiter>>,
     ) -> Self {
         let (send, recv) = stream.split();
         Self {
@@ -597,6 +652,7 @@ impl BulkStream {
             recv: Arc::new(tokio::sync::Mutex::new(recv)),
             _keepalive: Arc::new(keepalive),
             capabilities,
+            rate_limiter,
         }
     }
 
@@ -607,8 +663,19 @@ impl BulkStream {
 
     /// Write bytes into the stream send direction.
     pub async fn write_all(&self, bytes: &[u8]) -> Result<(), MeshError> {
-        let mut send = self.send.lock().await;
-        send.write_all(bytes).await
+        if let Some(limiter) = &self.rate_limiter {
+            limiter.acquire(bytes.len()).await?;
+        }
+        let result = {
+            let mut send = self.send.lock().await;
+            send.write_all(bytes).await
+        };
+        if result.is_ok()
+            && let Some(limiter) = &self.rate_limiter
+        {
+            limiter.record_sent(bytes.len());
+        }
+        result
     }
 
     /// Read up to `buf.len()` bytes, returning `None` at stream end.
@@ -663,7 +730,7 @@ async fn read_raw_frame(recv: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>,
     match recv.read_exact(&mut length_bytes).await {
         Ok(()) => {}
         Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(error) => return Err(connection_error(error)),
+        Err(error) => return Err(stream_read_error(error)),
     }
     let frame_len = u32::from_be_bytes(length_bytes) as usize;
     if !(4..=MAX_FRAME_BYTES - 4).contains(&frame_len) {
@@ -679,7 +746,7 @@ async fn read_raw_frame(recv: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>,
     let body = frame
         .get_mut(4..)
         .ok_or_else(|| MeshError::Protocol("incoming frame allocation body out of range".into()))?;
-    recv.read_exact(body).await.map_err(connection_error)?;
+    recv.read_exact(body).await.map_err(stream_read_error)?;
     Ok(Some(frame))
 }
 
@@ -687,6 +754,50 @@ pub(crate) struct AcceptedLane {
     pub(crate) kind: StreamKind,
     pub(crate) meta: Vec<u8>,
     pub(crate) stream: LaneStream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneHeaderError {
+    Protocol(&'static str),
+    Timeout,
+    Io,
+}
+
+pub(crate) async fn read_lane_header(
+    stream: &mut LaneStream,
+) -> Result<(StreamKind, Vec<u8>), LaneHeaderError> {
+    let header = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let mut header = [0u8; 4];
+        stream
+            .recv
+            .read_exact(&mut header)
+            .await
+            .map_err(|_| LaneHeaderError::Io)?;
+        let kind = StreamKind::from_byte(header[0]);
+        if header[1] != 0 || matches!(kind, StreamKind::Unknown(_)) {
+            return Err(LaneHeaderError::Protocol("invalid stream header"));
+        }
+        let meta_len = u16::from_be_bytes([header[2], header[3]]) as usize;
+        if meta_len > MAX_STREAM_META
+            || (matches!(kind, StreamKind::Input | StreamKind::Control) && meta_len != 0)
+        {
+            return Err(LaneHeaderError::Protocol("invalid stream metadata length"));
+        }
+        let mut meta = vec![0u8; meta_len];
+        if meta_len > 0 {
+            stream
+                .recv
+                .read_exact(&mut meta)
+                .await
+                .map_err(|_| LaneHeaderError::Io)?;
+        }
+        Ok((kind, meta))
+    })
+    .await;
+    match header {
+        Ok(result) => result,
+        Err(_) => Err(LaneHeaderError::Timeout),
+    }
 }
 
 /// Authenticated QUIC session wrapper. `quinn` types remain private to this
@@ -743,6 +854,10 @@ impl PeerSession {
         self.connection.remote_address()
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.connection.close_reason().is_some()
+    }
+
     pub(crate) async fn open_lane(
         &self,
         kind: StreamKind,
@@ -775,51 +890,35 @@ impl PeerSession {
         Ok(LaneStream { send, recv })
     }
 
-    pub(crate) async fn accept_lane(&self) -> Result<AcceptedLane, MeshError> {
-        let (mut send, mut recv) = self
+    pub(crate) async fn accept_lane_raw(&self) -> Result<LaneStream, MeshError> {
+        let (send, recv) = self
             .connection
             .accept_bi()
             .await
             .map_err(connection_error)?;
-        let header_result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            let mut header = [0u8; 4];
-            recv.read_exact(&mut header)
-                .await
-                .map_err(connection_error)?;
-            let kind = StreamKind::from_byte(header[0]);
-            if header[1] != 0 || matches!(kind, StreamKind::Unknown(_)) {
-                let _ = send.reset(VarInt::from_u32(CLOSE_PROTOCOL_VIOLATION));
-                return Err(MeshError::Protocol("invalid stream header".into()));
+        Ok(LaneStream { send, recv })
+    }
+
+    pub(crate) async fn accept_lane(&self) -> Result<AcceptedLane, MeshError> {
+        let mut stream = self.accept_lane_raw().await?;
+        match read_lane_header(&mut stream).await {
+            Ok((kind, meta)) => {
+                stream.set_priority(kind)?;
+                Ok(AcceptedLane { kind, meta, stream })
             }
-            let meta_len = u16::from_be_bytes([header[2], header[3]]) as usize;
-            if meta_len > MAX_STREAM_META
-                || (matches!(kind, StreamKind::Input | StreamKind::Control) && meta_len != 0)
-            {
-                let _ = send.reset(VarInt::from_u32(CLOSE_PROTOCOL_VIOLATION));
-                return Err(MeshError::Protocol("invalid stream metadata length".into()));
+            Err(LaneHeaderError::Protocol(message)) => {
+                stream.abort(CLOSE_PROTOCOL_VIOLATION);
+                Err(MeshError::Protocol(message.to_owned()))
             }
-            let mut meta = vec![0u8; meta_len];
-            if meta_len > 0 {
-                recv.read_exact(&mut meta).await.map_err(connection_error)?;
+            Err(LaneHeaderError::Timeout) => {
+                stream.abort(CLOSE_PROTOCOL_VIOLATION);
+                Err(MeshError::Protocol("stream header timed out".into()))
             }
-            Ok((kind, meta))
-        })
-        .await;
-        let (kind, meta) = match header_result {
-            Ok(result) => result?,
-            Err(_) => {
-                let _ = send.reset(VarInt::from_u32(CLOSE_PROTOCOL_VIOLATION));
-                let _ = recv.stop(VarInt::from_u32(CLOSE_PROTOCOL_VIOLATION));
-                return Err(MeshError::Protocol("stream header timed out".into()));
-            }
-        };
-        send.set_priority(kind.priority())
-            .map_err(connection_error)?;
-        Ok(AcceptedLane {
-            kind,
-            meta,
-            stream: LaneStream { send, recv },
-        })
+            Err(LaneHeaderError::Io) => Err(MeshError::Io(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "stream header read failed",
+            ))),
+        }
     }
 
     pub(crate) fn send_datagram(&self, payload: &[u8]) -> Result<(), MeshError> {
@@ -944,6 +1043,182 @@ impl LinkStatsSampler {
             loss_hint: self.last_loss,
             path_mtu: sample.path_mtu,
         }
+    }
+}
+
+#[derive(Debug)]
+struct Lane4RateState {
+    smoothed_rtt_ms: Option<f64>,
+    rtt_samples: VecDeque<(Instant, f64)>,
+    baseline_rtt_ms: f64,
+    limit_bps: Option<f64>,
+    last_reduce: Option<Instant>,
+    last_recovery: Option<Instant>,
+    observed_peak_bps: f64,
+    sent: VecDeque<(Instant, u64)>,
+    next_slot: Option<Instant>,
+}
+
+impl Lane4RateState {
+    fn new() -> Self {
+        Self {
+            smoothed_rtt_ms: None,
+            rtt_samples: VecDeque::new(),
+            baseline_rtt_ms: 0.0,
+            limit_bps: None,
+            last_reduce: None,
+            last_recovery: None,
+            observed_peak_bps: 0.0,
+            sent: VecDeque::new(),
+            next_slot: None,
+        }
+    }
+
+    fn prune_sent(&mut self, now: Instant) {
+        while let Some((at, _)) = self.sent.front()
+            && now.saturating_duration_since(*at) > LANE4_MEASURE_WINDOW
+        {
+            self.sent.pop_front();
+        }
+    }
+
+    fn measured_bps(&self) -> f64 {
+        let bytes: u64 = self.sent.iter().map(|(_, bytes)| *bytes).sum();
+        bytes as f64 / LANE4_MEASURE_WINDOW.as_secs_f64()
+    }
+
+    fn sample_rtt(&mut self, now: Instant, rtt_ms: f64) {
+        let rtt_ms = rtt_ms.max(0.0);
+        let smoothed = match self.smoothed_rtt_ms {
+            Some(previous) => previous * 0.75 + rtt_ms * 0.25,
+            None => rtt_ms,
+        };
+        self.smoothed_rtt_ms = Some(smoothed);
+        while let Some((at, _)) = self.rtt_samples.front()
+            && now.saturating_duration_since(*at) > LANE4_RTT_BASE_WINDOW
+        {
+            self.rtt_samples.pop_front();
+        }
+        self.rtt_samples.push_back((now, smoothed));
+        self.baseline_rtt_ms = self
+            .rtt_samples
+            .iter()
+            .map(|(_, value)| *value)
+            .fold(f64::INFINITY, f64::min);
+
+        self.prune_sent(now);
+        let measured = self.measured_bps();
+        if self.limit_bps.is_none() {
+            self.observed_peak_bps = self.observed_peak_bps.max(measured);
+        }
+        let active = !self.sent.is_empty();
+        let congested = smoothed > self.baseline_rtt_ms + LANE4_RTT_CONGESTION_MS;
+        let healthy = smoothed <= self.baseline_rtt_ms + LANE4_RTT_RECOVERY_MS;
+        if active
+            && congested
+            && self
+                .last_reduce
+                .is_none_or(|last| now.saturating_duration_since(last) >= LANE4_REDUCE_COOLDOWN)
+        {
+            let reference = self.limit_bps.unwrap_or(measured);
+            if reference > 0.0 {
+                let next = (reference / 2.0).max(LANE4_MIN_LIMIT_BPS);
+                if self.limit_bps.is_none() {
+                    self.observed_peak_bps = self.observed_peak_bps.max(measured);
+                }
+                self.limit_bps = Some(next);
+                self.next_slot = None;
+                self.last_reduce = Some(now);
+                self.last_recovery = None;
+            }
+        } else if healthy
+            && let Some(current) = self.limit_bps
+            && self
+                .last_recovery
+                .is_none_or(|last| now.saturating_duration_since(last) >= LANE4_RECOVERY_STEP)
+        {
+            let grown =
+                (current * (1.0 + LANE4_RECOVERY_GAIN)).max(current + LANE4_RECOVERY_FLOOR_BPS);
+            if self.observed_peak_bps > 0.0 && grown >= self.observed_peak_bps {
+                self.limit_bps = None;
+                self.next_slot = None;
+            } else {
+                self.limit_bps = Some(grown);
+            }
+            self.last_recovery = Some(now);
+        } else if !healthy {
+            self.last_recovery = None;
+        }
+    }
+
+    fn record_sent(&mut self, now: Instant, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.prune_sent(now);
+        self.sent
+            .push_back((now, u64::try_from(bytes).unwrap_or(u64::MAX)));
+    }
+
+    fn reserve(&mut self, now: Instant, bytes: usize) -> Duration {
+        let Some(limit_bps) = self.limit_bps else {
+            self.next_slot = None;
+            return Duration::ZERO;
+        };
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX) as f64;
+        let seconds = bytes / limit_bps.max(LANE4_MIN_LIMIT_BPS);
+        let duration = Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO);
+        let start = self.next_slot.map_or(now, |slot| slot.max(now));
+        self.next_slot = Some(start.checked_add(duration).unwrap_or(start));
+        start.saturating_duration_since(now)
+    }
+}
+
+pub(crate) struct Lane4RateLimiter {
+    session: PeerSession,
+    state: Mutex<Lane4RateState>,
+}
+
+impl Lane4RateLimiter {
+    pub(crate) fn new(session: PeerSession) -> Self {
+        Self {
+            session,
+            state: Mutex::new(Lane4RateState::new()),
+        }
+    }
+
+    pub(crate) fn sample_now(&self) {
+        let rtt_ms = self.session.path_sample().rtt.as_secs_f64() * 1000.0;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sample_rtt(Instant::now(), rtt_ms);
+    }
+
+    async fn acquire(&self, bytes: usize) -> Result<(), MeshError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let wait = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.reserve(Instant::now(), bytes)
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        Ok(())
+    }
+
+    fn record_sent(&self, bytes: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.record_sent(Instant::now(), bytes);
     }
 }
 
@@ -1141,6 +1416,84 @@ mod tests {
         )
         .expect("fallback succeeds");
         assert_eq!(bound.port, 29384);
+    }
+
+    #[test]
+    fn lane4_rate_state_halves_on_congestion_and_recovers_to_peak() {
+        let start = Instant::now();
+        let mut state = Lane4RateState::new();
+        state.sample_rtt(start, 20.0);
+        state.record_sent(start, 10_000_000);
+        state.sample_rtt(start + Duration::from_secs(1), 200.0);
+        let reduced = state.limit_bps.expect("congestion applies limit");
+        assert!(
+            (reduced - 5_000_000.0).abs() < 1.0,
+            "expected half of 10 MB/s, got {reduced}"
+        );
+        let first = state.reserve(start + Duration::from_secs(1), 1_000_000);
+        assert_eq!(first, Duration::ZERO, "first write may use the open slot");
+        let wait = state.reserve(start + Duration::from_secs(1), 1_000_000);
+        assert!(wait > Duration::ZERO, "rate limiter must pace writes");
+        let mut now = start + Duration::from_secs(1);
+        let mut previous = reduced;
+        let mut grew = false;
+        let mut uncapped = false;
+        for _ in 0..120 {
+            now += Duration::from_millis(200);
+            state.sample_rtt(now, 20.0);
+            match state.limit_bps {
+                Some(current) => {
+                    assert!(current >= previous, "recovery must not shrink the limit");
+                    if current > previous {
+                        grew = true;
+                        previous = current;
+                    }
+                }
+                None => {
+                    uncapped = true;
+                    break;
+                }
+            }
+        }
+        assert!(grew, "healthy samples must grow the limit");
+        assert!(uncapped, "healthy samples must recover to observed peak");
+    }
+
+    #[test]
+    fn lane4_rate_state_never_drops_below_floor() {
+        let start = Instant::now();
+        let mut state = Lane4RateState::new();
+        state.sample_rtt(start, 10.0);
+        let mut now = start;
+        for step in 0..8 {
+            now += Duration::from_secs(1);
+            state.record_sent(now - Duration::from_millis(100), 128 * 1024);
+            state.sample_rtt(now, 200.0);
+            if step >= 1 {
+                state.last_reduce = None;
+            }
+        }
+        assert!(
+            state
+                .limit_bps
+                .is_some_and(|limit| limit >= LANE4_MIN_LIMIT_BPS)
+        );
+    }
+
+    #[test]
+    fn ipv4_fallback_only_for_non_port_errors() {
+        assert!(ipv4_fallback_allowed(&std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "AF_INET6 unavailable"
+        )));
+        assert!(!ipv4_fallback_allowed(&std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "port busy"
+        )));
+        assert!(!ipv4_fallback_allowed(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "port denied"
+        )));
     }
 
     #[test]

@@ -24,24 +24,27 @@ use limina_config::{Identity, PeerStore};
 use limina_proto::wire as lw;
 use limina_proto::{InputBatch, InputEvent, LastPeerError, PeerErrorCode, PeerId};
 use limina_tls::TrustedPeerTable;
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 use crate::handle::{Command, DeferredCommands, MeshHandle};
 use crate::lwp;
 use crate::protocol::{MeshError, MeshEvent, MeshMessage};
 use crate::transport::{
-    CLOSE_DUPLICATE_REPLACED, CLOSE_NETWORK_MISMATCH, CLOSE_NORMAL, CLOSE_POLICY_DENIED,
-    CLOSE_PROTOCOL_VIOLATION, CLOSE_QUOTA_OR_SPACE, CLOSE_UNTRUSTED_OR_REMOVED,
-    CLOSE_USER_CANCELLED, CLOSE_VERSION_MISMATCH, LaneReader, LaneStream, LaneWriter, LinkStats,
-    PeerSession, PeerTransport, StreamKind,
+    AUX_HEADER_LIMIT, CLOSE_DUPLICATE_REPLACED, CLOSE_NETWORK_MISMATCH, CLOSE_NORMAL,
+    CLOSE_POLICY_DENIED, CLOSE_PROTOCOL_VIOLATION, CLOSE_QUOTA_OR_SPACE,
+    CLOSE_UNTRUSTED_OR_REMOVED, CLOSE_USER_CANCELLED, CLOSE_VERSION_MISMATCH,
+    LANE4_SAMPLE_INTERVAL, Lane4RateLimiter, LaneHeaderError, LaneReader, LaneStream, LaneWriter,
+    LinkStats, PeerSession, PeerTransport, StreamKind, read_lane_header,
 };
 
 const CONTROL_QUEUE: usize = 256;
 const BULK_QUEUE: usize = 4096;
 const INPUT_QUEUE: usize = 256;
 const COMMAND_QUEUE: usize = 1024;
-const MAX_AUX_STREAMS_PER_LANE: usize = 2;
+const MAX_LANE3_STREAMS_PER_PEER: usize = 8;
+const MAX_LANE4_STREAMS_PER_PEER: usize = 2;
 const MAX_GLOBAL_BULK_STREAMS: usize = 4;
+const POINTER_QUEUE: usize = 256;
 const MAX_INBOUND_HANDSHAKES: usize = 16;
 const MAX_PENDING_BULK_OPENS: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -110,6 +113,7 @@ struct SessionEntry {
     capabilities: lw::CapabilitySet,
     lane3_limit: Arc<Semaphore>,
     lane4_limit: Arc<Semaphore>,
+    lane4_rate_limiter: Arc<Lane4RateLimiter>,
 }
 
 impl SessionEntry {
@@ -125,12 +129,23 @@ struct SenderTail {
 }
 
 impl SenderTail {
-    fn push_key(&mut self, epoch: u64, seq: u64, events: &[InputEvent]) {
+    fn push_key(&mut self, epoch: u64, seq: u64, events: &[InputEvent]) -> bool {
         if self.epoch != Some(epoch) {
             self.epoch = Some(epoch);
             self.entries.clear();
         }
-        let _ = self.entries.push_if_eligible(seq, events);
+        self.entries.push_if_eligible(seq, events)
+    }
+
+    fn clear(&mut self) {
+        self.epoch = None;
+        self.entries.clear();
+    }
+
+    fn clear_if_epoch(&mut self, epoch: u64) {
+        if self.epoch == Some(epoch) {
+            self.clear();
+        }
     }
 
     fn acknowledge(&mut self, epoch: u64, seq: u64) {
@@ -387,9 +402,9 @@ enum InstallError {
 
 struct InstalledSession {
     id: u64,
-    replaced: bool,
     lane3_limit: Arc<Semaphore>,
     lane4_limit: Arc<Semaphore>,
+    lane4_rate_limiter: Arc<Lane4RateLimiter>,
 }
 
 async fn install_session(
@@ -410,8 +425,9 @@ async fn install_session(
         return Err(InstallError::Network);
     }
     let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
-    let lane3_limit = Arc::new(Semaphore::new(MAX_AUX_STREAMS_PER_LANE));
-    let lane4_limit = Arc::new(Semaphore::new(MAX_AUX_STREAMS_PER_LANE));
+    let lane3_limit = Arc::new(Semaphore::new(MAX_LANE3_STREAMS_PER_PEER));
+    let lane4_limit = Arc::new(Semaphore::new(MAX_LANE4_STREAMS_PER_PEER));
+    let lane4_rate_limiter = Arc::new(Lane4RateLimiter::new(session.clone()));
     let previous = {
         let mut guard = shared
             .sessions
@@ -440,11 +456,16 @@ async fn install_session(
                 capabilities: outcome.capabilities,
                 lane3_limit: lane3_limit.clone(),
                 lane4_limit: lane4_limit.clone(),
+                lane4_rate_limiter: lane4_rate_limiter.clone(),
             },
         );
         previous
     };
-    let was_replaced = previous.is_some();
+    shared
+        .handshake_backoff
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reset_peer(peer);
     if let Some(previous) = previous {
         previous.stop(StopCommand::abort(
             CLOSE_DUPLICATE_REPLACED,
@@ -491,9 +512,9 @@ async fn install_session(
         .await;
     Ok(InstalledSession {
         id,
-        replaced: was_replaced,
         lane3_limit,
         lane4_limit,
+        lane4_rate_limiter,
     })
 }
 
@@ -523,16 +544,16 @@ async fn reject_handshake(
     peer: PeerId,
     network: &str,
     events: &mpsc::Sender<MeshEvent>,
-    code: PeerErrorCode,
-    detail: &str,
+    action: (PeerErrorCode, &str, Option<String>),
 ) -> PeerErrorCode {
+    let (code, detail, peer_version) = action;
     if let Ok(frame) = session_reject_frame(code, detail) {
         let _ = control.write_raw_frame(&frame).await;
         let _ = control.finish();
         tokio::time::sleep(REJECT_FLUSH_DELAY).await;
     }
     session.close(close_code_for_error_code(code), detail);
-    emit_handshake_failure(events, Some(peer), network, code, None).await;
+    emit_handshake_failure(events, Some(peer), network, code, peer_version).await;
     code
 }
 
@@ -546,8 +567,7 @@ fn map_negotiation_error(error: lw::NegotiationError) -> PeerErrorCode {
 }
 
 fn decode_handshake_frame(raw: &[u8]) -> Result<lw::WireMessage, lw::WireReject> {
-    lw::decode_frame(lw::StreamKind::Control, 0, lw::GateState::PreAuth, raw)
-        .map(|decoded| decoded.message)
+    lw::decode_handshake_frame(raw).map(|decoded| decoded.message)
 }
 
 async fn read_control_frame_or_reject_datagram(
@@ -663,8 +683,11 @@ async fn client_handshake(
                     *peer,
                     network,
                     &shared.events,
-                    PeerErrorCode::VersionMismatch,
-                    "unsupported protocol major",
+                    (
+                        PeerErrorCode::VersionMismatch,
+                        "unsupported protocol major",
+                        None,
+                    ),
                 )
                 .await);
             }
@@ -705,21 +728,19 @@ async fn client_handshake(
         .await;
         return Err(PeerErrorCode::Protocol);
     };
-    if let Err(err) = remote_hello.validate() {
+    if let Err(err) = remote_hello.validate_structure() {
         tracing::warn!(%err, "server SessionHello invalid");
-        let code = if err == lw::WireReject::InvalidMessage("unsupported protocol major") {
-            PeerErrorCode::VersionMismatch
-        } else {
-            PeerErrorCode::Protocol
-        };
         return Err(reject_handshake(
             session,
             &mut control,
             *peer,
             network,
             &shared.events,
-            code,
-            "server SessionHello invalid",
+            (
+                PeerErrorCode::Protocol,
+                "server SessionHello invalid",
+                Some(remote_hello.app_version.clone()),
+            ),
         )
         .await);
     }
@@ -730,8 +751,11 @@ async fn client_handshake(
             *peer,
             network,
             &shared.events,
-            PeerErrorCode::NetworkMismatch,
-            "mesh network id mismatch",
+            (
+                PeerErrorCode::NetworkMismatch,
+                "mesh network id mismatch",
+                Some(remote_hello.app_version.clone()),
+            ),
         )
         .await);
     }
@@ -744,8 +768,11 @@ async fn client_handshake(
                 *peer,
                 network,
                 &shared.events,
-                map_negotiation_error(err),
-                "session negotiation failed",
+                (
+                    map_negotiation_error(err),
+                    "session negotiation failed",
+                    Some(remote_hello.app_version.clone()),
+                ),
             )
             .await);
         }
@@ -833,8 +860,11 @@ async fn server_handshake(
                     *peer,
                     network,
                     &shared.events,
-                    PeerErrorCode::VersionMismatch,
-                    "unsupported protocol major",
+                    (
+                        PeerErrorCode::VersionMismatch,
+                        "unsupported protocol major",
+                        None,
+                    ),
                 )
                 .await);
             }
@@ -862,21 +892,19 @@ async fn server_handshake(
         .await;
         return Err(PeerErrorCode::Protocol);
     };
-    if let Err(err) = remote_hello.validate() {
+    if let Err(err) = remote_hello.validate_structure() {
         tracing::warn!(%err, "client SessionHello invalid");
-        let code = if err == lw::WireReject::InvalidMessage("unsupported protocol major") {
-            PeerErrorCode::VersionMismatch
-        } else {
-            PeerErrorCode::Protocol
-        };
         return Err(reject_handshake(
             session,
             &mut control,
             *peer,
             network,
             &shared.events,
-            code,
-            "client SessionHello invalid",
+            (
+                PeerErrorCode::Protocol,
+                "client SessionHello invalid",
+                Some(remote_hello.app_version.clone()),
+            ),
         )
         .await);
     }
@@ -887,8 +915,11 @@ async fn server_handshake(
             *peer,
             network,
             &shared.events,
-            PeerErrorCode::NetworkMismatch,
-            "mesh network id mismatch",
+            (
+                PeerErrorCode::NetworkMismatch,
+                "mesh network id mismatch",
+                Some(remote_hello.app_version.clone()),
+            ),
         )
         .await);
     }
@@ -901,8 +932,11 @@ async fn server_handshake(
                 *peer,
                 network,
                 &shared.events,
-                map_negotiation_error(err),
-                "session negotiation failed",
+                (
+                    map_negotiation_error(err),
+                    "session negotiation failed",
+                    Some(remote_hello.app_version.clone()),
+                ),
             )
             .await);
         }
@@ -1114,9 +1148,7 @@ struct ReaderCtx {
     network: Arc<str>,
     generation: u64,
     capabilities: lw::CapabilitySet,
-    reorder: Arc<Mutex<lw::DiscreteReorderBuffer>>,
     tail: Arc<Mutex<SenderTail>>,
-    allow_initial_baseline: bool,
 }
 
 async fn run_connection_tasks(
@@ -1129,9 +1161,9 @@ async fn run_connection_tasks(
 ) {
     let InstalledSession {
         id,
-        replaced,
         lane3_limit,
         lane4_limit,
+        lane4_rate_limiter,
     } = installed;
     let HandshakeOutcome {
         control,
@@ -1150,36 +1182,41 @@ async fn run_connection_tasks(
         stop_rx,
         ..
     } = channels;
-    let reorder = Arc::new(Mutex::new(lw::DiscreteReorderBuffer::new()));
     let reader_ctx = Arc::new(ReaderCtx {
         shared: shared.clone(),
         peer,
         network: network_arc.clone(),
         generation: id,
         capabilities,
-        reorder,
         tail: tail.clone(),
-        allow_initial_baseline: replaced,
     });
     let (lane1_writer, lane1_reader) = input.split();
     let (lane2_writer, lane2_reader) = control.split();
-    let mut reliable_task = tokio::spawn(run_reliable_writer(
+    let (reliable_drained_tx, reliable_drained_rx) = oneshot::channel();
+    let (control_drained_tx, control_drained_rx) = oneshot::channel();
+    let reliable_task = tokio::spawn(run_reliable_writer(
         session.clone(),
         lane1_writer,
         reliable_rx,
         stop_rx.clone(),
-        capabilities,
-        tail,
-        pointer_seq,
+        ReliableWriterContext {
+            capabilities,
+            tail,
+            pointer_seq,
+        },
+        reliable_drained_tx,
     ));
-    let mut control_task = tokio::spawn(run_control_writer(
+    let control_task = tokio::spawn(run_control_writer(
         session.clone(),
         lane2_writer,
         control_rx,
         bulk_rx,
         stop_rx.clone(),
-        shared.clipboard_epoch.clone(),
-        capabilities,
+        ControlWriterContext {
+            clipboard_epoch: shared.clipboard_epoch.clone(),
+            capabilities,
+        },
+        control_drained_tx,
     ));
     let lane1_task = tokio::spawn(run_lane_reader(
         StreamKind::Input,
@@ -1206,7 +1243,11 @@ async fn run_connection_tasks(
         id,
         stop_rx.clone(),
     ));
-    let aux_ctx = AuxCtx {
+    let lane4_sampler_task = tokio::spawn(run_lane4_rate_sampler(
+        Arc::clone(&lane4_rate_limiter),
+        stop_rx.clone(),
+    ));
+    let aux_ctx = Arc::new(AuxCtx {
         shared: shared.clone(),
         session: session.clone(),
         peer,
@@ -1215,7 +1256,8 @@ async fn run_connection_tasks(
         capabilities,
         lane3_peer_limit: lane3_limit,
         lane4_peer_limit: lane4_limit,
-    };
+        lane4_rate_limiter,
+    });
     let aux_task = tokio::spawn(run_aux_accept(aux_ctx, stop_rx.clone()));
 
     let mut stop_main = stop_rx;
@@ -1235,10 +1277,11 @@ async fn run_connection_tasks(
         lane2_task.abort();
         datagram_task.abort();
         stats_task.abort();
+        lane4_sampler_task.abort();
         aux_task.abort();
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
-            let _ = (&mut reliable_task).await;
-            let _ = (&mut control_task).await;
+            let _ = reliable_drained_rx.await;
+            let _ = control_drained_rx.await;
         })
         .await;
         tokio::time::sleep(DRAIN_FLUSH_DELAY).await;
@@ -1257,6 +1300,7 @@ async fn run_connection_tasks(
     lane2_task.abort();
     datagram_task.abort();
     stats_task.abort();
+    lane4_sampler_task.abort();
     aux_task.abort();
     let removed = {
         let mut guard = shared
@@ -1297,100 +1341,28 @@ async fn run_lane_reader(
         match reader.read_raw_frame().await {
             Ok(Some(raw)) => {
                 if let Err(code) = process_stream_frame(wire_lane, &raw, &ctx).await {
-                    session.close(code, "protocol violation");
+                    if !session.is_closed() {
+                        session.close(code, "protocol violation");
+                    }
                     return;
                 }
             }
-            Ok(None) => return,
+            Ok(None) => {
+                tracing::warn!(?kind, peer = %lwp::peer_hex(ctx.peer), "lane stream ended unexpectedly");
+                if !session.is_closed() {
+                    session.close(CLOSE_PROTOCOL_VIOLATION, "lane stream ended unexpectedly");
+                }
+                return;
+            }
             Err(MeshError::Protocol(err)) => {
                 tracing::warn!(%err, "lane frame framing/protocol violation");
-                session.close(CLOSE_PROTOCOL_VIOLATION, "lane protocol violation");
+                if !session.is_closed() {
+                    session.close(CLOSE_PROTOCOL_VIOLATION, "lane protocol violation");
+                }
                 return;
             }
             Err(_) => return,
         }
-    }
-}
-
-fn feed_lane1(
-    reorder: &Arc<Mutex<lw::DiscreteReorderBuffer>>,
-    allow_baseline: bool,
-    epoch: u64,
-    seq: u64,
-    events: Vec<InputEvent>,
-) -> Vec<(u64, Vec<InputEvent>)> {
-    let mut guard = reorder
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match guard.active_epoch() {
-        None => {
-            if allow_baseline {
-                if let Err(err) = guard.start_epoch_at(epoch, seq) {
-                    tracing::warn!(%err, "Lane 1 input baseline rejected");
-                    return Vec::new();
-                }
-            } else {
-                guard.start_epoch(epoch);
-            }
-        }
-        Some(active) if epoch < active => return Vec::new(),
-        Some(active) if epoch > active => guard.start_epoch(epoch),
-        Some(_) => {}
-    }
-    if let Err(err) = guard.receive_lane1(epoch, seq, events) {
-        tracing::warn!(%err, "Lane 1 input rejected by reorder buffer");
-        return Vec::new();
-    }
-    drain_reorder(&mut guard)
-}
-
-fn feed_tail(
-    reorder: &Arc<Mutex<lw::DiscreteReorderBuffer>>,
-    epoch: u64,
-    entries: &[lw::DiscreteTailEntry],
-) -> Vec<(u64, Vec<InputEvent>)> {
-    if entries.is_empty() {
-        return Vec::new();
-    }
-    let mut guard = reorder
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.active_epoch() != Some(epoch) {
-        return Vec::new();
-    }
-    if let Err(err) = guard.receive_tail(epoch, entries) {
-        tracing::debug!(%err, "Lane 0 redundant tail rejected by reorder buffer");
-        return Vec::new();
-    }
-    drain_reorder(&mut guard)
-}
-
-fn drain_reorder(guard: &mut lw::DiscreteReorderBuffer) -> Vec<(u64, Vec<InputEvent>)> {
-    let mut emitted = Vec::new();
-    let _ = guard.drain_ready(|seq, events| {
-        emitted.push((seq, events.to_vec()));
-        true
-    });
-    emitted
-}
-
-async fn emit_input_frames(ctx: &ReaderCtx, epoch: u64, frames: Vec<(u64, Vec<InputEvent>)>) {
-    for (seq, events) in frames {
-        let _ = ctx
-            .shared
-            .events
-            .send(MeshEvent::Message {
-                peer: ctx.peer,
-                network: ctx.network.to_string(),
-                message: MeshMessage::Input {
-                    source: lwp::peer_hex(ctx.peer),
-                    epoch,
-                    seq,
-                    events,
-                },
-                generation: ctx.generation,
-            })
-            .await;
     }
 }
 
@@ -1424,15 +1396,16 @@ async fn process_stream_frame(
     })?;
     match decoded.message {
         lw::WireMessage::InputDiscrete(input) => {
-            let epoch = input.epoch;
-            let frames = feed_lane1(
-                &ctx.reorder,
-                ctx.allow_initial_baseline,
-                input.epoch,
-                input.seq,
-                input.events,
-            );
-            emit_input_frames(ctx, epoch, frames).await;
+            let message = lwp::wire_to_mesh(
+                lw::WireMessage::InputDiscrete(input),
+                ctx.peer,
+                &ctx.network,
+            )
+            .map_err(|err| {
+                tracing::warn!(%err, "Input conversion failed");
+                CLOSE_PROTOCOL_VIOLATION
+            })?;
+            emit_mesh_message(ctx, message).await;
         }
         lw::WireMessage::InputApplied(applied) => {
             if let Ok(mut tail) = ctx.tail.lock() {
@@ -1479,6 +1452,13 @@ async fn process_stream_frame(
                 tracing::warn!(%err, "LWP message conversion failed");
                 CLOSE_PROTOCOL_VIOLATION
             })?;
+            if let MeshMessage::LeaseRelease { epoch, .. }
+            | MeshMessage::LeaseReturn { epoch, .. }
+            | MeshMessage::LeaseHandoff { epoch, .. } = &message
+                && let Ok(mut tail) = ctx.tail.lock()
+            {
+                tail.clear_if_epoch(*epoch);
+            }
             emit_mesh_message(ctx, message).await;
         }
     }
@@ -1524,9 +1504,19 @@ async fn process_datagram(datagram: &[u8], ctx: &ReaderCtx) -> Result<(), u32> {
             let epoch = pointer.lease_epoch;
             if ctx.capabilities.contains(lw::CAP_KEY_REDUNDANT_TAIL) && pointer.tail_count > 0 {
                 let count = usize::from(pointer.tail_count);
-                let entries = pointer.tail.get(..count).unwrap_or(&[]);
-                let frames = feed_tail(&ctx.reorder, pointer.lease_epoch, entries);
-                emit_input_frames(ctx, epoch, frames).await;
+                if let Some(entries) = pointer.tail.get(..count) {
+                    let _ = ctx
+                        .shared
+                        .events
+                        .send(MeshEvent::InputTail {
+                            peer: ctx.peer,
+                            network: ctx.network.to_string(),
+                            epoch: pointer.lease_epoch,
+                            entries: entries.to_vec(),
+                            generation: ctx.generation,
+                        })
+                        .await;
+                }
             }
             if pointer.has_motion || pointer.dx != 0 || pointer.dy != 0 {
                 let events = lwp::pointer_events(pointer.dx, pointer.dy);
@@ -1576,11 +1566,16 @@ async fn send_pointer_tail(
     let Ok(datagram) = lwp::pointer_datagram(&batch, entries) else {
         return;
     };
-    let Ok(bytes) = lw::encode_pointer_datagram(&datagram) else {
-        return;
-    };
-    if let Err(err) = session.send_datagram(&bytes) {
-        tracing::debug!(%err, "redundant Lane 0 tail datagram failed");
+    let mut encoded = [0u8; lw::POINTER_DATAGRAM_MAX_BYTES];
+    match datagram.encode_into(&mut encoded) {
+        Ok(len) => {
+            if let Some(bytes) = encoded.get(..len)
+                && let Err(err) = session.send_datagram(bytes)
+            {
+                tracing::debug!(%err, "redundant Lane 0 tail datagram failed");
+            }
+        }
+        Err(err) => tracing::warn!(%err, "redundant Lane 0 tail encode failed"),
     }
 }
 
@@ -1592,6 +1587,18 @@ async fn write_reliable_message(
     tail: &Arc<Mutex<SenderTail>>,
     pointer_seq: &Arc<AtomicU64>,
 ) -> Result<(), MeshError> {
+    let clears_tail = matches!(
+        message,
+        MeshMessage::LeaseRelease { .. }
+            | MeshMessage::LeaseReturn { .. }
+            | MeshMessage::LeaseHandoff { .. }
+    );
+    if clears_tail {
+        let mut guard = tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
     let (lane, frame) = lwp::encode_message_frame(message).map_err(MeshError::Protocol)?;
     if lane != lw::StreamKind::Input {
         return Err(MeshError::Protocol(
@@ -1609,7 +1616,9 @@ async fn write_reliable_message(
             let mut guard = tail
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.push_key(epoch_wire, *seq, events);
+            if !guard.push_key(epoch_wire, *seq, events) {
+                return Ok(());
+            }
             guard.entries_for(epoch_wire).to_vec()
         };
         if !entries.is_empty() {
@@ -1642,14 +1651,24 @@ async fn write_reliable_message(
     Ok(())
 }
 
+struct ReliableWriterContext {
+    capabilities: lw::CapabilitySet,
+    tail: Arc<Mutex<SenderTail>>,
+    pointer_seq: Arc<AtomicU64>,
+}
+
+struct ControlWriterContext {
+    clipboard_epoch: Arc<AtomicU64>,
+    capabilities: lw::CapabilitySet,
+}
+
 async fn run_reliable_writer(
     session: PeerSession,
     mut writer: LaneWriter,
     mut rx: mpsc::Receiver<MeshMessage>,
     mut stop: watch::Receiver<StopCommand>,
-    capabilities: lw::CapabilitySet,
-    tail: Arc<Mutex<SenderTail>>,
-    pointer_seq: Arc<AtomicU64>,
+    ctx: ReliableWriterContext,
+    drained: oneshot::Sender<()>,
 ) {
     loop {
         let mode = stop.borrow().mode;
@@ -1660,18 +1679,21 @@ async fn run_reliable_writer(
                         &session,
                         &mut writer,
                         &message,
-                        capabilities,
-                        &tail,
-                        &pointer_seq,
+                        ctx.capabilities,
+                        &ctx.tail,
+                        &ctx.pointer_seq,
                     )
                     .await
                     {
                         tracing::warn!(%err, "reliable lane write failed");
-                        session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 1 write failed");
+                        if !session.is_closed() {
+                            session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 1 write failed");
+                        }
                         return;
                     }
                 }
-                let _ = writer.finish();
+                let _ = drained.send(());
+                let _ = session.closed().await;
             }
             return;
         }
@@ -1686,18 +1708,21 @@ async fn run_reliable_writer(
                 let Some(message) = message else {
                     return;
                 };
-                if let Err(err) = write_reliable_message(
-                    &session,
-                    &mut writer,
-                    &message,
-                    capabilities,
-                    &tail,
-                    &pointer_seq,
-                )
-                .await
+                if let Err(err) =
+                    write_reliable_message(
+                        &session,
+                        &mut writer,
+                        &message,
+                        ctx.capabilities,
+                        &ctx.tail,
+                        &ctx.pointer_seq,
+                    )
+                    .await
                 {
                     tracing::warn!(%err, "reliable lane write failed");
-                    session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 1 write failed");
+                    if !session.is_closed() {
+                        session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 1 write failed");
+                    }
                     return;
                 }
             }
@@ -1735,33 +1760,39 @@ async fn run_control_writer(
     mut control_rx: mpsc::Receiver<MeshMessage>,
     mut bulk_rx: mpsc::Receiver<(u64, MeshMessage)>,
     mut stop: watch::Receiver<StopCommand>,
-    clipboard_epoch: Arc<AtomicU64>,
-    capabilities: lw::CapabilitySet,
+    ctx: ControlWriterContext,
+    drained: oneshot::Sender<()>,
 ) {
+    let mut bulk_open = true;
     loop {
         let mode = stop.borrow().mode;
         if mode != StopMode::Run {
             if mode == StopMode::Drain {
                 while let Ok(message) = control_rx.try_recv() {
                     if let Err(err) =
-                        write_control_message(&mut writer, &message, capabilities).await
+                        write_control_message(&mut writer, &message, ctx.capabilities).await
                     {
                         tracing::warn!(%err, "control lane write failed");
-                        session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 2 write failed");
+                        if !session.is_closed() {
+                            session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 2 write failed");
+                        }
                         return;
                     }
                 }
                 while let Ok((tag, message)) = bulk_rx.try_recv() {
-                    if tag == clipboard_epoch.load(Ordering::SeqCst)
+                    if tag == ctx.clipboard_epoch.load(Ordering::SeqCst)
                         && let Err(err) =
-                            write_control_message(&mut writer, &message, capabilities).await
+                            write_control_message(&mut writer, &message, ctx.capabilities).await
                     {
                         tracing::warn!(%err, "control lane write failed");
-                        session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 2 write failed");
+                        if !session.is_closed() {
+                            session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 2 write failed");
+                        }
                         return;
                     }
                 }
-                let _ = writer.finish();
+                let _ = drained.send(());
+                let _ = session.closed().await;
             }
             return;
         }
@@ -1776,22 +1807,31 @@ async fn run_control_writer(
                 let Some(message) = message else {
                     return;
                 };
-                if let Err(err) = write_control_message(&mut writer, &message, capabilities).await {
+                if let Err(err) =
+                    write_control_message(&mut writer, &message, ctx.capabilities).await
+                {
                     tracing::warn!(%err, "control lane write failed");
-                    session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 2 write failed");
+                    if !session.is_closed() {
+                        session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 2 write failed");
+                    }
                     return;
                 }
             }
-            bulk = bulk_rx.recv() => {
+            bulk = bulk_rx.recv(), if bulk_open => {
                 let Some((tag, message)) = bulk else {
+                    bulk_open = false;
                     continue;
                 };
-                if tag != clipboard_epoch.load(Ordering::SeqCst) {
+                if tag != ctx.clipboard_epoch.load(Ordering::SeqCst) {
                     continue;
                 }
-                if let Err(err) = write_control_message(&mut writer, &message, capabilities).await {
+                if let Err(err) =
+                    write_control_message(&mut writer, &message, ctx.capabilities).await
+                {
                     tracing::warn!(%err, "control lane write failed");
-                    session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 2 write failed");
+                    if !session.is_closed() {
+                        session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 2 write failed");
+                    }
                     return;
                 }
             }
@@ -1852,6 +1892,7 @@ async fn run_stats(
     }
 }
 
+#[derive(Clone)]
 struct AuxCtx {
     shared: Arc<Shared>,
     session: PeerSession,
@@ -1861,145 +1902,193 @@ struct AuxCtx {
     capabilities: lw::CapabilitySet,
     lane3_peer_limit: Arc<Semaphore>,
     lane4_peer_limit: Arc<Semaphore>,
+    lane4_rate_limiter: Arc<Lane4RateLimiter>,
 }
 
-async fn run_aux_accept(ctx: AuxCtx, mut stop: watch::Receiver<StopCommand>) {
+async fn run_aux_accept(ctx: Arc<AuxCtx>, mut stop: watch::Receiver<StopCommand>) {
+    let headers = Arc::new(Semaphore::new(AUX_HEADER_LIMIT));
     loop {
         let mode = stop.borrow().mode;
         if mode != StopMode::Run {
             return;
         }
-        let accepted = tokio::select! {
+        let raw = tokio::select! {
             changed = stop.changed() => {
                 if changed.is_err() {
                     return;
                 }
                 continue;
             }
-            lane = ctx.session.accept_lane() => lane,
+            lane = ctx.session.accept_lane_raw() => lane,
         };
-        let mut accepted = match accepted {
-            Ok(accepted) => accepted,
-            Err(MeshError::Protocol(err)) => {
-                tracing::warn!(%err, "auxiliary lane header protocol violation");
-                ctx.session
-                    .close(CLOSE_PROTOCOL_VIOLATION, "invalid auxiliary lane header");
-                return;
-            }
+        let mut stream = match raw {
+            Ok(stream) => stream,
             Err(_) => return,
         };
-        match accepted.kind {
-            StreamKind::Input | StreamKind::Control | StreamKind::Unknown(_) => {
-                tracing::warn!(
-                    peer = %lwp::peer_hex(ctx.peer),
-                    kind = %accepted.kind.to_byte(),
-                    "duplicate or unknown lane opened"
-                );
-                ctx.session
-                    .close(CLOSE_PROTOCOL_VIOLATION, "duplicate or unknown lane");
+        let Ok(header_permit) = headers.clone().try_acquire_owned() else {
+            stream.abort(CLOSE_QUOTA_OR_SPACE);
+            continue;
+        };
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let _header_permit = header_permit;
+            let (kind, meta) = match read_lane_header(&mut stream).await {
+                Ok(header) => header,
+                Err(LaneHeaderError::Protocol(message)) => {
+                    tracing::warn!(peer = %lwp::peer_hex(ctx.peer), %message, "invalid auxiliary lane header");
+                    stream.abort(CLOSE_PROTOCOL_VIOLATION);
+                    return;
+                }
+                Err(LaneHeaderError::Timeout) => {
+                    tracing::warn!(peer = %lwp::peer_hex(ctx.peer), "auxiliary lane header timed out");
+                    stream.abort(CLOSE_PROTOCOL_VIOLATION);
+                    return;
+                }
+                Err(LaneHeaderError::Io) => return,
+            };
+            if let Err(err) = stream.set_priority(kind) {
+                tracing::warn!(peer = %lwp::peer_hex(ctx.peer), %err, "auxiliary lane priority failed");
+                stream.abort(CLOSE_PROTOCOL_VIOLATION);
                 return;
             }
-            StreamKind::Lane3 => {
-                let header = match lw::ClipboardFetchHeader::decode_meta(&accepted.meta) {
-                    Ok(header) => header,
-                    Err(err) => {
-                        tracing::warn!(%err, "invalid Lane 3 metadata");
+            match kind {
+                StreamKind::Input | StreamKind::Control => {
+                    tracing::warn!(
+                        peer = %lwp::peer_hex(ctx.peer),
+                        kind = %kind.to_byte(),
+                        "duplicate lane opened"
+                    );
+                    stream.abort(CLOSE_PROTOCOL_VIOLATION);
+                    if !ctx.session.is_closed() {
                         ctx.session
-                            .close(CLOSE_PROTOCOL_VIOLATION, "invalid Lane 3 metadata");
+                            .close(CLOSE_PROTOCOL_VIOLATION, "duplicate lane");
+                    }
+                }
+                StreamKind::Unknown(_) => stream.abort(CLOSE_PROTOCOL_VIOLATION),
+                StreamKind::Lane3 => {
+                    let header = match lw::ClipboardFetchHeader::decode_meta(&meta) {
+                        Ok(header) => header,
+                        Err(err) => {
+                            tracing::warn!(%err, "invalid Lane 3 metadata");
+                            stream.abort(CLOSE_PROTOCOL_VIOLATION);
+                            return;
+                        }
+                    };
+                    let Ok(permit) = ctx.lane3_peer_limit.clone().try_acquire_owned() else {
+                        stream.abort(CLOSE_QUOTA_OR_SPACE);
+                        return;
+                    };
+                    if !ctx.capabilities.contains(lw::CAP_CLIPBOARD_LAZY_V1) {
+                        let reply = lw::ClipboardFetchReply::Rejected {
+                            code: lw::ClipboardRejectCode::PolicyDenied,
+                            detail: "clipboard streams are not supported by this protocol version"
+                                .to_owned(),
+                        };
+                        let Ok(bytes) = lw::encode_clipboard_reply(&reply, &header) else {
+                            stream.abort(CLOSE_POLICY_DENIED);
+                            return;
+                        };
+                        tokio::spawn(answer_policy_denied(stream, bytes, permit));
                         return;
                     }
-                };
-                let Ok(permit) = ctx.lane3_peer_limit.clone().try_acquire_owned() else {
-                    accepted.stream.reset(CLOSE_QUOTA_OR_SPACE);
-                    continue;
-                };
-                if !ctx.capabilities.contains(lw::CAP_CLIPBOARD_LAZY_V1) {
-                    let reply = lw::ClipboardFetchReply::Rejected {
-                        code: lw::ClipboardRejectCode::PolicyDenied,
-                        detail: "clipboard streams are not supported by this protocol version"
-                            .to_owned(),
-                    };
-                    let Ok(bytes) = lw::encode_clipboard_reply(&reply, &header) else {
-                        accepted.stream.reset(CLOSE_POLICY_DENIED);
-                        continue;
-                    };
-                    tokio::spawn(answer_policy_denied(accepted.stream, bytes, permit));
-                    continue;
-                }
-                let stream = crate::transport::BulkStream::from_lane(
-                    accepted.stream,
-                    vec![permit],
-                    ctx.capabilities.bits(),
-                );
-                let _ = ctx
-                    .shared
-                    .events
-                    .send(MeshEvent::IncomingBulk {
-                        peer: ctx.peer,
-                        network: ctx.network.to_string(),
-                        generation: ctx.generation,
-                        lane: 3,
-                        offer_id: header.offer_id,
-                        meta: accepted.meta,
+                    let stream = crate::transport::BulkStream::from_lane(
                         stream,
-                    })
-                    .await;
-            }
-            StreamKind::Lane4 => {
-                let header = match lw::BulkFetchHeader::decode_meta(&accepted.meta) {
-                    Ok(header) => header,
-                    Err(err) => {
-                        tracing::warn!(%err, "invalid Lane 4 metadata");
-                        ctx.session
-                            .close(CLOSE_PROTOCOL_VIOLATION, "invalid Lane 4 metadata");
+                        vec![permit],
+                        ctx.capabilities.bits(),
+                        None,
+                    );
+                    let _ = ctx
+                        .shared
+                        .events
+                        .send(MeshEvent::IncomingBulk {
+                            peer: ctx.peer,
+                            network: ctx.network.to_string(),
+                            generation: ctx.generation,
+                            lane: 3,
+                            offer_id: header.offer_id,
+                            meta,
+                            stream,
+                        })
+                        .await;
+                }
+                StreamKind::Lane4 => {
+                    let header = match lw::BulkFetchHeader::decode_meta(&meta) {
+                        Ok(header) => header,
+                        Err(err) => {
+                            tracing::warn!(%err, "invalid Lane 4 metadata");
+                            stream.abort(CLOSE_PROTOCOL_VIOLATION);
+                            return;
+                        }
+                    };
+                    let Ok(peer_permit) = ctx.lane4_peer_limit.clone().try_acquire_owned() else {
+                        stream.abort(CLOSE_QUOTA_OR_SPACE);
+                        return;
+                    };
+                    let Ok(global_permit) =
+                        ctx.shared.lane4_global_limit.clone().try_acquire_owned()
+                    else {
+                        stream.abort(CLOSE_QUOTA_OR_SPACE);
+                        return;
+                    };
+                    if !ctx.capabilities.contains(lw::CAP_FILES_BULK_V1) {
+                        let reply = lw::BulkFetchReply::Rejected {
+                            code: lw::BulkRejectCode::PolicyDenied,
+                            detail: "bulk file streams are not supported by this protocol version"
+                                .to_owned(),
+                        };
+                        let Ok(bytes) = lw::encode_bulk_reply(&reply, &header) else {
+                            stream.abort(CLOSE_POLICY_DENIED);
+                            return;
+                        };
+                        tokio::spawn(answer_policy_denied(
+                            stream,
+                            bytes,
+                            (peer_permit, global_permit),
+                        ));
                         return;
                     }
-                };
-                let Ok(peer_permit) = ctx.lane4_peer_limit.clone().try_acquire_owned() else {
-                    accepted.stream.reset(CLOSE_QUOTA_OR_SPACE);
-                    continue;
-                };
-                let Ok(global_permit) = ctx.shared.lane4_global_limit.clone().try_acquire_owned()
-                else {
-                    accepted.stream.reset(CLOSE_QUOTA_OR_SPACE);
-                    continue;
-                };
-                if !ctx.capabilities.contains(lw::CAP_FILES_BULK_V1) {
-                    let reply = lw::BulkFetchReply::Rejected {
-                        code: lw::BulkRejectCode::PolicyDenied,
-                        detail: "bulk file streams are not supported by this protocol version"
-                            .to_owned(),
-                    };
-                    let Ok(bytes) = lw::encode_bulk_reply(&reply, &header) else {
-                        accepted.stream.reset(CLOSE_POLICY_DENIED);
-                        continue;
-                    };
-                    tokio::spawn(answer_policy_denied(
-                        accepted.stream,
-                        bytes,
-                        (peer_permit, global_permit),
-                    ));
-                    continue;
-                }
-                let stream = crate::transport::BulkStream::from_lane(
-                    accepted.stream,
-                    vec![peer_permit, global_permit],
-                    ctx.capabilities.bits(),
-                );
-                let _ = ctx
-                    .shared
-                    .events
-                    .send(MeshEvent::IncomingBulk {
-                        peer: ctx.peer,
-                        network: ctx.network.to_string(),
-                        generation: ctx.generation,
-                        lane: 4,
-                        offer_id: header.offer_id,
-                        meta: accepted.meta,
+                    let stream = crate::transport::BulkStream::from_lane(
                         stream,
-                    })
-                    .await;
+                        vec![peer_permit, global_permit],
+                        ctx.capabilities.bits(),
+                        Some(Arc::clone(&ctx.lane4_rate_limiter)),
+                    );
+                    let _ = ctx
+                        .shared
+                        .events
+                        .send(MeshEvent::IncomingBulk {
+                            peer: ctx.peer,
+                            network: ctx.network.to_string(),
+                            generation: ctx.generation,
+                            lane: 4,
+                            offer_id: header.offer_id,
+                            meta,
+                            stream,
+                        })
+                        .await;
+                }
             }
+        });
+    }
+}
+
+async fn run_lane4_rate_sampler(
+    limiter: Arc<Lane4RateLimiter>,
+    mut stop: watch::Receiver<StopCommand>,
+) {
+    let mut interval = tokio::time::interval(LANE4_SAMPLE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if stop.borrow().mode != StopMode::Run {
+            return;
+        }
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = interval.tick() => limiter.sample_now(),
         }
     }
 }
@@ -2129,32 +2218,23 @@ async fn revoke_untrusted_sessions(shared: &Shared) {
 async fn handle_pointer_command(
     target: PeerId,
     mut batch: InputBatch,
-    command_rx: &mut mpsc::Receiver<Command>,
-    pending_commands: &mut VecDeque<Command>,
+    pointer_rx: &mut mpsc::Receiver<(PeerId, InputBatch)>,
+    pending_pointers: &mut VecDeque<(PeerId, InputBatch)>,
     shared: &Shared,
 ) {
-    while let Ok(next) = command_rx.try_recv() {
-        match next {
-            Command::Pointer(next_target, next_batch)
+    while batch.events.len() < 512 {
+        match pointer_rx.try_recv() {
+            Ok((next_target, next_batch))
                 if next_target == target && next_batch.epoch == batch.epoch =>
             {
                 batch.events.extend(next_batch.events);
                 batch.seq = next_batch.seq;
             }
-            other @ (Command::Send(..)
-            | Command::Broadcast(..)
-            | Command::Pointer(..)
-            | Command::Reload
-            | Command::Reconnect
-            | Command::SetNetwork(_)
-            | Command::Disconnect(_)
-            | Command::OpenBulk { .. }) => {
-                pending_commands.push_back(other);
+            Ok(other) => {
+                pending_pointers.push_back(other);
                 break;
             }
-        }
-        if batch.events.len() >= 512 {
-            break;
+            Err(_) => break,
         }
     }
     let session = shared
@@ -2191,9 +2271,12 @@ async fn handle_pointer_command(
     if !datagram.has_motion && datagram.tail_count == 0 {
         return;
     }
-    match lw::encode_pointer_datagram(&datagram) {
-        Ok(bytes) => {
-            if let Err(err) = session.send_datagram(&bytes) {
+    let mut encoded = [0u8; lw::POINTER_DATAGRAM_MAX_BYTES];
+    match datagram.encode_into(&mut encoded) {
+        Ok(len) => {
+            if let Some(bytes) = encoded.get(..len)
+                && let Err(err) = session.send_datagram(bytes)
+            {
                 tracing::debug!(%err, "pointer datagram send failed; dropping unreliable batch");
             }
         }
@@ -2201,11 +2284,51 @@ async fn handle_pointer_command(
     }
 }
 
-async fn run_command_loop(mut command_rx: mpsc::Receiver<Command>, shared: Arc<Shared>) {
+async fn run_command_loop(
+    mut command_rx: mpsc::Receiver<Command>,
+    mut pointer_rx: mpsc::Receiver<(PeerId, InputBatch)>,
+    shared: Arc<Shared>,
+) {
     let mut pending_commands: VecDeque<Command> = VecDeque::new();
+    let mut pending_pointers: VecDeque<(PeerId, InputBatch)> = VecDeque::new();
+    let mut pointer_open = true;
     loop {
+        if let Some((target, batch)) = pending_pointers.pop_front() {
+            handle_pointer_command(
+                target,
+                batch,
+                &mut pointer_rx,
+                &mut pending_pointers,
+                &shared,
+            )
+            .await;
+            continue;
+        }
         let command = if let Some(command) = pending_commands.pop_front() {
             Some(command)
+        } else if pointer_open {
+            tokio::select! {
+                biased;
+                pointer = pointer_rx.recv() => {
+                    match pointer {
+                        Some((target, batch)) => {
+                            handle_pointer_command(
+                                target,
+                                batch,
+                                &mut pointer_rx,
+                                &mut pending_pointers,
+                                &shared,
+                            )
+                            .await;
+                        }
+                        None => {
+                            pointer_open = false;
+                        }
+                    }
+                    continue;
+                }
+                command = command_rx.recv() => command,
+            }
         } else {
             command_rx.recv().await
         };
@@ -2233,16 +2356,6 @@ async fn run_command_loop(mut command_rx: mpsc::Receiver<Command>, shared: Arc<S
                 for target in targets {
                     enqueue_to_peer(&shared, target, message.clone(), clipboard_tag).await;
                 }
-            }
-            Command::Pointer(target, batch) => {
-                handle_pointer_command(
-                    target,
-                    batch,
-                    &mut command_rx,
-                    &mut pending_commands,
-                    &shared,
-                )
-                .await;
             }
             Command::Reload => {
                 shared
@@ -2290,14 +2403,13 @@ async fn run_command_loop(mut command_rx: mpsc::Receiver<Command>, shared: Arc<S
                 shared.dial_notify.notify_one();
             }
             Command::Disconnect(target) => {
-                let stopped = shared
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&target);
-                if let Some(entry) = stopped {
-                    entry.stop(StopCommand::drain(CLOSE_NORMAL, "disconnected"));
-                }
+                disconnect_peer_session(
+                    &shared,
+                    target,
+                    None,
+                    StopCommand::drain(CLOSE_NORMAL, "disconnected"),
+                )
+                .await;
             }
             Command::OpenBulk {
                 peer,
@@ -2328,9 +2440,11 @@ async fn run_command_loop(mut command_rx: mpsc::Receiver<Command>, shared: Arc<S
                             } else {
                                 entry.lane4_limit.clone()
                             },
+                            Arc::clone(&entry.lane4_rate_limiter),
                         )
                     });
-                let Some((connection, capabilities, lane_limit)) = session else {
+                let Some((connection, capabilities, lane_limit, lane4_rate_limiter)) = session
+                else {
                     let _ = reply.send(Err(MeshError::Protocol("peer not connected".into())));
                     continue;
                 };
@@ -2350,6 +2464,19 @@ async fn run_command_loop(mut command_rx: mpsc::Receiver<Command>, shared: Arc<S
                         "peer bulk lane concurrency limit reached".into(),
                     )));
                     continue;
+                };
+                let global_permit = if lane == 4 {
+                    match shared.lane4_global_limit.clone().try_acquire_owned() {
+                        Ok(permit) => Some(permit),
+                        Err(_) => {
+                            let _ = reply.send(Err(MeshError::Protocol(
+                                "global bulk lane concurrency limit reached".into(),
+                            )));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
                 };
                 if meta.len() > 4096 {
                     let _ = reply.send(Err(MeshError::Protocol("bulk metadata too large".into())));
@@ -2375,12 +2502,18 @@ async fn run_command_loop(mut command_rx: mpsc::Receiver<Command>, shared: Arc<S
                 let mut reply = reply;
                 tokio::spawn(async move {
                     let _open_permit = open_permit;
+                    let mut keepalive = vec![lane_permit];
+                    if let Some(permit) = global_permit {
+                        keepalive.push(permit);
+                    }
+                    let rate_limiter = (lane == 4).then_some(lane4_rate_limiter);
                     let result = tokio::select! {
                         result = connection.open_lane(kind, &meta) => result.map(|stream| {
                             crate::transport::BulkStream::from_lane(
                                 stream,
-                                vec![lane_permit],
+                                keepalive,
                                 capabilities.bits(),
+                                rate_limiter,
                             )
                         }),
                         _ = reply.closed() => return,
@@ -2732,12 +2865,14 @@ pub async fn start(
     let handshake_backoff = Arc::new(Mutex::new(HandshakeBackoff::default()));
     let dial_notify = Arc::new(Notify::new());
     let (commands, command_rx) = mpsc::channel::<Command>(COMMAND_QUEUE);
+    let (pointer_commands, pointer_rx) = mpsc::channel::<(PeerId, InputBatch)>(POINTER_QUEUE);
     let local_name = Arc::new(Mutex::new(name));
     let handle = MeshHandle {
         local,
         name: local_name.clone(),
         network: network.clone(),
         commands: commands.clone(),
+        pointer_commands,
         clipboard_epoch: clipboard_epoch.clone(),
         listen_port: bound_port,
         port_fallback_from: transport.port_fallback_from(),
@@ -2763,7 +2898,7 @@ pub async fn start(
     });
     tokio::spawn(run_accept_loop(shared.clone()));
     tokio::spawn(run_dial_loop(shared.clone()));
-    tokio::spawn(run_command_loop(command_rx, shared));
+    tokio::spawn(run_command_loop(command_rx, pointer_rx, shared));
     Ok(handle)
 }
 
@@ -2907,7 +3042,7 @@ mod tests {
     #[test]
     fn sender_tail_tracks_and_acknowledges_only_eligible_keys() {
         let mut tail = SenderTail::default();
-        tail.push_key(7, 1, &key_events(30));
+        assert!(tail.push_key(7, 1, &key_events(30)));
         assert_eq!(tail.entries_for(7).len(), 1);
         assert!(tail.contains(7, 1));
         assert!(tail.entries_for(8).is_empty());
@@ -2928,56 +3063,24 @@ mod tests {
                 value: 0,
             },
         ];
-        tail.push_key(7, 2, &multi);
+        assert!(!tail.push_key(7, 2, &multi));
+        assert_eq!(tail.entries_for(7).len(), 1);
+        let wheel = vec![
+            InputEvent {
+                kind: 2,
+                code: 8,
+                value: 1,
+            },
+            InputEvent {
+                kind: 0,
+                code: 0,
+                value: 0,
+            },
+        ];
+        assert!(!tail.push_key(7, 2, &wheel));
         assert_eq!(tail.entries_for(7).len(), 1);
         tail.acknowledge(7, 1);
         assert!(tail.entries_for(7).is_empty());
-    }
-
-    #[test]
-    fn reorder_buffer_emits_strict_sequence_and_tail_fills_gap() {
-        let reorder = Arc::new(Mutex::new(lw::DiscreteReorderBuffer::new()));
-        assert!(feed_lane1(&reorder, false, 3, 2, key_events(31)).is_empty());
-        assert!(feed_lane1(&reorder, false, 3, 3, key_events(32)).is_empty());
-        let first = feed_lane1(&reorder, false, 3, 1, key_events(30));
-        assert_eq!(
-            first.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
-        assert!(feed_lane1(&reorder, false, 3, 1, key_events(30)).is_empty());
-
-        assert!(feed_lane1(&reorder, false, 4, 2, key_events(31)).is_empty());
-        let tail_entry = lw::DiscreteTailEntry {
-            discrete_seq: 1,
-            event: key_events(30).first().copied().expect("key"),
-        };
-        let filled = feed_tail(&reorder, 4, &[tail_entry]);
-        assert_eq!(
-            filled.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-        assert!(
-            feed_tail(&reorder, 3, &[tail_entry]).is_empty(),
-            "stale epoch tail must not advance a newer epoch"
-        );
-    }
-
-    #[test]
-    fn new_session_reorder_baselines_at_first_discrete_sequence() {
-        let reorder = Arc::new(Mutex::new(lw::DiscreteReorderBuffer::new()));
-        assert!(feed_lane1(&reorder, false, 7, 1, key_events(30)).len() == 1);
-        // A replaced session carries an already-active lease with seq > 1.
-        let replacement = Arc::new(Mutex::new(lw::DiscreteReorderBuffer::new()));
-        let frames = feed_lane1(&replacement, true, 7, 5, key_events(30));
-        assert_eq!(
-            frames.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-            vec![5]
-        );
-        let next = feed_lane1(&replacement, true, 7, 6, key_events(31));
-        assert_eq!(
-            next.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-            vec![6]
-        );
     }
 
     #[test]
@@ -3142,7 +3245,7 @@ mod tests {
                 received.push(seq);
             }
         }
-        assert_eq!(received, vec![1, 2, 3]);
+        assert_eq!(received, vec![2, 3, 1]);
 
         let wide_epoch = u64::from(u32::MAX) + 9;
         a.handle
@@ -3223,7 +3326,12 @@ mod tests {
         network: &str,
         major: u16,
         caps: u64,
-    ) -> (PeerSession, LaneStream, Option<lw::SessionReject>) {
+    ) -> (
+        PeerSession,
+        LaneStream,
+        Option<LaneStream>,
+        Option<lw::SessionReject>,
+    ) {
         let connection = transport
             .connect(listen, limina_tls::SERVER_NAME)
             .await
@@ -3246,19 +3354,19 @@ mod tests {
             .expect("hello frame");
         let decoded = decode_handshake_frame(&raw).expect("decode handshake");
         if let lw::WireMessage::SessionReject(reject) = decoded {
-            return (session, control, Some(reject));
+            return (session, control, None, Some(reject));
         }
         let lw::WireMessage::SessionHello(server_hello) = decoded else {
             panic!("expected SessionHello");
         };
         assert_eq!(server_hello.network_id, network);
         assert_eq!(server_hello.protocol_major, 1);
-        let _input = session
+        let input = session
             .open_lane(StreamKind::Input, &[])
             .await
             .expect("lane 1");
         let _ = client_identity;
-        (session, control, None)
+        (session, control, Some(input), None)
     }
 
     async fn close_code(session: &PeerSession) -> u32 {
@@ -3332,7 +3440,7 @@ mod tests {
         assert_eq!(close_code(&session).await, CLOSE_PROTOCOL_VIOLATION);
 
         // Network mismatch receives SessionReject and closes 0x03.
-        let (session, _control, reject) = raw_handshake(
+        let (session, _control, _input, reject) = raw_handshake(
             &transport,
             server_addr,
             &client_identity,
@@ -3348,7 +3456,7 @@ mod tests {
 
         // A healthy authenticated connection is later replaced by a duplicate
         // Lane 2 open, which closes 0x05.
-        let (session, _control, reject) = raw_handshake(
+        let (session, _control, _input, reject) = raw_handshake(
             &transport,
             server_addr,
             &client_identity,
@@ -3395,7 +3503,7 @@ mod tests {
             "127.0.0.1:0".parse().expect("addr"),
         )
         .expect("client transport");
-        let (session, _control, reject) = raw_handshake(
+        let (session, _control, _input, reject) = raw_handshake(
             &transport,
             server_addr,
             &client_identity,
@@ -3499,7 +3607,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_protocol_major_gets_version_mismatch_reject() {
-        let (_server, _client_identity, server_peer, server_addr, transport) =
+        let (mut server, _client_identity, server_peer, server_addr, transport) =
             raw_transport_pair().await;
         let connection = transport
             .connect(server_addr, limina_tls::SERVER_NAME)
@@ -3525,13 +3633,26 @@ mod tests {
         };
         assert_eq!(reject.code, PeerErrorCode::VersionMismatch);
         assert_eq!(close_code(&session).await, CLOSE_VERSION_MISMATCH);
+        let failure = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match server.events.recv().await {
+                    Some(MeshEvent::HandshakeFailed { error, .. }) => break error,
+                    Some(_) => {}
+                    None => panic!("mesh events closed"),
+                }
+            }
+        })
+        .await
+        .expect("handshake failure event");
+        assert_eq!(failure.code, PeerErrorCode::VersionMismatch);
+        assert_eq!(failure.peer_version.as_deref(), Some("0.4.0"));
     }
 
     #[tokio::test]
     async fn capability_negotiation_blocks_unadvertised_calibration_frames() {
         let (_server, client_identity, server_peer, server_addr, transport) =
             raw_transport_pair().await;
-        let (session, mut control, reject) = raw_handshake(
+        let (session, mut control, _input, reject) = raw_handshake(
             &transport,
             server_addr,
             &client_identity,
@@ -3560,7 +3681,7 @@ mod tests {
     async fn lane3_and_lane4_streams_receive_policy_denied_without_transport_support() {
         let (_server, client_identity, server_peer, server_addr, transport) =
             raw_transport_pair().await;
-        let (session, _control, reject) = raw_handshake(
+        let (session, _control, _input, reject) = raw_handshake(
             &transport,
             server_addr,
             &client_identity,
@@ -3636,7 +3757,7 @@ mod tests {
         let (mut server, client_identity, server_peer, server_addr, transport) =
             raw_transport_pair().await;
         let caps = lw::CAP_INPUT_V1 | lw::CAP_CLIPBOARD_LAZY_V1 | lw::CAP_FILES_BULK_V1;
-        let (session, _control, reject) = raw_handshake(
+        let (session, _control, _input, reject) = raw_handshake(
             &transport,
             server_addr,
             &client_identity,
@@ -3763,7 +3884,7 @@ mod tests {
         )
         .expect("b transport");
         let caps = lw::CAP_INPUT_V1 | lw::CAP_CLIPBOARD_LAZY_V1 | lw::CAP_FILES_BULK_V1;
-        let (session_a, _control_a, reject) = raw_handshake(
+        let (session_a, _control_a, _input_a, reject) = raw_handshake(
             &transport_a,
             server_addr,
             &a_identity,
@@ -3774,7 +3895,7 @@ mod tests {
         )
         .await;
         assert!(reject.is_none());
-        let (session_b, _control_b, reject) = raw_handshake(
+        let (session_b, _control_b, _input_b, reject) = raw_handshake(
             &transport_b,
             server_addr,
             &b_identity,
@@ -3793,7 +3914,7 @@ mod tests {
         };
         let meta = header.encode_meta().expect("clipboard meta");
         let mut held = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..MAX_LANE3_STREAMS_PER_PEER {
             let mut lane = session_a
                 .open_lane(StreamKind::Lane3, &meta)
                 .await
@@ -3811,16 +3932,16 @@ mod tests {
                 .is_err(),
             "outbound Lane 3 opens must share the same per-peer quota as inbound streams"
         );
-        let mut third = session_a
+        let mut overflow = session_a
             .open_lane(StreamKind::Lane3, &meta)
             .await
-            .expect("open third stream");
-        third.finish().expect("finish third stream");
-        let reset = tokio::time::timeout(Duration::from_secs(2), third.recv.read_to_end(16))
+            .expect("open overflow stream");
+        overflow.finish().expect("finish overflow stream");
+        let reset = tokio::time::timeout(Duration::from_secs(2), overflow.recv.read_to_end(16))
             .await
-            .expect("third stream reset timeout")
+            .expect("overflow stream reset timeout")
             .is_err();
-        assert!(reset, "third stream on full lane must be reset");
+        assert!(reset, "overflow stream on full lane must be reset");
 
         let mut lane_b = session_b
             .open_lane(StreamKind::Lane3, &meta)
@@ -3861,7 +3982,7 @@ mod tests {
         let (mut server, client_identity, server_peer, server_addr, transport) =
             raw_transport_pair().await;
         let client_peer = client_identity.peer_id();
-        let (session, _control, reject) = raw_handshake(
+        let (session, _control, _input, reject) = raw_handshake(
             &transport,
             server_addr,
             &client_identity,
@@ -3892,5 +4013,40 @@ mod tests {
             }
         }
         drop(session);
+    }
+
+    #[tokio::test]
+    async fn explicit_disconnect_emits_disconnected_once_and_closes_normally() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let (session, _control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            lw::CAP_INPUT_V1,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+        server.handle.disconnect(client_peer);
+        let disconnected = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match server.events.recv().await {
+                    Some(MeshEvent::Disconnected { peer, .. }) if peer == client_peer => {
+                        return true;
+                    }
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+        })
+        .await
+        .expect("disconnect event timeout");
+        assert!(disconnected, "explicit disconnect must emit Disconnected");
+        assert_eq!(close_code(&session).await, CLOSE_NORMAL);
     }
 }

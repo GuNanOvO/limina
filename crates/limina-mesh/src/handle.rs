@@ -13,7 +13,6 @@ use crate::transport::BulkStream;
 pub(crate) enum Command {
     Send(PeerId, MeshMessage, Option<u64>),
     Broadcast(MeshMessage, Option<u64>),
-    Pointer(PeerId, InputBatch),
     Reload,
     Reconnect,
     SetNetwork(String),
@@ -31,7 +30,6 @@ impl Command {
         match self {
             Self::Send(..) => "send",
             Self::Broadcast(..) => "broadcast",
-            Self::Pointer(..) => "pointer",
             Self::Reload => "reload",
             Self::Reconnect => "reconnect",
             Self::SetNetwork(..) => "set-network",
@@ -59,6 +57,7 @@ pub struct MeshHandle {
     pub(crate) name: Arc<Mutex<String>>,
     pub(crate) network: Arc<Mutex<String>>,
     pub(crate) commands: mpsc::Sender<Command>,
+    pub(crate) pointer_commands: mpsc::Sender<(PeerId, InputBatch)>,
     pub(crate) clipboard_epoch: Arc<AtomicU64>,
     pub(crate) listen_port: u16,
     pub(crate) port_fallback_from: Option<u16>,
@@ -111,15 +110,13 @@ impl MeshHandle {
     /// Send pointer-only input over the authenticated Lane 0 datagram path,
     /// or fall through the ordered command lane when a datagram cannot be used.
     pub async fn send_pointer(&self, target: PeerId, batch: InputBatch) {
-        // Pointer traffic is lossy under backpressure: blocking the runtime
-        // loop on a full shared command lane can deadlock the session writer.
-        match self.commands.try_send(Command::Pointer(target, batch)) {
+        match self.pointer_commands.try_send((target, batch)) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
-                tracing::debug!("mesh command queue full; dropping pointer batch");
+                tracing::debug!("mesh pointer queue full; dropping pointer batch");
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                tracing::debug!("mesh command channel closed");
+                tracing::debug!("mesh pointer channel closed");
             }
         }
     }
@@ -357,6 +354,7 @@ mod tests {
             name: Arc::new(Mutex::new("node".to_owned())),
             network: Arc::new(Mutex::new("network".to_owned())),
             commands,
+            pointer_commands: mpsc::channel(1).0,
             clipboard_epoch: Arc::new(AtomicU64::new(0)),
             listen_port: 29381,
             port_fallback_from: None,
