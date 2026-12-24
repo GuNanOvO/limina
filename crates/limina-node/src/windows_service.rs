@@ -7,7 +7,7 @@
 //! Every helper is assigned to one kill-on-close Job Object owned by this
 //! service, so a crashed service cannot leave orphaned hooks behind.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -50,6 +50,9 @@ const CLIPBOARD_SCAN_INTERVAL: Duration = Duration::from_millis(500);
 const CLIPBOARD_SLEEP_STEP: Duration = Duration::from_millis(50);
 const CLIPBOARD_BACKOFF_MIN: Duration = Duration::from_millis(500);
 const CLIPBOARD_BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// Cooldown before retrying a session whose worker exited because another
+/// process already owned the session clipboard mutex.
+const CLIPBOARD_DUPLICATE_RETRY: Duration = Duration::from_secs(30);
 /// Total graceful-exit budget for a stopped clipboard worker, including the
 /// targeted shutdown-pipe notification.
 const CLIPBOARD_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
@@ -848,7 +851,7 @@ fn supervise_clipboard_workers(args: SuperviseClipboardWorkers) {
         .join(CLIPBOARD_WORKER_EXE);
     let mut workers: BTreeMap<u32, SessionHelper> = BTreeMap::new();
     let mut retries: BTreeMap<u32, (Instant, Duration)> = BTreeMap::new();
-    let mut duplicates: BTreeSet<u32> = BTreeSet::new();
+    let mut duplicates: BTreeMap<u32, Instant> = BTreeMap::new();
     let mut last_active: Vec<u32> = Vec::new();
     loop {
         if stop.load(Ordering::Acquire) {
@@ -867,16 +870,12 @@ fn supervise_clipboard_workers(args: SuperviseClipboardWorkers) {
                     tracing::info!(
                         session,
                         pid,
-                        "session clipboard worker already owned elsewhere; waiting for session reset"
+                        "session clipboard worker already owned elsewhere; retrying after cooldown"
                     );
-                    duplicates.insert(*session);
+                    duplicates.insert(*session, Instant::now() + CLIPBOARD_DUPLICATE_RETRY);
                     retries.remove(session);
                 } else {
-                    tracing::info!(
-                        session,
-                        pid,
-                        "session clipboard worker exited unexpectedly"
-                    );
+                    tracing::info!(session, pid, "session clipboard worker exited unexpectedly");
                     let delay = retries
                         .get(session)
                         .map(|(_, delay)| *delay)
@@ -890,7 +889,7 @@ fn supervise_clipboard_workers(args: SuperviseClipboardWorkers) {
         if active_sessions != last_active {
             last_active = active_sessions.clone();
             retries.retain(|session, _| active_sessions.contains(session));
-            duplicates.retain(|session| active_sessions.contains(session));
+            duplicates.retain(|session, _| active_sessions.contains(session));
         }
         let actions = reconcile_sessions(&workers, &active_sessions, false);
         for action in actions {
@@ -904,10 +903,14 @@ fn supervise_clipboard_workers(args: SuperviseClipboardWorkers) {
                     if let Some(old) = workers.remove(&session) {
                         stop_clipboard_worker(session, old);
                     }
-                    if duplicates.contains(&session) {
+                    let now = Instant::now();
+                    if duplicates
+                        .get(&session)
+                        .is_some_and(|retry_at| now < *retry_at)
+                    {
                         continue;
                     }
-                    let now = Instant::now();
+                    duplicates.remove(&session);
                     if retries
                         .get(&session)
                         .is_some_and(|(retry_at, _)| now < *retry_at)

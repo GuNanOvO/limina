@@ -59,9 +59,10 @@ supplied by the release pipeline.
   selected by default; the desktop shortcut (`FeatureDesktop`) stays Level-2
   and is selectable in the full feature tree or with
   `ADDLOCAL=FeatureDesktop`. The default `Clipboard` feature appends
-  `--clipboard` to the service command line so the node forwards clipboard
-  messages to the ordinary-user agent's listener; Modify/Repair preserves the
-  switch while the feature remains installed. Autostart writes an
+  `--clipboard` to the service command line to opt into per-session clipboard
+  worker supervision; current builds do not yet advertise clipboard transfer.
+  Modify/Repair preserves the switch while the feature remains installed.
+  Autostart writes an
   `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` entry for
   `limina-agent.exe --minimized` so it matches the per-machine package scope
   and is removed on uninstall.
@@ -83,8 +84,9 @@ supplied by the release pipeline.
   DACLs, waits for the service key to disappear, then recreates it. Keep the
   four executables outside `-DataRoot`: the service intentionally makes data
   files SYSTEM-only, so co-locating the CLI/agent there would lock them out.
-  Pass `-Clipboard` to opt into clipboard sharing by appending `--clipboard`
-  to the service command line; it is off by default. The script registers the
+  Pass `-Clipboard` to opt into clipboard worker supervision by appending
+  `--clipboard` to the service command line; it is off by default and current
+  builds do not yet advertise clipboard transfer. The script registers the
   service and per-session helper but does not install or autostart the tray
   agent. The ACL is reapplied when `-Upgrade` recreates the service, so the
   tray can start/stop it without another UAC prompt; the agent first tries a

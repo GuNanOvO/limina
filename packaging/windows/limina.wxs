@@ -126,12 +126,12 @@
       <ComponentRef Id="AgentAutostart" />
     </Feature>
 
-    <!-- Default-enabled service clipboard: adds the clipboard switch to the
-         service command line so the node forwards clipboard messages to the
-         ordinary-user limina-agent.exe clipboard listener. -->
+    <!-- Default-enabled service clipboard opt-in: adds the clipboard switch to
+         the service command line to supervise a per-session clipboard worker;
+         current builds do not yet advertise clipboard transfer. -->
     <Feature Id="Clipboard"
-             Title="Clipboard sharing"
-             Description="Syncs clipboard text and images between paired devices through the ordinary-user Limina app."
+             Title="Clipboard worker"
+             Description="Enables per-session clipboard worker supervision; text, image, and file clipboard transfer are not yet available."
              Level="1">
       <ComponentRef Id="ServiceClipboardMarker" />
     </Feature>

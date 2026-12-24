@@ -5,6 +5,13 @@ use std::io::{self, Seek, SeekFrom};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+)))]
+use rustix::fs::linkat;
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, Timespec, Timestamps, fchmod, fstat, futimens, mkdirat, open,
     openat, unlinkat,
@@ -16,13 +23,6 @@ use rustix::fs::{
     target_os = "redox"
 ))]
 use rustix::fs::{RenameFlags, renameat_with};
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_vendor = "apple",
-    target_os = "redox"
-)))]
-use rustix::fs::{renameat, statat};
 use rustix::io::Errno;
 
 use super::paths::{PathError, validate_components};
@@ -121,7 +121,7 @@ impl TraversalGuard {
 fn open_receive_parent(root: &Path, parents: &[&str]) -> Result<OwnedFd, OpenError> {
     let mut dir = open(
         root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
     for component in parents {
@@ -227,7 +227,7 @@ pub fn open_receive_part(
         Err(err) if err == Errno::EXIST => openat(
             &parent,
             last,
-            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )?,
         Err(err) => return Err(err.into()),
@@ -272,6 +272,7 @@ pub fn rename_between(
     if !FileType::from_raw_mode(stat.st_mode).is_file() {
         return Err(OpenError::NotRegular);
     }
+    let (source_dev, source_ino) = (stat.st_dev, stat.st_ino);
     drop(source);
     #[cfg(any(
         target_os = "linux",
@@ -287,6 +288,7 @@ pub fn rename_between(
             to_last,
             RenameFlags::NOREPLACE,
         )?;
+        verify_regular_destination(&to_parent, to_last, source_dev, source_ino)?;
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -295,14 +297,48 @@ pub fn rename_between(
         target_os = "redox"
     )))]
     {
-        match statat(&to_parent, to_last, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => return Err(Errno::EXIST.into()),
-            Err(err) if err == Errno::NOENT => {}
-            Err(err) => return Err(err.into()),
+        linkat(
+            &from_parent,
+            from_last,
+            &to_parent,
+            to_last,
+            AtFlags::empty(),
+        )?;
+        if let Err(err) = verify_regular_destination(&to_parent, to_last, source_dev, source_ino) {
+            let _ = unlinkat(&to_parent, to_last, AtFlags::empty());
+            return Err(err);
         }
-        renameat(&from_parent, from_last, &to_parent, to_last)?;
+        if let Err(err) = unlinkat(&from_parent, from_last, AtFlags::empty()) {
+            let _ = unlinkat(&to_parent, to_last, AtFlags::empty());
+            return Err(err.into());
+        }
     }
     Ok(())
+}
+
+fn verify_regular_destination(
+    parent: &OwnedFd,
+    name: &str,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Result<(), OpenError> {
+    let opened = openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = fstat(&opened)?;
+    if FileType::from_raw_mode(stat.st_mode).is_file()
+        && stat.st_dev == expected_dev
+        && stat.st_ino == expected_ino
+    {
+        Ok(())
+    } else {
+        drop(opened);
+        let _ = unlinkat(parent, name, AtFlags::empty());
+        Err(OpenError::NotRegular)
+    }
 }
 
 /// Remove a receive file without following symlinks. Missing files are
@@ -311,7 +347,7 @@ pub fn remove_receive_file(root: &Path, relative_path: &str) -> Result<(), OpenE
     let (last, parents) = split_receive_path(relative_path)?;
     let mut dir = open(
         root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
     for component in &parents {
@@ -448,6 +484,15 @@ mod tests {
         symlink(root.join("final/file.bin"), root.join("partials/link.part")).expect("symlink");
         assert!(rename_between(&root, "partials/link.part", &root, "final/link.bin").is_err());
         assert!(!root.join("final/link.bin").exists());
+
+        let mut third = create_receive_file(&root, "partials/third.part").expect("third");
+        third.write_all(b"third").expect("write third");
+        drop(third);
+        assert!(rename_between(&root, "partials/third.part", &root, "final/third.bin").is_ok());
+        assert_eq!(
+            fs::read(root.join("final/third.bin")).expect("read"),
+            b"third"
+        );
     }
 
     #[test]

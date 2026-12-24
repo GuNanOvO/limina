@@ -127,17 +127,23 @@ pub fn is_windows_reserved_device(component: &str) -> bool {
         || stem.eq_ignore_ascii_case("CONIN$")
         || stem.eq_ignore_ascii_case("CONOUT$")
         || stem.eq_ignore_ascii_case("CLOCK$")
+        || stem.eq_ignore_ascii_case("CONFIG$")
     {
         return true;
     }
-    let bytes = stem.as_bytes();
-    bytes.len() == 4
-        && stem.get(..3).is_some_and(|prefix| {
-            prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
+    stem.get(..3).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT")
+    }) && stem.get(3..).is_some_and(is_reserved_device_suffix)
+}
+
+fn is_reserved_device_suffix(suffix: &str) -> bool {
+    !suffix.is_empty()
+        && suffix.chars().all(|character| {
+            matches!(
+                character,
+                '1'..='9' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹'
+            )
         })
-        && bytes
-            .get(3)
-            .is_some_and(|digit| matches!(digit, b'1'..=b'9'))
 }
 
 /// Case-fold collision guard for a batch of relative paths. Comparing the
@@ -206,6 +212,9 @@ mod tests {
             ("CONIN$", PathError::ReservedDevice),
             ("conout$.txt", PathError::ReservedDevice),
             ("CLOCK$", PathError::ReservedDevice),
+            ("CONFIG$", PathError::ReservedDevice),
+            ("COM¹.txt", PathError::ReservedDevice),
+            ("lpt⁹", PathError::ReservedDevice),
             ("a<b", PathError::IllegalChar),
             ("a>b", PathError::IllegalChar),
             ("a:b", PathError::IllegalChar),

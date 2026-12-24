@@ -1,10 +1,16 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+#[cfg(any(windows, test))]
+use std::io::{Read, Write};
+use std::path::Path;
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 
-use super::manifest::{FileIdentity, file_identity, is_link_or_reparse};
+use super::manifest::{ScannedSource, file_identity_from_file, is_link_or_reparse};
+#[cfg(any(windows, test))]
 use super::paths::{valid_component, valid_relative_path};
 
+#[cfg(any(windows, test))]
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Apply non-blocking, no-follow open flags on the platforms that support
@@ -54,13 +60,15 @@ pub fn open_source_regular(path: &Path) -> io::Result<File> {
 
 /// Open a source file and verify its filesystem identity matches the entry
 /// sampled during scanning, rejecting a path swapped after the manifest scan.
-pub fn open_scanned_source(path: &Path, expected: Option<FileIdentity>) -> io::Result<File> {
-    let file = open_source_regular(path)?;
-    let Some(expected) = expected else {
-        return Ok(file);
+pub fn open_scanned_source(source: &ScannedSource) -> io::Result<File> {
+    let file = open_source_regular(&source.path)?;
+    let Some(expected) = source.identity else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source identity unavailable for verification",
+        ));
     };
-    let metadata = file.metadata()?;
-    if file_identity(&metadata) != Some(expected) {
+    if file_identity_from_file(&file) != Some(expected) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "source identity changed since the manifest scan",
@@ -70,6 +78,7 @@ pub fn open_scanned_source(path: &Path, expected: Option<FileIdentity>) -> io::R
 }
 
 /// Build an absolute path beneath `base` only from safe relative components.
+#[cfg(any(windows, test))]
 pub fn safe_join_relative(base: &Path, rel_path: &str) -> io::Result<PathBuf> {
     if !valid_relative_path(rel_path) {
         return Err(io::Error::new(
@@ -90,6 +99,7 @@ pub fn safe_join_relative(base: &Path, rel_path: &str) -> io::Result<PathBuf> {
     Ok(result)
 }
 
+#[cfg(any(windows, test))]
 fn ensure_directory(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -121,6 +131,7 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
 }
 
 /// Create or validate a directory chain below `base` without following links.
+#[cfg(any(windows, test))]
 pub fn ensure_relative_dir(base: &Path, rel_dir: &str) -> io::Result<PathBuf> {
     ensure_directory(base)?;
     let mut current = base.to_path_buf();
@@ -165,6 +176,7 @@ pub fn part_length_if_safe(part_path: &Path) -> io::Result<u64> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn validate_partial_handle(file: &File) -> io::Result<u64> {
     let metadata = file.metadata()?;
     if is_link_or_reparse(&metadata) || !metadata.is_file() {
@@ -176,6 +188,7 @@ fn validate_partial_handle(file: &File) -> io::Result<u64> {
     Ok(metadata.len())
 }
 
+#[cfg(any(windows, test))]
 fn open_part_handle(part_path: &Path, create_new: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     if create_new {
@@ -195,7 +208,8 @@ fn open_part_handle(part_path: &Path, create_new: bool) -> io::Result<File> {
 /// Open (or create) a `.part` file for appending, returning its length and a
 /// writable handle. Existing links/reparse points or non-files are rejected,
 /// and the opened handle is re-validated after a no-reparse open.
-pub fn open_part_for_append(part_path: &Path) -> io::Result<(File, u64)> {
+#[cfg(any(windows, test))]
+pub fn open_part_for_append(part_path: &Path, expected_size: u64) -> io::Result<(File, u64)> {
     if let Some(parent) = part_path.parent() {
         ensure_directory(parent)?;
     }
@@ -209,11 +223,23 @@ pub fn open_part_for_append(part_path: &Path) -> io::Result<(File, u64)> {
             }
             let file = open_part_handle(part_path, false)?;
             let length = validate_partial_handle(&file)?;
+            if length > expected_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "partial file exceeds the expected size",
+                ));
+            }
             Ok((file, length))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let file = open_part_handle(part_path, true)?;
             let length = validate_partial_handle(&file)?;
+            if length != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "new partial file is not empty",
+                ));
+            }
             Ok((file, length))
         }
         Err(error) => Err(error),
@@ -224,6 +250,7 @@ pub fn open_part_for_append(part_path: &Path) -> io::Result<(File, u64)> {
 /// semantics: an existing final file is never overwritten. The copied bytes
 /// must match the expected size and BLAKE3 digest; Unix permissions are set
 /// to private `0600`/`0700` and the source mtime is preserved.
+#[cfg(any(windows, test))]
 pub fn promote_part_new(
     part_path: &Path,
     final_path: &Path,
@@ -259,16 +286,38 @@ pub fn promote_part_new(
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
     let mut hasher = blake3::Hasher::new();
     let copy_result = (|| -> io::Result<()> {
+        let mut copied = 0u64;
         loop {
             let read = source.read(&mut buffer)?;
             if read == 0 {
                 break;
             }
+            let read = u64::try_from(read).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "partial read length overflow")
+            })?;
+            copied = copied.checked_add(read).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "partial length overflow")
+            })?;
+            if copied > expected_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "partial file grew beyond the expected size",
+                ));
+            }
+            let read = usize::try_from(read).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "partial read length overflow")
+            })?;
             let Some(chunk) = buffer.get(..read) else {
                 return Err(io::Error::other("copy buffer length overflow"));
             };
             hasher.update(chunk);
             destination.write_all(chunk)?;
+        }
+        if copied != expected_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "partial file shrank below the expected size",
+            ));
         }
         destination.flush()?;
         if *hasher.finalize().as_bytes() != *expected_digest {
@@ -289,6 +338,7 @@ pub fn promote_part_new(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
 fn apply_promoted_metadata(destination: &File, source: &fs::Metadata) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -308,6 +358,7 @@ fn apply_promoted_metadata(destination: &File, source: &fs::Metadata) -> io::Res
 
 /// Check whether a completed cached file exists as a regular, non-reparse
 /// file with the expected size and BLAKE3 digest.
+#[cfg(any(windows, test))]
 pub fn finished_file_matches(path: &Path, expected_size: u64, expected_digest: &[u8; 32]) -> bool {
     let mut file = match open_source_regular(path) {
         Ok(file) => file,
@@ -321,18 +372,32 @@ pub fn finished_file_matches(path: &Path, expected_size: u64, expected_digest: &
     }
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let mut copied = 0u64;
     loop {
         let read = match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
             Err(_) => return false,
         };
+        let Ok(read) = u64::try_from(read) else {
+            return false;
+        };
+        let Some(next) = copied.checked_add(read) else {
+            return false;
+        };
+        if next > expected_size {
+            return false;
+        }
+        copied = next;
+        let Ok(read) = usize::try_from(read) else {
+            return false;
+        };
         let Some(chunk) = buffer.get(..read) else {
             return false;
         };
         hasher.update(chunk);
     }
-    *hasher.finalize().as_bytes() == *expected_digest
+    copied == expected_size && *hasher.finalize().as_bytes() == *expected_digest
 }
 
 #[cfg(test)]
@@ -350,11 +415,12 @@ mod tests {
         let nested = ensure_relative_dir(&base, "dir/sub").expect("dirs");
         assert!(nested.is_dir());
         let part = base.join("partials/file.bin");
-        let (mut handle, length) = open_part_for_append(&part).expect("part");
+        let (mut handle, length) = open_part_for_append(&part, 7).expect("part");
         assert_eq!(length, 0);
         handle.write_all(b"partial").expect("write part");
         drop(handle);
-        let (handle, length) = open_part_for_append(&part).expect("resume part");
+        assert!(open_part_for_append(&part, 6).is_err());
+        let (handle, length) = open_part_for_append(&part, 7).expect("resume part");
         assert_eq!(length, 7);
         drop(handle);
         let final_path = base.join("dir/sub/file.bin");
@@ -380,7 +446,7 @@ mod tests {
 
         let second = base.join("dir/sub/other.bin");
         let second_part = base.join("partials/other.bin");
-        let (mut handle, _) = open_part_for_append(&second_part).expect("other part");
+        let (mut handle, _) = open_part_for_append(&second_part, 3).expect("other part");
         handle.write_all(b"new").expect("write");
         drop(handle);
         fs::write(&second, b"old").expect("existing final");
@@ -412,12 +478,23 @@ mod tests {
         assert!(open_source_regular(dir.path()).is_err());
         let file = open_source_regular(&real).expect("real");
         assert_eq!(file.metadata().expect("meta").len(), 4);
-        let identity = file_identity(&file.metadata().expect("meta"));
-        assert!(open_scanned_source(&real, identity).is_ok());
+        let identity = file_identity_from_file(&file);
+        let source = ScannedSource {
+            path: real.clone(),
+            identity,
+        };
+        assert!(open_scanned_source(&source).is_ok());
+        assert!(
+            open_scanned_source(&ScannedSource {
+                path: real.clone(),
+                identity: None,
+            })
+            .is_err()
+        );
         let replacement = dir.path().join("replacement.txt");
         fs::write(&replacement, b"changed").expect("replacement");
         fs::rename(&replacement, &real).expect("replace");
-        assert!(open_scanned_source(&real, identity).is_err());
+        assert!(open_scanned_source(&source).is_err());
         let fifo = dir.path().join("fifo");
         let root_fd = rustix::fs::open(
             dir.path(),

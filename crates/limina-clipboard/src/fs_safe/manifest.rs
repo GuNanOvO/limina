@@ -51,7 +51,41 @@ pub struct FileIdentity {
     pub index: u64,
 }
 
-pub fn file_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
+pub fn file_identity_from_file(file: &fs::File) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = file.metadata().ok()?;
+        Some(FileIdentity {
+            volume: metadata.dev(),
+            index: metadata.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // SAFETY: zeroed BY_HANDLE_FILE_INFORMATION is a valid output buffer
+        // for GetFileInformationByHandle.
+        let mut info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        // SAFETY: file owns a live handle and info is a valid writable slot.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        (ok != 0).then(|| FileIdentity {
+            volume: u64::from(info.dwVolumeSerialNumber),
+            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+pub fn file_identity(metadata: &fs::Metadata, path: &Path) -> Option<FileIdentity> {
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -60,7 +94,22 @@ pub fn file_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
             index: metadata.ino(),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options.open(path).ok()?;
+        let opened = file.metadata().ok()?;
+        if !metadata.is_file() || !opened.is_file() {
+            return None;
+        }
+        file_identity_from_file(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = metadata;
         None
@@ -68,10 +117,15 @@ pub fn file_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedSource {
+    pub path: PathBuf,
+    pub identity: Option<FileIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScannedEntry {
     pub entry: BulkEntry,
-    pub source: Option<PathBuf>,
-    pub identity: Option<FileIdentity>,
+    pub source: Option<ScannedSource>,
 }
 
 #[derive(Debug)]
@@ -85,7 +139,7 @@ impl ScannedOffer {
     pub fn into_manifest(
         self,
         offer_id: [u8; 16],
-    ) -> Result<(BulkManifest, Vec<Option<PathBuf>>), ScanError> {
+    ) -> Result<(BulkManifest, Vec<Option<ScannedSource>>), ScanError> {
         let mut manifest_entries = Vec::with_capacity(self.entries.len());
         let mut sources = Vec::with_capacity(self.entries.len());
         for scanned in self.entries {
@@ -179,6 +233,7 @@ pub fn is_link_or_reparse(metadata: &fs::Metadata) -> bool {
     }
 }
 
+#[cfg(not(unix))]
 fn safe_component_from_path(path: &Path) -> Result<String, ScanError> {
     let Some(name) = path.file_name() else {
         return Err(ScanError::UnsafePath);
@@ -281,7 +336,6 @@ impl ScanState {
             ScannedEntry {
                 entry,
                 source: None,
-                identity: None,
             },
             false,
         )
@@ -303,13 +357,16 @@ impl ScanState {
         self.add_entry(
             ScannedEntry {
                 entry,
-                identity: file_identity(metadata),
-                source: Some(source.to_path_buf()),
+                source: Some(ScannedSource {
+                    path: source.to_path_buf(),
+                    identity: file_identity(metadata, source),
+                }),
             },
             true,
         )
     }
 
+    #[cfg(not(unix))]
     fn walk_directory(
         &mut self,
         path: &Path,
@@ -370,6 +427,98 @@ impl ScanState {
         }
         Ok(())
     }
+
+    #[cfg(unix)]
+    fn walk_directory_fd(
+        &mut self,
+        dir_file: fs::File,
+        dir_path: &Path,
+        parent_rel: Option<&str>,
+        depth: usize,
+    ) -> Result<(), ScanError> {
+        let metadata = dir_file.metadata()?;
+        if !metadata.is_dir() {
+            return Ok(());
+        }
+        if depth > MAX_PATH_DEPTH {
+            return Err(ScanError::UnsafePath);
+        }
+        use std::os::unix::fs::MetadataExt as _;
+        let key = (metadata.dev(), metadata.ino());
+        if !self.visited_dirs.insert(key) {
+            self.skipped_symlinks = self.skipped_symlinks.saturating_add(1);
+            return Ok(());
+        }
+        if let Some(parent) = parent_rel {
+            self.push_directory(parent.to_owned(), &metadata)?;
+        }
+        self.walk_children_fd(&dir_file, dir_path, parent_rel, depth)
+    }
+
+    #[cfg(unix)]
+    fn walk_children_fd(
+        &mut self,
+        dir_file: &fs::File,
+        dir_path: &Path,
+        parent_rel: Option<&str>,
+        depth: usize,
+    ) -> Result<(), ScanError> {
+        use rustix::fs::{Dir, OFlags};
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut names: Vec<OsString> = Vec::new();
+        for entry in Dir::read_from(dir_file).map_err(io::Error::from)? {
+            let entry = entry.map_err(io::Error::from)?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            names.push(OsString::from(std::ffi::OsStr::from_bytes(bytes)));
+        }
+        names.sort();
+        for name in names {
+            let Some(name_str) = name.to_str() else {
+                return Err(ScanError::UnsafePath);
+            };
+            if !valid_component(name_str) {
+                return Err(ScanError::UnsafePath);
+            }
+            let rel = match parent_rel {
+                Some(parent) => format!("{parent}/{name_str}"),
+                None => name_str.to_owned(),
+            };
+            if rel.len() > MAX_PATH_BYTES {
+                return Err(ScanError::UnsafePath);
+            }
+            let child = match rustix::fs::openat(
+                dir_file,
+                &name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            ) {
+                Ok(fd) => fs::File::from(fd),
+                Err(err) if err == rustix::io::Errno::LOOP => {
+                    self.skipped_symlinks = self.skipped_symlinks.saturating_add(1);
+                    continue;
+                }
+                Err(err) => return Err(ScanError::Io(io::Error::from(err))),
+            };
+            let metadata = child.metadata()?;
+            if is_link_or_reparse(&metadata) {
+                self.skipped_symlinks = self.skipped_symlinks.saturating_add(1);
+                continue;
+            }
+            if metadata.is_dir() {
+                if depth.saturating_add(1) > MAX_PATH_DEPTH {
+                    return Err(ScanError::UnsafePath);
+                }
+                self.walk_directory_fd(child, &dir_path.join(&name), Some(&rel), depth + 1)?;
+            } else if metadata.is_file() {
+                self.push_file(rel, &metadata, &dir_path.join(&name))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Build a safe metadata-only manifest from clipboard file roots. Content is
@@ -389,24 +538,55 @@ pub fn scan_roots(roots: &[PathBuf], max_total_bytes: u64) -> Result<ScannedOffe
         if !valid_component(file_name) {
             return Err(ScanError::UnsafePath);
         }
-        let metadata = match fs::symlink_metadata(root) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        #[cfg(unix)]
+        {
+            let opened = match rustix::fs::open(
+                root,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            ) {
+                Ok(fd) => fs::File::from(fd),
+                Err(err) if err == rustix::io::Errno::NOENT || err == rustix::io::Errno::LOOP => {
+                    state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
+                    continue;
+                }
+                Err(err) => return Err(ScanError::Io(io::Error::from(err))),
+            };
+            let metadata = opened.metadata()?;
+            if is_link_or_reparse(&metadata) {
+                state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
+            } else if metadata.is_dir() {
+                state.walk_directory_fd(opened, root, Some(file_name), 1)?;
+            } else if metadata.is_file() {
+                state.push_file(file_name.to_owned(), &metadata, root)?;
+            } else {
+                state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let metadata = match fs::symlink_metadata(root) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
+                    continue;
+                }
+                Err(error) => return Err(ScanError::Io(error)),
+            };
+            if is_link_or_reparse(&metadata) {
                 state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
                 continue;
             }
-            Err(error) => return Err(ScanError::Io(error)),
-        };
-        if is_link_or_reparse(&metadata) {
-            state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
-            continue;
-        }
-        if metadata.is_dir() {
-            state.walk_directory(root, Some(file_name), 1)?;
-        } else if metadata.is_file() {
-            state.push_file(file_name.to_owned(), &metadata, root)?;
-        } else {
-            state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
+            if metadata.is_dir() {
+                state.walk_directory(root, Some(file_name), 1)?;
+            } else if metadata.is_file() {
+                state.push_file(file_name.to_owned(), &metadata, root)?;
+            } else {
+                state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
+            }
         }
     }
     if state.entries.is_empty() {
@@ -491,8 +671,15 @@ mod tests {
         assert_eq!(deep.entry.entry_kind, BulkEntryKind::File);
         assert_eq!(deep.entry.size, 10);
         assert_eq!(
-            deep.source.as_deref(),
+            deep.source.as_ref().map(|source| source.path.as_path()),
             Some(dir.path().join("bundle/sub/deep.bin").as_path())
+        );
+        #[cfg(unix)]
+        assert!(
+            deep.source
+                .as_ref()
+                .and_then(|source| source.identity)
+                .is_some()
         );
     }
 
@@ -537,8 +724,10 @@ mod tests {
                 .into_iter()
                 .map(|entry| ScannedEntry {
                     entry,
-                    source: Some(full_root.clone()),
-                    identity: None,
+                    source: Some(ScannedSource {
+                        path: full_root.clone(),
+                        identity: None,
+                    }),
                 })
                 .collect(),
             skipped_symlinks: 0,
