@@ -16,6 +16,7 @@ use limina_input::coalesce::PointerCoalescer;
 use limina_mesh::{MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
 use limina_node::edge_push::EdgePush;
 use limina_node::input_state::{RttEstimator, entry_motion_arms};
+use limina_proto::wire as lw;
 use limina_proto::{ClipboardChunk, ClipboardMessage, InputBatch, InputEvent, Side};
 use tokio::sync::mpsc;
 
@@ -171,6 +172,8 @@ fn reserve_udp_addr() -> SocketAddr {
 
 async fn spawn_udp_lossy_proxy(
     target: SocketAddr,
+    drop_numerator: u64,
+    drop_denominator: u64,
 ) -> (SocketAddr, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
@@ -193,7 +196,7 @@ async fn spawn_udp_lossy_proxy(
                 };
                 let index = server_received;
                 server_received = server_received.wrapping_add(1);
-                if index % 20 < 3 {
+                if index % drop_denominator < drop_numerator {
                     drops_task.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -203,7 +206,7 @@ async fn spawn_udp_lossy_proxy(
             client_addr = Some(from);
             let index = client_received;
             client_received = client_received.wrapping_add(1);
-            if index % 20 < 3 {
+            if index % drop_denominator < drop_numerator {
                 drops_task.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -244,6 +247,210 @@ async fn start_raw_mesh(
     .expect("mesh starts")
 }
 
+#[derive(Default)]
+struct KeyReplay {
+    applied: Vec<u64>,
+    sent_at: HashMap<u64, Instant>,
+    latencies: Vec<f64>,
+    key_down: bool,
+    downs: usize,
+    ups: usize,
+    reordered: bool,
+}
+
+impl KeyReplay {
+    fn handle_ready(&mut self, buffer: &mut lw::DiscreteReorderBuffer) {
+        buffer.drain_ready(|seq, events| {
+            assert_eq!(seq, self.applied.len() as u64 + 1, "strict order");
+            self.applied.push(seq);
+            for event in events {
+                if event.kind == 1 {
+                    if event.value == 1 {
+                        assert!(!self.key_down, "duplicate key down");
+                        self.key_down = true;
+                        self.downs = self.downs.saturating_add(1);
+                    } else {
+                        assert!(self.key_down, "release without press");
+                        self.key_down = false;
+                        self.ups = self.ups.saturating_add(1);
+                    }
+                }
+            }
+            if let Some(sent) = self.sent_at.remove(&seq) {
+                self.latencies.push(sent.elapsed().as_secs_f64() * 1000.0);
+            }
+            true
+        });
+    }
+}
+
+async fn wait_peer_connected(events: &mut mpsc::Receiver<MeshEvent>, peer: limina_proto::PeerId) {
+    let connected = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Some(MeshEvent::Connected { peer: got, .. }) if got == peer => return true,
+                Some(_) => {}
+                None => return false,
+            }
+        }
+    })
+    .await
+    .expect("mesh peer connection timed out");
+    assert!(connected, "mesh events closed during handshake");
+}
+
+#[tokio::test]
+async fn weak_network_three_percent_loss_with_tail_uses_mesh_session() {
+    const EVENTS: u64 = 400;
+    const EPOCH: u64 = 7;
+    let a_dir = tempfile::tempdir().expect("a dir");
+    let b_dir = tempfile::tempdir().expect("b dir");
+    let a_identity = Identity::load_or_create(a_dir.path()).expect("a identity");
+    let b_identity = Identity::load_or_create(b_dir.path()).expect("b identity");
+    let a_peer = a_identity.peer_id();
+    let b_peer = b_identity.peer_id();
+    let b_udp_addr = reserve_udp_addr();
+    let (proxy_udp_addr, udp_drops, proxy_task) = spawn_udp_lossy_proxy(b_udp_addr, 3, 100).await;
+    let (b_tx, mut b_events) = mpsc::channel(4096);
+    let a_record =
+        PeerRecord::new_with_cert(a_peer, "node-a", a_identity.tls().cert_der().to_vec())
+            .expect("a record")
+            .with_network("net")
+            .expect("net");
+    let _b_mesh = start_raw_mesh(
+        b_dir.path(),
+        "node-b",
+        b_udp_addr,
+        Some(b_udp_addr.port()),
+        vec![a_record],
+        b_tx,
+    )
+    .await;
+    let (a_tx, mut a_events) = mpsc::channel(256);
+    let b_record =
+        PeerRecord::new_with_cert(b_peer, "node-b", b_identity.tls().cert_der().to_vec())
+            .expect("b record")
+            .with_address(proxy_udp_addr.to_string())
+            .expect("proxy address")
+            .with_network("net")
+            .expect("net");
+    let a_mesh = start_raw_mesh(
+        a_dir.path(),
+        "node-a",
+        reserve_udp_addr(),
+        None,
+        vec![b_record],
+        a_tx,
+    )
+    .await;
+    wait_peer_connected(&mut a_events, b_peer).await;
+    wait_peer_connected(&mut b_events, a_peer).await;
+
+    let sent_at = Arc::new(Mutex::new(HashMap::<u64, Instant>::new()));
+    let sender_mesh = a_mesh.clone();
+    let sender_times = sent_at.clone();
+    let sender = tokio::spawn(async move {
+        for seq in 1..=EVENTS {
+            let event = InputEvent {
+                kind: 1,
+                code: 30,
+                value: if seq % 2 == 1 { 1 } else { 0 },
+            };
+            sender_times
+                .lock()
+                .expect("sent map")
+                .insert(seq, Instant::now());
+            sender_mesh
+                .send(
+                    b_peer,
+                    MeshMessage::Input {
+                        source: limina_node::hex(&a_peer.0),
+                        epoch: EPOCH,
+                        seq,
+                        events: vec![event, lw::SYN_REPORT_EVENT],
+                    },
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let mut buffer = lw::DiscreteReorderBuffer::new();
+    buffer.start_epoch(EPOCH);
+    let mut replay = KeyReplay::default();
+    let mut tail_entries = 0usize;
+    let mut lane1_frames = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while replay.applied.len() < EVENTS as usize {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let event = tokio::time::timeout(remaining, b_events.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "session weak-network timeout: applied={} tails={} lane1={} drops={}",
+                    replay.applied.len(),
+                    tail_entries,
+                    lane1_frames,
+                    udp_drops.load(Ordering::Relaxed)
+                )
+            });
+        match event {
+            Some(MeshEvent::Message {
+                message: MeshMessage::Input { seq, events, .. },
+                ..
+            }) if (1..=EVENTS).contains(&seq) => {
+                if buffer.next_expected() != seq {
+                    replay.reordered = true;
+                }
+                let _ = buffer
+                    .receive_lane1(EPOCH, seq, events)
+                    .expect("lane1 receive");
+                lane1_frames = lane1_frames.saturating_add(1);
+            }
+            Some(MeshEvent::InputTail { epoch, entries, .. }) if epoch == EPOCH => {
+                tail_entries = tail_entries.saturating_add(entries.len());
+                let _ = buffer.receive_tail(EPOCH, &entries).expect("tail receive");
+            }
+            Some(_) => continue,
+            None => panic!("b mesh events closed"),
+        }
+        replay.sent_at = sent_at.lock().expect("sent map").clone();
+        replay.handle_ready(&mut buffer);
+    }
+    sender.await.expect("sender task");
+    proxy_task.abort();
+    assert_eq!(replay.applied.len() as u64, EVENTS, "no lost key frames");
+    assert_eq!(replay.downs, 200);
+    assert_eq!(replay.ups, 200);
+    assert!(!replay.key_down, "stuck key after final release");
+    assert!(
+        udp_drops.load(Ordering::Relaxed) > 0,
+        "3% loss proxy must drop packets"
+    );
+    assert!(
+        tail_entries > 0,
+        "session must deliver redundant tail entries"
+    );
+    assert!(
+        replay.reordered,
+        "lossy session should exercise reorder buffering"
+    );
+    replay
+        .latencies
+        .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let index = (replay.latencies.len().saturating_sub(1)) * 99 / 100;
+    let p99 = replay.latencies.get(index).copied().unwrap_or(0.0);
+    assert!(p99 < 500.0, "session tail-protected key p99={p99}ms");
+    println!(
+        "weak-network session 3% loss + tail: events={} lane1={} tail_entries={} drops={} p99={p99:.2}ms downs={} ups={}",
+        replay.applied.len(),
+        lane1_frames,
+        tail_entries,
+        udp_drops.load(Ordering::Relaxed),
+        replay.downs,
+        replay.ups
+    );
+}
+
 #[tokio::test]
 async fn loopback_damaged_network_preserves_wheel_and_key_latency() {
     let a_dir = tempfile::tempdir().expect("a dir");
@@ -255,7 +462,7 @@ async fn loopback_damaged_network_preserves_wheel_and_key_latency() {
     let b_cert = b_identity.tls().cert_der().to_vec();
 
     let b_udp_addr = reserve_udp_addr();
-    let (proxy_udp_addr, udp_drops, proxy_task) = spawn_udp_lossy_proxy(b_udp_addr).await;
+    let (proxy_udp_addr, udp_drops, proxy_task) = spawn_udp_lossy_proxy(b_udp_addr, 3, 20).await;
 
     let (b_tx, mut b_events) = mpsc::channel(4096);
     let b_peer_record = |identity: &Identity| {

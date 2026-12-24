@@ -169,131 +169,6 @@ async fn clean_loopback_three_node_1000hz_pointer_rate_stays_in_range() {
     );
 }
 
-#[test]
-fn weak_network_three_percent_loss_with_tail_has_low_p99_and_no_key_loss() {
-    const EVENTS: u64 = 400;
-    let epoch = 7u64;
-    let mut seed = 0x5eed_1234u32;
-    let mut next_random = || {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        seed >> 8
-    };
-    #[derive(Clone)]
-    enum Delivery {
-        Lane1(u64, Vec<InputEvent>),
-        Tail(lw::DiscreteTailEntry),
-    }
-    let mut arrivals: Vec<(f64, Delivery)> = Vec::new();
-    let mut tail = lw::UnackedDiscreteTail::new();
-    let mut dropped = 0usize;
-    for seq in 1..=EVENTS {
-        let event = InputEvent {
-            kind: 1,
-            code: 30,
-            value: if seq % 2 == 1 { 1 } else { 0 },
-        };
-        let events = vec![event, lw::SYN_REPORT_EVENT];
-        assert!(tail.push_if_eligible(seq, &events));
-        let send_ms = seq as f64 * 10.0;
-        let jitter = f64::from(next_random() % 21);
-        if next_random() % 100 < 3 {
-            dropped = dropped.saturating_add(1);
-            let tail_delay = 6.0 + f64::from(next_random() % 21);
-            arrivals.push((
-                send_ms + tail_delay,
-                Delivery::Tail(lw::DiscreteTailEntry {
-                    discrete_seq: seq,
-                    event,
-                }),
-            ));
-        } else {
-            arrivals.push((send_ms + jitter, Delivery::Lane1(seq, events.clone())));
-        }
-        // Reordered duplicate injection should be ignored by the receiver.
-        if seq % 13 == 0 {
-            arrivals.push((
-                send_ms + 15.0 + f64::from(next_random() % 20),
-                Delivery::Lane1(seq, events),
-            ));
-        }
-    }
-    assert!((5..=20).contains(&dropped), "3% loss count={dropped}");
-    arrivals.sort_by(|left, right| {
-        left.0
-            .partial_cmp(&right.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut reordered = false;
-    let mut buffer = lw::DiscreteReorderBuffer::new();
-    buffer.start_epoch(epoch);
-    let mut applied = Vec::new();
-    let mut latencies = Vec::new();
-    let mut key_down = false;
-    let mut downs = 0usize;
-    let mut ups = 0usize;
-    for (arrival_ms, delivery) in arrivals {
-        match delivery {
-            Delivery::Lane1(seq, events) => {
-                if buffer.next_expected() > seq {
-                    // Duplicate after application: must not reapply.
-                    assert_eq!(
-                        buffer.receive_lane1(epoch, seq, events).expect("lane1"),
-                        lw::DiscreteReceive::Duplicate
-                    );
-                    continue;
-                }
-                let expected = buffer.next_expected();
-                if seq != expected {
-                    reordered = true;
-                }
-                let _ = buffer
-                    .receive_lane1(epoch, seq, events)
-                    .expect("lane1 receive");
-            }
-            Delivery::Tail(entry) => {
-                let _ = buffer.receive_tail(epoch, &[entry]).expect("tail receive");
-            }
-        }
-        let applied_now = buffer.drain_ready(|seq, events| {
-            assert_eq!(seq, applied.len() as u64 + 1, "strict order");
-            applied.push(seq);
-            for event in events {
-                if event.kind == 1 {
-                    if event.value == 1 {
-                        assert!(!key_down, "duplicate key down");
-                        key_down = true;
-                        downs = downs.saturating_add(1);
-                    } else {
-                        assert!(key_down, "release without press");
-                        key_down = false;
-                        ups = ups.saturating_add(1);
-                    }
-                }
-            }
-            let sent_ms = seq as f64 * 10.0;
-            latencies.push((arrival_ms - sent_ms).max(0.0));
-            true
-        });
-        if applied_now.is_empty() {
-            continue;
-        }
-    }
-    assert_eq!(applied.len() as u64, EVENTS, "no lost key frames");
-    assert_eq!(downs, 200);
-    assert_eq!(ups, 200);
-    assert!(!key_down, "stuck key after final release");
-    assert!(reordered, "jitter must exercise reorder buffering");
-    latencies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let index = (latencies.len().saturating_sub(1)) * 99 / 100;
-    let p99 = latencies.get(index).copied().unwrap_or(0.0);
-    assert!(p99 < 35.0, "tail-protected key p99={p99}ms");
-    println!(
-        "weak-network 3% loss + 20ms jitter: events={} lost_lane1={} p99={p99:.2}ms downs={downs} ups={ups}",
-        applied.len(),
-        dropped
-    );
-}
-
 async fn wait_incoming_bulk(
     events: &mut mpsc::Receiver<MeshEvent>,
     lane: u8,
@@ -320,17 +195,20 @@ async fn wait_incoming_bulk(
 }
 
 #[tokio::test]
-async fn lane4_bulk_stream_does_not_block_priority_input_on_loopback() {
-    lane4_concurrent_input(64 * 1024 * 1024).await;
+async fn lane4_file_range_stream_does_not_block_priority_input_on_loopback() {
+    lane4_file_range_concurrent_input(64 * 1024 * 1024).await;
 }
 
 #[tokio::test]
 #[ignore = "500 MiB loopback soak; run with --ignored"]
 async fn lane4_bulk_stream_500_mib_does_not_block_priority_input() {
-    lane4_concurrent_input(500 * 1024 * 1024).await;
+    lane4_file_range_concurrent_input(500 * 1024 * 1024).await;
 }
 
-async fn lane4_concurrent_input(total_bytes: usize) {
+async fn lane4_file_range_concurrent_input(total_bytes: usize) {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    assert_eq!(total_bytes % CHUNK_BYTES, 0, "chunk-aligned test payload");
+    let chunks = total_bytes / CHUNK_BYTES;
     let mut nodes = start_nodes(2).await;
     let a_peer = nodes.first().expect("a").handle.local();
     let b_peer = nodes.get(1).expect("b").handle.local();
@@ -356,26 +234,92 @@ async fn lane4_concurrent_input(total_bytes: usize) {
         .open_bulk_stream(b_peer, 4, meta)
         .await
         .expect("open lane 4");
-    let (_peer, _offer, _meta, b_stream) = wait_incoming_bulk(&mut b_events, 4).await;
+    let (_peer, incoming_offer, _incoming_meta, b_stream) =
+        wait_incoming_bulk(&mut b_events, 4).await;
+    assert_eq!(incoming_offer, offer_id);
+    let block = vec![0x5a; CHUNK_BYTES];
+    let mut hasher = lw::StreamHasher::new(total_bytes as u64);
+    for _ in 0..chunks {
+        hasher.update(&block).expect("hash source");
+    }
+    let digest = hasher.finalize();
     let writer = tokio::spawn(async move {
-        let block = vec![0x5a; 64 * 1024];
-        let chunks = total_bytes / block.len();
-        for _ in 0..chunks {
-            a_stream.write_all(&block).await.expect("bulk write");
+        let reply = lw::encode_bulk_reply(
+            &lw::BulkFetchReply::Ok {
+                total_bytes: total_bytes as u64,
+            },
+            &header,
+        )
+        .expect("bulk reply");
+        b_stream.write_all(&reply).await.expect("reply write");
+        for index in 0..chunks {
+            let final_chunk = index + 1 == chunks;
+            let chunk = lw::FileRangeChunk::from_data(
+                &block,
+                final_chunk,
+                final_chunk.then_some(digest),
+                false,
+            )
+            .expect("file range chunk");
+            let frame = lw::encode_file_range_chunk(&chunk).expect("encode chunk");
+            b_stream.write_all(&frame).await.expect("chunk write");
         }
-        a_stream.finish_send().await.expect("finish bulk");
-        a_stream
+        b_stream.finish_send().await.expect("finish bulk");
+        b_stream
     });
     let reader = tokio::spawn(async move {
-        let mut buffer = vec![0u8; 64 * 1024];
+        let mut length = [0u8; 2];
+        a_stream
+            .read_exact(&mut length)
+            .await
+            .expect("reply length");
+        let reply_len = usize::from(u16::from_be_bytes(length));
+        let mut reply_frame = vec![0u8; 2 + reply_len];
+        let prefix = reply_frame.get_mut(..2).expect("reply prefix");
+        prefix.copy_from_slice(&length);
+        let body = reply_frame.get_mut(2..).expect("reply body");
+        a_stream.read_exact(body).await.expect("reply body");
+        let (reply, rest) =
+            lw::decode_bulk_reply(&reply_frame, &header).expect("decode bulk reply");
+        assert!(rest.is_empty(), "reply frame trailing bytes");
+        let reply_total = if let lw::BulkFetchReply::Ok { total_bytes } = reply {
+            total_bytes
+        } else {
+            0
+        };
+        assert_ne!(reply_total, 0, "expected BulkFetchReply::Ok");
+        assert_eq!(reply_total, total_bytes as u64);
+        let mut hasher = lw::StreamHasher::new(reply_total);
         let mut received = 0usize;
-        while let Some(read) = b_stream.read(&mut buffer).await.expect("bulk read") {
-            received = received.saturating_add(read);
-            if received >= total_bytes {
+        let mut chunks_read = 0usize;
+        loop {
+            let mut head = [0u8; 9];
+            a_stream.read_exact(&mut head).await.expect("chunk head");
+            let payload_len =
+                usize::try_from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]))
+                    .expect("payload length");
+            let flags = head[4];
+            let final_chunk = flags & 0x02 != 0;
+            let extra = if final_chunk { 32 } else { 0 };
+            let mut frame = vec![0u8; 9 + payload_len + extra];
+            let frame_head = frame.get_mut(..9).expect("chunk frame head");
+            frame_head.copy_from_slice(&head);
+            let frame_body = frame.get_mut(9..).expect("chunk frame body");
+            a_stream.read_exact(frame_body).await.expect("chunk body");
+            let chunk = lw::decode_file_range_chunk(&frame).expect("decode file range chunk");
+            assert!(!chunk.compressed, "test uses uncompressed chunks");
+            assert_eq!(chunk.uncompressed_len as usize, CHUNK_BYTES);
+            hasher.update(&chunk.payload).expect("hash received chunk");
+            received = received.saturating_add(chunk.uncompressed_len as usize);
+            chunks_read = chunks_read.saturating_add(1);
+            if final_chunk {
+                assert_eq!(chunk.digest, Some(digest), "final chunk digest");
                 break;
             }
         }
-        received
+        assert_eq!(received, reply_total as usize, "file range length");
+        assert_eq!(chunks_read, chunks, "file range chunk count");
+        (received, chunks_read)
     });
     let sent_at = Arc::new(Mutex::new(HashMap::<u64, Instant>::new()));
     let sender_mesh = a_mesh.clone();
@@ -438,9 +382,10 @@ async fn lane4_concurrent_input(total_bytes: usize) {
     }
     sender.await.expect("sender");
     let writer = writer.await.expect("writer");
-    let received = reader.await.expect("reader");
+    let (received, chunks_read) = reader.await.expect("reader");
     drop(writer);
     assert_eq!(received, total_bytes, "lane 4 transfer truncated");
+    assert_eq!(chunks_read, chunks, "lane 4 chunk count");
     assert_eq!(keys, 100, "priority input lost during bulk transfer");
     latencies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let p99 = latencies
@@ -449,7 +394,7 @@ async fn lane4_concurrent_input(total_bytes: usize) {
         .unwrap_or(0.0);
     assert!(p99 < 500.0, "input latency under bulk load p99={p99}ms");
     println!(
-        "lane4 loopback concurrent: transferred={}MiB keys={} p99={p99:.2}ms",
+        "lane4 FileRange loopback concurrent: transferred={}MiB chunks={chunks_read} keys={} p99={p99:.2}ms",
         total_bytes / (1024 * 1024),
         keys
     );

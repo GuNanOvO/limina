@@ -2059,6 +2059,84 @@ mod tests {
             .expect("control result");
     }
 
+    #[tokio::test]
+    async fn control_fetch_file_range_relays_chunks_without_half_close() {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        const CHUNKS: usize = 4;
+        let mut pair = connected_meshes().await;
+        let bulk = Arc::new(BulkCoordinator::new(Some(pair.a_mesh.clone())));
+        let (_gate_tx, gate_rx) = watch::channel(ClipboardGateState::opened());
+        let (_dir, mut client, control_task) = spawn_control(bulk.clone(), gate_rx).await;
+        let hello = client.handshake("test").await.expect("hello");
+        assert!(hello.ok);
+        let offer_id = [0x83; 16];
+        let header = lw::BulkFetchHeader {
+            offer_id,
+            mode: lw::BulkFetchMode::FileRange {
+                file_index: 0,
+                start_offset: 0,
+            },
+        };
+        let meta = header.encode_meta().expect("meta");
+        let total = (CHUNK_BYTES * CHUNKS) as u64;
+        client
+            .write_json_line(&limina_ipc::Command::OpenBulkStream {
+                transfer_id: [0x84; 16],
+                role: BulkStreamRole::FetchFromPeer {
+                    peer_id: pair.b_peer,
+                    offer_id,
+                    lane: 4,
+                    meta_cbor: meta.clone(),
+                },
+                max_bytes: total,
+            })
+            .await
+            .expect("write open bulk");
+        let mut line = String::new();
+        assert!(client.read_line(&mut line).await.expect("reply line") > 0);
+        let reply: Reply = serde_json::from_str(line.trim()).expect("reply json");
+        assert!(reply.ok, "open bulk rejected: {}", reply.message);
+        let (_peer, incoming_offer, incoming_meta, b_stream) =
+            wait_incoming(&mut pair.b_events, 4).await;
+        assert_eq!(incoming_offer, offer_id);
+        assert_eq!(incoming_meta, meta);
+        let block = vec![0x6b; CHUNK_BYTES];
+        let mut hasher = lw::StreamHasher::new(total);
+        for _ in 0..CHUNKS {
+            hasher.update(&block).expect("hash source");
+        }
+        let digest = hasher.finalize();
+        let mut expected =
+            lw::encode_bulk_reply(&lw::BulkFetchReply::Ok { total_bytes: total }, &header)
+                .expect("bulk reply");
+        for index in 0..CHUNKS {
+            let final_chunk = index + 1 == CHUNKS;
+            let chunk = lw::FileRangeChunk::from_data(
+                &block,
+                final_chunk,
+                final_chunk.then_some(digest),
+                false,
+            )
+            .expect("file range chunk");
+            expected.extend_from_slice(&lw::encode_file_range_chunk(&chunk).expect("encode chunk"));
+        }
+        let wire = expected.clone();
+        let writer = tokio::spawn(async move {
+            b_stream.write_all(&wire).await.expect("write response");
+            b_stream.finish_send().await.expect("finish response");
+            b_stream
+        });
+        let (mut read, _write) = client.into_split();
+        let mut received = vec![0u8; expected.len()];
+        read.read_exact(&mut received).await.expect("read binary");
+        assert_eq!(received, expected);
+        writer.await.expect("writer task");
+        control_task
+            .await
+            .expect("control task")
+            .expect("control result");
+    }
+
     struct FileRangeSource {
         prefix: Vec<u8>,
         prefix_pos: usize,
