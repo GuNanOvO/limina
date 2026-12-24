@@ -15,6 +15,7 @@
 )]
 
 use std::path::{Path, PathBuf};
+use zeroize::Zeroize;
 
 use limina_proto::{
     CLIPBOARD_CONTENT_MAX_BYTES, CLIPBOARD_HAS_FILES, CLIPBOARD_HAS_HTML, CLIPBOARD_HAS_IMAGE,
@@ -417,7 +418,8 @@ pub fn normalize_local_image_to_png(mime: &str, bytes: Vec<u8>) -> Result<Vec<u8
         if bytes.len() > CLIPBOARD_CONTENT_MAX_BYTES {
             return Err("clipboard PNG exceeds the size limit");
         }
-        let _ = decode_png_rgba(&bytes)?;
+        let mut decoded = decode_png_rgba(&bytes)?;
+        decoded.rgba.zeroize();
         return Ok(bytes);
     }
     if !matches!(base.as_str(), "image/jpeg" | "image/webp" | "image/bmp") {
