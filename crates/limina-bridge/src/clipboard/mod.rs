@@ -13,6 +13,7 @@
     clippy::allow_attributes_without_reason
 )]
 
+mod notify;
 mod wayland;
 mod x11;
 
@@ -159,6 +160,7 @@ enum MainEvent {
     Input(BackendInput),
     Clipboard(ClipboardEvent),
     Status(Box<Status>),
+    CancelOffer([u8; 16]),
     Disconnected,
 }
 
@@ -179,6 +181,13 @@ struct InFlightFetch {
     handle: JoinHandle<()>,
     tier: OfferTier,
     origin: PeerId,
+    started_at: Instant,
+    notified: bool,
+    notice: Option<notify::ProgressNotice>,
+}
+
+fn progress_notice_due(started_at: Instant, now: Instant, notified: bool) -> bool {
+    !notified && now.saturating_duration_since(started_at) >= Duration::from_secs(1)
 }
 
 struct FetchDone {
@@ -265,6 +274,7 @@ async fn run_worker(
                     MainEvent::Input(input) => worker.on_backend_input(input).await,
                     MainEvent::Clipboard(event) => worker.on_clipboard_event(event).await,
                     MainEvent::Status(status) => worker.on_status(*status).await,
+                    MainEvent::CancelOffer(offer_id) => worker.on_cancel_offer(offer_id).await,
                     MainEvent::Disconnected => worker.on_disconnected(),
                 }
             }
@@ -373,6 +383,39 @@ impl Worker {
         }
         if self.enabled {
             self.evaluate_pending().await;
+        }
+        let due: Vec<[u8; 16]> = self
+            .in_flight
+            .iter()
+            .filter(|(_, inflight)| {
+                inflight.tier == OfferTier::Files
+                    && progress_notice_due(inflight.started_at, now, inflight.notified)
+            })
+            .map(|(offer_id, _)| *offer_id)
+            .collect();
+        for offer_id in due {
+            if let Some(inflight) = self.in_flight.get_mut(&offer_id) {
+                inflight.notified = true;
+                let tx = self.main_tx.clone();
+                inflight.notice = Some(notify::spawn(
+                    "Receiving files".to_owned(),
+                    "Limina is receiving clipboard files".to_owned(),
+                    move || {
+                        let _ = tx.try_send(MainEvent::CancelOffer(offer_id));
+                    },
+                ));
+            }
+        }
+    }
+
+    async fn on_cancel_offer(&mut self, offer_id: [u8; 16]) {
+        if let Some(inflight) = self.in_flight.remove(&offer_id) {
+            inflight.handle.abort();
+        }
+        self.pending_announces
+            .retain(|_, (_, announce)| announce.offer_id != offer_id);
+        if let Some(root) = cache::default_cache_root() {
+            let _ = cache::remove_offer_parts_in(&root, &offer_id);
         }
     }
 
@@ -893,6 +936,9 @@ impl Worker {
                     handle,
                     tier: action.tier,
                     origin,
+                    started_at: Instant::now(),
+                    notified: false,
+                    notice: None,
                 },
             );
         }
@@ -1189,6 +1235,26 @@ mod tests {
         assert_eq!(bytes.first(), Some(&0xab));
         assert_eq!(bytes.get(16), Some(&0x08));
         assert_eq!(bytes.last(), Some(&0x01));
+    }
+
+    #[test]
+    fn progress_notice_due_after_one_second_only() {
+        let start = Instant::now();
+        assert!(!progress_notice_due(
+            start,
+            start + Duration::from_millis(999),
+            false
+        ));
+        assert!(progress_notice_due(
+            start,
+            start + Duration::from_secs(1),
+            false
+        ));
+        assert!(!progress_notice_due(
+            start,
+            start + Duration::from_secs(2),
+            true
+        ));
     }
 
     #[test]
