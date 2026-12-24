@@ -15,6 +15,7 @@ members = [
     "crates/limina-tls",
     "crates/limina-agent",
     "crates/limina-cli",
+    "crates/limina-clipboard",
 ]
 
 [workspace.package]
