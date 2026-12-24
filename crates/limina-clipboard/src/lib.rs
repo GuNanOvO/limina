@@ -14,6 +14,7 @@
 )]
 
 pub mod cache;
+pub mod file_transfer;
 pub mod formats;
 pub mod fs_safe;
 pub mod ipc_client;

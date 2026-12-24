@@ -12,6 +12,7 @@ extra-image-formats = ["dep:image"]
 
 [dependencies]
 blake3.workspace = true
+fs2.workspace = true
 getrandom.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "webp", "bmp"], optional = true }
 limina-ipc = { path = "../limina-ipc" }
