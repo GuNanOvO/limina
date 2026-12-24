@@ -43,10 +43,11 @@ mod windows;
 use windows::{BlockingStream, connect_privileged_stream, connect_stream, connect_user_stream};
 #[cfg(windows)]
 pub use windows::{
-    ControlListener, HelperJob, SessionHelper, active_session_id, active_sessions,
-    bind_current_user, bind_system_only, current_session_id, process_alive, process_is_elevated,
-    process_is_local_system, send_clipboard_shutdown, session_locked,
-    spawn_privileged_session_helper, spawn_session_helper, terminate_process, verify_authenticode,
+    CLIPBOARD_WORKER_DUPLICATE_EXIT_CODE, ControlListener, HelperJob, SessionHelper,
+    active_session_id, active_sessions, bind_current_user, bind_system_only, current_session_id,
+    process_alive, process_is_elevated, process_is_local_system, send_clipboard_shutdown,
+    session_locked, spawn_privileged_session_helper, spawn_session_helper, terminate_process,
+    verify_authenticode,
 };
 
 #[cfg(not(any(unix, windows)))]

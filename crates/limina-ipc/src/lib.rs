@@ -50,10 +50,11 @@ pub use transport::{
 };
 #[cfg(windows)]
 pub use transport::{
-    HelperJob, SessionHelper, active_session_id, active_sessions, bind_current_user,
-    bind_system_only, current_session_id, process_alive, process_is_elevated,
-    process_is_local_system, resolve_default_control_socket, send_clipboard_shutdown,
-    session_locked, spawn_privileged_session_helper, spawn_session_helper, terminate_process,
+    CLIPBOARD_WORKER_DUPLICATE_EXIT_CODE, HelperJob, SessionHelper, active_session_id,
+    active_sessions, bind_current_user, bind_system_only, current_session_id, process_alive,
+    process_is_elevated, process_is_local_system, resolve_default_control_socket,
+    send_clipboard_shutdown, session_locked, spawn_privileged_session_helper, spawn_session_helper,
+    terminate_process,
 };
 #[cfg(windows)]
 pub use transport::{connect_privileged, connect_user, verify_authenticode};
@@ -122,7 +123,7 @@ fn default_control_socket_with(
     Some(PathBuf::from(WINDOWS_PIPE_PATH))
 }
 
-/// A clipboard event streamed to a subscribed bridge connection.
+/// A clipboard event streamed to a subscribed clipboard worker connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ClipboardEvent {

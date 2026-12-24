@@ -7,7 +7,7 @@
 //! Every helper is assigned to one kill-on-close Job Object owned by this
 //! service, so a crashed service cannot leave orphaned hooks behind.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -292,9 +292,11 @@ fn run_service(
     let (helper_restart_tx, helper_restart_rx) =
         tokio::sync::mpsc::channel::<()>(HELPER_RESTART_CAPACITY);
     let helper_job = job.clone();
-    let supervisor = std::thread::Builder::new()
-        .name("limina-session-helpers".to_owned())
-        .spawn(move || {
+    let supervisor = spawn_supervised(
+        "limina-session-helpers",
+        job.clone(),
+        Arc::clone(&stop),
+        move || {
             supervise_helpers(SuperviseHelpers {
                 stop: helper_stop,
                 reconcile: helper_reconcile,
@@ -306,27 +308,32 @@ fn run_service(
                 helper_restart_tx,
                 job: helper_job,
             })
-        })
-        .map_err(windows_service::Error::Winapi)?;
+        },
+    )
+    .map_err(windows_service::Error::Winapi)?;
     let clipboard_supervisor = if !args.clipboard {
         None
     } else {
         let clipboard_stop = Arc::clone(&stop);
         let clipboard_wake_flag = Arc::clone(&clipboard_wake);
         let clipboard_reset_flag = Arc::clone(&clipboard_reset_backoff);
+        let clipboard_job = job.clone();
         Some(
-            std::thread::Builder::new()
-                .name("limina-clipboard-worker".to_owned())
-                .spawn(move || {
+            spawn_supervised(
+                "limina-clipboard-worker",
+                job.clone(),
+                Arc::clone(&stop),
+                move || {
                     supervise_clipboard_workers(SuperviseClipboardWorkers {
                         stop: clipboard_stop,
                         wake: clipboard_wake_flag,
                         reset_backoff: clipboard_reset_flag,
-                        job,
+                        job: clipboard_job,
                         control_pipe: clipboard_control_pipe,
                     })
-                })
-                .map_err(windows_service::Error::Winapi)?,
+                },
+            )
+            .map_err(windows_service::Error::Winapi)?,
         )
     };
 
@@ -399,6 +406,29 @@ fn run_service(
         return finish(&status_handle, ServiceExitCode::ServiceSpecific(1));
     }
     finish(&status_handle, ServiceExitCode::Win32(0))
+}
+
+/// Run one supervisor thread and terminate the shared job if it panics so a
+/// crashed supervisor cannot leave helpers or clipboard workers attached.
+fn spawn_supervised(
+    name: &str,
+    job: Option<Arc<HelperJob>>,
+    stop: Arc<AtomicBool>,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                stop.store(true, Ordering::Release);
+                if let Some(job) = job
+                    && let Err(err) = job.terminate_processes()
+                {
+                    tracing::warn!(%err, "failed to terminate session job after supervisor panic");
+                }
+                std::panic::resume_unwind(payload);
+            }
+        })
 }
 
 fn stop_pending_status() -> ServiceStatus {
@@ -818,6 +848,7 @@ fn supervise_clipboard_workers(args: SuperviseClipboardWorkers) {
         .join(CLIPBOARD_WORKER_EXE);
     let mut workers: BTreeMap<u32, SessionHelper> = BTreeMap::new();
     let mut retries: BTreeMap<u32, (Instant, Duration)> = BTreeMap::new();
+    let mut duplicates: BTreeSet<u32> = BTreeSet::new();
     let mut last_active: Vec<u32> = Vec::new();
     loop {
         if stop.load(Ordering::Acquire) {
@@ -825,21 +856,33 @@ fn supervise_clipboard_workers(args: SuperviseClipboardWorkers) {
         }
         if reset_backoff.swap(false, Ordering::AcqRel) {
             retries.clear();
+            duplicates.clear();
         }
         wake.store(false, Ordering::Release);
         workers.retain(|session, worker| {
             let alive = worker.is_alive();
             if !alive {
-                tracing::info!(
-                    session,
-                    pid = worker.pid(),
-                    "session clipboard worker exited unexpectedly"
-                );
-                let delay = retries
-                    .get(session)
-                    .map(|(_, delay)| *delay)
-                    .unwrap_or(CLIPBOARD_BACKOFF_MIN);
-                retries.insert(*session, (Instant::now() + delay, delay));
+                let pid = worker.pid();
+                if worker.exit_code() == Some(limina_ipc::CLIPBOARD_WORKER_DUPLICATE_EXIT_CODE) {
+                    tracing::info!(
+                        session,
+                        pid,
+                        "session clipboard worker already owned elsewhere; waiting for session reset"
+                    );
+                    duplicates.insert(*session);
+                    retries.remove(session);
+                } else {
+                    tracing::info!(
+                        session,
+                        pid,
+                        "session clipboard worker exited unexpectedly"
+                    );
+                    let delay = retries
+                        .get(session)
+                        .map(|(_, delay)| *delay)
+                        .unwrap_or(CLIPBOARD_BACKOFF_MIN);
+                    retries.insert(*session, (Instant::now() + delay, delay));
+                }
             }
             alive
         });
@@ -847,6 +890,7 @@ fn supervise_clipboard_workers(args: SuperviseClipboardWorkers) {
         if active_sessions != last_active {
             last_active = active_sessions.clone();
             retries.retain(|session, _| active_sessions.contains(session));
+            duplicates.retain(|session| active_sessions.contains(session));
         }
         let actions = reconcile_sessions(&workers, &active_sessions, false);
         for action in actions {
@@ -859,6 +903,9 @@ fn supervise_clipboard_workers(args: SuperviseClipboardWorkers) {
                 SessionAction::Start(session) | SessionAction::Restart(session) => {
                     if let Some(old) = workers.remove(&session) {
                         stop_clipboard_worker(session, old);
+                    }
+                    if duplicates.contains(&session) {
+                        continue;
                     }
                     let now = Instant::now();
                     if retries
@@ -921,6 +968,20 @@ fn supervise_clipboard_workers(args: SuperviseClipboardWorkers) {
 /// service stop even when the worker's control subscription is gone or the
 /// session is ending; then wait out the remaining budget and terminate only
 /// if the worker is still alive.
+fn notify_clipboard_shutdown_best_effort(pipe: &Path, session: u32, pid: u32, timeout: Duration) {
+    if timeout.is_zero() {
+        return;
+    }
+    if let Err(err) = limina_ipc::send_clipboard_shutdown(pipe, timeout, pid) {
+        tracing::debug!(
+            %err,
+            session,
+            pid,
+            "could not notify session clipboard worker of shutdown"
+        );
+    }
+}
+
 fn stop_clipboard_worker(session: u32, worker: SessionHelper) {
     let pid = worker.pid();
     if !worker.is_alive() {
@@ -935,16 +996,7 @@ fn stop_clipboard_worker(session: u32, worker: SessionHelper) {
     let pipe = clipboard_shutdown_pipe(session);
     let notify_timeout =
         CLIPBOARD_SHUTDOWN_NOTIFY_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-    if !notify_timeout.is_zero()
-        && let Err(err) = limina_ipc::send_clipboard_shutdown(&pipe, notify_timeout, pid)
-    {
-        tracing::debug!(
-            %err,
-            session,
-            pid,
-            "could not notify session clipboard worker of shutdown"
-        );
-    }
+    notify_clipboard_shutdown_best_effort(&pipe, session, pid, notify_timeout);
     let remaining = deadline.saturating_duration_since(Instant::now());
     if worker.wait_for_exit(remaining) {
         tracing::info!(
@@ -969,6 +1021,8 @@ fn stop_clipboard_worker(session: u32, worker: SessionHelper) {
 pub(crate) struct PortableClipboardWorker {
     job: HelperJob,
     process: SessionHelper,
+    session: u32,
+    shutdown_pipe: PathBuf,
 }
 
 impl PortableClipboardWorker {
@@ -985,21 +1039,37 @@ impl PortableClipboardWorker {
             .join(CLIPBOARD_WORKER_EXE);
         let job = HelperJob::new()?;
         let session = limina_ipc::current_session_id().unwrap_or(0);
+        let shutdown_pipe = clipboard_shutdown_pipe(session);
         let process =
             job.spawn_process_in_job(&agent_exe, &clipboard_worker_args(control_pipe, session))?;
-        Ok(Self { job, process })
+        Ok(Self {
+            job,
+            process,
+            session,
+            shutdown_pipe,
+        })
     }
 
     pub(crate) fn shutdown(self, grace: Duration) {
-        let pid = self.process.pid();
-        if self.process.wait_for_exit(grace) {
+        let Self {
+            job,
+            process,
+            session,
+            shutdown_pipe,
+        } = self;
+        let pid = process.pid();
+        let deadline = Instant::now() + grace;
+        let notify_timeout = CLIPBOARD_SHUTDOWN_NOTIFY_TIMEOUT.min(grace);
+        notify_clipboard_shutdown_best_effort(&shutdown_pipe, session, pid, notify_timeout);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if process.wait_for_exit(remaining) {
             tracing::info!(pid, "portable clipboard worker exited");
         } else {
-            self.process.terminate();
-            let _ = self.process.wait_for_exit(CLIPBOARD_KILL_WAIT);
+            process.terminate();
+            let _ = process.wait_for_exit(CLIPBOARD_KILL_WAIT);
             tracing::warn!(pid, "terminated portable clipboard worker");
         }
-        drop(self.job);
+        drop(job);
     }
 }
 

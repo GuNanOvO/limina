@@ -59,16 +59,12 @@ pixels and converts them with `OutputAnnounce.scale_milli` to logical size.
 `TopologyAnnounce.aligned=true` uses exact coordinates on one logical canvas,
 while `aligned=false` uses proportional along-edge mapping.
 
-Clipboard transfer is gated to an active network, an allowed platform session,
-no logind lock-down, and no sleep state; 4 KiB clipboard chunks use compact
-base64 JSON over reliable LWP Lane 2 control messages during the transition,
-while input, input acknowledgements, and output reports use Lane 1 so
-clipboard traffic cannot overtake them. LWP Lane 3/4 self-delimited bulk
-streams provide the clipboard/file fetch path for future clipboard backends.
-Linux clipboard transfer is implemented by
-the Wayland `limina-bridge` backend and requires a compositor exposing
-`ext_data_control_manager_v1` or `zwlr_data_control_manager_v1`; X11 clipboard
-sync is unsupported.
+Clipboard transfer is being rebuilt on a shared v2 pipeline and current builds
+do not advertise text, image, or file clipboard formats. LWP Lane 3/4
+self-delimited bulk streams provide the clipboard/file fetch path while input,
+input acknowledgements, and output reports stay isolated on Lane 1. The legacy
+Lane 2 clipboard chunks and the Wayland `limina-bridge --clipboard` worker
+have been removed.
 
 Diagnostic input latency measures source-to-target receipt for keyboard and
 button events (`InputApplied` acknowledged before helper injection), not
@@ -236,15 +232,13 @@ verification pending.
   WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) and allocate drawing resources only
   while a cue is active. Cross-target compilation and unit tests pass; live
   Windows rendering remains unverified.
-- The ordinary-user clipboard listener in `limina-agent.exe` (enabled by the
-  service `--clipboard` switch) supports bounded Unicode text and PNG
-  images. It reads a native PNG clipboard format or converts uncompressed
-  24/32-bit CF_DIB to PNG, and writes remote images as CF_DIB plus PNG; the
-  existing 8 MiB payload and 4 KiB chunk limits apply. `CF_HDROP` file
-  clipboard transfer and file-format advertisement remain unsupported.
-- Coexistence with external Windows clipboard managers under rapid alternating
-  copies remains a real-desktop validation boundary; echo suppression is
-  covered by unit tests, not physical-desktop verification.
+- The Windows service retains opt-in per-session clipboard worker supervision
+  (`--clipboard` / MSI `Clipboard` feature), including a headless
+  `limina-agent.exe --clipboard-worker` process launched in the interactive
+  session and a kill-on-close job object. Text, image, and `CF_HDROP` file
+  clipboard transfer are not yet implemented on the rebuilt v2 pipeline.
+- Clipboard-worker behavior with external Windows clipboard managers remains a
+  real-desktop validation boundary for the rebuilt v2 pipeline.
 - **Explicitly unsupported:** isolation from other same-user programs, and
   claiming physical-hardware acceptance before those checks are recorded.
 - A disposable QEMU Windows 10 VM passed the unsigned development MSI

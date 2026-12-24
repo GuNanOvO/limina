@@ -124,6 +124,9 @@ pub fn is_windows_reserved_device(component: &str) -> bool {
         || stem.eq_ignore_ascii_case("PRN")
         || stem.eq_ignore_ascii_case("AUX")
         || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
+        || stem.eq_ignore_ascii_case("CLOCK$")
     {
         return true;
     }
@@ -200,6 +203,9 @@ mod tests {
             ("COM1", PathError::ReservedDevice),
             ("com9.txt", PathError::ReservedDevice),
             ("LPT1.log", PathError::ReservedDevice),
+            ("CONIN$", PathError::ReservedDevice),
+            ("conout$.txt", PathError::ReservedDevice),
+            ("CLOCK$", PathError::ReservedDevice),
             ("a<b", PathError::IllegalChar),
             ("a>b", PathError::IllegalChar),
             ("a:b", PathError::IllegalChar),

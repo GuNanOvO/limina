@@ -59,7 +59,7 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
@@ -74,10 +74,10 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
-    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, ResetEvent, ResumeThread, STARTUPINFOW, TerminateProcess,
-    WaitForSingleObject,
+    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
+    OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, ResetEvent, ResumeThread, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject,
 };
 
 use super::command_line::append_arg;
@@ -86,6 +86,9 @@ use super::{BoxStream, ControlConnection, PeerIdentity};
 
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 const CONNECT_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Exit code used by a headless clipboard worker that found another worker
+/// already owning the session mutex.
+pub const CLIPBOARD_WORKER_DUPLICATE_EXIT_CODE: u32 = 17;
 const CLIENT_OPEN_FLAGS: u32 =
     FILE_FLAG_OVERLAPPED | SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT;
 // FILE_APPEND_DATA has the same value as FILE_CREATE_PIPE_INSTANCE. Clients
@@ -1170,6 +1173,18 @@ impl HelperJob {
     pub fn spawn_process_in_job(&self, exe: &Path, args: &[OsString]) -> io::Result<SessionHelper> {
         spawn_process_in_job(self, exe, args)
     }
+
+    /// Terminate every process still assigned to this job object.
+    pub fn terminate_processes(&self) -> io::Result<()> {
+        // SAFETY: the job handle is owned by this object and remains valid for
+        // the duration of the call.
+        let terminated = unsafe { TerminateJobObject(self.job.raw(), 1) };
+        if terminated == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// A helper process started in an interactive session.
@@ -1216,6 +1231,15 @@ impl SessionHelper {
         // SAFETY: CreateProcessAsUserW grants full process access on the
         // retained handle.
         let _ = unsafe { TerminateProcess(self.process.raw(), 1) };
+    }
+
+    /// Exit code of the process once it has terminated.
+    pub fn exit_code(&self) -> Option<u32> {
+        let mut code = 0u32;
+        // SAFETY: the retained handle refers to a live process object and the
+        // out slot is valid.
+        let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut code) };
+        (ok != 0).then_some(code)
     }
 }
 

@@ -27,7 +27,10 @@ pub(crate) fn run(
     init_worker_logging();
     let _mutex = match crate::platform::claim_clipboard_worker_mutex()? {
         Some(mutex) => mutex,
-        None => return Ok(()),
+        None => {
+            let code = i32::try_from(limina_ipc::CLIPBOARD_WORKER_DUPLICATE_EXIT_CODE).unwrap_or(1);
+            std::process::exit(code);
+        }
     };
     if crate::platform::resolve_clipboard_worker_socket(control_socket).is_none() {
         tracing::error!("clipboard worker could not resolve a control endpoint");
@@ -41,6 +44,7 @@ pub(crate) fn run(
         .build()?;
     runtime.block_on(async move {
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let keepalive = shutdown_tx.clone();
         super::windows::shutdown_pipe::spawn(Some(shutdown_pipe), move || {
             let _ = shutdown_tx.send(true);
         });
@@ -49,6 +53,7 @@ pub(crate) fn run(
                 break;
             }
         }
+        drop(keepalive);
     });
     Ok(())
 }

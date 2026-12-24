@@ -60,11 +60,12 @@ still be operated and can hand input back through the edge it entered.
   keyboard and mouse may leave it; it does not block inbound input or the
   return edge. Per-target leases, conflict modes, emergency watchdog, and a
   configurable edge-suppress shortcut keep multi-machine setups recoverable.
-- **Opt-in clipboard** — Linux Wayland (through the `limina-bridge`
-  data-control backend) supports text, PNG images, and `text/uri-list` files;
-  X11 clipboard sync is unsupported. Windows supports bounded Unicode text and
-  PNG images. Clipboard transports are off by default on Linux, portable, and
-  script installs and can be excluded from the Windows MSI feature tree.
+- **Opt-in clipboard configuration** — clipboard transfer is being rebuilt on
+  a shared v2 pipeline; current builds retain the opt-in service/worker
+  switches and packaging feature, but do not yet ship text, image, or file
+  clipboard transfer. Clipboard transports remain off by default on Linux,
+  portable, and script installs and can be excluded from the Windows MSI
+  feature tree.
 - **Tray UI and CLI** — a light/dark `egui` desktop UI covers pairing,
   networks, topology, status, diagnostics, settings, and shortcuts; `limina`
   exposes status, discovery, pairing, topology, leases, and diagnostics.
@@ -221,31 +222,16 @@ lease semantics, topology convergence, and persistence.
 
 ### Clipboard
 
-Linux clipboard sync is off by default and uses the Wayland
-`limina-bridge` backend, which requires a Wayland compositor exposing
-`ext_data_control_manager_v1` or `zwlr_data_control_manager_v1`; X11 clipboard
-sync is not supported. To opt in on a Linux service install, add `--clipboard`
-to `LIMINAD_ARGS` in `/etc/limina/limina.env`, restart `limina-system`, and run
-`limina-bridge --clipboard` via a user-unit drop-in or directly. The
-installer/setup scripts do not enable clipboard sharing.
-
-The Windows MSI's default-enabled `Clipboard` feature appends `--clipboard`
-to the service; deselect it in the interactive feature tree or use feature
-properties for unattended installs. For script or portable installs, clipboard
-sharing is explicit opt-in: pass `-Clipboard` to `install-service.ps1` or start
-the portable node with `--clipboard`. Transfers use reliable LWP stream
-lanes over the QUIC mesh and never use the Lane 0 pointer datagram path.
-
-Linux supports Unicode text, PNG images, and `text/uri-list` files; received
-files stay under a private `$XDG_RUNTIME_DIR/limina/clipboard/` directory with
-path validation, and offers carrying `x-kde-passwordManagerHint` are
-abandoned before any data is read. Windows supports bounded Unicode text
-(`CF_UNICODETEXT`) and PNG images (reading native PNG or converting 24/32-bit
-`CF_DIB`; writing `CF_DIB` plus PNG). Windows file clipboard transfer
-(`CF_HDROP`) is not implemented and file formats are not advertised.
-Clipboard transfer is gated to an active network, an allowed session, and no
-lock-down or sleep state; see [`docs/PLATFORMS.md`](docs/PLATFORMS.md) for the
-full platform matrix and validation boundaries.
+Clipboard transfer is being rebuilt on a shared v2 pipeline. Current builds
+keep the opt-in switches and packaging feature, and the Windows service can
+supervise a per-session clipboard worker, but text, image, and file clipboard
+synchronization is not yet advertised. The previous
+`limina-bridge --clipboard` worker and legacy Lane 2 clipboard protocol path
+have been removed. The Windows MSI's default-enabled `Clipboard` feature and the
+`-Clipboard` / `--clipboard` opt-in remain reserved for the rebuilt worker.
+Clipboard transfer will stay gated to an active network, an allowed session,
+and no lock-down or sleep state; see [`docs/PLATFORMS.md`](docs/PLATFORMS.md)
+for the platform matrix and validation boundaries.
 
 ## Platform support
 
@@ -289,7 +275,7 @@ capabilities are in [`docs/PLATFORMS.md`](docs/PLATFORMS.md),
 
 ## Architecture
 
-Limina is a 14-crate Rust workspace (Rust stable, edition 2024; `Cargo.toml`
+Limina is a 15-crate Rust workspace (Rust stable, edition 2024; `Cargo.toml`
 declares a workspace `rust-version = 1.89`, which the current locked
 dependencies require):
 
@@ -303,10 +289,11 @@ dependencies require):
 | `limina-discovery` | LAN UDP discovery and interface filters | Cross-platform |
 | `limina-mesh` | QUIC/TLS 1.3 LWP v1 five-lane session engine | Cross-platform |
 | `limina-ipc` | Control protocol and transports (Unix socket / Windows named pipe) | Cross-platform |
+| `limina-clipboard` | Shared clipboard validation and safe filesystem primitives | Cross-platform |
 | `limina-node` | Peer node daemon: capture policy, leases, routing, clipboard, service | Cross-platform |
 | `limina-input` | Input capture/injection and shortcut filtering | Cross-platform |
 | `limina-helper` | Isolated input executor for Linux and Windows | Cross-platform |
-| `limina-bridge` | Linux desktop edge bridge and Wayland clipboard worker | Linux only |
+| `limina-bridge` | Linux desktop edge bridge | Linux only |
 | `limina-agent` | Tray, pairing, networks, topology, status, settings UI | Cross-platform |
 | `limina-cli` | Headless `limina` command-line interface | Cross-platform |
 

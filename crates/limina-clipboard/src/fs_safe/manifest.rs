@@ -43,10 +43,35 @@ impl fmt::Display for ScanError {
 
 impl std::error::Error for ScanError {}
 
+/// Filesystem identity sampled from metadata at scan time. Opening a source
+/// later can verify the descriptor still refers to the same object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub volume: u64,
+    pub index: u64,
+}
+
+pub fn file_identity(metadata: &fs::Metadata) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(FileIdentity {
+            volume: metadata.dev(),
+            index: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScannedEntry {
     pub entry: BulkEntry,
     pub source: Option<PathBuf>,
+    pub identity: Option<FileIdentity>,
 }
 
 #[derive(Debug)]
@@ -78,9 +103,13 @@ impl ScannedOffer {
 }
 
 /// Validate a decoded manifest and check for case-folded path collisions.
-pub fn validate_received_manifest(manifest: &BulkManifest) -> Result<(), &'static str> {
+pub fn validate_received_manifest(
+    manifest: &BulkManifest,
+    max_total_bytes: u64,
+) -> Result<(), &'static str> {
     validate_bulk_manifest(manifest).map_err(|_| "invalid bulk manifest")?;
     let mut seen = HashSet::with_capacity(manifest.entries.len());
+    let mut total = 0u64;
     for entry in &manifest.entries {
         if !valid_relative_path(&entry.rel_path) {
             return Err("unsafe manifest path");
@@ -90,6 +119,14 @@ pub fn validate_received_manifest(manifest: &BulkManifest) -> Result<(), &'stati
         }
         if entry.entry_kind == BulkEntryKind::Dir && entry.size != 0 {
             return Err("directory entry has non-zero size");
+        }
+        if entry.entry_kind == BulkEntryKind::File {
+            total = total
+                .checked_add(entry.size)
+                .ok_or("manifest total size overflow")?;
+            if total > max_total_bytes {
+                return Err("manifest total size exceeds limit");
+            }
         }
     }
     Ok(())
@@ -118,7 +155,6 @@ pub fn is_flat_hdrop_candidate(manifest: &BulkManifest) -> bool {
     true
 }
 
-#[cfg(any(windows, test))]
 pub fn manifest_total_bytes(manifest: &BulkManifest) -> Option<u64> {
     let mut total = 0u64;
     for entry in &manifest.entries {
@@ -245,6 +281,7 @@ impl ScanState {
             ScannedEntry {
                 entry,
                 source: None,
+                identity: None,
             },
             false,
         )
@@ -266,6 +303,7 @@ impl ScanState {
         self.add_entry(
             ScannedEntry {
                 entry,
+                identity: file_identity(metadata),
                 source: Some(source.to_path_buf()),
             },
             true,
@@ -500,6 +538,7 @@ mod tests {
                 .map(|entry| ScannedEntry {
                     entry,
                     source: Some(full_root.clone()),
+                    identity: None,
                 })
                 .collect(),
             skipped_symlinks: 0,
@@ -508,7 +547,8 @@ mod tests {
         .into_manifest([1; 16])
         .expect("manifest");
         assert_eq!(sources.len(), 1);
-        assert!(validate_received_manifest(&manifest).is_ok());
+        assert!(validate_received_manifest(&manifest, 100).is_ok());
+        assert!(validate_received_manifest(&manifest, 99).is_err());
         assert!(is_flat_hdrop_candidate(&manifest));
     }
 

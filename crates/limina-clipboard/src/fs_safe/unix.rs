@@ -7,8 +7,22 @@ use std::path::Path;
 
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, Timespec, Timestamps, fchmod, fstat, futimens, mkdirat, open,
-    openat, renameat, unlinkat,
+    openat, unlinkat,
 };
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+))]
+use rustix::fs::{RenameFlags, renameat_with};
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+)))]
+use rustix::fs::{renameat, statat};
 use rustix::io::Errno;
 
 use super::paths::{PathError, validate_components};
@@ -196,7 +210,11 @@ pub fn open_or_create_receive_dir(root: &Path, relative_path: &str) -> Result<Fi
 /// safely, the final component is opened with `O_NOFOLLOW` (without
 /// truncation), checked with `fstat` to be a regular file, and positioned at
 /// its current end. Returns the handle and the existing prefix length.
-pub fn open_receive_part(root: &Path, relative_path: &str) -> Result<(File, u64), OpenError> {
+pub fn open_receive_part(
+    root: &Path,
+    relative_path: &str,
+    expected_size: u64,
+) -> Result<(File, u64), OpenError> {
     let (last, parents) = split_receive_path(relative_path)?;
     let parent = open_receive_parent(root, &parents)?;
     let fd = match openat(
@@ -219,14 +237,21 @@ pub fn open_receive_part(root: &Path, relative_path: &str) -> Result<(File, u64)
         return Err(OpenError::NotRegular);
     }
     let len = u64::try_from(stat.st_size).map_err(|_| OpenError::NotRegular)?;
+    if len > expected_size {
+        return Err(OpenError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "partial file exceeds the expected size",
+        )));
+    }
     let mut file = File::from(fd);
     file.seek(SeekFrom::Start(len))?;
     Ok((file, len))
 }
 
-/// Atomically rename a completed `.part` file to its final relative path.
-/// Both parent directories are resolved stepwise with `O_NOFOLLOW` and created
-/// privately if missing.
+/// Atomically rename a completed `.part` file to its final relative path
+/// without replacing an existing destination. Both parent directories are
+/// resolved stepwise with `O_NOFOLLOW` and created privately if missing; the
+/// source must be a regular non-symlink file.
 pub fn rename_between(
     from_root: &Path,
     from_relative: &str,
@@ -237,7 +262,46 @@ pub fn rename_between(
     let (to_last, to_parents) = split_receive_path(to_relative)?;
     let from_parent = open_receive_parent(from_root, &from_parents)?;
     let to_parent = open_receive_parent(to_root, &to_parents)?;
-    renameat(&from_parent, from_last, &to_parent, to_last)?;
+    let source = openat(
+        &from_parent,
+        from_last,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = fstat(&source)?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file() {
+        return Err(OpenError::NotRegular);
+    }
+    drop(source);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    ))]
+    {
+        renameat_with(
+            &from_parent,
+            from_last,
+            &to_parent,
+            to_last,
+            RenameFlags::NOREPLACE,
+        )?;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    )))]
+    {
+        match statat(&to_parent, to_last, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Err(Errno::EXIST.into()),
+            Err(err) if err == Errno::NOENT => {}
+            Err(err) => return Err(err.into()),
+        }
+        renameat(&from_parent, from_last, &to_parent, to_last)?;
+    }
     Ok(())
 }
 
@@ -355,6 +419,96 @@ mod tests {
         assert!(guard.visit_fd(&dir).expect("first visit"));
         assert!(!guard.visit_fd(&dir).expect("repeat visit"));
         assert!(guard.visit(1, 999));
+    }
+
+    #[test]
+    fn rename_between_rejects_existing_destination_and_symlink_source() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("cache");
+        fs::create_dir(&root).expect("root");
+        let mut part = create_receive_file(&root, "partials/file.part").expect("part");
+        use std::io::Write as _;
+        part.write_all(b"payload").expect("write");
+        drop(part);
+        rename_between(&root, "partials/file.part", &root, "final/file.bin").expect("rename");
+        assert_eq!(
+            fs::read(root.join("final/file.bin")).expect("read"),
+            b"payload"
+        );
+
+        let mut second = create_receive_file(&root, "partials/second.part").expect("second");
+        second.write_all(b"new").expect("write second");
+        drop(second);
+        assert!(rename_between(&root, "partials/second.part", &root, "final/file.bin").is_err());
+        assert_eq!(
+            fs::read(root.join("final/file.bin")).expect("kept"),
+            b"payload"
+        );
+
+        symlink(root.join("final/file.bin"), root.join("partials/link.part")).expect("symlink");
+        assert!(rename_between(&root, "partials/link.part", &root, "final/link.bin").is_err());
+        assert!(!root.join("final/link.bin").exists());
+    }
+
+    #[test]
+    fn open_receive_part_resumes_and_rejects_oversized_prefix() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("cache");
+        fs::create_dir(&root).expect("root");
+        let (mut part, len) = open_receive_part(&root, "partials/file.part", 10).expect("new");
+        assert_eq!(len, 0);
+        use std::io::Write as _;
+        part.write_all(b"12345").expect("write");
+        drop(part);
+        let (part, len) = open_receive_part(&root, "partials/file.part", 10).expect("resume");
+        assert_eq!(len, 5);
+        drop(part);
+        assert!(open_receive_part(&root, "partials/file.part", 4).is_err());
+    }
+
+    #[test]
+    fn receive_directory_and_remove_helpers_apply_private_metadata() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("cache");
+        fs::create_dir(&root).expect("root");
+        let dir = open_or_create_receive_dir(&root, "folder/sub").expect("dir");
+        set_dir_metadata(&dir, 456).expect("dir metadata");
+        let metadata = dir.metadata().expect("meta");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            metadata
+                .modified()
+                .expect("mtime")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("epoch")
+                .as_secs(),
+            456
+        );
+        let file = create_receive_file(&root, "folder/sub/file.bin").expect("file");
+        drop(file);
+        remove_receive_file(&root, "folder/sub/file.bin").expect("remove");
+        assert!(!root.join("folder/sub/file.bin").exists());
+        remove_receive_file(&root, "folder/sub/file.bin").expect("idempotent remove");
+    }
+
+    #[test]
+    fn set_file_metadata_applies_private_mode_and_mtime() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("cache");
+        fs::create_dir(&root).expect("root");
+        let file = create_receive_file(&root, "file.bin").expect("file");
+        set_file_metadata(&file, 123, false).expect("metadata");
+        let metadata = file.metadata().expect("meta");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            metadata
+                .modified()
+                .expect("mtime")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("epoch")
+                .as_secs(),
+            123
+        );
     }
 
     #[test]

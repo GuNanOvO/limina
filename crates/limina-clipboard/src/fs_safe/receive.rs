@@ -2,10 +2,32 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use super::manifest::is_link_or_reparse;
+use super::manifest::{FileIdentity, file_identity, is_link_or_reparse};
 use super::paths::{valid_component, valid_relative_path};
 
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Apply non-blocking, no-follow open flags on the platforms that support
+/// them, so replacing a path with a link or FIFO cannot redirect or hang open.
+fn apply_safe_open_flags(options: &mut OpenOptions, append: bool) {
+    #[cfg(windows)]
+    {
+        let _ = append;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut flags = OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        if append {
+            flags |= OFlags::NONBLOCK;
+        }
+        options.custom_flags(flags.bits().cast_signed());
+    }
+}
 
 /// Open a regular source file without following symlinks or reparse points.
 pub fn open_source_regular(path: &Path) -> io::Result<File> {
@@ -18,18 +40,30 @@ pub fn open_source_regular(path: &Path) -> io::Result<File> {
     }
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
+    apply_safe_open_flags(&mut options, true);
     let file = options.open(path)?;
     let opened = file.metadata()?;
     if !opened.is_file() || is_link_or_reparse(&opened) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "source handle is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Open a source file and verify its filesystem identity matches the entry
+/// sampled during scanning, rejecting a path swapped after the manifest scan.
+pub fn open_scanned_source(path: &Path, expected: Option<FileIdentity>) -> io::Result<File> {
+    let file = open_source_regular(path)?;
+    let Some(expected) = expected else {
+        return Ok(file);
+    };
+    let metadata = file.metadata()?;
+    if file_identity(&metadata) != Some(expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source identity changed since the manifest scan",
         ));
     }
     Ok(file)
@@ -146,15 +180,15 @@ fn open_part_handle(part_path: &Path, create_new: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     if create_new {
         options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
     } else {
         options.append(true);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
+    apply_safe_open_flags(&mut options, !create_new);
     options.open(part_path)
 }
 
@@ -187,8 +221,15 @@ pub fn open_part_for_append(part_path: &Path) -> io::Result<(File, u64)> {
 }
 
 /// Promote a completed `.part` file to its final path with CREATE_NEW-like
-/// semantics: an existing final file is never overwritten.
-pub fn promote_part_new(part_path: &Path, final_path: &Path) -> io::Result<()> {
+/// semantics: an existing final file is never overwritten. The copied bytes
+/// must match the expected size and BLAKE3 digest; Unix permissions are set
+/// to private `0600`/`0700` and the source mtime is preserved.
+pub fn promote_part_new(
+    part_path: &Path,
+    final_path: &Path,
+    expected_size: u64,
+    expected_digest: &[u8; 32],
+) -> io::Result<()> {
     if let Some(parent) = final_path.parent() {
         ensure_directory(parent)?;
     }
@@ -199,11 +240,24 @@ pub fn promote_part_new(part_path: &Path, final_path: &Path) -> io::Result<()> {
         ));
     }
     let mut source = open_source_regular(part_path)?;
-    let mut destination = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(final_path)?;
+    let source_metadata = source.metadata()?;
+    if source_metadata.len() != expected_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "partial file size does not match the manifest",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    apply_safe_open_flags(&mut options, false);
+    let mut destination = options.open(final_path)?;
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let mut hasher = blake3::Hasher::new();
     let copy_result = (|| -> io::Result<()> {
         loop {
             let read = source.read(&mut buffer)?;
@@ -213,9 +267,17 @@ pub fn promote_part_new(part_path: &Path, final_path: &Path) -> io::Result<()> {
             let Some(chunk) = buffer.get(..read) else {
                 return Err(io::Error::other("copy buffer length overflow"));
             };
+            hasher.update(chunk);
             destination.write_all(chunk)?;
         }
-        destination.flush()
+        destination.flush()?;
+        if *hasher.finalize().as_bytes() != *expected_digest {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "partial file digest does not match the manifest",
+            ));
+        }
+        apply_promoted_metadata(&destination, &source_metadata)
     })();
     drop(destination);
     drop(source);
@@ -227,13 +289,50 @@ pub fn promote_part_new(part_path: &Path, final_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn apply_promoted_metadata(destination: &File, source: &fs::Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if source.permissions().mode() & 0o111 != 0 {
+            0o700
+        } else {
+            0o600
+        };
+        destination.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    if let Ok(modified) = source.modified() {
+        destination.set_times(fs::FileTimes::new().set_modified(modified))?;
+    }
+    Ok(())
+}
+
 /// Check whether a completed cached file exists as a regular, non-reparse
-/// file with the expected size.
-pub fn finished_file_matches(path: &Path, expected_size: u64) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
+/// file with the expected size and BLAKE3 digest.
+pub fn finished_file_matches(path: &Path, expected_size: u64, expected_digest: &[u8; 32]) -> bool {
+    let mut file = match open_source_regular(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let Ok(metadata) = file.metadata() else {
         return false;
     };
-    !is_link_or_reparse(&metadata) && metadata.is_file() && metadata.len() == expected_size
+    if metadata.len() != expected_size {
+        return false;
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    loop {
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(_) => return false,
+        };
+        let Some(chunk) = buffer.get(..read) else {
+            return false;
+        };
+        hasher.update(chunk);
+    }
+    *hasher.finalize().as_bytes() == *expected_digest
 }
 
 #[cfg(test)]
@@ -259,11 +358,25 @@ mod tests {
         assert_eq!(length, 7);
         drop(handle);
         let final_path = base.join("dir/sub/file.bin");
-        promote_part_new(&part, &final_path).expect("promote");
+        let partial_digest = *blake3::hash(b"partial").as_bytes();
+        promote_part_new(&part, &final_path, 7, &partial_digest).expect("promote");
         assert!(!part.exists());
         assert_eq!(fs::read(&final_path).expect("read final"), b"partial");
-        assert!(finished_file_matches(&final_path, 7));
-        assert!(!finished_file_matches(&final_path, 8));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&final_path)
+                    .expect("final meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert!(finished_file_matches(&final_path, 7, &partial_digest));
+        assert!(!finished_file_matches(&final_path, 8, &partial_digest));
+        assert!(!finished_file_matches(&final_path, 7, &[0; 32]));
 
         let second = base.join("dir/sub/other.bin");
         let second_part = base.join("partials/other.bin");
@@ -271,8 +384,15 @@ mod tests {
         handle.write_all(b"new").expect("write");
         drop(handle);
         fs::write(&second, b"old").expect("existing final");
-        assert!(promote_part_new(&second_part, &second).is_err());
+        let new_digest = *blake3::hash(b"new").as_bytes();
+        assert!(promote_part_new(&second_part, &second, 3, &new_digest).is_err());
         assert_eq!(fs::read(&second).expect("kept"), b"old");
+
+        let third = base.join("dir/sub/third.bin");
+        let wrong_digest = *blake3::hash(b"other").as_bytes();
+        assert!(promote_part_new(&second_part, &third, 3, &wrong_digest).is_err());
+        assert!(!third.exists());
+        assert!(second_part.exists());
     }
 
     #[test]
@@ -292,9 +412,27 @@ mod tests {
         assert!(open_source_regular(dir.path()).is_err());
         let file = open_source_regular(&real).expect("real");
         assert_eq!(file.metadata().expect("meta").len(), 4);
+        let identity = file_identity(&file.metadata().expect("meta"));
+        assert!(open_scanned_source(&real, identity).is_ok());
+        let replacement = dir.path().join("replacement.txt");
+        fs::write(&replacement, b"changed").expect("replacement");
+        fs::rename(&replacement, &real).expect("replace");
+        assert!(open_scanned_source(&real, identity).is_err());
+        let fifo = dir.path().join("fifo");
+        let root_fd = rustix::fs::open(
+            dir.path(),
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .expect("open dir");
+        rustix::fs::mkfifoat(&root_fd, "fifo", rustix::fs::Mode::from_raw_mode(0o600))
+            .expect("mkfifo");
+        assert!(open_source_regular(&fifo).is_err());
         let quoted = safe_join_relative(dir.path(), "a b/c.txt").expect("space");
         assert_eq!(quoted, dir.path().join("a b").join("c.txt"));
-        assert_eq!(part_length_if_safe(&real).expect("length"), 4);
+        assert_eq!(part_length_if_safe(&real).expect("length"), 7);
         let manifest = BulkManifest {
             offer_id: [1; 16],
             entries: vec![
@@ -316,5 +454,7 @@ mod tests {
             skipped_symlinks: 0,
         };
         assert_eq!(manifest_total_bytes(&manifest), Some(12));
+        assert!(crate::fs_safe::validate_received_manifest(&manifest, 12).is_ok());
+        assert!(crate::fs_safe::validate_received_manifest(&manifest, 11).is_err());
     }
 }
