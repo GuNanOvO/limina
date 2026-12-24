@@ -18,6 +18,7 @@
 )]
 
 use std::io::{self, Cursor, Write};
+use std::sync::Mutex;
 
 use limina_proto::CLIPBOARD_CONTENT_MAX_BYTES;
 
@@ -26,6 +27,7 @@ pub const MAX_IMAGE_PIXELS: usize = 16 * 1024 * 1024;
 pub const MAX_DIB_BYTES: usize = MAX_IMAGE_PIXELS * 4 + 64 * 1024;
 
 const PNG_SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+static IMAGE_DECODE_LOCK: Mutex<()> = Mutex::new(());
 const DIB_HEADER_MIN_BYTES: usize = 40;
 const DIB_HEADER_V4_BYTES: usize = 108;
 const DIB_HEADER_V5_BYTES: usize = 124;
@@ -476,6 +478,9 @@ fn png_pixels_to_rgba(
 }
 
 pub fn decode_png_rgba(data: &[u8]) -> Result<DecodedImage, &'static str> {
+    let _decode_guard = IMAGE_DECODE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if data.is_empty() || data.len() > CLIPBOARD_CONTENT_MAX_BYTES {
         return Err("PNG image is empty or exceeds the size limit");
     }
@@ -575,6 +580,9 @@ fn write_rgba_pixel(
 ///   `pixel_start = header_size + biClrUsed * 4`;
 /// - `bV4AlphaMask`/`bV5AlphaMask == 0` treated as fully opaque.
 pub fn decode_dib_to_rgba(data: &[u8]) -> Result<DecodedImage, &'static str> {
+    let _decode_guard = IMAGE_DECODE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if data.len() > MAX_DIB_BYTES {
         return Err("DIB exceeds the size limit");
     }

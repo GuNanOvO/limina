@@ -475,11 +475,13 @@ impl Worker {
         );
         let built: Built = if let Some((mime, bytes)) = capture_image {
             let Ok(png) = normalize_local_image_to_png(&mime, bytes) else {
-                self.local = None;
+                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
                 return;
             };
             let Ok(fp) = ContentFingerprints::image_png(&png) else {
-                self.local = None;
+                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
                 return;
             };
             let hash = representation_hash(&png);
@@ -496,28 +498,33 @@ impl Worker {
         } else if capture_html.is_some() && capture_plain.is_some() {
             let (Some(html_raw), Some(plain_raw)) = (capture_html.take(), capture_plain.take())
             else {
-                self.local = None;
+                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
                 return;
             };
             let Ok(html) = normalize_html_bytes(&html_raw) else {
-                self.local = None;
+                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
                 return;
             };
             let Ok(plain) = normalize_plain_bytes(&plain_raw) else {
-                self.local = None;
+                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
                 return;
             };
             if html.is_empty()
                 || plain.is_empty()
                 || html.len().saturating_add(plain.len()) > CLIPBOARD_TEXT_MAX_BYTES
             {
-                self.local = None;
+                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
                 return;
             }
             let (Ok(html_str), Ok(plain_str)) =
                 (std::str::from_utf8(&html), std::str::from_utf8(&plain))
             else {
-                self.local = None;
+                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
                 return;
             };
             let fp = ContentFingerprints::rich_text(html_str, plain_str);
@@ -534,11 +541,13 @@ impl Worker {
             )
         } else if let Some(plain_raw) = capture_plain.take() {
             let Ok(plain) = normalize_plain_bytes(&plain_raw) else {
-                self.local = None;
+                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
                 return;
             };
             let Ok(plain_str) = std::str::from_utf8(&plain) else {
-                self.local = None;
+                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
                 return;
             };
             let fp = ContentFingerprints::text(plain_str);
@@ -554,7 +563,8 @@ impl Worker {
                 None,
             )
         } else {
-            self.local = None;
+            self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                .await;
             self.guard.clear_active();
             return;
         };
