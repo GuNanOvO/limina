@@ -118,7 +118,11 @@ impl TraversalGuard {
 
 fn open_receive_root(root: &Path) -> Result<OwnedFd, OpenError> {
     let Some(name) = root.file_name() else {
-        return Err(OpenError::Path(PathError::Empty));
+        return Ok(open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
     };
     let parent = root
         .parent()
@@ -356,7 +360,14 @@ fn verify_regular_destination(
             return Err(err.into());
         }
     };
-    let stat = fstat(&opened)?;
+    let stat = match fstat(&opened) {
+        Ok(stat) => stat,
+        Err(err) => {
+            drop(opened);
+            remove_destination_entry(parent, name);
+            return Err(err.into());
+        }
+    };
     if FileType::from_raw_mode(stat.st_mode).is_file()
         && stat.st_dev == expected_dev
         && stat.st_ino == expected_ino
@@ -558,6 +569,11 @@ mod tests {
         remove_receive_file(&root, "folder/sub/file.bin").expect("remove");
         assert!(!root.join("folder/sub/file.bin").exists());
         remove_receive_file(&root, "folder/sub/file.bin").expect("idempotent remove");
+    }
+
+    #[test]
+    fn receive_root_accepts_dot_directory() {
+        assert!(open_receive_root(Path::new(".")).is_ok());
     }
 
     #[test]
