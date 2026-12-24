@@ -169,7 +169,8 @@ enum MainEvent {
 
 struct PendingOffer {
     announce: ClipboardAnnounce,
-    notice: Option<notify::OfferNotice>,
+    _notice: Option<notify::OfferNotice>,
+    acknowledged: bool,
 }
 
 struct Connected {
@@ -232,6 +233,8 @@ struct Worker {
     local: Option<Arc<LocalSnapshot>>,
     pending_announces: HashMap<PeerId, (u64, ClipboardAnnounce)>,
     pending_offer: Option<PendingOffer>,
+    accepted_offers: HashMap<[u8; 16], ClipboardAnnounce>,
+    stale_pending_checked: bool,
     in_flight: HashMap<[u8; 16], InFlightFetch>,
     latest_remote_seqs: HashMap<PeerId, u64>,
     local_generation: u64,
@@ -264,6 +267,8 @@ async fn run_worker(
         local: None,
         pending_announces: HashMap::new(),
         pending_offer: None,
+        accepted_offers: HashMap::new(),
+        stale_pending_checked: false,
         in_flight: HashMap::new(),
         latest_remote_seqs: HashMap::new(),
         local_generation: 0,
@@ -308,6 +313,8 @@ impl Worker {
         self.cancel_all_fetches();
         self.pending_announces.clear();
         self.pending_offer = None;
+        self.accepted_offers.clear();
+        self.stale_pending_checked = false;
         self.latest_remote_seqs.clear();
         self.backend_enabled = false;
         let _ = self.backend_tx.try_send(BackendCommand::SetEnabled(false));
@@ -364,7 +371,24 @@ impl Worker {
             .retain(|peer, _| connected_ids.contains(peer));
         self.pending_announces
             .retain(|peer, _| connected_ids.contains(peer));
+        let status_pending = status.clipboard_pending_offer.clone();
         self.status = Some(status);
+        if let Some(pending) = self.pending_offer.as_mut() {
+            match status_pending.as_ref() {
+                Some(view) if view.offer_id == pending.announce.offer_id => {
+                    pending.acknowledged = true;
+                }
+                Some(_) => self.pending_offer = None,
+                None if pending.acknowledged => self.pending_offer = None,
+                None => {}
+            }
+        }
+        if self.pending_offer.is_none() && status_pending.is_some() && !self.stale_pending_checked {
+            self.stale_pending_checked = true;
+            if let Some(client) = self.client() {
+                let _ = client.pending_offer(None).await;
+            }
+        }
         if self.backend_enabled != self.enabled {
             self.backend_enabled = self.enabled;
             let _ = self
@@ -380,6 +404,7 @@ impl Worker {
             self.cancel_all_fetches();
             self.pending_announces.clear();
             self.pending_offer = None;
+            self.accepted_offers.clear();
             if let Some(root) = cache::default_cache_root() {
                 let _ = cache::remove_all_parts_in(&root);
             }
@@ -397,8 +422,33 @@ impl Worker {
     }
 
     async fn request_accept_offer(&mut self, offer_id: [u8; 16]) {
+        if let Some(pending) = self.pending_offer.as_ref()
+            && pending.announce.offer_id == offer_id
+        {
+            self.accepted_offers
+                .insert(offer_id, pending.announce.clone());
+        }
         if let Some(client) = self.client() {
-            let _ = client.accept_offer(Some(offer_id)).await;
+            match client.accept_offer(Some(offer_id)).await {
+                Ok(reply) if reply.ok => {}
+                Ok(reply) => {
+                    eprintln!(
+                        "limina-bridge: clipboard accept rejected: {}",
+                        reply.message
+                    );
+                    self.accepted_offers.remove(&offer_id);
+                    if self
+                        .pending_offer
+                        .as_ref()
+                        .is_some_and(|pending| pending.announce.offer_id == offer_id)
+                    {
+                        self.pending_offer = None;
+                    }
+                }
+                Err(err) => {
+                    eprintln!("limina-bridge: clipboard accept failed: {err}");
+                }
+            }
         }
     }
 
@@ -410,30 +460,40 @@ impl Worker {
         {
             self.pending_offer = None;
         }
+        self.accepted_offers.remove(&offer_id);
         if let Some(client) = self.client() {
             let _ = client.decline_offer(Some(offer_id)).await;
         }
     }
 
     async fn on_offer_accepted(&mut self, offer_id: [u8; 16]) {
-        let Some(pending) = self.pending_offer.take() else {
+        let announce = self.accepted_offers.remove(&offer_id).or_else(|| {
+            self.pending_offer
+                .take()
+                .filter(|pending| pending.announce.offer_id == offer_id)
+                .map(|pending| pending.announce)
+        });
+        if self
+            .pending_offer
+            .as_ref()
+            .is_some_and(|pending| pending.announce.offer_id == offer_id)
+        {
+            self.pending_offer = None;
+        }
+        let Some(announce) = announce else {
             return;
         };
-        if pending.announce.offer_id != offer_id {
-            self.pending_offer = Some(pending);
-            return;
-        }
-        drop(pending.notice);
-        self.pending_announces.remove(&pending.announce.origin);
+        self.pending_announces.remove(&announce.origin);
         if !self.enabled || self.in_flight.contains_key(&offer_id) {
             return;
         }
         if let Some(client) = self.client() {
-            self.spawn_fetch(client, pending.announce, OfferTier::Files);
+            self.spawn_fetch(client, announce, OfferTier::Files);
         }
     }
 
     async fn on_offer_declined(&mut self, offer_id: [u8; 16]) {
+        self.accepted_offers.remove(&offer_id);
         if self
             .pending_offer
             .as_ref()
@@ -661,7 +721,6 @@ impl Worker {
         if !self.enabled {
             return;
         }
-        self.clear_pending_offer().await;
         let Some(origin) = self.local_peer else {
             return;
         };
@@ -784,6 +843,7 @@ impl Worker {
         if !self.guard.observe_local(built.3, now) {
             return;
         }
+        self.clear_pending_offer().await;
         self.local_generation = self.local_generation.wrapping_add(1);
         self.cancel_all_fetches();
         let Ok(offer_id) = new_offer_id() else {
@@ -873,6 +933,7 @@ impl Worker {
                 {
                     self.pending_offer = None;
                 }
+                self.accepted_offers.remove(&revoke.offer_id);
                 self.pending_announces.remove(&revoke.origin);
                 self.latest_remote_seqs.remove(&revoke.origin);
                 if let Some(inflight) = self.in_flight.remove(&revoke.offer_id) {
@@ -1057,9 +1118,12 @@ impl Worker {
                             let _ = decline_tx.try_send(MainEvent::DeclineOffer(offer_id));
                         },
                     );
+                    self.accepted_offers.remove(&announce.offer_id);
+                    self.stale_pending_checked = true;
                     self.pending_offer = Some(PendingOffer {
                         announce,
-                        notice: Some(notice),
+                        _notice: Some(notice),
+                        acknowledged: false,
                     });
                 }
                 continue;
@@ -1084,7 +1148,6 @@ impl Worker {
         if !self.enabled {
             return;
         }
-        self.clear_pending_offer().await;
         let Some(origin) = self.local_peer else {
             return;
         };
@@ -1113,6 +1176,7 @@ impl Worker {
         if !self.guard.observe_local(fingerprint, now) {
             return;
         }
+        self.clear_pending_offer().await;
         self.local_generation = self.local_generation.wrapping_add(1);
         self.cancel_all_fetches();
         self.local_seq = self.local_seq.saturating_add(1).max(1);

@@ -471,6 +471,9 @@ impl ClipboardCoordinator {
         {
             return Err("invalid pending clipboard offer");
         }
+        if pending.is_some() && (!self.enabled || !self.gate_open() || !self.mode.allows_files()) {
+            return Err("clipboard files are unavailable");
+        }
         self.pending_offer = pending;
         self.project_status();
         Ok(())
@@ -624,6 +627,7 @@ mod tests {
     #[tokio::test]
     async fn pending_accept_decline_and_progress_project_status() {
         let (mut c, _, mut events) = coordinator(ClipboardMode::All, false);
+        c.open_gate();
         let view = ClipboardPendingOfferView {
             offer_id: [7; 16],
             peer_id: PeerId([2; 16]),

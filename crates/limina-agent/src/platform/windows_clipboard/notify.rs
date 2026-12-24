@@ -25,7 +25,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIF_INFO, NIF_MESSAGE, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE,
-    NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
@@ -218,8 +218,7 @@ unsafe extern "system" fn notice_window_proc(
     match message {
         NOTICE_CALLBACK_MESSAGE => {
             let clicked = isize::try_from(NIN_BALLOONUSERCLICK).ok() == Some(lparam);
-            let timed_out = isize::try_from(NIN_BALLOONTIMEOUT).ok() == Some(lparam)
-                || isize::try_from(NIN_BALLOONHIDE).ok() == Some(lparam);
+            let timed_out = isize::try_from(NIN_BALLOONTIMEOUT).ok() == Some(lparam);
             if clicked || timed_out {
                 let callback = NOTICE_STATE.with(|cell| {
                     cell.borrow_mut().as_mut().and_then(|state| {

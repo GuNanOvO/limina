@@ -13,7 +13,6 @@ pub(crate) struct ProgressNotice {
 
 pub(crate) struct OfferNotice {
     cancel: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
 }
 
 impl Drop for OfferNotice {
@@ -21,7 +20,6 @@ impl Drop for OfferNotice {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(());
         }
-        self.task.abort();
     }
 }
 
@@ -41,7 +39,7 @@ pub(crate) fn spawn_offer(
     on_decline: impl FnOnce() + Send + 'static,
 ) -> OfferNotice {
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let Ok(connection) = zbus::Connection::session().await else {
             return;
         };
@@ -65,21 +63,20 @@ pub(crate) fn spawn_offer(
             "decline".to_owned(),
             "Decline".to_owned(),
         ];
-        let reply = proxy
-            .call_method(
-                "Notify",
-                &(
-                    "Limina",
-                    0u32,
-                    "document-save",
-                    title,
-                    body,
-                    actions_list,
-                    hints,
-                    120_000i32,
-                ),
-            )
-            .await;
+        let params = (
+            "Limina",
+            0u32,
+            "document-save",
+            title,
+            body,
+            actions_list,
+            hints,
+            120_000i32,
+        );
+        let reply = tokio::select! {
+            _ = &mut cancel_rx => return,
+            reply = proxy.call_method("Notify", &params) => reply,
+        };
         let Ok(reply) = reply else {
             return;
         };
@@ -112,10 +109,9 @@ pub(crate) fn spawn_offer(
             }
         }
         let _ = proxy.call_method("CloseNotification", &(id,)).await;
-    });
+    }));
     OfferNotice {
         cancel: Some(cancel_tx),
-        task,
     }
 }
 

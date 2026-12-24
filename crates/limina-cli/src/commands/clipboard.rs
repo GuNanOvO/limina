@@ -28,7 +28,7 @@ pub(crate) fn clipboard_command(socket: &Path, action: ClipboardCommand) -> Exit
 
 fn parse_offer_id(text: &str) -> Result<[u8; 16], String> {
     let trimmed = text.trim();
-    if trimmed.len() != 32 {
+    if trimmed.len() != 32 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("offer id must be 32 hexadecimal characters".to_owned());
     }
     let mut id = [0u8; 16];
