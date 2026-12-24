@@ -216,7 +216,7 @@ impl SyncEngine {
         let holding_now = local_holds_focus(curr);
         let arrived = match prev {
             Some(previous) => cursor_arrived_local(previous, curr),
-            None => false,
+            None => holding_now,
         };
         let was_active = self.holding || self.ready || self.dwell_deadline.is_some();
         self.holding = holding_now;
@@ -432,6 +432,67 @@ mod tests {
             FocusTick::Ready
         );
         assert!(engine.ready());
+    }
+
+    #[test]
+    fn initial_local_focus_arms_dwell_and_becomes_ready() {
+        let local = status(None, Vec::new());
+        let mut engine = SyncEngine::new();
+        let t0 = Instant::now();
+        assert_eq!(engine.update_status(None, &local, t0), FocusTick::Armed);
+        let large = text_announce(TIER1A_DUAL_BYTES + 1);
+        let guard = LoopGuard::new();
+        assert!(
+            engine
+                .consider_offer(
+                    &large,
+                    &OfferContext {
+                        now: t0,
+                        status: &local,
+                        connected_peers: 1,
+                        mode: ClipboardMode::All,
+                        auto_file_mib: 64,
+                    },
+                    &guard,
+                    None,
+                )
+                .is_none()
+        );
+        assert_eq!(
+            engine.poll(&local, t0 + Duration::from_millis(249)),
+            FocusTick::Armed
+        );
+        assert_eq!(engine.poll(&local, t0 + FOCUS_DWELL), FocusTick::Ready);
+        assert!(engine.ready());
+        let action = engine
+            .consider_offer(
+                &large,
+                &OfferContext {
+                    now: t0 + FOCUS_DWELL,
+                    status: &local,
+                    connected_peers: 1,
+                    mode: ClipboardMode::All,
+                    auto_file_mib: 64,
+                },
+                &guard,
+                None,
+            )
+            .expect("large offer fetches after startup dwell");
+        assert_eq!(action.tier, OfferTier::FocusDwell);
+        assert_eq!(action.kind, SyncActionKind::Fetch);
+    }
+
+    #[test]
+    fn initial_remote_focus_does_not_arm_dwell() {
+        let remote = status(Some(lease("02", 4, "active")), Vec::new());
+        let mut engine = SyncEngine::new();
+        let t0 = Instant::now();
+        assert_eq!(engine.update_status(None, &remote, t0), FocusTick::Idle);
+        assert_eq!(
+            engine.poll(&remote, t0 + Duration::from_secs(1)),
+            FocusTick::Idle
+        );
+        assert!(!engine.ready());
     }
 
     #[test]
