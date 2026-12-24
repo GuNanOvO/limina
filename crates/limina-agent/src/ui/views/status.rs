@@ -301,6 +301,22 @@ pub(crate) fn capture_label(value: &str) -> &'static str {
     }
 }
 
+pub(crate) fn mesh_port_label(status: &limina_ipc::Status) -> Option<String> {
+    if status.listen_port == 0 {
+        return None;
+    }
+    Some(match status.port_fallback_from {
+        Some(from) => i18n::format(
+            Key::DiagnosticsPortFallbackFrom,
+            &[
+                ("port", &status.listen_port.to_string()),
+                ("from", &from.to_string()),
+            ],
+        ),
+        None => status.listen_port.to_string(),
+    })
+}
+
 pub(crate) fn effective_label(value: bool) -> &'static str {
     if value {
         t(Key::StatusEffectiveOn)
@@ -1174,6 +1190,18 @@ fn single_device_status_view(
                 StatusTone::Neutral
             },
         );
+        if let Some(port) = mesh_port_label(&model.server.status) {
+            AgentApp::status_row(
+                ui,
+                t(Key::DiagnosticsListenPort),
+                &port,
+                if model.server.status.port_fallback_from.is_some() {
+                    StatusTone::Warning
+                } else {
+                    StatusTone::Neutral
+                },
+            );
+        }
         AgentApp::status_row(
             ui,
             t(Key::StatusCapture),
@@ -1267,6 +1295,18 @@ fn multi_device_status_view(
                 StatusTone::Neutral
             },
         );
+        if let Some(port) = mesh_port_label(&model.server.status) {
+            AgentApp::status_row(
+                ui,
+                t(Key::DiagnosticsListenPort),
+                &port,
+                if model.server.status.port_fallback_from.is_some() {
+                    StatusTone::Warning
+                } else {
+                    StatusTone::Neutral
+                },
+            );
+        }
         AgentApp::status_row(
             ui,
             t(Key::StatusCapture),
@@ -2646,5 +2686,21 @@ mod tests {
             });
             crate::ui::assert_text_fits_horizontally(&output, "narrow home status");
         }
+    }
+
+    #[test]
+    fn mesh_port_label_reports_listen_port_and_fallback() {
+        let mut status = limina_ipc::Status {
+            listen_port: 29384,
+            port_fallback_from: Some(29381),
+            ..Default::default()
+        };
+        let fallback = mesh_port_label(&status).expect("fallback port label");
+        assert!(fallback.contains("29384"));
+        assert!(fallback.contains("29381"));
+        status.port_fallback_from = None;
+        assert_eq!(mesh_port_label(&status).as_deref(), Some("29384"));
+        status.listen_port = 0;
+        assert!(mesh_port_label(&status).is_none());
     }
 }
