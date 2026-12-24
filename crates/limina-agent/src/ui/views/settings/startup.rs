@@ -7,6 +7,7 @@ use crate::settings::{CloseBehavior, Settings, ThemePreference};
 use crate::ui::AgentApp;
 use crate::ui::icons::{self, Glyph};
 use crate::ui::theme::*;
+use limina_proto::ClipboardMode;
 
 pub(super) fn section(
     ui: &mut egui::Ui,
@@ -51,6 +52,53 @@ pub(super) fn section(
                 visual_cues: Some(visual_cues),
                 ..Default::default()
             }));
+        }
+        ui.add_space(SPACE_3);
+        let hard_disabled = model.server.status.clipboard_hard_disabled;
+        let mut clipboard_mode = model.draft.receiver.clipboard_mode;
+        let clipboard_label = match clipboard_mode {
+            ClipboardMode::All => t(Key::SettingsClipboardModeAll),
+            ClipboardMode::TextAndImage => t(Key::SettingsClipboardModeTextImage),
+            ClipboardMode::Off => t(Key::SettingsClipboardModeOff),
+        };
+        AgentApp::setting_row(ui, t(Key::SettingsClipboardMode), |ui| {
+            ui.add_enabled_ui(online && !hard_disabled, |ui| {
+                ui.scope(|ui| {
+                    AgentApp::style_combo(ui);
+                    ui.spacing_mut().button_padding = ControlSize::Standard.padding();
+                    ui.spacing_mut().interact_size.y = ControlSize::Standard.height();
+                    egui::ComboBox::from_id_salt("clipboard-mode")
+                        .selected_text(clipboard_label)
+                        .width(160.0)
+                        .icon(icons::combo_icon)
+                        .show_ui(ui, |ui| {
+                            AgentApp::style_combo(ui);
+                            for (mode, label) in [
+                                (ClipboardMode::All, t(Key::SettingsClipboardModeAll)),
+                                (
+                                    ClipboardMode::TextAndImage,
+                                    t(Key::SettingsClipboardModeTextImage),
+                                ),
+                                (ClipboardMode::Off, t(Key::SettingsClipboardModeOff)),
+                            ] {
+                                if AgentApp::choice(ui, clipboard_mode == mode, label).clicked() {
+                                    clipboard_mode = mode;
+                                }
+                            }
+                        });
+                });
+            });
+        });
+        if clipboard_mode != model.draft.receiver.clipboard_mode {
+            model.draft.receiver.clipboard_mode = clipboard_mode;
+            let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                clipboard_mode: Some(clipboard_mode),
+                ..Default::default()
+            }));
+        }
+        if hard_disabled {
+            ui.add_space(SPACE_1);
+            ui.label(muted(t(Key::SettingsClipboardHardDisabled), SECONDARY_SIZE));
         }
         ui.add_space(SPACE_3);
         AgentApp::setting_row(ui, t(Key::SettingsCloseBehavior), |ui| {

@@ -1,9 +1,10 @@
 //! Events forwarded into the runtime event loop from control, pairing, mesh,
 //! and the helper bridge.
 
-use limina_ipc::{Reply, SettingsPatch};
+use limina_ipc::{ClipboardPendingOfferView, ClipboardTransferView, Reply, SettingsPatch};
 use limina_proto::{
-    ClipboardMessage, InputEvent, OutputAnnounce, PeerId, SeamKey, Side, TopologyAnnounce,
+    ClipboardAnnounce, ClipboardRevoke, InputEvent, OutputAnnounce, PeerId, SeamKey, Side,
+    TopologyAnnounce,
 };
 use tokio::sync::oneshot;
 
@@ -45,9 +46,6 @@ pub(crate) enum Event {
     PrepareForSleep {
         sleeping: bool,
         ack: Option<std::sync::mpsc::SyncSender<()>>,
-    },
-    ClipboardLocal {
-        message: ClipboardMessage,
     },
     WarpStarted {
         generation: u32,
@@ -243,5 +241,29 @@ pub(crate) enum Event {
     /// A published visual cue reached its display deadline.
     ExpireVisualCue {
         sequence: u64,
+    },
+    ClipboardLocalAnnounce {
+        announce: ClipboardAnnounce,
+        reply: oneshot::Sender<Reply>,
+    },
+    ClipboardLocalRevoke {
+        revoke: ClipboardRevoke,
+        reply: oneshot::Sender<Reply>,
+    },
+    ClipboardPendingOffer {
+        pending: Option<ClipboardPendingOfferView>,
+        reply: oneshot::Sender<Reply>,
+    },
+    ClipboardAcceptOffer {
+        offer_id: Option<[u8; 16]>,
+        reply: oneshot::Sender<Reply>,
+    },
+    ClipboardDeclineOffer {
+        offer_id: Option<[u8; 16]>,
+        reply: oneshot::Sender<Reply>,
+    },
+    ClipboardTransferProgress {
+        progress: Option<ClipboardTransferView>,
+        reply: oneshot::Sender<Reply>,
     },
 }

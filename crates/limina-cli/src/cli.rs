@@ -330,6 +330,12 @@ pub(crate) enum CommandLine {
         #[command(subcommand)]
         action: SuppressShortcutCommand,
     },
+    /// Accept or decline a pending large clipboard file offer.
+    #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
+    Clipboard {
+        #[command(subcommand)]
+        action: ClipboardCommand,
+    },
     /// Print a redacted local diagnostics report.
     #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
     Diag {
@@ -362,6 +368,28 @@ pub(crate) enum CommandLine {
         /// Send the query directly to IP:PORT instead of broadcasting.
         #[arg(long, value_name = "IP:PORT")]
         target: Option<SocketAddr>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ClipboardCommand {
+    /// Accept the pending large clipboard file offer.
+    Accept {
+        /// Offer id as 32 hexadecimal characters; defaults to the latest offer.
+        #[arg(long)]
+        offer_id: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Decline the pending large clipboard file offer.
+    Decline {
+        /// Offer id as 32 hexadecimal characters; defaults to the latest offer.
+        #[arg(long)]
+        offer_id: Option<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -864,6 +892,11 @@ impl CommandLine {
             | Self::Diag { json }
             | Self::Shutdown { json, .. }
             | Self::Discover { json, .. } => *json,
+            Self::Clipboard { action } => match action {
+                ClipboardCommand::Accept { json, .. } | ClipboardCommand::Decline { json, .. } => {
+                    *json
+                }
+            },
             Self::Topology { action } => match action {
                 TopologyCommand::Show { json }
                 | TopologyCommand::Link { json, .. }

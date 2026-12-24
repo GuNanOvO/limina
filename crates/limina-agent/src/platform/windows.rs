@@ -598,6 +598,14 @@ pub(crate) mod paths {
         log_candidates_from(preferred, temp)
     }
 
+    pub(crate) fn clipboard_log_candidates() -> Vec<PathBuf> {
+        let temp = env::temp_dir().join("limina-clipboard-worker.log");
+        let preferred = env::var_os("LOCALAPPDATA")
+            .map(|base| PathBuf::from(base).join("limina/clipboard-worker.log"))
+            .unwrap_or_else(|| temp.clone());
+        log_candidates_from(preferred, temp)
+    }
+
     fn config_path_from(base: &Path) -> PathBuf {
         base.join("limina/agent.json")
     }
@@ -608,7 +616,10 @@ pub(crate) mod paths {
 
     #[cfg(test)]
     mod tests {
-        use super::{config_path, config_path_from, log_candidates, log_candidates_from};
+        use super::{
+            clipboard_log_candidates, config_path, config_path_from, log_candidates,
+            log_candidates_from,
+        };
         use std::path::PathBuf;
 
         #[test]
@@ -628,6 +639,188 @@ pub(crate) mod paths {
             );
             let _ = log_candidates();
         }
+
+        #[test]
+        fn clipboard_log_prefers_the_local_app_data_directory() {
+            let preferred = PathBuf::from("local/limina/clipboard-worker.log");
+            let temp = PathBuf::from("tmp/limina-clipboard-worker.log");
+            assert_eq!(
+                log_candidates_from(preferred.clone(), temp.clone()),
+                vec![preferred, temp]
+            );
+            let _ = clipboard_log_candidates();
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShutdownPipeAction {
+    Shutdown,
+    Ignore,
+}
+
+/// Parse one JSON clipboard event line from the shutdown pipe.
+#[cfg(any(windows, test))]
+pub(crate) fn shutdown_pipe_action(line: &str) -> ShutdownPipeAction {
+    use limina_ipc::ClipboardEvent;
+    match serde_json::from_str::<ClipboardEvent>(line.trim()) {
+        Ok(ClipboardEvent::Shutdown) => ShutdownPipeAction::Shutdown,
+        Ok(_) | Err(_) => ShutdownPipeAction::Ignore,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod shutdown_pipe {
+    use limina_ipc::{BoundedLine, bind_current_user};
+
+    use super::{ShutdownPipeAction, shutdown_pipe_action};
+
+    const MAX_EVENT_LINE_BYTES: usize = 8192;
+
+    /// Spawn the per-session shutdown listener on a user-only first-instance
+    /// named pipe. Empty, oversized, or malformed lines are ignored.
+    pub(crate) fn spawn(
+        path: Option<std::path::PathBuf>,
+        callback: impl FnOnce() + Send + 'static,
+    ) {
+        let Some(path) = path else {
+            return;
+        };
+        tokio::spawn(async move {
+            let mut listener = match bind_current_user(&path).await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    tracing::debug!(%error, "clipboard shutdown pipe unavailable");
+                    return;
+                }
+            };
+            let mut trigger = Some(Box::new(callback) as Box<dyn FnOnce() + Send>);
+            loop {
+                let mut connection = match listener.accept().await {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        tracing::debug!(%error, "clipboard shutdown pipe accept failed");
+                        continue;
+                    }
+                };
+                let mut line = String::new();
+                let action = match connection
+                    .read_line_limited(&mut line, MAX_EVENT_LINE_BYTES)
+                    .await
+                {
+                    Ok(BoundedLine::Line(_)) => shutdown_pipe_action(&line),
+                    Ok(BoundedLine::Eof | BoundedLine::TooLarge) | Err(_) => {
+                        ShutdownPipeAction::Ignore
+                    }
+                };
+                if action == ShutdownPipeAction::Shutdown {
+                    if let Some(callback) = trigger.take() {
+                        callback();
+                    }
+                    return;
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod shutdown_pipe_tests {
+    use super::{ShutdownPipeAction, shutdown_pipe_action};
+
+    #[test]
+    fn shutdown_event_line_requests_shutdown() {
+        assert_eq!(
+            shutdown_pipe_action("{\"event\":\"shutdown\"}\n"),
+            ShutdownPipeAction::Shutdown
+        );
+        assert_eq!(
+            shutdown_pipe_action("  {\"event\":\"shutdown\"}  "),
+            ShutdownPipeAction::Shutdown
+        );
+    }
+
+    #[test]
+    fn non_shutdown_and_malformed_lines_are_ignored() {
+        assert_eq!(
+            shutdown_pipe_action(
+                "{\"event\":\"bulk_serve_request\",\"transfer_id\":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],\"peer_id\":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],\"offer_id\":[3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],\"lane\":3,\"meta_cbor\":[]}"
+            ),
+            ShutdownPipeAction::Ignore
+        );
+        assert_eq!(shutdown_pipe_action(""), ShutdownPipeAction::Ignore);
+        assert_eq!(
+            shutdown_pipe_action("{\"event\":\"unknown\"}"),
+            ShutdownPipeAction::Ignore
+        );
+        assert_eq!(shutdown_pipe_action("not json"), ShutdownPipeAction::Ignore);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod clipboard_worker {
+    use std::io;
+    use std::path::PathBuf;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError,
+    };
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    /// Owns the session clipboard worker mutex until the worker exits.
+    pub(crate) struct WorkerMutex(HANDLE);
+
+    impl Drop for WorkerMutex {
+        fn drop(&mut self) {
+            // SAFETY: the handle was returned by CreateMutexW and is owned by
+            // this guard until drop.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(crate) fn mutex_name() -> String {
+        let session = limina_ipc::current_session_id().unwrap_or(0);
+        format!("Local\\limina-clipboard-worker-{session}-mutex")
+    }
+
+    /// Claim the session-scoped clipboard worker mutex. Returns `Ok(None)` when
+    /// another worker already owns the slot (or a higher-integrity worker
+    /// owns it), so a duplicate headless worker exits silently.
+    pub(crate) fn claim_mutex() -> io::Result<Option<WorkerMutex>> {
+        let name = wide(&mutex_name());
+        // SAFETY: SetLastError only writes this thread's last-error value.
+        unsafe {
+            SetLastError(0);
+        }
+        // SAFETY: name is a valid NUL-terminated UTF-16 string and the default
+        // security attributes are requested with null pointers.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        // SAFETY: CreateMutexW just returned; last-error classifies whether the
+        // object already existed.
+        let last_error = unsafe { GetLastError() };
+        if handle.is_null() {
+            if last_error == ERROR_ACCESS_DENIED {
+                return Ok(None);
+            }
+            return Err(io::Error::from_raw_os_error(
+                i32::try_from(last_error).unwrap_or(0),
+            ));
+        }
+        if last_error == ERROR_ALREADY_EXISTS {
+            // SAFETY: handle was returned by CreateMutexW and is not kept.
+            let _ = unsafe { CloseHandle(handle) };
+            return Ok(None);
+        }
+        Ok(Some(WorkerMutex(handle)))
+    }
+
+    pub(crate) fn resolve_socket(explicit: Option<PathBuf>) -> Option<PathBuf> {
+        explicit.or_else(limina_ipc::default_control_socket)
     }
 }
 

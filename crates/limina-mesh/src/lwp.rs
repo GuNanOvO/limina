@@ -24,7 +24,7 @@ use crate::protocol::{
 pub(crate) const LOCAL_CAPABILITIES: u64 = lw::CAP_INPUT_V1
     | lw::CAP_KEY_REDUNDANT_TAIL
     | lw::CAP_CALIBRATION_V1
-    | lw::CAP_CLIPBOARD_LAZY_V1
+    | lw::CAP_CLIPBOARD_V2
     | lw::CAP_FILES_BULK_V1
     | lw::CAP_LZ4_CHUNK;
 
@@ -528,13 +528,14 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
             revision: *revision,
             outputs: outputs.clone(),
         })),
-        MeshMessage::Clipboard { message } => {
-            Ok(lw::WireMessage::ClipboardLegacy(lw::ClipboardLegacy {
-                message: message.clone(),
-            }))
-        }
         MeshMessage::Ping { seq } => Ok(lw::WireMessage::DiagPing(lw::DiagPing { seq: *seq })),
         MeshMessage::Pong { seq } => Ok(lw::WireMessage::DiagPong(lw::DiagPong { seq: *seq })),
+        MeshMessage::ClipboardAnnounce { announce } => {
+            Ok(lw::WireMessage::ClipboardAnnounce(announce.clone()))
+        }
+        MeshMessage::ClipboardRevoke { revoke } => {
+            Ok(lw::WireMessage::ClipboardRevoke(revoke.clone()))
+        }
     }
 }
 
@@ -715,9 +716,10 @@ pub(crate) fn wire_to_mesh(
         }),
         lw::WireMessage::DiagPing(message) => Ok(MeshMessage::Ping { seq: message.seq }),
         lw::WireMessage::DiagPong(message) => Ok(MeshMessage::Pong { seq: message.seq }),
-        lw::WireMessage::ClipboardLegacy(message) => Ok(MeshMessage::Clipboard {
-            message: message.message,
-        }),
+        lw::WireMessage::ClipboardAnnounce(announce) => {
+            Ok(MeshMessage::ClipboardAnnounce { announce })
+        }
+        lw::WireMessage::ClipboardRevoke(revoke) => Ok(MeshMessage::ClipboardRevoke { revoke }),
     }
 }
 
@@ -839,13 +841,14 @@ pub(crate) fn message_lane(message: &MeshMessage) -> Result<lw::StreamKind, Stri
         | MeshMessage::CalibrationDraft { .. }
         | MeshMessage::CalibrationClose { .. }
         | MeshMessage::Outputs { .. }
-        | MeshMessage::Clipboard { .. }
         | MeshMessage::Ping { .. }
         | MeshMessage::Pong { .. }
         | MeshMessage::NetworkMemberPresence { .. }
         | MeshMessage::NetworkMemberLeft { .. }
         | MeshMessage::NetworkClosed { .. }
-        | MeshMessage::IdentifyScreen { .. } => Ok(lw::StreamKind::Control),
+        | MeshMessage::IdentifyScreen { .. }
+        | MeshMessage::ClipboardAnnounce { .. }
+        | MeshMessage::ClipboardRevoke { .. } => Ok(lw::StreamKind::Control),
     }
 }
 
@@ -957,8 +960,7 @@ mod tests {
     #[test]
     fn all_legacy_messages_round_trip_on_their_registry_lanes() {
         use limina_proto::{
-            ClipboardChunk, ClipboardMessage, NodePresence, OutputAnnounce, SeamEnd, SeamKey, Side,
-            TopologyAnnounce, TopologyNode,
+            NodePresence, OutputAnnounce, SeamEnd, SeamKey, Side, TopologyAnnounce, TopologyNode,
         };
         let peer = PeerId([0x11; 16]);
         let peer2 = PeerId([0x22; 16]);
@@ -1181,17 +1183,10 @@ mod tests {
                     seat: "seat0".to_owned(),
                 }],
             },
-            MeshMessage::Clipboard {
-                message: ClipboardMessage::Chunk(ClipboardChunk {
-                    transfer_id: [0x44; 16],
-                    offset: 0,
-                    data: vec![0x5a; 32],
-                }),
-            },
             MeshMessage::Ping { seq: 9 },
             MeshMessage::Pong { seq: 9 },
         ];
-        assert_eq!(messages.len(), 28);
+        assert_eq!(messages.len(), 27);
         for message in messages {
             let wire = to_wire_frame(&message).expect("to wire");
             let spec = *lw::require_message_spec(wire.msg_type()).expect("spec");
@@ -1205,10 +1200,6 @@ mod tests {
             let decoded = lw::decode_frame(spec.lane, u64::MAX, gate, &frame).expect("decode");
             let round = wire_to_mesh(decoded.message, peer, "net").expect("to mesh");
             assert_eq!(round, message, "round trip failed for {wire:?}");
-            if matches!(message, MeshMessage::Clipboard { .. }) {
-                assert_eq!(wire.msg_type(), lw::MSG_CLIPBOARD_LEGACY);
-                assert_eq!(spec.lane, lw::StreamKind::Control);
-            }
         }
 
         let pointer = MeshMessage::CalibrationPointer {

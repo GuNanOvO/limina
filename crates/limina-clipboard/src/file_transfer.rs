@@ -1,0 +1,979 @@
+//! Local clipboard file capture and Lane 4 serving over the shared client.
+
+#![deny(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::wildcard_enum_match_arm,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason
+)]
+
+use limina_proto::FileOfferSummary;
+use limina_proto::wire::{
+    self as lw, BulkEntryKind, BulkFetchHeader, BulkFetchMode, BulkFetchReply, BulkManifest,
+    BulkRejectCode, FileRangeChunk, MAX_FILE_CHUNK_BYTES,
+};
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+#[cfg(not(unix))]
+use std::time::UNIX_EPOCH;
+use tokio::io::AsyncWriteExt;
+
+use crate::cache;
+use crate::fs_safe::{self, ScannedOffer, ScannedSource};
+use crate::ipc_client::{ClipboardClient, FetchError};
+
+const STREAM_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone)]
+pub struct LocalFileOffer {
+    pub manifest: BulkManifest,
+    pub sources: Vec<Option<ScannedSource>>,
+}
+
+impl LocalFileOffer {
+    pub fn summary(&self) -> FileOfferSummary {
+        FileOfferSummary {
+            entries: u32::try_from(self.manifest.entries.len()).unwrap_or(u32::MAX),
+            total_bytes: fs_safe::manifest_total_bytes(&self.manifest).unwrap_or(0),
+            skipped_symlinks: self.manifest.skipped_symlinks,
+        }
+    }
+}
+
+pub fn capture_files(
+    offer_id: [u8; 16],
+    roots: &[PathBuf],
+    max_total_bytes: u64,
+) -> Result<LocalFileOffer, String> {
+    let manifest = capture_manifest(offer_id, roots, max_total_bytes)?;
+    Ok(manifest)
+}
+
+fn capture_manifest(
+    offer_id: [u8; 16],
+    roots: &[PathBuf],
+    max_total_bytes: u64,
+) -> Result<LocalFileOffer, String> {
+    let scanned: ScannedOffer =
+        fs_safe::scan_roots(roots, max_total_bytes).map_err(|err| err.to_string())?;
+    let (manifest, sources) = scanned
+        .into_manifest(offer_id)
+        .map_err(|err| err.to_string())?;
+    Ok(LocalFileOffer { manifest, sources })
+}
+
+fn encode_reply(reply: &BulkFetchReply, header: &BulkFetchHeader) -> Result<Vec<u8>, String> {
+    lw::encode_bulk_reply(reply, header).map_err(|err| err.to_string())
+}
+
+fn reject(code: BulkRejectCode, detail: &str) -> BulkFetchReply {
+    BulkFetchReply::Rejected {
+        code,
+        detail: detail.to_owned(),
+    }
+}
+
+async fn write_all_timed(
+    write: &mut limina_ipc::ControlWriteHalf,
+    bytes: &[u8],
+) -> Result<(), String> {
+    tokio::time::timeout(STREAM_TIMEOUT, write.write_all(bytes))
+        .await
+        .map_err(|_| "bulk stream write timed out".to_owned())?
+        .map_err(|err| err.to_string())
+}
+
+async fn finish_timed(write: &mut limina_ipc::ControlWriteHalf) -> Result<(), String> {
+    tokio::time::timeout(STREAM_TIMEOUT, write.flush())
+        .await
+        .map_err(|_| "bulk stream flush timed out".to_owned())?
+        .map_err(|err| err.to_string())
+}
+
+/// Serve one inbound Lane 4 request from a captured local file offer.
+pub async fn serve_lane4_request(
+    client: &ClipboardClient,
+    transfer_id: [u8; 16],
+    meta_cbor: &[u8],
+    offer: &LocalFileOffer,
+    lz4_allowed: bool,
+) -> Result<(), String> {
+    let header = lw::BulkFetchHeader::decode_meta(meta_cbor)
+        .map_err(|_| "invalid bulk request".to_owned())?;
+    if header.offer_id != offer.manifest.offer_id {
+        return Err("bulk request offer mismatch".to_owned());
+    }
+    match header.mode {
+        BulkFetchMode::ManifestOnly => {
+            serve_manifest(client, transfer_id, &header, offer, lz4_allowed).await
+        }
+        BulkFetchMode::FileRange {
+            file_index,
+            start_offset,
+        } => {
+            serve_file_range(
+                client,
+                transfer_id,
+                &header,
+                offer,
+                file_index,
+                start_offset,
+                lz4_allowed,
+            )
+            .await
+        }
+    }
+}
+
+async fn send_rejection(
+    client: &ClipboardClient,
+    transfer_id: [u8; 16],
+    header: &BulkFetchHeader,
+    code: BulkRejectCode,
+    detail: &str,
+) -> Result<(), String> {
+    let frame = encode_reply(&reject(code, detail), header)?;
+    let (_read, mut write) = client
+        .open_lane4_serve(transfer_id, header.offer_id, 0)
+        .await
+        .map_err(|err| err.to_string())?;
+    write_all_timed(&mut write, &frame).await?;
+    finish_timed(&mut write).await
+}
+
+async fn serve_manifest(
+    client: &ClipboardClient,
+    transfer_id: [u8; 16],
+    header: &BulkFetchHeader,
+    offer: &LocalFileOffer,
+    lz4_allowed: bool,
+) -> Result<(), String> {
+    let encoded = match lw::encode_manifest_only(&offer.manifest, lz4_allowed) {
+        Ok(encoded) => encoded,
+        Err(_) => {
+            return send_rejection(
+                client,
+                transfer_id,
+                header,
+                BulkRejectCode::SourceReadError,
+                "local file manifest failed validation",
+            )
+            .await;
+        }
+    };
+    let total_bytes = u64::from(encoded.uncompressed_len);
+    let reply = encode_reply(&BulkFetchReply::Ok { total_bytes }, header)?;
+    let (_read, mut write) = client
+        .open_lane4_serve(
+            transfer_id,
+            header.offer_id,
+            u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    write_all_timed(&mut write, &reply).await?;
+    write_all_timed(&mut write, &encoded.bytes).await?;
+    finish_timed(&mut write).await
+}
+
+async fn serve_file_range(
+    client: &ClipboardClient,
+    transfer_id: [u8; 16],
+    header: &BulkFetchHeader,
+    offer: &LocalFileOffer,
+    file_index: u32,
+    start_offset: u64,
+    lz4_allowed: bool,
+) -> Result<(), String> {
+    let Some(entry_index) = usize::try_from(file_index).ok() else {
+        return send_rejection(
+            client,
+            transfer_id,
+            header,
+            BulkRejectCode::InvalidIndex,
+            "file index is unavailable",
+        )
+        .await;
+    };
+    let Some(entry) = offer.manifest.entries.get(entry_index) else {
+        return send_rejection(
+            client,
+            transfer_id,
+            header,
+            BulkRejectCode::InvalidIndex,
+            "file index is unavailable",
+        )
+        .await;
+    };
+    if entry.entry_kind != BulkEntryKind::File {
+        return send_rejection(
+            client,
+            transfer_id,
+            header,
+            BulkRejectCode::InvalidIndex,
+            "manifest entry is not a file",
+        )
+        .await;
+    }
+    if start_offset > entry.size {
+        return send_rejection(
+            client,
+            transfer_id,
+            header,
+            BulkRejectCode::InvalidOffset,
+            "start offset is beyond the file size",
+        )
+        .await;
+    }
+    let Some(source) = offer.sources.get(entry_index).and_then(Option::as_ref) else {
+        return send_rejection(
+            client,
+            transfer_id,
+            header,
+            BulkRejectCode::SourceReadError,
+            "local file source is unavailable",
+        )
+        .await;
+    };
+    let Ok(mut file) = fs_safe::open_scanned_source(source) else {
+        return send_rejection(
+            client,
+            transfer_id,
+            header,
+            BulkRejectCode::SourceReadError,
+            "local file cannot be opened safely",
+        )
+        .await;
+    };
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            return send_rejection(
+                client,
+                transfer_id,
+                header,
+                BulkRejectCode::SourceReadError,
+                "local file metadata unavailable",
+            )
+            .await;
+        }
+    };
+    if metadata.len() != entry.size {
+        return send_rejection(
+            client,
+            transfer_id,
+            header,
+            BulkRejectCode::SourceReadError,
+            "local file changed after capture",
+        )
+        .await;
+    }
+    let file_size = entry.size;
+    let remaining = file_size.saturating_sub(start_offset);
+    let reply = encode_reply(
+        &BulkFetchReply::Ok {
+            total_bytes: file_size,
+        },
+        header,
+    )?;
+    let (_read, mut write) = client
+        .open_lane4_serve(transfer_id, header.offer_id, remaining)
+        .await
+        .map_err(|err| err.to_string())?;
+    write_all_timed(&mut write, &reply).await?;
+
+    let mut hasher = lw::StreamHasher::new(file_size);
+    let mut buffer = vec![0u8; usize::try_from(MAX_FILE_CHUNK_BYTES).unwrap_or(65_536)];
+    let mut prefix = start_offset;
+    while prefix > 0 {
+        let take = usize::try_from(prefix.min(buffer.len() as u64)).unwrap_or(0);
+        let Some(slice) = buffer.get_mut(..take) else {
+            return Err("file buffer overflow".to_owned());
+        };
+        file.read_exact(slice).map_err(|err| err.to_string())?;
+        hasher
+            .update(slice)
+            .map_err(|_| "file size overflow".to_owned())?;
+        prefix = prefix.saturating_sub(take as u64);
+    }
+
+    if file_size == start_offset {
+        let digest = hasher.finalize();
+        let chunk = FileRangeChunk::from_data(&[], true, Some(digest), lz4_allowed)
+            .map_err(|_| "cannot encode final chunk".to_owned())?;
+        let encoded = lw::encode_file_range_chunk(&chunk).map_err(|err| err.to_string())?;
+        write_all_timed(&mut write, &encoded).await?;
+    } else {
+        let mut offset = start_offset;
+        while offset < file_size {
+            let take = usize::try_from((file_size - offset).min(buffer.len() as u64)).unwrap_or(0);
+            let Some(slice) = buffer.get_mut(..take) else {
+                return Err("file buffer overflow".to_owned());
+            };
+            file.read_exact(slice).map_err(|err| err.to_string())?;
+            hasher
+                .update(slice)
+                .map_err(|_| "file size overflow".to_owned())?;
+            offset = offset.saturating_add(take as u64);
+            let final_chunk = offset >= file_size;
+            let digest = if final_chunk {
+                Some(hasher.clone().finalize())
+            } else {
+                None
+            };
+            let chunk = FileRangeChunk::from_data(slice, final_chunk, digest, lz4_allowed)
+                .map_err(|_| "cannot encode file chunk".to_owned())?;
+            let encoded = lw::encode_file_range_chunk(&chunk).map_err(|err| err.to_string())?;
+            write_all_timed(&mut write, &encoded).await?;
+        }
+    }
+    finish_timed(&mut write).await
+}
+
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Decode a local clipboard file list (`text/uri-list` or GNOME copied-files)
+/// into existing local paths outside every managed receive root.
+pub fn decode_file_paths(
+    mime: &str,
+    bytes: &[u8],
+    received_roots: &[PathBuf],
+) -> Option<Vec<PathBuf>> {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let paths = if base == limina_proto::URI_LIST_MIME {
+        {
+            let uris = crate::policy::parse_uri_list(bytes).ok()?;
+            crate::policy::local_file_paths(&uris)?
+        }
+    } else if base == limina_proto::GNOME_COPIED_FILES_MIME {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let mut lines = text.lines();
+        let action = lines.next()?.trim();
+        if !action.eq_ignore_ascii_case("copy") {
+            return None;
+        }
+        let mut paths = Vec::new();
+        for raw in lines {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let path = if line.starts_with("file://") {
+                crate::policy::file_uri_to_path(line)
+            } else {
+                None
+            };
+            let path = path.or_else(|| {
+                if line.starts_with('/') {
+                    Some(PathBuf::from(line))
+                } else {
+                    None
+                }
+            })?;
+            if !path.exists() {
+                return None;
+            }
+            paths.push(path);
+        }
+        if paths.is_empty() {
+            return None;
+        }
+        paths
+    } else {
+        return None;
+    };
+    if paths
+        .iter()
+        .any(|path| crate::loop_guard::is_under_received_roots(path, received_roots))
+    {
+        return None;
+    }
+    Some(paths)
+}
+
+/// Encode received absolute paths as a `text/uri-list` clipboard payload.
+pub fn encode_uri_list(paths: &[PathBuf]) -> Vec<u8> {
+    let mut out = String::new();
+    for path in paths {
+        let text = path.to_string_lossy();
+        if text.starts_with('/') {
+            out.push_str("file://");
+            out.push_str(&percent_encode_path(&text));
+        } else {
+            out.push_str("file:///");
+            out.push_str(&percent_encode_path(&text.replace('\\', "/")));
+        }
+        out.push_str("\r\n");
+    }
+    out.into_bytes()
+}
+
+/// Encode received absolute paths as `x-special/gnome-copied-files`.
+pub fn encode_gnome_copied_files(paths: &[PathBuf]) -> Vec<u8> {
+    let mut out = String::from("copy\n");
+    for path in paths {
+        out.push_str("file://");
+        out.push_str(&percent_encode_path(&path.to_string_lossy()));
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+/// One received file offer materialized under the managed cache root.
+#[derive(Debug, Clone)]
+pub struct ReceivedFileOffer {
+    pub offer_id: [u8; 16],
+    pub directory: PathBuf,
+    pub paths: Vec<PathBuf>,
+    pub manifest: BulkManifest,
+}
+
+#[derive(Debug)]
+pub enum ReceiveError {
+    Rejected(String),
+    Protocol(&'static str),
+    InvalidManifest(&'static str),
+    Disk(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for ReceiveError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(detail) => write!(formatter, "file offer rejected: {detail}"),
+            Self::Protocol(detail) => write!(formatter, "file transfer protocol: {detail}"),
+            Self::InvalidManifest(detail) => write!(formatter, "invalid file manifest: {detail}"),
+            Self::Disk(detail) => write!(formatter, "file receive disk: {detail}"),
+            Self::Io(err) => write!(formatter, "file receive I/O: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for ReceiveError {}
+
+impl From<FetchError> for ReceiveError {
+    fn from(err: FetchError) -> Self {
+        match err {
+            FetchError::Rejected(detail) => Self::Rejected(detail),
+            FetchError::Protocol(detail) => Self::Protocol(detail),
+            FetchError::Io(err) => Self::Io(err),
+        }
+    }
+}
+
+impl From<io::Error> for ReceiveError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+fn new_transfer_id() -> Result<[u8; 16], ReceiveError> {
+    let mut id = [0u8; 16];
+    getrandom::getrandom(&mut id)
+        .map_err(|_| ReceiveError::Io(io::Error::other("random source unavailable")))?;
+    Ok(id)
+}
+
+fn ensure_partial_dir(root: &Path, relative: &str) -> Result<(), ReceiveError> {
+    #[cfg(unix)]
+    {
+        fs_safe::open_or_create_receive_dir(root, relative)
+            .map(|_| ())
+            .map_err(|_| ReceiveError::InvalidManifest("unsafe directory"))
+    }
+    #[cfg(not(unix))]
+    {
+        fs_safe::ensure_relative_dir(root, relative)
+            .map(|_| ())
+            .map_err(|_| ReceiveError::InvalidManifest("unsafe directory"))
+    }
+}
+
+fn ensure_final_dir(root: &Path, relative: &str) -> Result<(), ReceiveError> {
+    ensure_partial_dir(root, relative)
+}
+
+fn open_part_file(
+    partial_root: &Path,
+    relative: &str,
+    expected_size: u64,
+) -> Result<(File, u64), ReceiveError> {
+    #[cfg(unix)]
+    {
+        fs_safe::open_receive_part(partial_root, relative, expected_size)
+            .map_err(|_| ReceiveError::InvalidManifest("unsafe partial path"))
+    }
+    #[cfg(not(unix))]
+    {
+        let path = fs_safe::safe_join_relative(partial_root, relative)?;
+        fs_safe::open_part_for_append(&path, expected_size).map_err(ReceiveError::Io)
+    }
+}
+
+fn finish_part_file(
+    partial_root: &Path,
+    part_relative: &str,
+    final_root: &Path,
+    final_relative: &str,
+    entry: &lw::BulkEntry,
+    digest: &[u8; 32],
+) -> Result<(), ReceiveError> {
+    let size = entry.size;
+    let mtime_unix = entry.mtime_unix;
+    let executable = entry.executable;
+    #[cfg(unix)]
+    {
+        fs_safe::rename_between(partial_root, part_relative, final_root, final_relative)
+            .map_err(|_| ReceiveError::InvalidManifest("unsafe final path"))?;
+        let final_path = final_root.join(final_relative);
+        let file = fs_safe::open_regular_readonly(&final_path)
+            .map_err(|_| ReceiveError::Io(io::Error::other("received file reopen failed")))?;
+        fs_safe::set_file_metadata(&file.file, mtime_unix, executable)?;
+        let _ = size;
+        let _ = digest;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let part_path = fs_safe::safe_join_relative(partial_root, part_relative)?;
+        let final_path = fs_safe::safe_join_relative(final_root, final_relative)?;
+        fs_safe::promote_part_new(&part_path, &final_path, size, digest)?;
+        if mtime_unix >= 0 {
+            let seconds = u64::try_from(mtime_unix).unwrap_or(0);
+            let modified = UNIX_EPOCH
+                .checked_add(Duration::from_secs(seconds))
+                .unwrap_or(UNIX_EPOCH);
+            let file = File::options().read(true).open(&final_path)?;
+            let _ = file.set_modified(modified);
+        }
+        let _ = executable;
+        Ok(())
+    }
+}
+
+async fn download_file(
+    client: &ClipboardClient,
+    peer_id: limina_proto::PeerId,
+    offer_id: [u8; 16],
+    partial_root: &Path,
+    final_root: &Path,
+    file_index: usize,
+    entry: &lw::BulkEntry,
+) -> Result<(), ReceiveError> {
+    let part_relative = format!("{}.limina.part", entry.rel_path);
+    if let Some(parent) = part_relative.rsplit_once('/').map(|(parent, _)| parent) {
+        ensure_partial_dir(partial_root, parent)?;
+    }
+    let (mut file, mut offset) = open_part_file(partial_root, &part_relative, entry.size)?;
+    if offset > entry.size {
+        return Err(ReceiveError::InvalidManifest(
+            "partial file exceeds entry size",
+        ));
+    }
+    let mut hasher = lw::StreamHasher::new(entry.size);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(0))?;
+        let mut remaining = offset;
+        let mut buffer = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let take = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(0);
+            let Some(slice) = buffer.get_mut(..take) else {
+                return Err(ReceiveError::Protocol("hash buffer overflow"));
+            };
+            file.read_exact(slice)?;
+            hasher
+                .update(slice)
+                .map_err(|_| ReceiveError::Protocol("file hash overflow"))?;
+            remaining = remaining.saturating_sub(take as u64);
+        }
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    let file_index_u32 =
+        u32::try_from(file_index).map_err(|_| ReceiveError::Protocol("file index overflow"))?;
+    let transfer_id = new_transfer_id()?;
+    let max_bytes = entry.size.saturating_sub(offset);
+    let mut fetch = client
+        .open_lane4_fetch(
+            peer_id,
+            offer_id,
+            transfer_id,
+            lw::BulkFetchMode::FileRange {
+                file_index: file_index_u32,
+                start_offset: offset,
+            },
+            max_bytes,
+        )
+        .await?;
+    if fetch.total_bytes() != entry.size {
+        return Err(ReceiveError::Protocol("file size mismatch"));
+    }
+    loop {
+        let chunk = fetch.read_chunk().await?;
+        let payload = chunk
+            .decoded_payload()
+            .map_err(|_| ReceiveError::Protocol("invalid chunk payload"))?;
+        let len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        let next = offset
+            .checked_add(len)
+            .ok_or(ReceiveError::Protocol("file length overflow"))?;
+        if next > entry.size {
+            return Err(ReceiveError::Protocol("file chunk exceeds entry size"));
+        }
+        if !payload.is_empty() {
+            file.write_all(&payload)?;
+        }
+        hasher
+            .update(&payload)
+            .map_err(|_| ReceiveError::Protocol("file hash overflow"))?;
+        offset = next;
+        if chunk.final_chunk {
+            let digest = chunk
+                .digest
+                .ok_or(ReceiveError::Protocol("missing file digest"))?;
+            if offset != entry.size {
+                return Err(ReceiveError::Protocol("file length mismatch"));
+            }
+            if hasher.hashed_bytes() != entry.size || hasher.finalize() != digest {
+                return Err(ReceiveError::Protocol("file digest mismatch"));
+            }
+            drop(file);
+            finish_part_file(
+                partial_root,
+                &part_relative,
+                final_root,
+                &entry.rel_path,
+                entry,
+                &digest,
+            )?;
+            return Ok(());
+        }
+    }
+}
+
+/// Fetch, validate, and materialize a remote file offer into the managed
+/// receive cache. Returns the real local paths that should be placed on the
+/// system clipboard.
+pub async fn receive_offer(
+    client: &ClipboardClient,
+    cache_root: &Path,
+    peer_id: limina_proto::PeerId,
+    offer_id: [u8; 16],
+    expected_total_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<ReceivedFileOffer, ReceiveError> {
+    cache::prepare_root(cache_root)?;
+    let manifest_transfer = new_transfer_id()?;
+    let mut manifest_fetch = client
+        .open_lane4_fetch(
+            peer_id,
+            offer_id,
+            manifest_transfer,
+            lw::BulkFetchMode::ManifestOnly,
+            u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES),
+        )
+        .await?;
+    let manifest = manifest_fetch.read_manifest().await?;
+    if manifest.offer_id != offer_id || manifest.entries.is_empty() {
+        return Err(ReceiveError::InvalidManifest(
+            "manifest offer or entries invalid",
+        ));
+    }
+    fs_safe::validate_received_manifest(&manifest, max_total_bytes)
+        .map_err(ReceiveError::InvalidManifest)?;
+    let total_bytes = fs_safe::manifest_total_bytes(&manifest)
+        .ok_or(ReceiveError::InvalidManifest("manifest total overflow"))?;
+    if total_bytes != expected_total_bytes {
+        return Err(ReceiveError::InvalidManifest("manifest total mismatch"));
+    }
+    let (available, volume_total) = available_and_total_space(cache_root)?;
+    if !disk_space_sufficient(available, volume_total, total_bytes) {
+        return Err(ReceiveError::Disk("not enough free disk space".to_owned()));
+    }
+    let partial_root = cache::prepare_partial_offer_dir(cache_root, &offer_id)?;
+    let final_root = cache::prepare_offer_dir(cache_root, &offer_id)?;
+    for (index, entry) in manifest.entries.iter().enumerate() {
+        if entry.entry_kind == BulkEntryKind::File {
+            download_file(
+                client,
+                peer_id,
+                offer_id,
+                &partial_root,
+                &final_root,
+                index,
+                entry,
+            )
+            .await?;
+        }
+    }
+    for entry in &manifest.entries {
+        if entry.entry_kind == BulkEntryKind::Dir {
+            ensure_final_dir(&final_root, &entry.rel_path)?;
+        }
+    }
+    let _ = cache::remove_offer_parts_in(cache_root, &offer_id);
+    let _ = cache::touch_offer(&final_root);
+    let mut paths = Vec::new();
+    for entry in &manifest.entries {
+        if !entry.rel_path.contains('/') {
+            paths.push(final_root.join(&entry.rel_path));
+        }
+    }
+    Ok(ReceivedFileOffer {
+        offer_id,
+        directory: final_root,
+        paths,
+        manifest,
+    })
+}
+
+/// Compute whether the volume has room for a transfer plus its safety reserve.
+pub fn disk_space_sufficient(available: u64, total: u64, needed: u64) -> bool {
+    let reserve = (total / 20).max(1024 * 1024 * 1024);
+    available >= needed.saturating_add(reserve)
+}
+
+pub fn available_and_total_space(path: &std::path::Path) -> io::Result<(u64, u64)> {
+    let available = fs2::available_space(path)?;
+    let total = fs2::total_space(path)?;
+    Ok((available, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_space_reserve_requires_transfer_plus_five_percent_or_one_gib() {
+        assert!(!disk_space_sufficient(1024 * 1024 * 1024, 4096, 1024));
+        assert!(disk_space_sufficient(1024 * 1024 * 1024 + 2048, 4096, 2048));
+        assert!(!disk_space_sufficient(
+            2 * 1024 * 1024 * 1024,
+            1000,
+            3 * 512 * 1024 * 1024
+        ));
+        assert!(disk_space_sufficient(2 * 1024 * 1024 * 1024, 1000, 100));
+    }
+
+    #[test]
+    fn capture_files_builds_manifest_and_summary_for_folder() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("album");
+        std::fs::create_dir_all(root.join("nested")).expect("dirs");
+        std::fs::write(root.join("a.txt"), b"hello").expect("file");
+        std::fs::write(root.join("nested/b.txt"), b"world!").expect("nested file");
+        let offer =
+            capture_files([3u8; 16], std::slice::from_ref(&root), 1024 * 1024).expect("capture");
+        assert_eq!(offer.summary().entries, 4);
+        assert_eq!(offer.summary().total_bytes, 11);
+        assert_eq!(offer.sources.len(), 4);
+        assert!(
+            offer
+                .sources
+                .iter()
+                .filter(|source| source.is_some())
+                .count()
+                == 2
+        );
+    }
+
+    #[test]
+    fn capture_rejects_oversized_and_symlink_roots() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("big.bin");
+        std::fs::write(&file, vec![0u8; 32]).expect("file");
+        assert!(capture_files([4u8; 16], std::slice::from_ref(&file), 16).is_err());
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(&file, &link).expect("symlink");
+            assert!(capture_files([5u8; 16], &[link], 1024).is_err());
+        }
+    }
+    #[tokio::test]
+    async fn receive_offer_materializes_manifest_and_file_under_received_cache() {
+        use limina_ipc::{BulkStreamRole, Command, ControlConnection, Reply};
+        use limina_proto::PeerId;
+        use tokio::io::AsyncWriteExt;
+
+        async fn accept_hello(listener: &mut limina_ipc::ControlListener) -> ControlConnection {
+            let mut connection = listener.accept().await.expect("accept");
+            let mut line = String::new();
+            assert!(connection.read_line(&mut line).await.expect("read") > 0);
+            assert!(matches!(
+                serde_json::from_str::<Command>(line.trim()),
+                Ok(Command::Hello { .. })
+            ));
+            connection
+                .write_json_line(&Reply::ok("hello", None))
+                .await
+                .expect("reply");
+            connection
+        }
+        async fn read_command(connection: &mut ControlConnection) -> Option<Command> {
+            let mut line = String::new();
+            match connection.read_line(&mut line).await {
+                Ok(0) | Err(_) => None,
+                Ok(_) => serde_json::from_str(line.trim()).ok(),
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let socket = temp.path().join("control.sock");
+        let cache_root = temp.path().join("received");
+        let mut listener = limina_ipc::bind(&socket).await.expect("bind");
+        let offer_id = [7u8; 16];
+        let manifest = lw::BulkManifest {
+            offer_id,
+            entries: vec![lw::BulkEntry {
+                rel_path: "a.txt".to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 5,
+                mtime_unix: 0,
+                executable: false,
+            }],
+            skipped_symlinks: 0,
+        };
+        let encoded_manifest = lw::encode_manifest_only(&manifest, false).expect("manifest");
+        let manifest_len = u64::from(encoded_manifest.uncompressed_len);
+        let manifest_bytes = encoded_manifest.bytes;
+        let chunk =
+            FileRangeChunk::from_data(b"hello", true, Some(lw::blake3_digest(b"hello")), false)
+                .expect("chunk");
+        let chunk_bytes = lw::encode_file_range_chunk(&chunk).expect("chunk bytes");
+        let server = tokio::spawn(async move {
+            let _command = accept_hello(&mut listener).await;
+            let mut subscription = accept_hello(&mut listener).await;
+            assert!(matches!(
+                read_command(&mut subscription).await,
+                Some(Command::ClipboardSubscribe)
+            ));
+            subscription
+                .write_json_line(&Reply::ok("subscribed", None))
+                .await
+                .expect("ack");
+            for is_manifest in [true, false] {
+                let mut bulk = accept_hello(&mut listener).await;
+                let Some(Command::OpenBulkStream {
+                    role:
+                        BulkStreamRole::FetchFromPeer {
+                            lane: 4, meta_cbor, ..
+                        },
+                    ..
+                }) = read_command(&mut bulk).await
+                else {
+                    panic!("missing bulk fetch");
+                };
+                let header = lw::BulkFetchHeader::decode_meta(&meta_cbor).expect("header");
+                bulk.write_json_line(&Reply::ok("ready", None))
+                    .await
+                    .expect("ready");
+                let (mut read, mut write) = bulk.into_split();
+                let _ = &mut read;
+                if is_manifest {
+                    let reply = lw::encode_bulk_reply(
+                        &lw::BulkFetchReply::Ok {
+                            total_bytes: manifest_len,
+                        },
+                        &header,
+                    )
+                    .expect("reply");
+                    write.write_all(&reply).await.expect("reply write");
+                    write
+                        .write_all(&manifest_bytes)
+                        .await
+                        .expect("manifest write");
+                } else {
+                    let reply =
+                        lw::encode_bulk_reply(&lw::BulkFetchReply::Ok { total_bytes: 5 }, &header)
+                            .expect("reply");
+                    write.write_all(&reply).await.expect("reply write");
+                    write.write_all(&chunk_bytes).await.expect("chunk write");
+                }
+                write.flush().await.expect("flush");
+            }
+        });
+        let client = ClipboardClient::connect(&socket, "test")
+            .await
+            .expect("connect");
+        let received = receive_offer(
+            &client,
+            &cache_root,
+            PeerId([6u8; 16]),
+            offer_id,
+            5,
+            1024 * 1024,
+        )
+        .await
+        .expect("receive");
+        assert_eq!(received.paths, vec![received.directory.join("a.txt")]);
+        assert_eq!(
+            std::fs::read(received.paths.first().expect("path")).expect("read"),
+            b"hello"
+        );
+        assert!(!cache::partial_offer_dir(&cache_root, &offer_id).exists());
+        server.await.expect("server");
+    }
+    #[test]
+    fn decode_file_paths_parses_uri_and_gnome_lists_and_rejects_received_roots() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("a b.txt");
+        std::fs::write(&file, b"x").expect("file");
+        let uri = format!(
+            "file://{}\r\n",
+            percent_encode_path(&file.to_string_lossy())
+        );
+        assert_eq!(
+            decode_file_paths(
+                limina_proto::URI_LIST_MIME,
+                uri.as_bytes(),
+                &[temp.path().join("received")]
+            ),
+            Some(vec![file.clone()])
+        );
+        let gnome = format!(
+            "copy\nfile://{}\n",
+            percent_encode_path(&file.to_string_lossy())
+        );
+        assert_eq!(
+            decode_file_paths(
+                limina_proto::GNOME_COPIED_FILES_MIME,
+                gnome.as_bytes(),
+                &[temp.path().to_path_buf()]
+            ),
+            None
+        );
+        assert_eq!(
+            decode_file_paths(
+                limina_proto::GNOME_COPIED_FILES_MIME,
+                gnome.as_bytes(),
+                &[temp.path().join("received")]
+            ),
+            Some(vec![file])
+        );
+    }
+}

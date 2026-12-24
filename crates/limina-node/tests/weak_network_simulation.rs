@@ -17,7 +17,7 @@ use limina_mesh::{MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
 use limina_node::edge_push::EdgePush;
 use limina_node::input_state::{RttEstimator, entry_motion_arms};
 use limina_proto::wire as lw;
-use limina_proto::{ClipboardChunk, ClipboardMessage, InputBatch, InputEvent, Side};
+use limina_proto::{InputBatch, InputEvent, Side};
 use tokio::sync::mpsc;
 
 fn motion_frame(dx: i32) -> Vec<InputEvent> {
@@ -566,21 +566,6 @@ async fn loopback_damaged_network_preserves_wheel_and_key_latency() {
         "expected some Lane 0 pointer batches delivered/dropped, got {pointer_batches}"
     );
 
-    let transfer_id = [0x33; 16];
-    for index in 0..512u32 {
-        a_mesh
-            .send(
-                b_peer,
-                MeshMessage::Clipboard {
-                    message: ClipboardMessage::Chunk(ClipboardChunk {
-                        transfer_id,
-                        offset: index * 4096,
-                        data: vec![0x5a; 4096],
-                    }),
-                },
-            )
-            .await;
-    }
     let sent_at = Arc::new(Mutex::new(HashMap::<u64, Instant>::new()));
     let sender_mesh = a_mesh.clone();
     let sender_times = sent_at.clone();
@@ -623,10 +608,9 @@ async fn loopback_damaged_network_preserves_wheel_and_key_latency() {
     });
     let mut wheels = 0i32;
     let mut keys = 0usize;
-    let mut chunks = 0usize;
     let mut latencies = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while wheels < 100 || chunks < 512 || keys < 100 {
+    while wheels < 100 || keys < 100 {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(remaining, b_events.recv()).await {
             Ok(Some(MeshEvent::Message { message, .. })) => match message {
@@ -643,9 +627,6 @@ async fn loopback_damaged_network_preserves_wheel_and_key_latency() {
                         latencies.push(sent.elapsed().as_secs_f64() * 1000.0);
                     }
                 }
-                MeshMessage::Clipboard {
-                    message: ClipboardMessage::Chunk(_),
-                } => chunks += 1,
                 _ => {}
             },
             Ok(Some(MeshEvent::Rtt { loss_hint, .. })) => {
@@ -655,7 +636,7 @@ async fn loopback_damaged_network_preserves_wheel_and_key_latency() {
             }
             Ok(Some(_)) => {}
             Err(_) => panic!(
-                "damaged loopback timed out: wheels={wheels} keys={keys} chunks={chunks} p99={:?}",
+                "damaged loopback timed out: wheels={wheels} keys={keys} p99={:?}",
                 latencies.last()
             ),
             Ok(None) => panic!("b mesh events closed"),
@@ -664,13 +645,10 @@ async fn loopback_damaged_network_preserves_wheel_and_key_latency() {
     sender.await.expect("sender task");
     assert_eq!(wheels, 100, "100 wheel notches must arrive reliably");
     assert_eq!(keys, 100, "key events must arrive reliably");
-    assert_eq!(chunks, 512, "full 2 MiB clipboard transfer must complete");
     latencies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let p50 = latencies[latencies.len() / 2];
     let p99 = latencies[(latencies.len() * 99 / 100).min(latencies.len() - 1)];
-    println!(
-        "damaged loopback: keys={keys} wheels={wheels} chunks={chunks} p50={p50:.2}ms p99={p99:.2}ms"
-    );
+    println!("damaged loopback: keys={keys} wheels={wheels} p50={p50:.2}ms p99={p99:.2}ms");
     assert!(p99 < 500.0, "control lane p99 latency too high: {p99}ms");
     if !observed_loss {
         let wait_until = Instant::now() + Duration::from_secs(3);

@@ -3,12 +3,12 @@ use crate::wire::{WireReject, WireResult};
 pub const CAP_INPUT_V1: u64 = 1 << 0;
 pub const CAP_KEY_REDUNDANT_TAIL: u64 = 1 << 1;
 pub const CAP_CALIBRATION_V1: u64 = 1 << 2;
-pub const CAP_CLIPBOARD_LAZY_V1: u64 = 1 << 3;
 pub const CAP_FILES_BULK_V1: u64 = 1 << 4;
 pub const CAP_LZ4_CHUNK: u64 = 1 << 5;
 pub const CAP_TOUCHPAD_V1: u64 = 1 << 6;
 pub const CAP_DIRECT_SEND_V1: u64 = 1 << 7;
 pub const CAP_LOCATE_CURSOR_V1: u64 = 1 << 8;
+pub const CAP_CLIPBOARD_V2: u64 = 1 << 9;
 
 /// Negotiated capability bitset shared by both peers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

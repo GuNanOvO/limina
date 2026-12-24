@@ -38,8 +38,8 @@ if (-not $service) {
     $imagePath = (Get-ItemProperty -Path $key -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
     if ($imagePath) {
         Write-Output "image:   $imagePath"
-        $clipboard = [regex]::IsMatch($imagePath, '(?i)(^|\s)--clipboard(?=\s|$)')
-        Write-Output "clipboard: $(if ($clipboard) { 'enabled' } else { 'disabled' })"
+        $clipboardDisabled = [regex]::IsMatch($imagePath, '(?i)(^|\s)--no-clipboard(?=\s|$)')
+        Write-Output "clipboard: $(if ($clipboardDisabled) { 'disabled' } else { 'enabled' })"
     }
     $sddl = (& sc.exe sdshow $ServiceName 2>$null | Where-Object { $_ -match '^D:' } | Select-Object -First 1)
     if ($sddl) { Write-Output "security: $sddl" }

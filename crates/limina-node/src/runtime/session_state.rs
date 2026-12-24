@@ -2,8 +2,8 @@
 
 use super::*;
 
-pub(super) struct SessionGateCoordinator {
-    pub(super) session: SessionGate,
+pub(crate) struct SessionGateCoordinator {
+    pub(crate) session: SessionGate,
     pub(super) capture_block_reason: Option<String>,
     pub(super) local_capture: bool,
     pub(super) helper_release_grace: bool,

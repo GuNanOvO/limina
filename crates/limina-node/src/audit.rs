@@ -414,15 +414,6 @@ mod tests {
             }),
             Some("pair_connect")
         );
-        assert_eq!(
-            command_kind(&Command::ClipboardLocal {
-                message: limina_proto::ClipboardMessage::Cancel {
-                    transfer_id: [0; 16],
-                    reason: secret.to_owned(),
-                }
-            }),
-            None
-        );
         assert_eq!(command_kind(&Command::TakeFocus), Some("take_focus"));
         assert_eq!(
             command_kind(&Command::UpdateSettings {

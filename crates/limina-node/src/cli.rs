@@ -62,9 +62,9 @@ pub(crate) struct Args {
     /// Answer UDP discovery queries on port 29383.
     #[arg(long)]
     pub(crate) discovery: bool,
-    /// Enable clipboard sharing with other paired devices. Off by default.
+    /// Hard-disable clipboard sharing for this run, overriding local settings.
     #[arg(long)]
-    pub(crate) clipboard: bool,
+    pub(crate) no_clipboard: bool,
     /// Optional JSONL security audit log. Disabled by default; records
     /// control/pairing outcomes only, never input or clipboard contents.
     #[arg(long, value_name = "PATH")]
@@ -79,6 +79,13 @@ pub(crate) struct Args {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn legacy_clipboard_enable_flag_is_rejected_and_no_clipboard_is_accepted() {
+        assert!(Args::try_parse_from(["liminad", "--clipboard"]).is_err());
+        let args = Args::try_parse_from(["liminad", "--no-clipboard"]).expect("no-clipboard");
+        assert!(args.no_clipboard);
+    }
 
     #[test]
     fn every_visible_option_has_non_empty_help() {

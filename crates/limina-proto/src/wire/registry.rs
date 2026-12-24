@@ -1,4 +1,4 @@
-use crate::wire::caps::{CAP_CALIBRATION_V1, CAP_INPUT_V1};
+use crate::wire::caps::{CAP_CALIBRATION_V1, CAP_CLIPBOARD_V2, CAP_INPUT_V1};
 use crate::wire::stream::StreamKind;
 use crate::wire::{WireReject, WireResult};
 
@@ -25,12 +25,13 @@ pub const MSG_PRESENCE_UPDATE: u16 = 0x0206;
 pub const MSG_CALIBRATION_OPEN: u16 = 0x0207;
 pub const MSG_CALIBRATION_DRAFT: u16 = 0x0208;
 pub const MSG_CALIBRATION_CLOSE: u16 = 0x0209;
+pub const MSG_CLIPBOARD_ANNOUNCE: u16 = 0x020A;
+pub const MSG_CLIPBOARD_REVOKE: u16 = 0x020B;
 pub const MSG_DIAG_PING: u16 = 0x020C;
 pub const MSG_DIAG_PONG: u16 = 0x020D;
 pub const MSG_IDENTIFY_SCREEN: u16 = 0x020E;
 pub const MSG_NETWORK_MEMBER_LEFT: u16 = 0x020F;
 pub const MSG_NETWORK_CLOSED: u16 = 0x0210;
-pub const MSG_CLIPBOARD_LEGACY: u16 = 0x0211;
 
 pub const MAX_INPUT_PAYLOAD_BYTES: u32 = 16 * 1024;
 pub const MAX_LEASE_PAYLOAD_BYTES: u32 = 2 * 1024;
@@ -43,7 +44,8 @@ pub const MAX_PRESENCE_PAYLOAD_BYTES: u32 = 4 * 1024;
 pub const MAX_DIAG_PAYLOAD_BYTES: u32 = 1024;
 pub const MAX_IDENTIFY_PAYLOAD_BYTES: u32 = 1024;
 pub const MAX_TOGGLE_PAYLOAD_BYTES: u32 = 1024;
-pub const MAX_CLIPBOARD_LEGACY_PAYLOAD_BYTES: u32 = 512 * 1024;
+pub const MAX_CLIPBOARD_ANNOUNCE_PAYLOAD_BYTES: u32 = 16 * 1024;
+pub const MAX_CLIPBOARD_REVOKE_PAYLOAD_BYTES: u32 = 1024;
 
 pub const MAX_NETWORK_MEMBERS: usize = 64;
 pub const MAX_NETWORK_TOMBSTONES: usize = 128;
@@ -259,6 +261,22 @@ pub const MESSAGE_SPECS: &[MessageSpec] = &[
         sensitive_payload: false,
     },
     MessageSpec {
+        msg_type: MSG_CLIPBOARD_ANNOUNCE,
+        lane: StreamKind::Control,
+        required_cap: CAP_CLIPBOARD_V2,
+        max_payload_bytes: MAX_CLIPBOARD_ANNOUNCE_PAYLOAD_BYTES,
+        gate: GateState::ActiveNetworkOnly,
+        sensitive_payload: true,
+    },
+    MessageSpec {
+        msg_type: MSG_CLIPBOARD_REVOKE,
+        lane: StreamKind::Control,
+        required_cap: CAP_CLIPBOARD_V2,
+        max_payload_bytes: MAX_CLIPBOARD_REVOKE_PAYLOAD_BYTES,
+        gate: GateState::ActiveNetworkOnly,
+        sensitive_payload: false,
+    },
+    MessageSpec {
         msg_type: MSG_DIAG_PING,
         lane: StreamKind::Control,
         required_cap: 0,
@@ -298,14 +316,6 @@ pub const MESSAGE_SPECS: &[MessageSpec] = &[
         gate: GateState::ActiveNetworkOnly,
         sensitive_payload: false,
     },
-    MessageSpec {
-        msg_type: MSG_CLIPBOARD_LEGACY,
-        lane: StreamKind::Control,
-        required_cap: 0,
-        max_payload_bytes: MAX_CLIPBOARD_LEGACY_PAYLOAD_BYTES,
-        gate: GateState::ActiveNetworkOnly,
-        sensitive_payload: true,
-    },
 ];
 
 pub fn message_spec(msg_type: u16) -> Option<&'static MessageSpec> {
@@ -329,7 +339,7 @@ pub struct LegacyMessageMapping {
 }
 
 /// One-to-one mapping of every pre-LWP mesh message variant.
-pub const LEGACY_MESSAGE_MAP: [LegacyMessageMapping; 29] = [
+pub const LEGACY_MESSAGE_MAP: [LegacyMessageMapping; 30] = [
     LegacyMessageMapping {
         legacy_name: "Hello",
         target: LegacyTarget::Frame {
@@ -505,9 +515,16 @@ pub const LEGACY_MESSAGE_MAP: [LegacyMessageMapping; 29] = [
         },
     },
     LegacyMessageMapping {
-        legacy_name: "Clipboard",
+        legacy_name: "ClipboardAnnounce",
         target: LegacyTarget::Frame {
-            msg_type: MSG_CLIPBOARD_LEGACY,
+            msg_type: MSG_CLIPBOARD_ANNOUNCE,
+            lane: StreamKind::Control,
+        },
+    },
+    LegacyMessageMapping {
+        legacy_name: "ClipboardRevoke",
+        target: LegacyTarget::Frame {
+            msg_type: MSG_CLIPBOARD_REVOKE,
             lane: StreamKind::Control,
         },
     },

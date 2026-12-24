@@ -1,3 +1,4 @@
+pub(crate) mod clipboard;
 pub(crate) mod diag;
 pub(crate) mod discover;
 pub(crate) mod focus;

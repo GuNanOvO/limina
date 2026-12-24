@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use limina_ipc::{Command, PairingInfo, Reply, ReplyCode, SettingsPatch, Status};
+use limina_proto::ClipboardMode;
 use limina_proto::PeerId;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -732,6 +733,7 @@ pub struct ReceiverSettings {
     pub allow_admin_windows: bool,
     pub visual_cues: bool,
     pub remote_unlock: bool,
+    pub clipboard_mode: ClipboardMode,
     pub conflict_mode: String,
     pub conflict_cooldown_ms: u64,
     pub conflict_pointer_preempts: bool,
@@ -805,6 +807,7 @@ impl Default for ReceiverSettings {
             allow_admin_windows: false,
             visual_cues: false,
             remote_unlock: false,
+            clipboard_mode: ClipboardMode::All,
             conflict_mode: "exclusive".to_owned(),
             conflict_cooldown_ms: 1500,
             conflict_pointer_preempts: false,
@@ -843,6 +846,7 @@ impl ReceiverSettings {
             allow_admin_windows: status.allow_admin_windows,
             visual_cues: status.visual_cues,
             remote_unlock: status.remote_unlock,
+            clipboard_mode: status.clipboard_mode,
             conflict_mode: effective_conflict_mode(status).to_owned(),
             conflict_cooldown_ms: status.conflict_cooldown_ms,
             conflict_pointer_preempts: status.conflict_pointer_preempts,
@@ -1129,6 +1133,12 @@ impl ReceiverSettings {
         {
             self.remote_unlock = fresh.remote_unlock;
         }
+        if patch
+            .clipboard_mode
+            .is_some_and(|value| self.clipboard_mode == value)
+        {
+            self.clipboard_mode = fresh.clipboard_mode;
+        }
         if self.emergency_matches_patch(patch) {
             self.emergency_shortcut = fresh.emergency_shortcut;
             self.emergency_single_key = fresh.emergency_single_key;
@@ -1208,6 +1218,7 @@ impl ReceiverSettings {
         sync!(allow_admin_windows);
         sync!(visual_cues);
         sync!(remote_unlock);
+        sync!(clipboard_mode);
         sync!(conflict_mode);
         sync!(conflict_cooldown_ms);
         sync!(conflict_pointer_preempts);
@@ -1392,6 +1403,8 @@ pub enum Action {
     Refresh,
     OpenNetworkSettings,
     Reconnect,
+    ClipboardAcceptOffer([u8; 16]),
+    ClipboardDeclineOffer([u8; 16]),
     Operate(String),
     ReleaseTarget,
     TakeFocus,

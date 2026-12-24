@@ -1078,6 +1078,7 @@ impl Runtime {
             suppress::clear(self);
         }
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh disconnected");
+        self.clipboard.on_peer_disconnected(peer).await;
         if self
             .pending_lease
             .as_ref()
@@ -1256,7 +1257,6 @@ impl Runtime {
         .await
         .map_err(|(_, err)| err)?;
         self.network.refresh_discovery_announcement();
-
         self.session_state.local_capture = false;
         self.release_all_leases(RejectReason::Unreachable).await;
         if let Some(previous) = previous.filter(|previous| previous != id) {
@@ -1319,7 +1319,6 @@ impl Runtime {
             &self.focus_state.focus_generation_path,
         );
         self.refresh_runtime_status();
-
         self.network.connected.clear();
         self.last_input.clear();
         self.network.peer_outputs.clear();
@@ -3522,18 +3521,6 @@ impl Runtime {
             MeshMessage::Topology { network, topology } => {
                 self.on_topology_message(peer, network, topology).await
             }
-            MeshMessage::Clipboard { message } => {
-                if dispatch::clipboard_allowed(self) {
-                    self.clipboard.on_remote(peer, message).await;
-                } else {
-                    dispatch::clear_clipboard_in_flight(self);
-                    tracing::debug!(
-                        target: "limina_node::runtime",
-                        peer = %hex(&peer.0),
-                        "discarding remote clipboard message while session or network is gated"
-                    );
-                }
-            }
             MeshMessage::CalibrationOpen { network, session } => {
                 self.on_global_open(peer, network, session).await
             }
@@ -3593,12 +3580,18 @@ impl Runtime {
                         .await
                 }
             }
+            MeshMessage::ClipboardAnnounce { announce } => {
+                crate::clipboard_runtime::on_mesh_announce(self, peer, announce).await;
+            }
+            MeshMessage::ClipboardRevoke { revoke } => {
+                crate::clipboard_runtime::on_mesh_revoke(self, peer, revoke).await;
+            }
             MeshMessage::Ping { .. }
             | MeshMessage::Pong { .. }
             | MeshMessage::Hello { .. }
             | MeshMessage::Reject { .. } => {}
         }
-        dispatch::enforce_clipboard_gate(self);
+        crate::clipboard_runtime::enforce_clipboard_gate(self).await;
     }
 
     pub(super) async fn on_peer_paired(&mut self, peer: PeerId, network: String, inviter: bool) {
@@ -4114,7 +4107,7 @@ fn merge_same_epoch_topology(
 mod tests {
     use super::super::network_state::{NetworkRuntimeState, member_info};
     use super::super::{
-        InboundShortcutFilter, InputTelemetry, calibration, clipboard, edge, focus, session_state,
+        InboundShortcutFilter, InputTelemetry, calibration, edge, focus, session_state,
     };
     use super::*;
     use crate::pairing::PairingService;
@@ -4187,7 +4180,6 @@ mod tests {
             audit: None,
         });
         let (input_tx, input_rx) = mpsc::channel(16);
-        let (clipboard_tx, _clipboard_rx) = broadcast::channel(16);
         let (clipboard_gate_tx, _clipboard_gate_rx) =
             tokio::sync::watch::channel(crate::bulk::ClipboardGateState::opened());
         let settings = LocalSettings::default();
@@ -4197,7 +4189,6 @@ mod tests {
         focus_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut outputs_announce = tokio::time::interval(Duration::from_secs(5));
         outputs_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let clipboard_mesh = mesh.clone();
         let runtime = Runtime {
             network: NetworkRuntimeState {
                 peer_store: store,
@@ -4216,7 +4207,7 @@ mod tests {
             },
             local,
             shared_status: status.clone(),
-            mesh,
+            mesh: mesh.clone(),
             helper: None,
             events_rx,
             mesh_rx,
@@ -4224,7 +4215,7 @@ mod tests {
             _input_keepalive: input_tx,
             focus_state: focus::FocusWatchdogCoordinator::new(
                 local,
-                status,
+                status.clone(),
                 1,
                 dir.path().join("focus.generation"),
                 FocusWatchdog::default(),
@@ -4244,11 +4235,12 @@ mod tests {
             conflict_cooldown_ms: settings.conflict_cooldown_ms,
             conflict_pointer_preempts: settings.conflict_pointer_preempts,
             conflict_mode: settings.conflict_mode,
-            clipboard: clipboard::ClipboardCoordinator::new(
-                local,
-                clipboard_mesh,
+            clipboard: crate::clipboard::ClipboardCoordinator::new(
+                limina_proto::ClipboardMode::Off,
                 false,
-                clipboard_tx,
+                local,
+                status.clone(),
+                Some(mesh.clone()),
                 clipboard_gate_tx,
                 Arc::new(crate::bulk::BulkCoordinator::new(None)),
             ),

@@ -41,6 +41,25 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 const SERVICE_NAME: &str = "LiminaNode";
 const HELPER_PIPE_PREFIX: &str = r"\\.\pipe\limina-helper-";
 const HELPER_EXE: &str = "limina-helper.exe";
+const CLIPBOARD_WORKER_EXE: &str = "limina-agent.exe";
+const CLIPBOARD_WORKER_ARG: &str = "--clipboard-worker";
+const CLIPBOARD_CONTROL_SOCKET_ARG: &str = "--control-socket";
+const CLIPBOARD_SHUTDOWN_PIPE_ARG: &str = "--shutdown-pipe";
+const CLIPBOARD_SHUTDOWN_PIPE_PREFIX: &str = r"\\.\pipe\limina-clipboard-shutdown-";
+const CLIPBOARD_SCAN_INTERVAL: Duration = Duration::from_millis(500);
+const CLIPBOARD_SLEEP_STEP: Duration = Duration::from_millis(50);
+const CLIPBOARD_BACKOFF_MIN: Duration = Duration::from_millis(500);
+const CLIPBOARD_BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// Cooldown before retrying a session whose worker exited because another
+/// process already owned the session clipboard mutex.
+const CLIPBOARD_DUPLICATE_RETRY: Duration = Duration::from_secs(30);
+/// Total graceful-exit budget for a stopped clipboard worker, including the
+/// targeted shutdown-pipe notification.
+const CLIPBOARD_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+/// Bound for the direct shutdown-pipe notification before the remaining
+/// graceful-exit budget is spent waiting for the worker process.
+const CLIPBOARD_SHUTDOWN_NOTIFY_TIMEOUT: Duration = Duration::from_millis(300);
+const CLIPBOARD_KILL_WAIT: Duration = Duration::from_secs(1);
 const HELPER_SCAN_INTERVAL: Duration = Duration::from_millis(500);
 const HELPER_SLEEP_STEP: Duration = Duration::from_millis(50);
 /// Bound for waiting on the runtime to finish releasing leases and sending
@@ -128,11 +147,15 @@ fn run_service(
 ) -> windows_service::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let reconcile = Arc::new(AtomicBool::new(true));
+    let clipboard_wake = Arc::new(AtomicBool::new(false));
+    let clipboard_reset_backoff = Arc::new(AtomicBool::new(false));
     let (power_tx, power_rx) =
         tokio::sync::mpsc::channel::<(bool, std::sync::mpsc::SyncSender<()>)>(POWER_EVENT_CAPACITY);
     let handler_power = power_tx.clone();
     let handler_stop = Arc::clone(&stop);
     let handler_reconcile = Arc::clone(&reconcile);
+    let handler_clipboard_wake = Arc::clone(&clipboard_wake);
+    let handler_clipboard_reset = Arc::clone(&clipboard_reset_backoff);
     let event_handler = move |control| -> ServiceControlHandlerResult {
         match control {
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -143,6 +166,15 @@ fn run_service(
             ServiceControl::SessionChange(change) => {
                 if session_change_action(change.reason) == SessionChangeAction::Reconcile {
                     handler_reconcile.store(true, Ordering::Release);
+                    handler_clipboard_wake.store(true, Ordering::Release);
+                }
+                if matches!(
+                    change.reason,
+                    SessionChangeReason::SessionLogon
+                        | SessionChangeReason::ConsoleConnect
+                        | SessionChangeReason::RemoteConnect
+                ) {
+                    handler_clipboard_reset.store(true, Ordering::Release);
                 }
                 ServiceControlHandlerResult::NoError
             }
@@ -249,11 +281,25 @@ fn run_service(
         .unwrap_or_else(|| HELPER_PIPE_PREFIX.to_owned());
     let require_signature = args.require_signature;
     let helper_settings_path = config_dir.join("settings.toml");
+    let clipboard_control_pipe = args
+        .control_socket
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(limina_ipc::windows_control_pipe_path(true)));
+    let job = match HelperJob::new() {
+        Ok(job) => Some(Arc::new(job)),
+        Err(err) => {
+            tracing::error!(%err, "cannot create the Windows session job object");
+            None
+        }
+    };
     let (helper_restart_tx, helper_restart_rx) =
         tokio::sync::mpsc::channel::<()>(HELPER_RESTART_CAPACITY);
-    let supervisor = std::thread::Builder::new()
-        .name("limina-session-helpers".to_owned())
-        .spawn(move || {
+    let helper_job = job.clone();
+    let supervisor = spawn_supervised(
+        "limina-session-helpers",
+        job.clone(),
+        Arc::clone(&stop),
+        move || {
             supervise_helpers(SuperviseHelpers {
                 stop: helper_stop,
                 reconcile: helper_reconcile,
@@ -263,9 +309,36 @@ fn run_service(
                 require_signature,
                 settings_path: helper_settings_path,
                 helper_restart_tx,
+                job: helper_job,
             })
-        })
-        .map_err(windows_service::Error::Winapi)?;
+        },
+    )
+    .map_err(windows_service::Error::Winapi)?;
+    let clipboard_supervisor = if args.no_clipboard {
+        None
+    } else {
+        let clipboard_stop = Arc::clone(&stop);
+        let clipboard_wake_flag = Arc::clone(&clipboard_wake);
+        let clipboard_reset_flag = Arc::clone(&clipboard_reset_backoff);
+        let clipboard_job = job.clone();
+        Some(
+            spawn_supervised(
+                "limina-clipboard-worker",
+                job.clone(),
+                Arc::clone(&stop),
+                move || {
+                    supervise_clipboard_workers(SuperviseClipboardWorkers {
+                        stop: clipboard_stop,
+                        wake: clipboard_wake_flag,
+                        reset_backoff: clipboard_reset_flag,
+                        job: clipboard_job,
+                        control_pipe: clipboard_control_pipe,
+                    })
+                },
+            )
+            .map_err(windows_service::Error::Winapi)?,
+        )
+    };
 
     status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
@@ -307,6 +380,9 @@ fn run_service(
             stop.store(true, Ordering::Release);
             let _ = stop_reporter.join();
             let _ = supervisor.join();
+            if let Some(clipboard_supervisor) = clipboard_supervisor {
+                let _ = clipboard_supervisor.join();
+            }
             tracing::error!(%err, "Windows service runtime failed");
             return finish(&status_handle, ServiceExitCode::ServiceSpecific(1));
         }
@@ -325,11 +401,37 @@ fn run_service(
     // grace, so lease release and `Shutdown` are not raced by termination.
     let _ = stop_reporter.join();
     let _ = supervisor.join();
+    if let Some(clipboard_supervisor) = clipboard_supervisor {
+        let _ = clipboard_supervisor.join();
+    }
     if let Err(err) = result {
         tracing::error!(%err, "Windows service runtime stopped with an error");
         return finish(&status_handle, ServiceExitCode::ServiceSpecific(1));
     }
     finish(&status_handle, ServiceExitCode::Win32(0))
+}
+
+/// Run one supervisor thread and terminate the shared job if it panics so a
+/// crashed supervisor cannot leave helpers or clipboard workers attached.
+fn spawn_supervised(
+    name: &str,
+    job: Option<Arc<HelperJob>>,
+    stop: Arc<AtomicBool>,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                stop.store(true, Ordering::Release);
+                if let Some(job) = job
+                    && let Err(err) = job.terminate_processes()
+                {
+                    tracing::warn!(%err, "failed to terminate session job after supervisor panic");
+                }
+                std::panic::resume_unwind(payload);
+            }
+        })
 }
 
 fn stop_pending_status() -> ServiceStatus {
@@ -398,6 +500,7 @@ struct SuperviseHelpers {
     require_signature: bool,
     settings_path: PathBuf,
     helper_restart_tx: tokio::sync::mpsc::Sender<()>,
+    job: Option<Arc<HelperJob>>,
 }
 
 fn supervise_helpers(args: SuperviseHelpers) {
@@ -410,6 +513,7 @@ fn supervise_helpers(args: SuperviseHelpers) {
         require_signature,
         settings_path,
         helper_restart_tx,
+        job,
     } = args;
     let node_exe = std::env::current_exe().ok();
     let Some(node_exe) = node_exe else {
@@ -422,14 +526,11 @@ fn supervise_helpers(args: SuperviseHelpers) {
             .unwrap_or_else(|| Path::new("."))
             .join(HELPER_EXE)
     });
-    // Dropping this job (normal stop or panic unwinding) kills every helper
-    // still assigned to it.
-    let job = match HelperJob::new() {
-        Ok(job) => job,
-        Err(err) => {
-            tracing::error!(%err, "cannot create the helper job object; per-session helpers disabled");
-            return;
-        }
+    // Dropping the shared job (normal stop or panic unwinding) kills every
+    // helper and clipboard worker still assigned to it.
+    let Some(job) = job else {
+        tracing::error!("cannot create the helper job object; per-session helpers disabled");
+        return;
     };
     let pipe_prefix = helper_pipe_prefix.as_str();
     let mut helpers: BTreeMap<u32, SessionHelper> = BTreeMap::new();
@@ -686,6 +787,295 @@ fn stop_helpers(
     }
 }
 
+/// Errors returned by `WTSQueryUserToken` before the interactive user has
+/// finished logging on. These are expected during boot and trigger a quiet,
+/// exponential retry instead of an error log.
+fn clipboard_pre_login_error(error: &std::io::Error) -> bool {
+    // ERROR_NO_TOKEN (1008), ERROR_NOT_LOGGED_ON (1245), and
+    // ERROR_BAD_IMPERSONATION_LEVEL (1346) are all transient during pre-logon.
+    matches!(error.raw_os_error(), Some(1008 | 1245 | 1346))
+}
+
+/// Per-session named pipe the clipboard worker listens on for a direct
+/// `ClipboardEvent::Shutdown` request.
+fn clipboard_shutdown_pipe(session: u32) -> PathBuf {
+    PathBuf::from(format!("{CLIPBOARD_SHUTDOWN_PIPE_PREFIX}{session}"))
+}
+
+fn clipboard_worker_args(control_pipe: &Path, session: u32) -> Vec<OsString> {
+    vec![
+        OsString::from(CLIPBOARD_WORKER_ARG),
+        OsString::from(CLIPBOARD_CONTROL_SOCKET_ARG),
+        control_pipe.as_os_str().to_owned(),
+        OsString::from(CLIPBOARD_SHUTDOWN_PIPE_ARG),
+        clipboard_shutdown_pipe(session).into_os_string(),
+    ]
+}
+
+struct SuperviseClipboardWorkers {
+    stop: Arc<AtomicBool>,
+    wake: Arc<AtomicBool>,
+    reset_backoff: Arc<AtomicBool>,
+    job: Option<Arc<HelperJob>>,
+    control_pipe: PathBuf,
+}
+
+/// Supervise the ordinary-user clipboard worker independently of the input
+/// helper mode. The worker is launched into the active interactive session
+/// with that user's token and joins the service's kill-on-close job object;
+/// it never runs with the LocalSystem service token or in Session 0.
+fn supervise_clipboard_workers(args: SuperviseClipboardWorkers) {
+    let SuperviseClipboardWorkers {
+        stop,
+        wake,
+        reset_backoff,
+        job,
+        control_pipe,
+    } = args;
+    let Some(job) = job else {
+        tracing::error!(
+            "cannot create the clipboard worker job object; session clipboard workers disabled"
+        );
+        return;
+    };
+    let node_exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => {
+            tracing::error!(%err, "service cannot resolve its own executable for the clipboard worker");
+            return;
+        }
+    };
+    let agent_exe = node_exe
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(CLIPBOARD_WORKER_EXE);
+    let mut workers: BTreeMap<u32, SessionHelper> = BTreeMap::new();
+    let mut retries: BTreeMap<u32, (Instant, Duration)> = BTreeMap::new();
+    let mut duplicates: BTreeMap<u32, Instant> = BTreeMap::new();
+    let mut last_active: Vec<u32> = Vec::new();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if reset_backoff.swap(false, Ordering::AcqRel) {
+            retries.clear();
+            duplicates.clear();
+        }
+        wake.store(false, Ordering::Release);
+        workers.retain(|session, worker| {
+            let alive = worker.is_alive();
+            if !alive {
+                let pid = worker.pid();
+                if worker.exit_code() == Some(limina_ipc::CLIPBOARD_WORKER_DUPLICATE_EXIT_CODE) {
+                    tracing::info!(
+                        session,
+                        pid,
+                        "session clipboard worker already owned elsewhere; retrying after cooldown"
+                    );
+                    duplicates.insert(*session, Instant::now() + CLIPBOARD_DUPLICATE_RETRY);
+                    retries.remove(session);
+                } else {
+                    tracing::info!(session, pid, "session clipboard worker exited unexpectedly");
+                    let delay = retries
+                        .get(session)
+                        .map(|(_, delay)| *delay)
+                        .unwrap_or(CLIPBOARD_BACKOFF_MIN);
+                    retries.insert(*session, (Instant::now() + delay, delay));
+                }
+            }
+            alive
+        });
+        let active_sessions = limina_ipc::active_sessions();
+        if active_sessions != last_active {
+            last_active = active_sessions.clone();
+            retries.retain(|session, _| active_sessions.contains(session));
+            duplicates.retain(|session, _| active_sessions.contains(session));
+        }
+        let actions = reconcile_sessions(&workers, &active_sessions, false);
+        for action in actions {
+            match action {
+                SessionAction::Stop(session) => {
+                    if let Some(worker) = workers.remove(&session) {
+                        stop_clipboard_worker(session, worker);
+                    }
+                }
+                SessionAction::Start(session) | SessionAction::Restart(session) => {
+                    if let Some(old) = workers.remove(&session) {
+                        stop_clipboard_worker(session, old);
+                    }
+                    let now = Instant::now();
+                    if duplicates
+                        .get(&session)
+                        .is_some_and(|retry_at| now < *retry_at)
+                    {
+                        continue;
+                    }
+                    duplicates.remove(&session);
+                    if retries
+                        .get(&session)
+                        .is_some_and(|(retry_at, _)| now < *retry_at)
+                    {
+                        continue;
+                    }
+                    let worker_args = clipboard_worker_args(&control_pipe, session);
+                    match job.spawn_session_process(&agent_exe, &worker_args, session) {
+                        Ok(worker) => {
+                            let pid = worker.pid();
+                            workers.insert(session, worker);
+                            retries.remove(&session);
+                            tracing::info!(session, pid, "started session clipboard worker");
+                        }
+                        Err(err) => {
+                            let delay = retries
+                                .get(&session)
+                                .map(|(_, delay)| (*delay * 2).min(CLIPBOARD_BACKOFF_MAX))
+                                .unwrap_or(CLIPBOARD_BACKOFF_MIN);
+                            retries.insert(session, (now + delay, delay));
+                            if clipboard_pre_login_error(&err) {
+                                tracing::debug!(
+                                    %err,
+                                    session,
+                                    backoff = ?delay,
+                                    "session clipboard worker waiting for interactive logon"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    %err,
+                                    session,
+                                    backoff = ?delay,
+                                    "could not start session clipboard worker"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut slept = Duration::ZERO;
+        while slept < CLIPBOARD_SCAN_INTERVAL
+            && !stop.load(Ordering::Acquire)
+            && !wake.load(Ordering::Acquire)
+            && !reset_backoff.load(Ordering::Acquire)
+        {
+            std::thread::sleep(CLIPBOARD_SLEEP_STEP);
+            slept += CLIPBOARD_SLEEP_STEP;
+        }
+    }
+    for (session, worker) in std::mem::take(&mut workers) {
+        stop_clipboard_worker(session, worker);
+    }
+}
+
+/// Give a clipboard worker its bounded graceful-exit window before
+/// termination. A direct shutdown-pipe request covers session logoff and
+/// service stop even when the worker's control subscription is gone or the
+/// session is ending; then wait out the remaining budget and terminate only
+/// if the worker is still alive.
+fn notify_clipboard_shutdown_best_effort(pipe: &Path, session: u32, pid: u32, timeout: Duration) {
+    if timeout.is_zero() {
+        return;
+    }
+    if let Err(err) = limina_ipc::send_clipboard_shutdown(pipe, timeout, pid) {
+        tracing::debug!(
+            %err,
+            session,
+            pid,
+            "could not notify session clipboard worker of shutdown"
+        );
+    }
+}
+
+fn stop_clipboard_worker(session: u32, worker: SessionHelper) {
+    let pid = worker.pid();
+    if !worker.is_alive() {
+        tracing::info!(
+            session,
+            pid,
+            "session clipboard worker exited after shutdown"
+        );
+        return;
+    }
+    let deadline = Instant::now() + CLIPBOARD_SHUTDOWN_GRACE;
+    let pipe = clipboard_shutdown_pipe(session);
+    let notify_timeout =
+        CLIPBOARD_SHUTDOWN_NOTIFY_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+    notify_clipboard_shutdown_best_effort(&pipe, session, pid, notify_timeout);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if worker.wait_for_exit(remaining) {
+        tracing::info!(
+            session,
+            pid,
+            "session clipboard worker exited after shutdown"
+        );
+        return;
+    }
+    worker.terminate();
+    let exited = worker.wait_for_exit(CLIPBOARD_KILL_WAIT);
+    tracing::warn!(
+        session,
+        pid,
+        exited,
+        "terminated lingering session clipboard worker"
+    );
+}
+
+/// Portable node's clipboard worker. The node keeps this process inside its
+/// own kill-on-close job and drops it on exit.
+pub(crate) struct PortableClipboardWorker {
+    job: HelperJob,
+    process: SessionHelper,
+    session: u32,
+    shutdown_pipe: PathBuf,
+}
+
+impl PortableClipboardWorker {
+    pub(crate) fn spawn(control_pipe: &Path) -> std::io::Result<Self> {
+        let node_exe = std::env::current_exe()?;
+        let agent_exe = node_exe
+            .parent()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "node executable has no parent directory",
+                )
+            })?
+            .join(CLIPBOARD_WORKER_EXE);
+        let job = HelperJob::new()?;
+        let session = limina_ipc::current_session_id().unwrap_or(0);
+        let shutdown_pipe = clipboard_shutdown_pipe(session);
+        let process =
+            job.spawn_process_in_job(&agent_exe, &clipboard_worker_args(control_pipe, session))?;
+        Ok(Self {
+            job,
+            process,
+            session,
+            shutdown_pipe,
+        })
+    }
+
+    pub(crate) fn shutdown(self, grace: Duration) {
+        let Self {
+            job,
+            process,
+            session,
+            shutdown_pipe,
+        } = self;
+        let pid = process.pid();
+        let deadline = Instant::now() + grace;
+        let notify_timeout = CLIPBOARD_SHUTDOWN_NOTIFY_TIMEOUT.min(grace);
+        notify_clipboard_shutdown_best_effort(&shutdown_pipe, session, pid, notify_timeout);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if process.wait_for_exit(remaining) {
+            tracing::info!(pid, "portable clipboard worker exited");
+        } else {
+            process.terminate();
+            let _ = process.wait_for_exit(CLIPBOARD_KILL_WAIT);
+            tracing::warn!(pid, "terminated portable clipboard worker");
+        }
+        drop(job);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_helper(
     job: &HelperJob,
@@ -745,8 +1135,80 @@ fn start_helper(
 
 #[cfg(test)]
 mod tests {
-    use super::{PowerAction, power_event_action};
-    use windows_service::service::PowerEventParam;
+    use super::{
+        PowerAction, clipboard_pre_login_error, clipboard_shutdown_pipe, clipboard_worker_args,
+        power_event_action, session_change_action,
+    };
+    use limina_node::windows_session::{SessionChangeAction, SessionChangeKind};
+    use std::ffi::OsString;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use windows_service::service::{PowerEventParam, SessionChangeReason};
+
+    #[test]
+    fn clipboard_worker_command_line_uses_the_node_control_pipe() {
+        let args = clipboard_worker_args(Path::new(r"\\.\pipe\limina-control"), 2);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("--clipboard-worker"),
+                OsString::from("--control-socket"),
+                OsString::from(r"\\.\pipe\limina-control"),
+                OsString::from("--shutdown-pipe"),
+                OsString::from(r"\\.\pipe\limina-clipboard-shutdown-2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn clipboard_shutdown_pipe_is_derived_from_the_session() {
+        assert_eq!(
+            clipboard_shutdown_pipe(0),
+            PathBuf::from(r"\\.\pipe\limina-clipboard-shutdown-0")
+        );
+        assert_eq!(
+            clipboard_shutdown_pipe(42),
+            PathBuf::from(r"\\.\pipe\limina-clipboard-shutdown-42")
+        );
+    }
+
+    #[test]
+    fn session_changes_keep_locked_workers_and_stop_logged_off_sessions() {
+        assert_eq!(
+            session_change_action(SessionChangeReason::SessionLock),
+            SessionChangeAction::Ignore
+        );
+        assert_eq!(
+            session_change_action(SessionChangeReason::SessionUnlock),
+            SessionChangeAction::Ignore
+        );
+        assert_eq!(
+            session_change_action(SessionChangeReason::SessionLogoff),
+            SessionChangeAction::Reconcile
+        );
+        assert_eq!(
+            session_change_action(SessionChangeReason::SessionTerminate),
+            SessionChangeAction::Reconcile
+        );
+        assert_eq!(
+            SessionChangeKind::Lock.action(),
+            SessionChangeAction::Ignore
+        );
+    }
+
+    #[test]
+    fn pre_login_errors_are_classified_for_debug_backoff() {
+        for code in [1008, 1245, 1346] {
+            assert!(clipboard_pre_login_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        for code in [5, 2, 0] {
+            assert!(!clipboard_pre_login_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+    }
 
     #[test]
     fn power_event_mapping_handles_suspend_resume_and_unknown_codes() {

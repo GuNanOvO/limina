@@ -25,8 +25,9 @@ use std::time::{Duration, Instant};
 
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-    ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, EXPLICIT_ACCESS_W, GetSecurityInfo,
@@ -58,7 +59,7 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
@@ -73,10 +74,10 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
-    CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, ResetEvent, ResumeThread, STARTUPINFOW, TerminateProcess,
-    WaitForSingleObject,
+    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
+    OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, ResetEvent, ResumeThread, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject,
 };
 
 use super::command_line::append_arg;
@@ -85,6 +86,9 @@ use super::{BoxStream, ControlConnection, PeerIdentity};
 
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 const CONNECT_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Exit code used by a headless clipboard worker that found another worker
+/// already owning the session mutex.
+pub const CLIPBOARD_WORKER_DUPLICATE_EXIT_CODE: u32 = 17;
 const CLIENT_OPEN_FLAGS: u32 =
     FILE_FLAG_OVERLAPPED | SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT;
 // FILE_APPEND_DATA has the same value as FILE_CREATE_PIPE_INSTANCE. Clients
@@ -92,6 +96,9 @@ const CLIENT_OPEN_FLAGS: u32 =
 // squat the endpoint. Since the DACL omits it, clients must also request the
 // specific rights instead of GENERIC_WRITE.
 const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | (FILE_GENERIC_WRITE & !FILE_APPEND_DATA);
+// Write-only clients (the service's clipboard shutdown notifier) must not
+// receive FILE_APPEND_DATA either: it aliases FILE_CREATE_PIPE_INSTANCE.
+const CLIENT_WRITE_ACCESS: u32 = FILE_GENERIC_WRITE & !FILE_APPEND_DATA;
 // The daemon creates every instance, which requires FILE_CREATE_PIPE_INSTANCE
 // (included in the specific FILE_GENERIC_WRITE mask).
 const SERVER_ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
@@ -166,6 +173,124 @@ pub fn current_session_id() -> Option<u32> {
     let mut session = 0u32;
     // SAFETY: ProcessIdToSessionId writes one u32 into the provided slot.
     (unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } != 0).then_some(session)
+}
+
+/// One JSON-line `ClipboardEvent::Shutdown` request for a clipboard worker.
+fn clipboard_shutdown_line() -> &'static [u8] {
+    b"{\"event\":\"shutdown\"}\n"
+}
+
+/// Ask a per-session clipboard worker to exit gracefully by writing one JSON
+/// `Shutdown` event line to its dedicated shutdown pipe. Connection attempts
+/// and `WaitNamedPipeW` waits are bounded by `timeout`. The client requests
+/// identification-only SQOS, and the server process id must match the worker
+/// spawned for the session so a pre-created pipe cannot spoof the endpoint.
+pub fn send_clipboard_shutdown(
+    pipe_name: &Path,
+    timeout: Duration,
+    expected_server_pid: u32,
+) -> io::Result<()> {
+    let name = wide(pipe_name.as_os_str());
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
+    let handle = loop {
+        // SAFETY: `name` is NUL-terminated and the remaining arguments open a
+        // synchronous, non-inheritable client handle with write-only access.
+        // CLIENT_WRITE_ACCESS omits FILE_CREATE_PIPE_INSTANCE.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                CLIENT_WRITE_ACCESS,
+                0,
+                null(),
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            break handle;
+        }
+        let error = io::Error::last_os_error();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match error.raw_os_error() {
+            Some(code) if code == ERROR_PIPE_BUSY as i32 => {
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "clipboard shutdown pipe is busy",
+                    ));
+                }
+                let millis = u32::try_from(remaining.as_millis())
+                    .unwrap_or(u32::MAX)
+                    .max(1);
+                // SAFETY: `name` is NUL-terminated; the wait is bounded by the
+                // caller's timeout.
+                if unsafe { WaitNamedPipeW(name.as_ptr(), millis) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Some(code) if code == ERROR_FILE_NOT_FOUND as i32 && !remaining.is_zero() => {
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            _ => return Err(error),
+        }
+    };
+    let handle = OwnedHandle::new(handle)?;
+    let mut server_pid = 0u32;
+    // SAFETY: `handle` is a connected pipe client handle and `server_pid` is
+    // a writable u32 slot.
+    if unsafe { GetNamedPipeServerProcessId(handle.raw(), &mut server_pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if server_pid != expected_server_pid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "clipboard shutdown pipe server pid {server_pid} does not match expected {expected_server_pid}"
+            ),
+        ));
+    }
+    let payload = clipboard_shutdown_line();
+    let mut offset = 0usize;
+    while let Some(remaining) = payload.get(offset..) {
+        if remaining.is_empty() {
+            break;
+        }
+        let length = u32::try_from(remaining.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "shutdown request is too large")
+        })?;
+        let mut written = 0u32;
+        // SAFETY: `handle` is a valid synchronous pipe handle and `remaining`
+        // stays alive for the duration of the write.
+        let sent = unsafe {
+            WriteFile(
+                handle.raw(),
+                remaining.as_ptr(),
+                length,
+                &mut written,
+                null_mut(),
+            )
+        };
+        if sent == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let written = usize::try_from(written).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shutdown write count overflowed",
+            )
+        })?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "clipboard shutdown pipe closed while writing",
+            ));
+        }
+        offset = offset.saturating_add(written);
+    }
+    Ok(())
 }
 
 pub(super) async fn connect_stream(path: &Path) -> io::Result<BoxStream> {
@@ -1002,6 +1127,13 @@ pub struct HelperJob {
     job: OwnedHandle,
 }
 
+// SAFETY: the job handle is an owned kernel object that may be moved to
+// another thread; the receiving thread owns the only close action.
+unsafe impl Send for HelperJob {}
+// SAFETY: the job handle is an owned kernel object that may be referenced from
+// any thread; Win32 job APIs accept the raw handle without mutable aliasing.
+unsafe impl Sync for HelperJob {}
+
 impl HelperJob {
     pub fn new() -> io::Result<Self> {
         // SAFETY: an unnamed job object with default security attributes.
@@ -1023,6 +1155,35 @@ impl HelperJob {
             return Err(io::Error::last_os_error());
         }
         Ok(Self { job })
+    }
+
+    /// Launch an executable as the logged-on user in an interactive session
+    /// and assign it to this kill-on-close job object.
+    pub fn spawn_session_process(
+        &self,
+        exe: &Path,
+        args: &[OsString],
+        session: u32,
+    ) -> io::Result<SessionHelper> {
+        spawn_session_process(self, exe, args, session)
+    }
+
+    /// Launch an executable from the current process token and assign it to
+    /// this kill-on-close job object.
+    pub fn spawn_process_in_job(&self, exe: &Path, args: &[OsString]) -> io::Result<SessionHelper> {
+        spawn_process_in_job(self, exe, args)
+    }
+
+    /// Terminate every process still assigned to this job object.
+    pub fn terminate_processes(&self) -> io::Result<()> {
+        // SAFETY: the job handle is owned by this object and remains valid for
+        // the duration of the call.
+        let terminated = unsafe { TerminateJobObject(self.job.raw(), 1) };
+        if terminated == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -1070,6 +1231,15 @@ impl SessionHelper {
         // SAFETY: CreateProcessAsUserW grants full process access on the
         // retained handle.
         let _ = unsafe { TerminateProcess(self.process.raw(), 1) };
+    }
+
+    /// Exit code of the process once it has terminated.
+    pub fn exit_code(&self) -> Option<u32> {
+        let mut code = 0u32;
+        // SAFETY: the retained handle refers to a live process object and the
+        // out slot is valid.
+        let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut code) };
+        (ok != 0).then_some(code)
     }
 }
 
@@ -1192,20 +1362,34 @@ fn attach_helper_to_job(
     })
 }
 
-/// Start the per-session helper with the active user's token. The service
-/// runs as LocalSystem in Session 0; this is the only process that must cross
-/// into an interactive session. The helper is assigned to `job` before this
-/// returns, and a failed assignment terminates it instead of leaving an
-/// unmanaged process behind.
-pub fn spawn_session_helper(
-    job: &HelperJob,
-    helper: &Path,
-    pipe: &Path,
+/// Build a NUL-terminated command line from an executable and its arguments.
+fn process_command_line(exe: &OsStr, args: &[OsString]) -> Vec<u16> {
+    let mut command: Vec<u16> = Vec::new();
+    let arguments = std::iter::once(exe).chain(args.iter().map(OsString::as_os_str));
+    for (index, argument) in arguments.enumerate() {
+        if index > 0 {
+            command.push(u16::from(b' '));
+        }
+        append_arg(&mut command, &wide_units(argument));
+    }
+    command.push(0);
+    command
+}
+
+/// Create a process in an interactive session with the logged-on user's
+/// token, environment, and default desktop. The process starts suspended so
+/// the caller can assign it to a job before it runs.
+fn create_process_as_session_user(
+    exe: &Path,
+    command: &mut [u16],
     session: u32,
-    require_exe: Option<&Path>,
-    require_pid: Option<u32>,
-    require_signature: bool,
-) -> io::Result<SessionHelper> {
+) -> io::Result<PROCESS_INFORMATION> {
+    if session == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "interactive session is required",
+        ));
+    }
     let mut token = null_mut();
     // SAFETY: WTSQueryUserToken returns a new primary token for the session.
     if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
@@ -1213,7 +1397,7 @@ pub fn spawn_session_helper(
     }
     let token = OwnedHandle::new(token)?;
 
-    // A service starts with the LocalSystem environment. The helper must see
+    // A service starts with the LocalSystem environment. The child must see
     // the target user's profile and APPDATA instead.
     let mut environment = null_mut();
     // SAFETY: the token is a primary user token; the returned block is
@@ -1222,17 +1406,7 @@ pub fn spawn_session_helper(
         return Err(io::Error::last_os_error());
     }
     let environment = EnvironmentBlock(environment);
-    let mut command = helper_command_line(
-        helper,
-        pipe,
-        Some(session),
-        require_exe,
-        require_pid,
-        require_signature,
-        false,
-        false,
-    );
-    let application = wide(helper.as_os_str());
+    let application = wide(exe.as_os_str());
     let mut desktop = wide(OsStr::new(r"winsta0\default"));
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
@@ -1241,7 +1415,7 @@ pub fn spawn_session_helper(
     };
     let mut process_info = PROCESS_INFORMATION::default();
     // SAFETY: all buffers are NUL-terminated and live for the call; the
-    // returned process/thread handles are owned or closed below.
+    // returned process/thread handles are owned or closed by the caller.
     let created = unsafe {
         CreateProcessAsUserW(
             token.raw(),
@@ -1263,7 +1437,87 @@ pub fn spawn_session_helper(
     if created == 0 {
         return Err(create_error);
     }
+    Ok(process_info)
+}
+
+/// Start the per-session helper with the active user's token. The service
+/// runs as LocalSystem in Session 0; this is the only process that must cross
+/// into an interactive session. The helper is assigned to `job` before this
+/// returns, and a failed assignment terminates it instead of leaving an
+/// unmanaged process behind.
+pub fn spawn_session_helper(
+    job: &HelperJob,
+    helper: &Path,
+    pipe: &Path,
+    session: u32,
+    require_exe: Option<&Path>,
+    require_pid: Option<u32>,
+    require_signature: bool,
+) -> io::Result<SessionHelper> {
+    let mut command = helper_command_line(
+        helper,
+        pipe,
+        Some(session),
+        require_exe,
+        require_pid,
+        require_signature,
+        false,
+        false,
+    );
+    let process_info = create_process_as_session_user(helper, &mut command, session)?;
     attach_helper_to_job(job, process_info, "session", pipe, false)
+}
+
+/// Launch an arbitrary executable as the logged-on user in an interactive
+/// session and assign it to `job` before it starts running. The returned
+/// `SessionHelper` retains the process handle; its `pipe` is empty because no
+/// control pipe is attached to this generic launch.
+pub fn spawn_session_process(
+    job: &HelperJob,
+    exe: &Path,
+    args: &[OsString],
+    session: u32,
+) -> io::Result<SessionHelper> {
+    let mut command = process_command_line(exe.as_os_str(), args);
+    let process_info = create_process_as_session_user(exe, &mut command, session)?;
+    attach_helper_to_job(job, process_info, "session", Path::new(""), false)
+}
+
+/// Launch an executable from the current process token and assign it to
+/// `job` before it starts running. The returned `SessionHelper` retains the
+/// process handle; its `pipe` is empty because no control pipe is attached.
+pub fn spawn_process_in_job(
+    job: &HelperJob,
+    exe: &Path,
+    args: &[OsString],
+) -> io::Result<SessionHelper> {
+    let mut command = process_command_line(exe.as_os_str(), args);
+    let application = wide(exe.as_os_str());
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..STARTUPINFOW::default()
+    };
+    let mut process_info = PROCESS_INFORMATION::default();
+    // SAFETY: all buffers are NUL-terminated and live for the call; the
+    // returned process/thread handles are owned or closed by the caller.
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            null(),
+            null(),
+            &startup,
+            &mut process_info,
+        )
+    };
+    if created == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    attach_helper_to_job(job, process_info, "session", Path::new(""), false)
 }
 
 fn helper_privilege_is_retained(
@@ -1561,6 +1815,13 @@ fn is_disconnect(error: &io::Error) -> bool {
 /// Kernel handle owned by a Rust value and closed exactly once.
 struct OwnedHandle(HANDLE);
 
+// SAFETY: a kernel handle is just a process-wide reference to a kernel
+// object that may be moved between threads; CloseHandle still runs once.
+unsafe impl Send for OwnedHandle {}
+// SAFETY: methods only read the handle value and pass it to thread-safe Win32
+// APIs; sharing an immutable handle reference across threads has no data race.
+unsafe impl Sync for OwnedHandle {}
+
 impl OwnedHandle {
     fn new(handle: HANDLE) -> io::Result<Self> {
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -1787,6 +2048,44 @@ impl BlockingStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_shutdown_line_matches_shutdown_event() {
+        let line = std::str::from_utf8(clipboard_shutdown_line()).expect("ASCII shutdown line");
+        assert_eq!(line, "{\"event\":\"shutdown\"}\n");
+        let event: crate::ClipboardEvent =
+            serde_json::from_str(line.trim_end()).expect("shutdown event JSON");
+        assert_eq!(event, crate::ClipboardEvent::Shutdown);
+        assert_eq!(
+            format!(
+                "{}\n",
+                serde_json::to_string(&crate::ClipboardEvent::Shutdown).expect("json")
+            ),
+            line
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_client_writes_shutdown_line_to_user_pipe() {
+        let path = unique_pipe();
+        let mut listener = bind_current_user(&path).await.expect("bind");
+        let server = tokio::spawn(async move {
+            let mut connection = listener.accept().await.expect("accept");
+            let mut line = String::new();
+            let _ = connection.read_line(&mut line).await.expect("read line");
+            line
+        });
+        let send_path = path.clone();
+        let expected_pid = std::process::id();
+        tokio::task::spawn_blocking(move || {
+            send_clipboard_shutdown(&send_path, Duration::from_secs(2), expected_pid)
+        })
+        .await
+        .expect("blocking send")
+        .expect("send shutdown");
+        let line = server.await.expect("server");
+        assert_eq!(line, "{\"event\":\"shutdown\"}\n");
+    }
 
     #[test]
     fn cancelled_overlapped_transfer_preserves_partial_bytes() {

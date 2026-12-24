@@ -31,7 +31,7 @@ Limina 是一款面向 Linux 与 Windows 的对称、点对点软件 KVM。一�
 - **Linux，包括无头环境** — 节点以专用且无特权的 `limina` 系统用户运行；`limina-helper` 以无网络能力、空 capability 集合的专用 `limina-helper` 用户运行，并通过 udev 获取 `evdev`/`uinput` 权限。KDE Plasma（KWin 脚本）、GNOME Wayland（Shell 扩展 + bridge）、X11 以及 wlroots/兼容合成器由运行时选择的 `limina-bridge` 支持。没有键盘的 SSH 主机也可以通过 CLI 完成配置。
 - **Windows** — MSI 会安装 `LiminaNode` 服务（Session 0，LocalSystem）、每会话 `limina-helper` 和带按机器自启的中等完整性级别托盘 agent。随 ZIP 提供的 `install-service.ps1` 脚本会注册相同的服务与每会话 helper 布局，但不会安装或自启托盘 agent。便携模式（不传 `--service` 直接运行 `limina-node.exe`）会把普通用户 helper 内嵌到节点进程中。UIPI 与安全桌面边界默认 Fail-Closed；锁屏与 UAC 安全桌面输入只在已安装服务模式下由用户显式开启。
 - **对称捕获模型** — “捕获”只决定本机键鼠是否可以离开本机，不阻止他人入站和回切边缘。按目标租约、冲突模式、紧急看门狗以及可配置的边缘切换临时暂停快捷键，保证多机环境始终可恢复。
-- **可选剪贴板同步** — Linux 通过 Wayland data-control 后端（`limina-bridge`）支持文本、PNG 图片和 `text/uri-list` 文件；Windows 支持有界 Unicode 文本和 PNG 图片。Linux、便携与脚本安装默认关闭剪贴板传输；Windows MSI 默认启用可在功能树中取消的 `Clipboard` 功能。
+- **默认开启的剪贴板同步** — 在已连接设备之间同步复制的纯文本、富文本、图片与文件。自动阈值内的文件/文件夹在聚焦停留后自动传输；更大的内容通过原生通知、桌面界面或 `limina clipboard accept` 显式接收。仅 `--no-clipboard` / `-NoClipboard` 或关闭模式可禁用剪贴板同步。
 - **托盘界面与 CLI** — 浅色/深色 `egui` 桌面界面覆盖配对、网络、拓扑、状态、诊断、设置与快捷键；`limina` 提供状态、发现、配对、拓扑、租约和诊断命令。
 
 ## 界面预览
@@ -83,7 +83,7 @@ Linux 软件包会创建专用的 `limina` 系统用户与 `limina-helper` 用�
 
 请从 [GitHub Releases](https://github.com/GuNanOvO/limina/releases) 下载 MSI 或便携 ZIP。当前公开构建是**未签名的开发包**（除非对应 Release 已配置签名）；Windows 代码签名不是运行应用的必要条件，但未签名下载可能触发 SmartScreen 提示。
 
-MSI 会把 `limina-node.exe` 安装为 `LiminaNode` 服务，创建 Domain/Private 防火墙规则、开始菜单快捷方式、按机器自启，以及可选剪贴板功能（交互式功能树中默认勾选 `Clipboard`，可以取消）。交互式安装或升级完成后，它会通过 Explorer 拉起中等完整性级别的 agent。关闭窗口遵循本地“隐藏/询问/完全退出”设置；**退出 Limina** 会释放捕获并停止服务、helper 与 bridge。登录自启开关也会调整服务启动类型，并在关闭时移除旧的机器级 Run 项。便携 ZIP 可以不安装服务，直接运行相同的四个二进制；其中附带的 `scripts/install-service.ps1` 会注册与 MSI 相同的 LocalSystem 服务和每会话 helper 布局，并接受 `-Clipboard`，但不会安装或自启托盘 agent。未签名的开发 ZIP 需在检查二进制后向脚本传入 `-RequireSignature:$false`；已签名发布使用默认签名校验。便携与脚本安装默认关闭剪贴板共享。WiX/manifest 细节见 [`packaging/windows/README.md`](packaging/windows/README.md)。
+MSI 会把 `limina-node.exe` 安装为 `LiminaNode` 服务，创建 Domain/Private 防火墙规则、开始菜单快捷方式、按机器自启，以及默认开启的剪贴板同步（交互式功能树中默认勾选 `Clipboard`，取消勾选即关闭）。交互式安装或升级完成后，它会通过 Explorer 拉起中等完整性级别的 agent。关闭窗口遵循本地“隐藏/询问/完全退出”设置；**退出 Limina** 会释放捕获并停止服务、helper 与 bridge。登录自启开关也会调整服务启动类型，并在关闭时移除旧的机器级 Run 项。便携 ZIP 可以不安装服务，直接运行相同的四个二进制；其中附带的 `scripts/install-service.ps1` 可用 `-NoClipboard` 关闭剪贴板同步，并注册与 MSI 相同的 LocalSystem 服务和每会话 helper 布局，并接受 `-Clipboard`，但不会安装或自启托盘 agent。未签名的开发 ZIP 需在检查二进制后向脚本传入 `-RequireSignature:$false`；已签名发布使用默认签名校验。便携与脚本安装默认关闭剪贴板共享。WiX/manifest 细节见 [`packaging/windows/README.md`](packaging/windows/README.md)。
 
 ### 校验发布产物
 
@@ -123,11 +123,7 @@ limina discover --interface tailscale0 --target 100.64.0.2:29383
 
 ### 剪贴板
 
-Linux 剪贴板同步默认关闭，并使用 Wayland 的 `limina-bridge` 后端；合成器需要提供 `ext_data_control_manager_v1` 或 `zwlr_data_control_manager_v1`。X11 不支持剪贴板同步。在 Linux 服务安装中开启时，请在 `/etc/limina/limina.env` 的 `LIMINAD_ARGS` 中加入 `--clipboard`，重启 `limina-system`，并通过用户级 unit drop-in 或直接运行 `limina-bridge --clipboard`。安装/setup 脚本不会开启剪贴板共享。
-
-Windows MSI 默认勾选的 `Clipboard` 功能会给服务追加 `--clipboard`；可在交互式功能树中取消，或在无人值守安装中通过功能属性禁用。脚本或便携安装默认关闭剪贴板共享，需要显式选择：给 `install-service.ps1` 传 `-Clipboard`，或以 `--clipboard` 启动便携节点。传输使用 QUIC mesh 上的可靠 LWP 流车道，绝不使用 Lane 0 指针数据报路径。
-
-Linux 支持 Unicode 文本、PNG 图片和 `text/uri-list` 文件；接收到的文件只会写入具有路径校验的私有 `$XDG_RUNTIME_DIR/limina/clipboard/` 目录，携带 `x-kde-passwordManagerHint` 的 offer 会在读取数据前放弃。Windows 支持有界 Unicode 文本（`CF_UNICODETEXT`）和 PNG 图片（优先读取原生 PNG，或转换 24/32 位 `CF_DIB`；写回 `CF_DIB` 与 PNG）。Windows 文件剪贴板传输（`CF_HDROP`）尚未实现，也不会对外声明文件格式。剪贴板传输只在网络活跃、会话允许且没有锁定或休眠时放行；完整平台矩阵和验证边界见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
+剪贴板同步默认开启，可在同一网络的设备之间同步复制的纯文本、富文本、图片与文件。设置页提供“全部内容”“文本和图片”“关闭”三种模式；自动文件阈值以内的文件/文件夹在聚焦停留后自动传输，更大的文件/文件夹通过原生通知、桌面界面或 `limina clipboard accept` 显式接收。`liminad --no-clipboard` 可在本次运行中强制关闭剪贴板同步，旧的 `--clipboard` 参数与 `limina-bridge --clipboard` worker 已不再接受。Windows MSI 默认勾选的 `Clipboard` 功能不添加额外服务参数（保持开启）；取消勾选，或运行 `install-service.ps1 -NoClipboard`，会追加 `--no-clipboard` 以关闭同步。剪贴板同步仍只在网络活跃、会话允许且没有锁定或休眠时放行。完整平台矩阵和验证边界见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
 
 ## 平台支持
 
@@ -152,7 +148,7 @@ Linux 支持 Unicode 文本、PNG 图片和 `text/uri-list` 文件；接收到�
 
 ## 架构
 
-Limina 是一个包含 14 个 crate 的 Rust workspace（Rust stable，edition 2024；`Cargo.toml` 声明 workspace `rust-version = 1.89`，当前锁定的依赖需要该版本）：
+Limina 是一个包含 15 个 crate 的 Rust workspace（Rust stable，edition 2024；`Cargo.toml` 声明 workspace `rust-version = 1.89`，当前锁定的依赖需要该版本）：
 
 | Crate | 作用 | 平台 |
 |---|---|---|
@@ -164,10 +160,11 @@ Limina 是一个包含 14 个 crate 的 Rust workspace（Rust stable，edition 2
 | `limina-discovery` | 局域网 UDP 发现与网卡过滤 | 跨平台 |
 | `limina-mesh` | QUIC/TLS 1.3 LWP v1 五车道会话引擎 | 跨平台 |
 | `limina-ipc` | 控制协议与传输（Unix socket / Windows 命名管道） | 跨平台 |
+| `limina-clipboard` | 共享剪贴板校验与安全文件系统原语 | 跨平台 |
 | `limina-node` | 对等节点守护进程：捕获策略、租约、路由、剪贴板、服务 | 跨平台 |
 | `limina-input` | 输入捕获/注入与快捷键过滤 | 跨平台 |
 | `limina-helper` | Linux 与 Windows 的隔离输入执行器 | 跨平台 |
-| `limina-bridge` | Linux 桌面边缘桥与 Wayland 剪贴板 worker | 仅 Linux |
+| `limina-bridge` | Linux 桌面边缘桥 | 仅 Linux |
 | `limina-agent` | 托盘、配对、网络、拓扑、状态、设置界面 | 跨平台 |
 | `limina-cli` | 无头 `limina` 命令行工具 | 跨平台 |
 

@@ -614,6 +614,8 @@ async fn shutdown_kwin_state<E: KwinEffects, C: KwinConfig>(
 pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::error::Error>> {
     let connection = zbus::connection::Builder::session()?
         .name(bus_name)?
+        .allow_name_replacements(false)
+        .replace_existing_names(false)
         .serve_at(
             "/org/limina/Bridge",
             Bridge {

@@ -1844,10 +1844,23 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -2031,6 +2044,7 @@ dependencies = [
  "glutin",
  "glutin-winit",
  "ksni",
+ "limina-clipboard",
  "limina-config",
  "limina-discovery",
  "limina-input",
@@ -2042,7 +2056,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -2055,6 +2068,7 @@ dependencies = [
  "webpki-roots",
  "windows-sys 0.61.2",
  "winit",
+ "zeroize",
 ]
 
 [[package]]
@@ -2065,11 +2079,10 @@ dependencies = [
  "embed-resource",
  "futures-util",
  "getrandom 0.2.17",
+ "limina-clipboard",
  "limina-ipc",
  "limina-proto",
- "rustix 1.1.6",
  "serde_json",
- "sha2",
  "smithay-client-toolkit 0.19.2",
  "tempfile",
  "tokio",
@@ -2078,6 +2091,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "x11rb",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]
@@ -2095,6 +2109,26 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "limina-clipboard"
+version = "0.4.0"
+dependencies = [
+ "blake3",
+ "fs2",
+ "getrandom 0.2.17",
+ "image",
+ "limina-ipc",
+ "limina-proto",
+ "png",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

@@ -14,11 +14,10 @@ path = "src/main.rs"
 clap.workspace = true
 futures-util = { version = "0.3", default-features = false }
 getrandom.workspace = true
+limina-clipboard = { path = "../limina-clipboard", features = ["extra-image-formats"] }
 limina-ipc = { path = "../limina-ipc" }
-limina-proto = { path = "../limina-proto" }
-rustix = { version = "1", features = ["fs"] }
+limina-proto = { path = "../limina-proto", features = ["wire"] }
 serde_json.workspace = true
-sha2.workspace = true
 smithay-client-toolkit.workspace = true
 tokio.workspace = true
 wayland-client.workspace = true
@@ -26,6 +25,7 @@ wayland-protocols = { workspace = true, features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "=0.3.9", default-features = false, features = ["client"] }
 x11rb.workspace = true
 zbus.workspace = true
+zeroize.workspace = true
 
 [build-dependencies]
 embed-resource.workspace = true

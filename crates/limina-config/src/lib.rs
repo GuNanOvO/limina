@@ -693,6 +693,45 @@ mod tests {
     }
 
     #[test]
+    fn local_settings_clipboard_defaults_and_validation() {
+        let defaults = LocalSettings::default();
+        assert_eq!(defaults.clipboard_mode, limina_proto::ClipboardMode::All);
+        assert_eq!(defaults.clipboard_auto_file_mib, 64);
+        assert_eq!(defaults.clipboard_max_file_mib, 2048);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let settings = LocalSettings {
+            clipboard_mode: limina_proto::ClipboardMode::TextAndImage,
+            clipboard_auto_file_mib: 0,
+            ..LocalSettings::default()
+        };
+        settings.save(&path).expect("save");
+        let loaded = LocalSettings::load(&path).expect("load");
+        assert_eq!(
+            loaded.clipboard_mode,
+            limina_proto::ClipboardMode::TextAndImage
+        );
+        assert_eq!(loaded.clipboard_auto_file_mib, 0);
+        for (auto, max) in [(257, 2048), (64, 15), (64, 16_385), (65, 64)] {
+            let invalid = LocalSettings {
+                clipboard_auto_file_mib: auto,
+                clipboard_max_file_mib: max,
+                ..LocalSettings::default()
+            };
+            assert!(
+                matches!(invalid.validate(), Err(ConfigError::InvalidSettings(_))),
+                "auto={auto} max={max}"
+            );
+        }
+        let valid = LocalSettings {
+            clipboard_auto_file_mib: 256,
+            clipboard_max_file_mib: 256,
+            ..LocalSettings::default()
+        };
+        valid.validate().expect("valid boundary");
+    }
+
+    #[test]
     fn local_settings_remote_unlock_defaults_off() {
         let defaults = LocalSettings::default();
         assert!(!defaults.remote_unlock);
@@ -843,6 +882,9 @@ mod tests {
             conflict_cooldown_ms: 1500,
             conflict_pointer_preempts: false,
             conflict_mode: ConflictMode::BlendConcurrent,
+            clipboard_mode: limina_proto::ClipboardMode::TextAndImage,
+            clipboard_auto_file_mib: 32,
+            clipboard_max_file_mib: 4096,
         };
         settings.save(&path).expect("save settings");
         assert_eq!(LocalSettings::load(&path).expect("load settings"), settings);

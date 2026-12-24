@@ -38,9 +38,9 @@ supplied by the release pipeline.
   install directory to the system `PATH`, and registers the node as an
   auto-start LocalSystem service with
   `--service --discovery --config-dir "[CommonAppDataFolder]Limina\config"
-  --runtime-dir "[CommonAppDataFolder]Limina\runtime"` (plus `--clipboard`
-  while the default-enabled `Clipboard` feature is installed, including
-  Modify/Repair). Also included: restart on all three service failures at
+  `--runtime-dir "[CommonAppDataFolder]Limina\runtime"` (clipboard sharing is
+  enabled by default; clearing the default-enabled `Clipboard` feature appends
+  `--no-clipboard`, including on Modify/Repair). Also included: restart on all three service failures at
   5-second intervals (reset after one day), `LIMINA_LOG_FILE` in the service
   key, a `PermissionEx` service ACL that adds query/start/stop for the
   local Console Logon group while SYSTEM and Administrators keep full
@@ -58,10 +58,10 @@ supplied by the release pipeline.
   (`FeatureStartMenu`), `Autostart`, and `Clipboard` are Level-1 features
   selected by default; the desktop shortcut (`FeatureDesktop`) stays Level-2
   and is selectable in the full feature tree or with
-  `ADDLOCAL=FeatureDesktop`. The default `Clipboard` feature appends
-  `--clipboard` to the service command line so the node forwards clipboard
-  messages to the ordinary-user agent's listener; Modify/Repair preserves the
-  switch while the feature remains installed. Autostart writes an
+  `ADDLOCAL=FeatureDesktop`. The default `Clipboard` feature keeps clipboard sharing enabled without adding a service
+  argument; clearing it appends `--no-clipboard` to disable clipboard sharing.
+  Modify/Repair preserves that state.
+  Autostart writes an
   `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` entry for
   `limina-agent.exe --minimized` so it matches the per-machine package scope
   and is removed on uninstall.
@@ -83,8 +83,8 @@ supplied by the release pipeline.
   DACLs, waits for the service key to disappear, then recreates it. Keep the
   four executables outside `-DataRoot`: the service intentionally makes data
   files SYSTEM-only, so co-locating the CLI/agent there would lock them out.
-  Pass `-Clipboard` to opt into clipboard sharing by appending `--clipboard`
-  to the service command line; it is off by default. The script registers the
+  Clipboard sharing is enabled by default. Pass `-NoClipboard` to disable it
+  by appending `--no-clipboard` to the service command line. The script registers the
   service and per-session helper but does not install or autostart the tray
   agent. The ACL is reapplied when `-Upgrade` recreates the service, so the
   tray can start/stop it without another UAC prompt; the agent first tries a
@@ -107,7 +107,8 @@ supplied by the release pipeline.
 - `service-status.ps1` lists the control and helper named pipes, attempts a
   short connection to the control pipe, reports `limina-helper` processes
   with PID, session, start time, and path, shows the effective service SDDL,
-  and shows whether the service command line has `--clipboard` enabled.
+  and shows whether the service command line has `--no-clipboard` (disabled)
+  or leaves clipboard sharing enabled by default.
 
 ## Uninstall and data retention
 

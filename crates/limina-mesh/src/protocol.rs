@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use crate::transport::BulkStream;
 use limina_proto::{
-    ClipboardMessage, InputEvent, LastPeerError, OutputAnnounce, PeerErrorCode, PeerId, SeamKey,
-    TopologyAnnounce,
+    ClipboardAnnounce, ClipboardRevoke, InputEvent, LastPeerError, OutputAnnounce, PeerErrorCode,
+    PeerId, SeamKey, TopologyAnnounce,
 };
 
 const MAX_NETWORK_MEMBERS: usize = 64;
@@ -257,9 +257,6 @@ pub enum MeshMessage {
         revision: u64,
         outputs: Vec<OutputAnnounce>,
     },
-    Clipboard {
-        message: ClipboardMessage,
-    },
     Ping {
         seq: u64,
     },
@@ -270,6 +267,12 @@ pub enum MeshMessage {
         code: PeerErrorCode,
         message: String,
         app_version: Option<String>,
+    },
+    ClipboardAnnounce {
+        announce: ClipboardAnnounce,
+    },
+    ClipboardRevoke {
+        revoke: ClipboardRevoke,
     },
 }
 

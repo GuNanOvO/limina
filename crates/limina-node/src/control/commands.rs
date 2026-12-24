@@ -13,7 +13,7 @@ use limina_ipc::{
     version_mismatch_reply,
 };
 use limina_layout::Layout;
-use limina_proto::{ClipboardMessage, OutputAnnounce};
+use limina_proto::OutputAnnounce;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::audit::{self, AuditLog};
@@ -316,9 +316,48 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
                 Outcome::Reply(clipboard_disabled())
             }
         }
-        Command::ClipboardLocal { message } => {
-            Outcome::Reply(clipboard_local(context, message).await)
-        }
+        Command::ClipboardAnnounce { announce } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardLocalAnnounce {
+                announce,
+                reply,
+            })
+            .await,
+        ),
+        Command::ClipboardRevoke { revoke } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardLocalRevoke {
+                revoke,
+                reply,
+            })
+            .await,
+        ),
+        Command::ClipboardPendingOffer { pending } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardPendingOffer {
+                pending,
+                reply,
+            })
+            .await,
+        ),
+        Command::ClipboardAcceptOffer { offer_id } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardAcceptOffer {
+                offer_id,
+                reply,
+            })
+            .await,
+        ),
+        Command::ClipboardDeclineOffer { offer_id } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardDeclineOffer {
+                offer_id,
+                reply,
+            })
+            .await,
+        ),
+        Command::ClipboardTransferProgress { progress } => Outcome::Reply(
+            request(&context.events, |reply| Event::ClipboardTransferProgress {
+                progress,
+                reply,
+            })
+            .await,
+        ),
         Command::OpenBulkStream {
             transfer_id,
             role,
@@ -567,24 +606,6 @@ fn clipboard_disabled() -> Reply {
     Reply::error("clipboard sharing is disabled")
 }
 
-async fn clipboard_local(context: &CommandContext, message: ClipboardMessage) -> Reply {
-    if !clipboard_sharing_enabled(context) {
-        return clipboard_disabled();
-    }
-    if !message.validate() {
-        Reply::coded(ReplyCode::InvalidCommand, "invalid clipboard payload")
-    } else if context
-        .events
-        .send(Event::ClipboardLocal { message })
-        .await
-        .is_err()
-    {
-        daemon_stopped()
-    } else {
-        Reply::ok("clipboard queued", None)
-    }
-}
-
 /// Forward a command to the runtime event loop and wait for its reply.
 async fn request(
     events: &mpsc::Sender<Event>,
@@ -617,7 +638,6 @@ mod tests {
     use limina_ipc::{PeerIdentity, Status};
     use limina_layout::Layout;
     use limina_node::network::NetworkState;
-    use limina_proto::{ClipboardKind, ClipboardMessage, ClipboardOffer, PeerId};
     use tokio::sync::mpsc;
 
     use super::{Command, CommandContext, Outcome, execute};
@@ -643,13 +663,13 @@ mod tests {
             .await
             .expect("connect test control");
         let connection = listener.accept().await.expect("accept test control");
-        let (clipboard_tx, _) = tokio::sync::broadcast::channel(8);
         let (_clipboard_gate_tx, clipboard_gate_rx) =
             tokio::sync::watch::channel(ClipboardGateState::opened());
         let status = test.context.status.clone();
+        let (clipboard_events, _) = tokio::sync::broadcast::channel(8);
         let deps = crate::control::ControlDeps {
-            clipboard_tx,
             clipboard_gate: clipboard_gate_rx,
+            clipboard_events,
             bulk: test.context.bulk.clone(),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
@@ -736,81 +756,17 @@ mod tests {
         }
     }
 
-    fn clipboard_offer_message() -> ClipboardMessage {
-        ClipboardMessage::Offer(ClipboardOffer {
-            transfer_id: [1; 16],
-            origin: PeerId([2; 16]),
-            kind: ClipboardKind::Text,
-            mime: "text/plain".to_owned(),
-            mimes: vec!["text/plain".to_owned()],
-            total: 4,
-            sha256: [3; 32],
-            files: Vec::new(),
-        })
-    }
-
     #[tokio::test]
-    async fn clipboard_commands_reject_when_clipboard_sharing_is_disabled() {
-        let mut test = control_context(false);
-        match execute(Command::ClipboardSubscribe, &test.context).await {
-            Outcome::Reply(reply) => {
-                assert!(!reply.ok, "disabled subscribe must be rejected");
-                assert!(
-                    reply.message.contains("clipboard sharing is disabled"),
-                    "{}",
-                    reply.message
-                );
-            }
-            other => panic!(
-                "disabled subscribe must reply, got {}",
-                matches!(other, Outcome::ClipboardSubscription)
-            ),
-        }
-        match execute(
-            Command::ClipboardLocal {
-                message: clipboard_offer_message(),
-            },
-            &test.context,
-        )
-        .await
-        {
-            Outcome::Reply(reply) => {
-                assert!(!reply.ok, "disabled local clipboard must be rejected");
-                assert!(
-                    reply.message.contains("clipboard sharing is disabled"),
-                    "{}",
-                    reply.message
-                );
-            }
-            _ => panic!("disabled local clipboard must reply"),
-        }
-        assert!(
-            test.events.try_recv().is_err(),
-            "disabled clipboard local must not enqueue a runtime event"
-        );
-    }
-
-    #[tokio::test]
-    async fn clipboard_commands_allow_when_clipboard_sharing_is_enabled() {
-        let mut test = control_context(true);
+    async fn clipboard_subscribe_requires_clipboard_sharing() {
+        let test = control_context(false);
         assert!(matches!(
             execute(Command::ClipboardSubscribe, &test.context).await,
-            Outcome::ClipboardSubscription
+            Outcome::Reply(_)
         ));
-        match execute(
-            Command::ClipboardLocal {
-                message: clipboard_offer_message(),
-            },
-            &test.context,
-        )
-        .await
-        {
-            Outcome::Reply(reply) => assert!(reply.ok, "{}", reply.message),
-            _ => panic!("enabled local clipboard must reply"),
-        }
+        let enabled = control_context(true);
         assert!(matches!(
-            test.events.try_recv().expect("clipboard event queued"),
-            Event::ClipboardLocal { .. }
+            execute(Command::ClipboardSubscribe, &enabled.context).await,
+            Outcome::ClipboardSubscription
         ));
     }
 

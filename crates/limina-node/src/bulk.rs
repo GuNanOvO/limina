@@ -32,7 +32,7 @@ pub(crate) const BULK_RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const BULK_IO_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 type PromoteResult =
-    Result<(PendingServe, watch::Receiver<Option<u32>>), (&'static str, Option<PendingServe>)>;
+    Result<(PendingServe, watch::Receiver<Option<u32>>), (&'static str, Option<Box<PendingServe>>)>;
 pub(crate) const BULK_RENDEZVOUS_LIMIT: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +103,7 @@ pub(crate) struct BulkServeNotice {
 }
 
 struct PendingServe {
+    peer_id: PeerId,
     offer_id: [u8; 16],
     lane: u8,
     meta: Vec<u8>,
@@ -113,6 +114,8 @@ struct PendingServe {
 
 struct ActiveBulk {
     cancel: watch::Sender<Option<u32>>,
+    peer_id: PeerId,
+    offer_id: [u8; 16],
 }
 
 pub(crate) enum BulkUpgradeDirection {
@@ -243,6 +246,7 @@ impl BulkCoordinator {
             pending.insert(
                 transfer_id,
                 PendingServe {
+                    peer_id,
                     offer_id,
                     lane,
                     meta: meta.clone(),
@@ -303,27 +307,43 @@ impl BulkCoordinator {
             return Err(("bulk transfer already exists", None));
         }
         if Instant::now() > existing.expires_at {
-            let expired = pending.remove(&transfer_id);
+            let expired = pending.remove(&transfer_id).map(Box::new);
             return Err(("bulk rendezvous expired", expired));
         }
         let Some(pending_entry) = pending.remove(&transfer_id) else {
             return Err(("unknown bulk transfer", None));
         };
         let (cancel_tx, cancel_rx) = watch::channel(None);
-        active.insert(transfer_id, ActiveBulk { cancel: cancel_tx });
+        active.insert(
+            transfer_id,
+            ActiveBulk {
+                cancel: cancel_tx,
+                peer_id: pending_entry.peer_id,
+                offer_id: pending_entry.offer_id,
+            },
+        );
         Ok((pending_entry, cancel_rx))
     }
 
     fn insert_active(
         &self,
         transfer_id: [u8; 16],
+        peer_id: PeerId,
+        offer_id: [u8; 16],
     ) -> Result<watch::Receiver<Option<u32>>, &'static str> {
         let mut active = self.lock_active();
         if active.contains_key(&transfer_id) || self.lock_pending().contains_key(&transfer_id) {
             return Err("bulk transfer already exists");
         }
         let (cancel_tx, cancel_rx) = watch::channel(None);
-        active.insert(transfer_id, ActiveBulk { cancel: cancel_tx });
+        active.insert(
+            transfer_id,
+            ActiveBulk {
+                cancel: cancel_tx,
+                peer_id,
+                offer_id,
+            },
+        );
         Ok(cancel_rx)
     }
 
@@ -348,10 +368,13 @@ impl BulkCoordinator {
                 let (pending, cancel) = match self.promote_serve(transfer_id, offer_id) {
                     Ok(value) => value,
                     Err((message, Some(expired))) => {
+                        let PendingServe {
+                            stream, lane, meta, ..
+                        } = *expired;
                         reject_incoming(
-                            expired.stream,
-                            expired.lane,
-                            &expired.meta,
+                            stream,
+                            lane,
+                            &meta,
                             RejectKind::PolicyDenied,
                             "bulk rendezvous timed out",
                         )
@@ -395,7 +418,7 @@ impl BulkCoordinator {
                 if header_offer != Some(offer_id) {
                     return Err("invalid bulk metadata");
                 }
-                let mut cancel = self.insert_active(transfer_id)?;
+                let mut cancel = self.insert_active(transfer_id, peer_id, offer_id)?;
                 let Some(mesh) = self.mesh.as_ref() else {
                     self.remove_active(transfer_id);
                     return Err("mesh is unavailable");
@@ -503,6 +526,44 @@ impl BulkCoordinator {
         let senders: Vec<watch::Sender<Option<u32>>> = self
             .lock_active()
             .values()
+            .map(|entry| entry.cancel.clone())
+            .collect();
+        for sender in senders {
+            let _ = sender.send(Some(code));
+        }
+    }
+
+    pub(crate) fn abort_offer(&self, offer_id: [u8; 16], code: u32) {
+        self.abort_matching(offer_id, None, code);
+    }
+
+    pub(crate) fn abort_peer_offer(&self, peer_id: PeerId, offer_id: [u8; 16], code: u32) {
+        self.abort_matching(offer_id, Some(peer_id), code);
+    }
+
+    fn abort_matching(&self, offer_id: [u8; 16], peer: Option<PeerId>, code: u32) {
+        let pending: Vec<PendingServe> = {
+            let mut guard = self.lock_pending();
+            let keys: Vec<[u8; 16]> = guard
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.offer_id == offer_id && peer.is_none_or(|peer| entry.peer_id == peer)
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| guard.remove(&key))
+                .collect()
+        };
+        for entry in pending {
+            Self::spawn_abort(entry.stream, code);
+        }
+        let senders: Vec<watch::Sender<Option<u32>>> = self
+            .lock_active()
+            .values()
+            .filter(|entry| {
+                entry.offer_id == offer_id && peer.is_none_or(|peer| entry.peer_id == peer)
+            })
             .map(|entry| entry.cancel.clone())
             .collect();
         for sender in senders {
@@ -1929,7 +1990,6 @@ mod tests {
         use limina_ipc::{PeerIdentity, Status};
         use limina_layout::Layout;
         use limina_node::network::NetworkState;
-        use tokio::sync::broadcast;
 
         let dir = tempfile::tempdir().expect("control dir");
         let identity = Arc::new(Identity::load_or_create(dir.path()).expect("identity"));
@@ -1973,10 +2033,10 @@ mod tests {
             .await
             .expect("connect control");
         let connection = listener.accept().await.expect("accept control");
-        let (clipboard_tx, _) = broadcast::channel(8);
+        let (clipboard_events, _) = tokio::sync::broadcast::channel(8);
         let deps = crate::control::ControlDeps {
-            clipboard_tx,
             clipboard_gate: gate_rx,
+            clipboard_events,
             bulk,
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };

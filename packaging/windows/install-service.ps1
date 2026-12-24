@@ -6,7 +6,7 @@ param(
     [string]$Cli = "",
     [string]$DataRoot = "",
     [bool]$RequireSignature = $true,
-    [switch]$Clipboard,
+    [switch]$NoClipboard,
     [switch]$Upgrade
 )
 
@@ -207,8 +207,8 @@ if ($resolvedHelper -ne $defaultHelper) {
 if ($RequireSignature) {
     $imagePath += " --require-signature"
 }
-if ($Clipboard) {
-    $imagePath += " --clipboard"
+if ($NoClipboard) {
+    $imagePath += " --no-clipboard"
 }
 
 New-Service -Name $ServiceName -BinaryPathName $imagePath -DisplayName "Limina Node" `
@@ -246,5 +246,5 @@ Write-Output "runtime: $runtimeDir"
 Write-Output "log:     $logFile"
 Write-Output "firewall: inbound UDP 29381, TCP 29382, UDP 29383 plus limina-node.exe fallback rule on Domain + Private only"
 Write-Output "service ACL: console users may query/start/stop; SYSTEM and Administrators retain full control"
-Write-Output "clipboard: $(if ($Clipboard) { 'enabled (opt-in)' } else { 'disabled (opt-in with -Clipboard)' })"
+Write-Output "clipboard: $(if ($NoClipboard) { 'disabled (-NoClipboard)' } else { 'enabled (default)' })"
 Write-Output "lock-screen/UAC input: opt-in via 'limina admin-windows on' and 'limina remote-unlock on' (installed service only)"

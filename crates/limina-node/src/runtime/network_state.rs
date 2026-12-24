@@ -69,7 +69,7 @@ pub(super) fn sync_layout_from_topology(network: &NetworkRuntimeState, status: &
     }
 }
 
-pub(super) struct NetworkRuntimeState {
+pub(crate) struct NetworkRuntimeState {
     pub(super) peer_store: Arc<Mutex<PeerStore>>,
     pub(super) layout: Arc<Mutex<Layout>>,
     pub(super) local: PeerId,
@@ -80,7 +80,7 @@ pub(super) struct NetworkRuntimeState {
     pub(super) peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)>,
     pub(super) discovery_announcement: Option<Arc<Mutex<limina_discovery::Announcement>>>,
     pub(super) away_network: Option<String>,
-    pub(super) network_presence: NetworkPresence,
+    pub(crate) network_presence: NetworkPresence,
     pub(super) connected: HashSet<PeerId>,
     pub(super) outputs_revision: u64,
 }

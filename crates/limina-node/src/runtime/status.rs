@@ -87,7 +87,8 @@ impl Runtime {
             });
         if let Ok(mut status) = self.shared_status.lock() {
             status.presence = presence.to_owned();
-            status.clipboard_enabled = self.clipboard.enabled;
+            self.clipboard
+                .project_status_fields(&mut status, &self.settings);
             status.visual_cues = self.settings.visual_cues;
             status.edge_suppressed = self.edge_state.suppress.active();
             status.edge_suppress_shortcut = self.settings.effective_edge_suppress_shortcut();

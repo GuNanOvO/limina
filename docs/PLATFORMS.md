@@ -59,16 +59,17 @@ pixels and converts them with `OutputAnnounce.scale_milli` to logical size.
 `TopologyAnnounce.aligned=true` uses exact coordinates on one logical canvas,
 while `aligned=false` uses proportional along-edge mapping.
 
-Clipboard transfer is gated to an active network, an allowed platform session,
-no logind lock-down, and no sleep state; 4 KiB clipboard chunks use compact
-base64 JSON over reliable LWP Lane 2 control messages during the transition,
-while input, input acknowledgements, and output reports use Lane 1 so
-clipboard traffic cannot overtake them. LWP Lane 3/4 self-delimited bulk
-streams provide the clipboard/file fetch path for future clipboard backends.
-Linux clipboard transfer is implemented by
-the Wayland `limina-bridge` backend and requires a compositor exposing
-`ext_data_control_manager_v1` or `zwlr_data_control_manager_v1`; X11 clipboard
-sync is unsupported.
+Clipboard sync carries copied text, rich text, and images over LWP Lane 3
+self-delimited bulk streams, and files or folders over Lane 4 with BLAKE3
+verification and resumable partial files, while input acknowledgements and
+output reports stay isolated on Lane 1. Clipboard sharing is enabled by
+default and can be set to All content, Text and images, or Off in Settings;
+`liminad --no-clipboard` hard-disables it for a run. The legacy `--clipboard`
+switch, Lane 2 clipboard chunks, and the `limina-bridge --clipboard` worker are
+no longer accepted. Offers within the automatic file threshold transfer after
+focus dwell; larger offers wait for explicit confirmation through native
+notifications, the desktop UI, or `limina clipboard accept`. The automatic and
+maximum file thresholds are configurable in settings.
 
 Diagnostic input latency measures source-to-target receipt for keyboard and
 button events (`InputApplied` acknowledged before helper injection), not
@@ -223,8 +224,9 @@ verification pending.
   Autostart and Clipboard to Level 1, keeps the desktop shortcut at Level 2,
   adds the install directory to system `PATH`, writes per-machine autostart
   under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` (the tray
-  setting can later remove it with controlled elevation), preserves
-  `--clipboard` on Modify/Repair while selected, launches the non-elevated
+  setting can later remove it with controlled elevation), keeps clipboard
+  sharing enabled by default and appends `--no-clipboard` when the Clipboard
+  feature is cleared (preserved on Modify/Repair), launches the non-elevated
   agent through Explorer after interactive install/upgrade/repair, and groups
   its Domain/Private firewall rules under `Limina` with 5-second service
   restart intervals matching `install-service.ps1`. Cross-compile and resource
@@ -236,15 +238,15 @@ verification pending.
   WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) and allocate drawing resources only
   while a cue is active. Cross-target compilation and unit tests pass; live
   Windows rendering remains unverified.
-- The ordinary-user clipboard listener in `limina-agent.exe` (enabled by the
-  service `--clipboard` switch) supports bounded Unicode text and PNG
-  images. It reads a native PNG clipboard format or converts uncompressed
-  24/32-bit CF_DIB to PNG, and writes remote images as CF_DIB plus PNG; the
-  existing 8 MiB payload and 4 KiB chunk limits apply. `CF_HDROP` file
-  clipboard transfer and file-format advertisement remain unsupported.
-- Coexistence with external Windows clipboard managers under rapid alternating
-  copies remains a real-desktop validation boundary; echo suppression is
-  covered by unit tests, not physical-desktop verification.
+- The Windows service supervises a per-session clipboard worker by default,
+  including a headless `limina-agent.exe --clipboard-worker` process launched
+  in the interactive session and a kill-on-close job object. Clearing the MSI
+  `Clipboard` feature or passing `install-service.ps1 -NoClipboard` appends
+  `--no-clipboard` to disable clipboard sharing. Text, rich text, and image
+  clipboard transfer use in-memory native formats and `CF_HDROP` plus
+  Zone.Identifier marking for files.
+- Clipboard-worker behavior with external Windows clipboard managers remains a
+  real-desktop validation boundary for clipboard synchronization.
 - **Explicitly unsupported:** isolation from other same-user programs, and
   claiming physical-hardware acceptance before those checks are recorded.
 - A disposable QEMU Windows 10 VM passed the unsigned development MSI

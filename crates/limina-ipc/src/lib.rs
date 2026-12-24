@@ -3,8 +3,9 @@
 #![deny(unsafe_code)]
 
 use limina_proto::{
-    ClipboardMessage, LastPeerError, LayoutAnnounce, OutputAnnounce, PeerId, SeamKey, Side,
-    TopologyAnnounce,
+    CLIPBOARD_AUTO_FILE_MIB_DEFAULT, CLIPBOARD_MAX_FILE_MIB_DEFAULT, ClipboardAnnounce,
+    ClipboardMode, ClipboardRevoke, LastPeerError, LayoutAnnounce, OutputAnnounce, PeerId, SeamKey,
+    Side, TopologyAnnounce,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -13,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Version of the daemon/client control protocol. Clients send
 /// [`Command::Hello`] before any operational command on every new connection.
-pub const IPC_PROTOCOL_VERSION: u16 = 7;
+pub const IPC_PROTOCOL_VERSION: u16 = 8;
 
 /// Human-readable message returned when an upgraded or stale client speaks a
 /// different control protocol version.
@@ -51,10 +52,11 @@ pub use transport::{
 };
 #[cfg(windows)]
 pub use transport::{
-    HelperJob, SessionHelper, active_session_id, active_sessions, bind_current_user,
-    bind_system_only, current_session_id, process_alive, process_is_elevated,
-    process_is_local_system, resolve_default_control_socket, session_locked,
-    spawn_privileged_session_helper, spawn_session_helper, terminate_process,
+    CLIPBOARD_WORKER_DUPLICATE_EXIT_CODE, HelperJob, SessionHelper, active_session_id,
+    active_sessions, bind_current_user, bind_system_only, current_session_id, process_alive,
+    process_is_elevated, process_is_local_system, resolve_default_control_socket,
+    send_clipboard_shutdown, session_locked, spawn_privileged_session_helper, spawn_session_helper,
+    terminate_process,
 };
 #[cfg(windows)]
 pub use transport::{connect_privileged, connect_user, verify_authenticode};
@@ -123,12 +125,36 @@ fn default_control_socket_with(
     Some(PathBuf::from(WINDOWS_PIPE_PATH))
 }
 
-/// A clipboard event streamed to a subscribed bridge connection.
+/// UI-facing progress for one active clipboard file transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardTransferView {
+    pub transfer_id: [u8; 16],
+    pub peer_id: PeerId,
+    pub offer_id: [u8; 16],
+    pub receiving: bool,
+    pub percent: u8,
+    pub cancellable: bool,
+}
+
+/// Pending large-file/folder offer reported by the local clipboard worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardPendingOfferView {
+    pub offer_id: [u8; 16],
+    pub peer_id: PeerId,
+    pub peer_name: String,
+    pub entries: u32,
+    pub total_bytes: u64,
+    pub skipped_symlinks: u32,
+}
+
+/// A clipboard event streamed to a subscribed clipboard worker connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ClipboardEvent {
-    /// Legacy message stream used while clipboard messages travel over Lane 2.
-    Legacy { message: ClipboardMessage },
+    /// Remote clipboard metadata announcement.
+    RemoteAnnounce { announce: ClipboardAnnounce },
+    /// Remote clipboard offer was revoked or the gate/policy closed.
+    RemoteRevoke { revoke: ClipboardRevoke },
     /// Local serving proxy request for an inbound remote Lane 3/4 stream.
     BulkServeRequest {
         transfer_id: [u8; 16],
@@ -137,6 +163,12 @@ pub enum ClipboardEvent {
         lane: u8,
         meta_cbor: Vec<u8>,
     },
+    /// The daemon accepted a pending large-file offer for transfer.
+    OfferAccepted { offer_id: [u8; 16] },
+    /// The daemon declined a pending large-file offer.
+    OfferDeclined { offer_id: [u8; 16] },
+    /// The daemon cancelled one active clipboard transfer.
+    TransferCancelled { transfer_id: [u8; 16] },
     /// Graceful stop notification for clipboard workers.
     Shutdown,
 }
@@ -304,12 +336,32 @@ pub enum Command {
     /// Stream authoritative status snapshots after the acknowledgement. The
     /// initial snapshot is carried in the acknowledgement's `status` field.
     StatusSubscribe,
-    /// Stream remote clipboard offers/chunks to the bridge. The connection
-    /// becomes a subscription after the acknowledgement.
+    /// Stream remote clipboard events to the local clipboard worker. The
+    /// connection becomes a subscription after the acknowledgement.
     ClipboardSubscribe,
-    /// Send a locally captured clipboard offer/chunk to the daemon.
-    ClipboardLocal {
-        message: ClipboardMessage,
+    /// Local clipboard worker reports a fresh local offer announcement.
+    ClipboardAnnounce {
+        announce: ClipboardAnnounce,
+    },
+    /// Local clipboard worker withdraws its local announcement.
+    ClipboardRevoke {
+        revoke: ClipboardRevoke,
+    },
+    /// Local clipboard worker reports or clears a large-file pending offer.
+    ClipboardPendingOffer {
+        pending: Option<ClipboardPendingOfferView>,
+    },
+    /// Accept a possibly latest pending large-file offer.
+    ClipboardAcceptOffer {
+        offer_id: Option<[u8; 16]>,
+    },
+    /// Decline a possibly latest pending large-file offer.
+    ClipboardDeclineOffer {
+        offer_id: Option<[u8; 16]>,
+    },
+    /// Local clipboard worker reports active transfer progress.
+    ClipboardTransferProgress {
+        progress: Option<ClipboardTransferView>,
     },
     /// Upgrade this control connection into a self-delimited binary stream
     /// after the daemon acknowledges the command.
@@ -441,6 +493,12 @@ pub struct SettingsPatch {
     pub conflict_pointer_preempts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_mode: Option<ClipboardMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_auto_file_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_max_file_mib: Option<u32>,
 }
 
 impl Command {
@@ -750,7 +808,7 @@ pub enum CalibrationErrorView {
     Unknown,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub local_peer_id: String,
     pub mode: String,
@@ -767,9 +825,27 @@ pub struct Status {
     /// Default port that was unavailable when `listen_port` fell back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port_fallback_from: Option<u16>,
-    /// Whether clipboard sharing is enabled on the daemon. Off by default.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// Effective clipboard mode after the hard-disable override.
+    #[serde(default)]
+    pub clipboard_mode: ClipboardMode,
+    /// Derived convenience flag: effective mode is not Off.
+    #[serde(default = "default_true")]
     pub clipboard_enabled: bool,
+    /// Automatic file pull threshold in MiB (0 means confirm all files).
+    #[serde(default = "default_clipboard_auto_file_mib")]
+    pub clipboard_auto_file_mib: u32,
+    /// Maximum single-transfer file size in MiB.
+    #[serde(default = "default_clipboard_max_file_mib")]
+    pub clipboard_max_file_mib: u32,
+    /// Whether `--no-clipboard` hard-disabled clipboard sharing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clipboard_hard_disabled: bool,
+    /// Pending large-file/folder offer awaiting local confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_pending_offer: Option<ClipboardPendingOfferView>,
+    /// Active clipboard transfer progress, when one is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_transfer: Option<ClipboardTransferView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_revision: Option<u64>,
     /// Whether this daemon permits remote unlock.
@@ -904,6 +980,106 @@ pub struct Status {
     /// Peer TLS certificate fingerprint confirmed by pairing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_peer_fingerprint: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_clipboard_auto_file_mib() -> u32 {
+    CLIPBOARD_AUTO_FILE_MIB_DEFAULT
+}
+
+fn default_clipboard_max_file_mib() -> u32 {
+    CLIPBOARD_MAX_FILE_MIB_DEFAULT
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            local_peer_id: String::new(),
+            mode: String::new(),
+            lock: String::new(),
+            peer: None,
+            epoch: 0,
+            enabled: false,
+            connected: false,
+            listen_port: 0,
+            port_fallback_from: None,
+            clipboard_mode: ClipboardMode::All,
+            clipboard_enabled: true,
+            clipboard_auto_file_mib: CLIPBOARD_AUTO_FILE_MIB_DEFAULT,
+            clipboard_max_file_mib: CLIPBOARD_MAX_FILE_MIB_DEFAULT,
+            clipboard_hard_disabled: false,
+            clipboard_pending_offer: None,
+            clipboard_transfer: None,
+            layout_revision: None,
+            remote_unlock: false,
+            allow_admin_windows: false,
+            seat: String::new(),
+            local_input_present: None,
+            peers: Vec::new(),
+            last_peer_error: None,
+            network_sync_error: None,
+            visual_cues: false,
+            visual_cue: None,
+            calibration_session: None,
+            calibration_error: None,
+            helper_metrics: None,
+            input_latency_p50_ms: None,
+            input_latency_p99_ms: None,
+            input_latency_samples: 0,
+            mesh_rtt_ms: None,
+            mesh_rttvar_ms: None,
+            pointer_window_us: None,
+            pointer_rate_pps: None,
+            layout: None,
+            layout_warning: None,
+            active_network: None,
+            networks: Vec::new(),
+            topology: None,
+            peer_outputs: Vec::new(),
+            pairing_active: false,
+            pairing: None,
+            pairing_error: None,
+            pairing_result: None,
+            blocked_shortcuts: Vec::new(),
+            corner_deadzone_px: 0,
+            edge_dwell_ms: 0,
+            edge_push_px: 0,
+            pointer_scale_milli: 0,
+            peer_pointer_scales: BTreeMap::new(),
+            edge_suppressed: false,
+            edge_suppress_shortcut: String::new(),
+            edge_suppress_notice: None,
+            presence: String::new(),
+            capture: String::new(),
+            capture_effective: false,
+            session: String::new(),
+            capture_block_reason: None,
+            outbound: None,
+            inbounds: Vec::new(),
+            reject: None,
+            remote_lock_allowed: false,
+            conflict_cooldown_ms: 0,
+            conflict_pointer_preempts: false,
+            conflict_mode: String::new(),
+            emergency_shortcut: String::new(),
+            emergency_single_key: false,
+            emergency_hold_ms: 0,
+            emergency_double_tap_ms: 0,
+            emergency_allow_inactive: false,
+            emergency_trigger_mode: String::new(),
+            emergency_tap_count: 0,
+            watchdog_last_action: String::new(),
+            watchdog_enabled: false,
+            watchdog_timeout_ms: 0,
+            watchdog_threshold: 0,
+            local_name: None,
+            pairing_peer_name: None,
+            pairing_peer_fingerprint: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1206,7 +1382,13 @@ mod tests {
                 connected: true,
                 listen_port: 29381,
                 port_fallback_from: None,
-                clipboard_enabled: false,
+                clipboard_mode: ClipboardMode::All,
+                clipboard_enabled: true,
+                clipboard_auto_file_mib: 64,
+                clipboard_max_file_mib: 2048,
+                clipboard_hard_disabled: false,
+                clipboard_pending_offer: None,
+                clipboard_transfer: None,
                 calibration_session: None,
                 calibration_error: None,
                 layout_revision: Some(3),
@@ -1297,16 +1479,44 @@ mod tests {
     }
 
     #[test]
-    fn status_clipboard_enabled_round_trips_and_defaults_off() {
+    fn status_clipboard_fields_round_trip_and_defaults_enabled_all() {
+        let defaults = Status::default();
+        assert_eq!(defaults.clipboard_mode, ClipboardMode::All);
+        assert!(defaults.clipboard_enabled);
+        assert_eq!(defaults.clipboard_auto_file_mib, 64);
+        assert_eq!(defaults.clipboard_max_file_mib, 2048);
+        assert!(!defaults.clipboard_hard_disabled);
         let status = Status {
-            clipboard_enabled: true,
+            clipboard_mode: ClipboardMode::Off,
+            clipboard_enabled: false,
+            clipboard_hard_disabled: true,
+            clipboard_pending_offer: Some(ClipboardPendingOfferView {
+                offer_id: [4; 16],
+                peer_id: PeerId([5; 16]),
+                peer_name: "desk".to_owned(),
+                entries: 3,
+                total_bytes: 4096,
+                skipped_symlinks: 1,
+            }),
+            clipboard_transfer: Some(ClipboardTransferView {
+                transfer_id: [6; 16],
+                peer_id: PeerId([5; 16]),
+                offer_id: [4; 16],
+                receiving: true,
+                percent: 42,
+                cancellable: true,
+            }),
             ..Status::default()
         };
         let json = serde_json::to_string(&status).expect("encode");
-        assert!(json.contains(r#""clipboard_enabled":true"#), "{json}");
+        assert!(json.contains(r#""clipboard_mode":"off""#), "{json}");
+        assert!(json.contains(r#""clipboard_hard_disabled":true"#), "{json}");
         let decoded: Status = serde_json::from_str(&json).expect("decode");
-        assert!(decoded.clipboard_enabled);
-        assert!(!Status::default().clipboard_enabled);
+        assert_eq!(
+            decoded.clipboard_pending_offer,
+            status.clipboard_pending_offer
+        );
+        assert_eq!(decoded.clipboard_transfer, status.clipboard_transfer);
     }
 
     #[test]
@@ -1443,6 +1653,7 @@ mod tests {
             concat!(
                 r#"{"ok":true,"message":"running","status":{"local_peer_id":"","#,
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"listen_port":0,"#,
+                r#""clipboard_mode":"all","clipboard_enabled":true,"clipboard_auto_file_mib":64,"clipboard_max_file_mib":2048,"#,
                 r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","#,
                 r#""peers":[],"networks":[],"peer_outputs":[],"pairing_active":false,"#,
                 r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"edge_push_px":0,"#,
@@ -1487,6 +1698,9 @@ mod tests {
                 conflict_cooldown_ms: Some(1500),
                 conflict_pointer_preempts: Some(false),
                 conflict_mode: Some("blend".to_owned()),
+                clipboard_mode: None,
+                clipboard_auto_file_mib: None,
+                clipboard_max_file_mib: None,
             },
         };
         round_trip_json(
@@ -1624,8 +1838,8 @@ mod tests {
     }
 
     #[test]
-    fn ipc_v7_bulk_events_and_commands_round_trip() {
-        assert_eq!(IPC_PROTOCOL_VERSION, 7);
+    fn ipc_v8_bulk_events_and_commands_round_trip() {
+        assert_eq!(IPC_PROTOCOL_VERSION, 8);
         let peer = PeerId([3; 16]);
         let request = ClipboardEvent::BulkServeRequest {
             transfer_id: [1; 16],
@@ -1646,20 +1860,6 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&shutdown).expect("encode shutdown"),
             serde_json::json!({"event": "shutdown"})
-        );
-        let legacy = ClipboardEvent::Legacy {
-            message: ClipboardMessage::Complete {
-                transfer_id: [9; 16],
-            },
-        };
-        let legacy_json = serde_json::to_value(&legacy).expect("encode legacy");
-        assert_eq!(
-            legacy_json.get("event").and_then(|v| v.as_str()),
-            Some("legacy")
-        );
-        assert_eq!(
-            serde_json::from_value::<ClipboardEvent>(legacy_json).expect("decode legacy"),
-            legacy
         );
         let open_fetch = Command::OpenBulkStream {
             transfer_id: [4; 16],

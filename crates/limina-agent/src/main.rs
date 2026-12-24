@@ -53,6 +53,12 @@ struct Args {
     /// Open a specific view on start.
     #[arg(long, value_enum)]
     view: Option<StartView>,
+    /// Run the headless per-session clipboard worker instead of the tray UI.
+    #[arg(long)]
+    clipboard_worker: bool,
+    /// Named pipe delivering a graceful shutdown event to the clipboard worker.
+    #[arg(long)]
+    shutdown_pipe: Option<PathBuf>,
     /// Force the X11/XWayland backend; useful when a Wayland GL surface is black.
     #[arg(long)]
     x11: bool,
@@ -2403,10 +2409,21 @@ impl Drop for WinitApp {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    #[cfg(windows)]
+    if args.clipboard_worker {
+        return platform::run_clipboard_worker(
+            args.control_socket.clone(),
+            args.shutdown_pipe.clone(),
+        );
+    }
+    #[cfg(not(windows))]
+    if args.clipboard_worker {
+        return Err("--clipboard-worker is supported only on Windows builds".into());
+    }
     #[cfg(windows)]
     enable_per_monitor_v2();
     let log = init_logging();
-    let args = Args::parse();
     #[cfg(not(unix))]
     if args.software_gl {
         return Err("--software-gl is supported only on Linux/Unix builds".into());
@@ -2544,8 +2561,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    #[cfg(windows)]
-    runtime.spawn(platform::run_clipboard(socket.clone()));
     let tray_handle = runtime.block_on(tray::spawn(model.clone(), actions.clone()));
     let tray_available = tray_handle.is_some();
     if !tray_available {
@@ -2850,6 +2865,31 @@ mod tests {
             "the removed --wayland flag must not parse"
         );
     }
+
+    #[test]
+    fn clipboard_worker_flag_accepts_an_explicit_control_socket() {
+        let args = Args::try_parse_from([
+            "limina-agent",
+            "--clipboard-worker",
+            "--control-socket",
+            r"\\.\pipe\limina-control-user",
+            "--shutdown-pipe",
+            r"\\.\pipe\limina-clipboard-shutdown-1",
+        ])
+        .expect("worker args");
+        assert!(args.clipboard_worker);
+        assert_eq!(
+            args.control_socket.as_deref(),
+            Some(std::path::Path::new(r"\\.\pipe\limina-control-user"))
+        );
+        assert_eq!(
+            args.shutdown_pipe.as_deref(),
+            Some(std::path::Path::new(
+                r"\\.\pipe\limina-clipboard-shutdown-1"
+            ))
+        );
+    }
+
     #[test]
     fn shortcut_window_targets_960x620_and_rejects_small_displays() {
         assert_eq!(

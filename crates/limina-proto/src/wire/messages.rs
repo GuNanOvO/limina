@@ -4,17 +4,19 @@ use crate::wire::cbor::ByteBuf;
 use crate::wire::registry::{
     MAX_NETWORK_MEMBERS, MAX_NETWORK_TOMBSTONES, MAX_OUTPUTS, MAX_TOPOLOGY_ALIGNMENTS,
     MAX_TOPOLOGY_EDGES, MAX_TOPOLOGY_NODES, MSG_CALIBRATION_CLOSE, MSG_CALIBRATION_DRAFT,
-    MSG_CALIBRATION_OPEN, MSG_CLIPBOARD_LEGACY, MSG_DIAG_PING, MSG_DIAG_PONG, MSG_IDENTIFY_SCREEN,
-    MSG_INPUT_APPLIED, MSG_INPUT_DISCRETE, MSG_INPUT_REJECTED, MSG_LEASE_ACK, MSG_LEASE_CLAIM,
-    MSG_LEASE_HANDOFF, MSG_LEASE_HANDOFF_REJECT, MSG_LEASE_HEARTBEAT, MSG_LEASE_POLICY,
-    MSG_LEASE_REJECT, MSG_LEASE_RELEASE, MSG_LEASE_RETURN, MSG_NETWORK_CLOSED,
-    MSG_NETWORK_MEMBER_LEFT, MSG_NETWORK_SNAPSHOT, MSG_OUTPUTS_ANNOUNCE, MSG_PRESENCE_UPDATE,
-    MSG_SESSION_HELLO, MSG_SESSION_REJECT, MSG_TOGGLE_EDGE_SUPPRESS, MSG_TOPOLOGY_ANNOUNCE,
+    MSG_CALIBRATION_OPEN, MSG_CLIPBOARD_ANNOUNCE, MSG_CLIPBOARD_REVOKE, MSG_DIAG_PING,
+    MSG_DIAG_PONG, MSG_IDENTIFY_SCREEN, MSG_INPUT_APPLIED, MSG_INPUT_DISCRETE, MSG_INPUT_REJECTED,
+    MSG_LEASE_ACK, MSG_LEASE_CLAIM, MSG_LEASE_HANDOFF, MSG_LEASE_HANDOFF_REJECT,
+    MSG_LEASE_HEARTBEAT, MSG_LEASE_POLICY, MSG_LEASE_REJECT, MSG_LEASE_RELEASE, MSG_LEASE_RETURN,
+    MSG_NETWORK_CLOSED, MSG_NETWORK_MEMBER_LEFT, MSG_NETWORK_SNAPSHOT, MSG_OUTPUTS_ANNOUNCE,
+    MSG_PRESENCE_UPDATE, MSG_SESSION_HELLO, MSG_SESSION_REJECT, MSG_TOGGLE_EDGE_SUPPRESS,
+    MSG_TOPOLOGY_ANNOUNCE,
 };
 use crate::wire::session::{SessionHello, SessionReject};
 use crate::wire::{WireReject, WireResult};
 use crate::{
-    ClipboardMessage, InputEvent, OutputAnnounce, PeerId, SeamKey, Side, TopologyAnnounce,
+    ClipboardAnnounce, ClipboardRevoke, InputEvent, OutputAnnounce, PeerId, SeamKey, Side,
+    TopologyAnnounce,
 };
 
 fn valid_along(along: u16) -> WireResult<()> {
@@ -535,21 +537,6 @@ impl DiagPong {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClipboardLegacy {
-    pub message: ClipboardMessage,
-}
-
-impl ClipboardLegacy {
-    pub fn validate(&self) -> WireResult<()> {
-        if self.message.validate() {
-            Ok(())
-        } else {
-            Err(WireReject::InvalidMessage("invalid clipboard payload"))
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireMessage {
     InputDiscrete(InputDiscrete),
@@ -579,7 +566,8 @@ pub enum WireMessage {
     CalibrationClose(CalibrationClose),
     DiagPing(DiagPing),
     DiagPong(DiagPong),
-    ClipboardLegacy(ClipboardLegacy),
+    ClipboardAnnounce(ClipboardAnnounce),
+    ClipboardRevoke(ClipboardRevoke),
 }
 
 impl WireMessage {
@@ -612,7 +600,8 @@ impl WireMessage {
             Self::CalibrationClose(_) => MSG_CALIBRATION_CLOSE,
             Self::DiagPing(_) => MSG_DIAG_PING,
             Self::DiagPong(_) => MSG_DIAG_PONG,
-            Self::ClipboardLegacy(_) => MSG_CLIPBOARD_LEGACY,
+            Self::ClipboardAnnounce(_) => MSG_CLIPBOARD_ANNOUNCE,
+            Self::ClipboardRevoke(_) => MSG_CLIPBOARD_REVOKE,
         }
     }
 
@@ -645,7 +634,20 @@ impl WireMessage {
             Self::CalibrationClose(message) => message.validate(),
             Self::DiagPing(message) => message.validate(),
             Self::DiagPong(message) => message.validate(),
-            Self::ClipboardLegacy(message) => message.validate(),
+            Self::ClipboardAnnounce(message) => {
+                if message.validate() {
+                    Ok(())
+                } else {
+                    Err(WireReject::InvalidMessage("invalid clipboard announcement"))
+                }
+            }
+            Self::ClipboardRevoke(message) => {
+                if message.validate() {
+                    Ok(())
+                } else {
+                    Err(WireReject::InvalidMessage("invalid clipboard revocation"))
+                }
+            }
         }
     }
 }

@@ -1,5 +1,9 @@
 use super::*;
 use crate::identity::write_private;
+use limina_proto::{
+    CLIPBOARD_AUTO_FILE_MIB_DEFAULT, CLIPBOARD_AUTO_FILE_MIB_MAX, CLIPBOARD_MAX_FILE_MIB_DEFAULT,
+    CLIPBOARD_MAX_FILE_MIB_LIMIT, CLIPBOARD_MAX_FILE_MIB_MIN, ClipboardMode,
+};
 use std::collections::BTreeMap;
 
 /// Trigger mode for the local emergency-focus gesture.
@@ -126,6 +130,16 @@ pub struct LocalSettings {
     /// Local/remote coexistence policy for an inbound remote lease.
     #[serde(default)]
     pub conflict_mode: ConflictMode,
+    /// Clipboard synchronization mode.
+    #[serde(default)]
+    pub clipboard_mode: ClipboardMode,
+    /// Automatic file/holder pull threshold in MiB; zero sends all files to
+    /// the explicit confirmation tier.
+    #[serde(default = "default_clipboard_auto_file_mib")]
+    pub clipboard_auto_file_mib: u32,
+    /// Maximum single-transfer file or folder size in MiB.
+    #[serde(default = "default_clipboard_max_file_mib")]
+    pub clipboard_max_file_mib: u32,
 }
 
 pub(crate) const SETTINGS_FILE: &str = "settings.toml";
@@ -230,6 +244,14 @@ fn default_watchdog_threshold() -> u32 {
     6
 }
 
+fn default_clipboard_auto_file_mib() -> u32 {
+    CLIPBOARD_AUTO_FILE_MIB_DEFAULT
+}
+
+fn default_clipboard_max_file_mib() -> u32 {
+    CLIPBOARD_MAX_FILE_MIB_DEFAULT
+}
+
 impl Default for LocalSettings {
     fn default() -> Self {
         Self {
@@ -258,6 +280,9 @@ impl Default for LocalSettings {
             conflict_cooldown_ms: 1500,
             conflict_pointer_preempts: false,
             conflict_mode: ConflictMode::LocalExclusive,
+            clipboard_mode: ClipboardMode::All,
+            clipboard_auto_file_mib: default_clipboard_auto_file_mib(),
+            clipboard_max_file_mib: default_clipboard_max_file_mib(),
         }
     }
 }
@@ -413,6 +438,23 @@ impl LocalSettings {
         if self.conflict_cooldown_ms > 10_000 {
             return Err(ConfigError::InvalidSettings(
                 "conflict_cooldown_ms must be <= 10000".to_owned(),
+            ));
+        }
+        if self.clipboard_auto_file_mib > CLIPBOARD_AUTO_FILE_MIB_MAX {
+            return Err(ConfigError::InvalidSettings(
+                "clipboard_auto_file_mib must be <= 256".to_owned(),
+            ));
+        }
+        if !(CLIPBOARD_MAX_FILE_MIB_MIN..=CLIPBOARD_MAX_FILE_MIB_LIMIT)
+            .contains(&self.clipboard_max_file_mib)
+        {
+            return Err(ConfigError::InvalidSettings(
+                "clipboard_max_file_mib must be 16..=16384".to_owned(),
+            ));
+        }
+        if self.clipboard_auto_file_mib > self.clipboard_max_file_mib {
+            return Err(ConfigError::InvalidSettings(
+                "clipboard_auto_file_mib must be <= clipboard_max_file_mib".to_owned(),
             ));
         }
         if self.blocked_shortcuts.len() > MAX_BLOCKED_SHORTCUTS {
