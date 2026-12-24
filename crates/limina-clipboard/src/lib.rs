@@ -13,6 +13,7 @@
     clippy::allow_attributes_without_reason
 )]
 
+pub mod cache;
 pub mod formats;
 pub mod fs_safe;
 pub mod ipc_client;

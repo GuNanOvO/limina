@@ -456,6 +456,91 @@ impl ClipboardClient {
         }
     }
 
+    /// Open a Lane 4 bulk fetch and consume its reply header. The returned
+    /// stream yields one manifest frame or a sequence of file-range chunks.
+    pub async fn open_lane4_fetch(
+        &self,
+        peer_id: PeerId,
+        offer_id: [u8; 16],
+        transfer_id: [u8; 16],
+        mode: lw::BulkFetchMode,
+        max_bytes: u64,
+    ) -> Result<Lane4Fetch, FetchError> {
+        let header = lw::BulkFetchHeader { offer_id, mode };
+        let meta = header
+            .encode_meta()
+            .map_err(|_| FetchError::Protocol("invalid bulk fetch header"))?;
+        let (mut read, _write) = self
+            .open_bulk(
+                transfer_id,
+                BulkStreamRole::FetchFromPeer {
+                    peer_id,
+                    offer_id,
+                    lane: 4,
+                    meta_cbor: meta,
+                },
+                max_bytes,
+            )
+            .await?;
+        let frame = tokio::time::timeout(BULK_IO_TIMEOUT, read_binary_reply_frame(&mut read))
+            .await
+            .map_err(|_| FetchError::Protocol("bulk fetch reply timed out"))??;
+        let (reply, rest) = lw::decode_bulk_reply(&frame, &header)
+            .map_err(|_| FetchError::Protocol("invalid bulk fetch reply"))?;
+        if !rest.is_empty() {
+            return Err(FetchError::Protocol("trailing bulk reply bytes"));
+        }
+        let total_bytes = match reply {
+            lw::BulkFetchReply::Rejected { code, detail } => {
+                return Err(FetchError::Rejected(format!("{code:?}: {detail}")));
+            }
+            lw::BulkFetchReply::Ok { total_bytes } => total_bytes,
+        };
+        match mode {
+            lw::BulkFetchMode::ManifestOnly => {
+                if total_bytes == 0 {
+                    return Err(FetchError::Protocol("empty manifest"));
+                }
+                if total_bytes > u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES) {
+                    return Err(FetchError::Protocol("manifest exceeds limit"));
+                }
+                if max_bytes != 0 && total_bytes > max_bytes {
+                    return Err(FetchError::Protocol("manifest exceeds requested limit"));
+                }
+            }
+            lw::BulkFetchMode::FileRange { start_offset, .. } => {
+                let remaining = total_bytes
+                    .checked_sub(start_offset)
+                    .ok_or(FetchError::Protocol("file size is below start offset"))?;
+                if max_bytes != 0 && remaining > max_bytes {
+                    return Err(FetchError::Protocol("file range exceeds requested limit"));
+                }
+            }
+        }
+        Ok(Lane4Fetch {
+            read,
+            header,
+            total_bytes,
+        })
+    }
+
+    /// Open the IPC side of an inbound Lane 4 serve response for a local file
+    /// offer. The caller writes the encoded reply frame followed by manifest
+    /// or chunk frames and flushes before closing.
+    pub async fn open_lane4_serve(
+        &self,
+        transfer_id: [u8; 16],
+        offer_id: [u8; 16],
+        max_bytes: u64,
+    ) -> io::Result<(ControlReadHalf, ControlWriteHalf)> {
+        self.open_bulk(
+            transfer_id,
+            BulkStreamRole::ServeOffer { offer_id },
+            max_bytes,
+        )
+        .await
+    }
+
     /// Serve one inbound Lane 3 request from an in-memory payload. The reply
     /// bytes are validated and encoded before touching the upgraded stream.
     pub async fn serve_lane3(
@@ -530,6 +615,130 @@ impl ClipboardClient {
             )),
         }
     }
+}
+
+/// Lane 4 response stream after the reply header has been validated.
+pub struct Lane4Fetch {
+    read: ControlReadHalf,
+    header: lw::BulkFetchHeader,
+    total_bytes: u64,
+}
+
+impl Lane4Fetch {
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    pub fn header(&self) -> lw::BulkFetchHeader {
+        self.header
+    }
+
+    async fn read_exact(&mut self, buffer: &mut [u8]) -> Result<(), FetchError> {
+        tokio::time::timeout(BULK_IO_TIMEOUT, self.read.read_exact(buffer))
+            .await
+            .map_err(|_| FetchError::Protocol("bulk stream read timed out"))??;
+        Ok(())
+    }
+
+    /// Decode the single manifest frame of a `ManifestOnly` stream.
+    pub async fn read_manifest(&mut self) -> Result<lw::BulkManifest, FetchError> {
+        if self.header.mode != lw::BulkFetchMode::ManifestOnly {
+            return Err(FetchError::Protocol("stream is not a manifest fetch"));
+        }
+        let mut head = [0u8; 9];
+        self.read_exact(&mut head).await?;
+        let flags = *head
+            .first()
+            .ok_or(FetchError::Protocol("missing manifest flags"))?;
+        if flags & !0x01 != 0 {
+            return Err(FetchError::Protocol("unknown manifest flags"));
+        }
+        let uncompressed_len = read_be_u32(&head, 1)?;
+        let payload_len = read_be_u32(&head, 5)?;
+        if uncompressed_len == 0
+            || uncompressed_len > lw::MAX_MANIFEST_UNCOMPRESSED_BYTES
+            || payload_len == 0
+            || payload_len > lw::MAX_MANIFEST_COMPRESSED_BYTES
+        {
+            return Err(FetchError::Protocol("manifest header out of range"));
+        }
+        if u64::from(uncompressed_len) != self.total_bytes {
+            return Err(FetchError::Protocol("manifest length mismatch"));
+        }
+        let payload_len = usize::try_from(payload_len)
+            .map_err(|_| FetchError::Protocol("manifest length overflow"))?;
+        let total_len = 9usize
+            .checked_add(payload_len)
+            .and_then(|value| value.checked_add(32))
+            .ok_or(FetchError::Protocol("manifest length overflow"))?;
+        let mut frame = vec![0u8; total_len];
+        let head_slot = frame
+            .get_mut(..9)
+            .ok_or(FetchError::Protocol("manifest frame overflow"))?;
+        head_slot.copy_from_slice(&head);
+        let body = frame
+            .get_mut(9..)
+            .ok_or(FetchError::Protocol("manifest frame overflow"))?;
+        self.read_exact(body).await?;
+        let (manifest, _) = lw::decode_manifest_only(&frame)
+            .map_err(|_| FetchError::Protocol("invalid manifest"))?;
+        if manifest.offer_id != self.header.offer_id {
+            return Err(FetchError::Protocol("manifest offer mismatch"));
+        }
+        Ok(manifest)
+    }
+
+    /// Decode the next file-range chunk. The final chunk carries the whole
+    /// file digest; callers must stop after receiving it.
+    pub async fn read_chunk(&mut self) -> Result<lw::FileRangeChunk, FetchError> {
+        if !matches!(self.header.mode, lw::BulkFetchMode::FileRange { .. }) {
+            return Err(FetchError::Protocol("stream is not a file range fetch"));
+        }
+        let mut head = [0u8; 9];
+        self.read_exact(&mut head).await?;
+        let payload_len = read_be_u32(&head, 0)?;
+        let flags = *head
+            .get(4)
+            .ok_or(FetchError::Protocol("missing chunk flags"))?;
+        if flags & !0x03 != 0 {
+            return Err(FetchError::Protocol("unknown chunk flags"));
+        }
+        let uncompressed_len = read_be_u32(&head, 5)?;
+        if payload_len > lw::MAX_FILE_CHUNK_BYTES || uncompressed_len > lw::MAX_FILE_CHUNK_BYTES {
+            return Err(FetchError::Protocol("chunk exceeds limit"));
+        }
+        let final_chunk = flags & 0x02 != 0;
+        let payload_len = usize::try_from(payload_len)
+            .map_err(|_| FetchError::Protocol("chunk length overflow"))?;
+        let total_len = 9usize
+            .checked_add(payload_len)
+            .and_then(|value| value.checked_add(if final_chunk { 32 } else { 0 }))
+            .ok_or(FetchError::Protocol("chunk length overflow"))?;
+        let mut frame = vec![0u8; total_len];
+        let head_slot = frame
+            .get_mut(..9)
+            .ok_or(FetchError::Protocol("chunk frame overflow"))?;
+        head_slot.copy_from_slice(&head);
+        let body = frame
+            .get_mut(9..)
+            .ok_or(FetchError::Protocol("chunk frame overflow"))?;
+        self.read_exact(body).await?;
+        lw::decode_file_range_chunk(&frame)
+            .map_err(|_| FetchError::Protocol("invalid file range chunk"))
+    }
+}
+
+fn read_be_u32(bytes: &[u8], offset: usize) -> Result<u32, FetchError> {
+    let end = offset
+        .checked_add(4)
+        .ok_or(FetchError::Protocol("integer offset overflow"))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or(FetchError::Protocol("truncated integer"))?;
+    let array: [u8; 4] = slice
+        .try_into()
+        .map_err(|_| FetchError::Protocol("truncated integer"))?;
+    Ok(u32::from_be_bytes(array))
 }
 
 async fn read_binary_reply_frame(read: &mut ControlReadHalf) -> Result<Vec<u8>, FetchError> {
@@ -663,6 +872,120 @@ mod tests {
         assert!(matches!(event, ClipboardEvent::Shutdown));
         server.await.expect("server");
         assert_eq!(ClipboardMode::All, ClipboardMode::All);
+    }
+
+    #[tokio::test]
+    async fn lane4_fetch_decodes_manifest_and_file_range_chunks() {
+        let mut daemon = fake_daemon().await;
+        let offer_id = [9u8; 16];
+        let manifest = lw::BulkManifest {
+            offer_id,
+            entries: vec![lw::BulkEntry {
+                rel_path: "a.txt".to_owned(),
+                entry_kind: lw::BulkEntryKind::File,
+                size: 5,
+                mtime_unix: 0,
+                executable: false,
+            }],
+            skipped_symlinks: 0,
+        };
+        let encoded_manifest = lw::encode_manifest_only(&manifest, false).expect("encode manifest");
+        let manifest_len = u64::from(encoded_manifest.uncompressed_len);
+        let manifest_bytes = encoded_manifest.bytes;
+        let chunk =
+            lw::FileRangeChunk::from_data(b"hello", true, Some(lw::blake3_digest(b"hello")), false)
+                .expect("chunk");
+        let chunk_bytes = lw::encode_file_range_chunk(&chunk).expect("encode chunk");
+        let server = tokio::spawn(async move {
+            let _command = accept_hello(&mut daemon.listener).await.expect("command");
+            let mut subscription = accept_hello(&mut daemon.listener)
+                .await
+                .expect("subscription");
+            assert!(matches!(
+                read_command(&mut subscription).await,
+                Some(Command::ClipboardSubscribe)
+            ));
+            subscription
+                .write_json_line(&Reply::ok("clipboard subscribed", None))
+                .await
+                .expect("subscribe ack");
+            for request in 0..2u8 {
+                let mut bulk = accept_hello(&mut daemon.listener)
+                    .await
+                    .expect("bulk hello");
+                let Command::OpenBulkStream {
+                    role:
+                        BulkStreamRole::FetchFromPeer {
+                            lane: 4, meta_cbor, ..
+                        },
+                    ..
+                } = read_command(&mut bulk).await.expect("open bulk")
+                else {
+                    panic!("unexpected command");
+                };
+                let header = lw::BulkFetchHeader::decode_meta(&meta_cbor).expect("header");
+                bulk.write_json_line(&Reply::ok("bulk stream ready", None))
+                    .await
+                    .expect("bulk ack");
+                let (mut read, mut write) = bulk.into_split();
+                let _ = &mut read;
+                if request == 0 {
+                    let reply = lw::encode_bulk_reply(
+                        &lw::BulkFetchReply::Ok {
+                            total_bytes: manifest_len,
+                        },
+                        &header,
+                    )
+                    .expect("manifest reply");
+                    write.write_all(&reply).await.expect("reply write");
+                    write
+                        .write_all(&manifest_bytes)
+                        .await
+                        .expect("manifest write");
+                } else {
+                    let reply =
+                        lw::encode_bulk_reply(&lw::BulkFetchReply::Ok { total_bytes: 5 }, &header)
+                            .expect("range reply");
+                    write.write_all(&reply).await.expect("reply write");
+                    write.write_all(&chunk_bytes).await.expect("chunk write");
+                }
+                write.flush().await.expect("flush");
+            }
+        });
+        let client = ClipboardClient::connect(&daemon.path, "test")
+            .await
+            .expect("connect");
+        let mut manifest_fetch = client
+            .open_lane4_fetch(
+                PeerId([6u8; 16]),
+                offer_id,
+                [1u8; 16],
+                lw::BulkFetchMode::ManifestOnly,
+                u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES),
+            )
+            .await
+            .expect("open manifest");
+        assert_eq!(
+            manifest_fetch.read_manifest().await.expect("manifest"),
+            manifest
+        );
+        let mut range_fetch = client
+            .open_lane4_fetch(
+                PeerId([6u8; 16]),
+                offer_id,
+                [2u8; 16],
+                lw::BulkFetchMode::FileRange {
+                    file_index: 0,
+                    start_offset: 0,
+                },
+                1024,
+            )
+            .await
+            .expect("open range");
+        let decoded = range_fetch.read_chunk().await.expect("chunk");
+        assert!(decoded.final_chunk);
+        assert_eq!(decoded.decoded_payload().expect("payload"), b"hello");
+        server.await.expect("server");
     }
 
     #[tokio::test]
