@@ -44,7 +44,7 @@ pub const CLIPBOARD_MAX_FORMATS: usize = 64;
 pub const CLIPBOARD_MAX_FORMAT_LEN: usize = 128;
 /// Maximum number of entries in a file offer summary.
 pub const CLIPBOARD_MAX_FILE_ENTRIES: u32 = 10_000;
-/// Maximum age of a file announcement eligible for automatic Tier 2 fetch.
+/// Maximum age of a file announcement eligible for automatic fetch.
 pub const CLIPBOARD_FILE_FRESHNESS_MS: u64 = 5 * 60 * 1000;
 
 /// Clipboard sharing mode. Default is fully enabled.

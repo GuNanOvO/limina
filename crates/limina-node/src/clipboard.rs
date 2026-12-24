@@ -288,6 +288,9 @@ impl ClipboardCoordinator {
         if !announce.validate() {
             return Err("invalid clipboard announcement");
         }
+        if announce.has_files() && !self.mode.allows_files() {
+            return Err("clipboard files are disabled");
+        }
         if announce.origin != self.local {
             return Err("announcement origin is not local");
         }
@@ -433,25 +436,25 @@ impl ClipboardCoordinator {
         if !revoke.validate() || revoke.origin != peer {
             return Err("invalid remote clipboard revocation");
         }
-        if let Some(current) = self.remote_announces.get(&peer)
-            && current.offer_id == revoke.offer_id
-        {
-            self.remote_announces.remove(&peer);
+        let Some(current) = self.remote_announces.get(&peer) else {
+            return Ok(());
+        };
+        if current.offer_id != revoke.offer_id {
+            return Ok(());
         }
+        self.remote_announces.remove(&peer);
         self.bulk
             .abort_peer_offer(peer, revoke.offer_id, CLOSE_POLICY_DENIED);
         if self
             .pending_offer
             .as_ref()
-            .is_some_and(|pending| pending.offer_id == revoke.offer_id)
+            .is_some_and(|pending| pending.peer_id == peer && pending.offer_id == revoke.offer_id)
         {
             self.pending_offer = None;
         }
-        if self
-            .transfer
-            .as_ref()
-            .is_some_and(|transfer| transfer.offer_id == revoke.offer_id)
-        {
+        if self.transfer.as_ref().is_some_and(|transfer| {
+            transfer.peer_id == peer && transfer.offer_id == revoke.offer_id
+        }) {
             self.transfer = None;
         }
         self.project_status();

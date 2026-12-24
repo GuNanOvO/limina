@@ -550,18 +550,17 @@ pub(super) async fn run_inner(
     #[cfg(not(windows))]
     let mode = ControlMode::new(false, false);
     #[cfg(windows)]
-    let mut portable_clipboard_worker =
-        if !args.service && !args.no_clipboard && !settings.clipboard_mode.is_off() {
-            match crate::windows_service::PortableClipboardWorker::spawn(&socket) {
-                Ok(worker) => Some(worker),
-                Err(err) => {
-                    tracing::warn!(%err, "portable clipboard worker unavailable");
-                    None
-                }
+    let mut portable_clipboard_worker = if !args.service && !args.no_clipboard {
+        match crate::windows_service::PortableClipboardWorker::spawn(&socket) {
+            Ok(worker) => Some(worker),
+            Err(err) => {
+                tracing::warn!(%err, "portable clipboard worker unavailable");
+                None
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
     tokio::spawn(serve_control(
         socket,
         mode,

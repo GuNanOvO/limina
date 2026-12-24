@@ -369,9 +369,29 @@ fn encode_hdrop(paths: &[PathBuf]) -> Option<Vec<u8>> {
 
 fn write_motw(paths: &[PathBuf]) {
     for path in paths {
-        let mut stream = path.clone().into_os_string();
+        write_motw_path(path);
+    }
+}
+
+fn write_motw_path(path: &std::path::Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+    if metadata.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                write_motw_path(&entry.path());
+            }
+        }
+        return;
+    }
+    if metadata.is_file() {
+        let mut stream = path.as_os_str().to_os_string();
         stream.push(":Zone.Identifier");
-        let _ = std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        let _ = std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n".as_slice());
     }
 }
 

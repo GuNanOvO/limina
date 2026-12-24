@@ -158,6 +158,7 @@ struct Worker {
     pending_offer: Option<PendingOffer>,
     accepted_offers: HashMap<[u8; 16], ClipboardAnnounce>,
     stale_pending_checked: bool,
+    cache_maintained: bool,
     in_flight: HashMap<[u8; 16], InFlightFetch>,
     latest_remote_seqs: HashMap<PeerId, u64>,
     local_generation: u64,
@@ -193,6 +194,7 @@ pub(super) async fn run(
         pending_offer: None,
         accepted_offers: HashMap::new(),
         stale_pending_checked: false,
+        cache_maintained: false,
         in_flight: HashMap::new(),
         latest_remote_seqs: HashMap::new(),
         local_generation: 0,
@@ -250,8 +252,14 @@ impl Worker {
     }
 
     fn cancel_all_fetches(&mut self) {
-        for (_, inflight) in self.in_flight.drain() {
+        let cache_root = cache::default_cache_root();
+        for (offer_id, inflight) in self.in_flight.drain() {
             inflight.handle.abort();
+            if inflight.tier == OfferTier::Files
+                && let Some(root) = cache_root.as_deref()
+            {
+                let _ = cache::remove_offer_parts_in(root, &offer_id);
+            }
         }
     }
 
@@ -283,6 +291,20 @@ impl Worker {
         self.enabled = status.clipboard_enabled && !status.clipboard_mode.is_off();
         self.auto_file_mib = status.clipboard_auto_file_mib;
         self.max_file_mib = status.clipboard_max_file_mib;
+        if !self.cache_maintained {
+            self.cache_maintained = true;
+            let _ = cache::startup_maintenance(self.max_file_mib);
+        }
+        if !self.mode.allows_files()
+            && self
+                .local
+                .as_ref()
+                .is_some_and(|local| local.announce.has_files())
+        {
+            self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                .await;
+            self.local = None;
+        }
         if let Some(peer) = parse_peer_id_hex(&status.local_peer_id) {
             self.local_peer = Some(peer);
         }
@@ -800,6 +822,11 @@ impl Worker {
                 for offer_id in stale {
                     if let Some(inflight) = self.in_flight.remove(&offer_id) {
                         inflight.handle.abort();
+                        if inflight.tier == OfferTier::Files
+                            && let Some(root) = cache::default_cache_root()
+                        {
+                            let _ = cache::remove_offer_parts_in(&root, &offer_id);
+                        }
                     }
                 }
                 self.pending_announces
@@ -807,18 +834,45 @@ impl Worker {
                 self.evaluate_pending().await;
             }
             ClipboardEvent::RemoteRevoke { revoke } => {
-                if self
-                    .pending_offer
-                    .as_ref()
-                    .is_some_and(|pending| pending.announce.offer_id == revoke.offer_id)
-                {
+                let mut matched = false;
+                if self.pending_offer.as_ref().is_some_and(|pending| {
+                    pending.announce.origin == revoke.origin
+                        && pending.announce.offer_id == revoke.offer_id
+                }) {
                     self.pending_offer = None;
+                    matched = true;
                 }
-                self.accepted_offers.remove(&revoke.offer_id);
-                self.pending_announces.remove(&revoke.origin);
-                self.latest_remote_seqs.remove(&revoke.origin);
-                if let Some(inflight) = self.in_flight.remove(&revoke.offer_id) {
-                    inflight.handle.abort();
+                if self
+                    .accepted_offers
+                    .get(&revoke.offer_id)
+                    .is_some_and(|announce| announce.origin == revoke.origin)
+                {
+                    self.accepted_offers.remove(&revoke.offer_id);
+                    matched = true;
+                }
+                if self
+                    .pending_announces
+                    .get(&revoke.origin)
+                    .is_some_and(|(_, announce)| announce.offer_id == revoke.offer_id)
+                {
+                    self.pending_announces.remove(&revoke.origin);
+                    matched = true;
+                }
+                if self
+                    .in_flight
+                    .get(&revoke.offer_id)
+                    .is_some_and(|inflight| inflight.origin == revoke.origin)
+                {
+                    if let Some(inflight) = self.in_flight.remove(&revoke.offer_id) {
+                        inflight.handle.abort();
+                    }
+                    matched = true;
+                }
+                if matched {
+                    self.latest_remote_seqs.remove(&revoke.origin);
+                    if let Some(root) = cache::default_cache_root() {
+                        let _ = cache::remove_offer_parts_in(&root, &revoke.offer_id);
+                    }
                 }
             }
             ClipboardEvent::BulkServeRequest {
@@ -847,9 +901,10 @@ impl Worker {
         };
         let snapshot = self.local.clone();
         let enabled = self.enabled && !self.mode.is_off();
+        let allow_files = self.mode.allows_files();
         if lane == 4 {
             tokio::spawn(async move {
-                let Some(local) = enabled
+                let Some(local) = (enabled && allow_files)
                     .then_some(snapshot.as_ref())
                     .flatten()
                     .and_then(|local| local.files.as_ref())
@@ -915,12 +970,17 @@ impl Worker {
             return;
         };
         let connected_peers = status.peers.iter().filter(|peer| peer.connected).count();
+        let max_file_bytes = u64::from(self.max_file_mib).saturating_mul(1024 * 1024);
         let candidates: Vec<ClipboardAnnounce> = self
             .pending_announces
             .values()
             .map(|(_, announce)| announce.clone())
             .collect();
         for announce in candidates {
+            if announce.has_files() && announce.total_bytes > max_file_bytes {
+                self.pending_announces.remove(&announce.origin);
+                continue;
+            }
             let context = OfferContext {
                 now: Instant::now(),
                 status: &status,
@@ -984,7 +1044,7 @@ impl Worker {
     }
 
     async fn on_local_files(&mut self, paths: Vec<PathBuf>) {
-        if !self.enabled {
+        if !self.enabled || !self.mode.allows_files() {
             return;
         }
         let Some(origin) = self.local_peer else {
@@ -1114,6 +1174,13 @@ impl Worker {
         self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
             .await;
         if done.tier == OfferTier::Files {
+            if let Some(root) = cache::default_cache_root() {
+                let _ = cache::enforce_quota(
+                    &root,
+                    cache::cache_quota_bytes(self.max_file_mib),
+                    Some(&done.announce.offer_id),
+                );
+            }
             let body = done
                 .announce
                 .file_summary
