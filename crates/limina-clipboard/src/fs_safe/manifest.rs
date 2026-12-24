@@ -104,7 +104,7 @@ pub fn file_identity(metadata: &fs::Metadata, path: &Path) -> Option<FileIdentit
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let file = options.open(path).ok()?;
         let opened = file.metadata().ok()?;
-        if !metadata.is_file() || !opened.is_file() {
+        if !metadata.is_file() || !opened.is_file() || is_link_or_reparse(&opened) {
             return None;
         }
         file_identity_from_file(&file)
@@ -344,22 +344,40 @@ impl ScanState {
     fn push_file(
         &mut self,
         rel_path: String,
-        metadata: &fs::Metadata,
+        _metadata: &fs::Metadata,
         source: &Path,
     ) -> Result<(), ScanError> {
+        #[cfg(windows)]
+        let (metadata, identity) = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            let mut options = fs::OpenOptions::new();
+            options
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            let file = options.open(source)?;
+            let opened = file.metadata()?;
+            if !opened.is_file() || is_link_or_reparse(&opened) {
+                return Err(ScanError::UnsafePath);
+            }
+            let identity = file_identity_from_file(&file).ok_or(ScanError::UnsafePath)?;
+            (opened, Some(identity))
+        };
+        #[cfg(not(windows))]
+        let (metadata, identity) = (_metadata.clone(), file_identity(_metadata, source));
         let entry = BulkEntry {
             rel_path,
             entry_kind: BulkEntryKind::File,
             size: metadata.len(),
-            mtime_unix: mtime_unix(metadata),
-            executable: is_executable(metadata),
+            mtime_unix: mtime_unix(&metadata),
+            executable: is_executable(&metadata),
         };
         self.add_entry(
             ScannedEntry {
                 entry,
                 source: Some(ScannedSource {
                     path: source.to_path_buf(),
-                    identity: file_identity(metadata, source),
+                    identity,
                 }),
             },
             true,
@@ -398,6 +416,9 @@ impl ScanState {
         }
         let mut children = Vec::new();
         for entry in fs::read_dir(path)? {
+            if children.len() >= MAX_MANIFEST_ENTRIES {
+                return Err(ScanError::TooManyEntries);
+            }
             children.push(entry?);
         }
         children.sort_by_key(|entry| entry.file_name());
@@ -473,6 +494,9 @@ impl ScanState {
             if bytes == b"." || bytes == b".." {
                 continue;
             }
+            if names.len() >= MAX_MANIFEST_ENTRIES {
+                return Err(ScanError::TooManyEntries);
+            }
             names.push(OsString::from(std::ffi::OsStr::from_bytes(bytes)));
         }
         names.sort();
@@ -490,17 +514,33 @@ impl ScanState {
             if rel.len() > MAX_PATH_BYTES {
                 return Err(ScanError::UnsafePath);
             }
-            let child = match rustix::fs::openat(
-                dir_file,
-                &name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            ) {
+            use rustix::fs::AtFlags;
+            let stat = match rustix::fs::statat(dir_file, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(err) if err == rustix::io::Errno::NOENT => continue,
+                Err(err) => return Err(ScanError::Io(io::Error::from(err))),
+            };
+            let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+            if file_type.is_symlink() {
+                self.skipped_symlinks = self.skipped_symlinks.saturating_add(1);
+                continue;
+            }
+            if !file_type.is_dir() && !file_type.is_file() {
+                continue;
+            }
+            let flags = if file_type.is_dir() {
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+            } else {
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+            };
+            let child = match rustix::fs::openat(dir_file, &name, flags, rustix::fs::Mode::empty())
+            {
                 Ok(fd) => fs::File::from(fd),
                 Err(err) if err == rustix::io::Errno::LOOP => {
                     self.skipped_symlinks = self.skipped_symlinks.saturating_add(1);
                     continue;
                 }
+                Err(err) if err == rustix::io::Errno::NOENT => continue,
                 Err(err) => return Err(ScanError::Io(io::Error::from(err))),
             };
             let metadata = child.metadata()?;
@@ -540,21 +580,67 @@ pub fn scan_roots(roots: &[PathBuf], max_total_bytes: u64) -> Result<ScannedOffe
         }
         #[cfg(unix)]
         {
-            let opened = match rustix::fs::open(
-                root,
+            let parent = root
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let parent_fd = match rustix::fs::open(
+                parent,
                 rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::DIRECTORY
                     | rustix::fs::OFlags::CLOEXEC,
                 rustix::fs::Mode::empty(),
             ) {
-                Ok(fd) => fs::File::from(fd),
+                Ok(fd) => fd,
                 Err(err) if err == rustix::io::Errno::NOENT || err == rustix::io::Errno::LOOP => {
                     state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
                     continue;
                 }
                 Err(err) => return Err(ScanError::Io(io::Error::from(err))),
             };
+            let stat = match rustix::fs::statat(
+                &parent_fd,
+                file_name,
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(stat) => stat,
+                Err(err) if err == rustix::io::Errno::NOENT || err == rustix::io::Errno::LOOP => {
+                    state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
+                    continue;
+                }
+                Err(err) => return Err(ScanError::Io(io::Error::from(err))),
+            };
+            let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+            if file_type.is_symlink() {
+                state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
+                continue;
+            }
+            if !file_type.is_dir() && !file_type.is_file() {
+                state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
+                continue;
+            }
+            let flags = if file_type.is_dir() {
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC
+            } else {
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC
+            };
+            let opened =
+                match rustix::fs::openat(&parent_fd, file_name, flags, rustix::fs::Mode::empty()) {
+                    Ok(fd) => fs::File::from(fd),
+                    Err(err)
+                        if err == rustix::io::Errno::NOENT || err == rustix::io::Errno::LOOP =>
+                    {
+                        state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
+                        continue;
+                    }
+                    Err(err) => return Err(ScanError::Io(io::Error::from(err))),
+                };
             let metadata = opened.metadata()?;
             if is_link_or_reparse(&metadata) {
                 state.skipped_symlinks = state.skipped_symlinks.saturating_add(1);
@@ -610,6 +696,31 @@ mod tests {
         fs::create_dir_all(root.join("bundle/sub")).expect("mkdir sub");
         fs::write(root.join("bundle/a.txt"), b"hello").expect("write a");
         fs::write(root.join("bundle/sub/deep.bin"), [0u8; 10]).expect("write deep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_skips_sockets_and_symlink_roots_with_trailing_slash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bundle = dir.path().join("bundle");
+        fs::create_dir(&bundle).expect("bundle");
+        fs::write(bundle.join("file.txt"), b"data").expect("file");
+        std::os::unix::net::UnixListener::bind(bundle.join("sock")).expect("socket");
+        let scanned = scan_roots(std::slice::from_ref(&bundle), 1024).expect("scan");
+        let paths: Vec<&str> = scanned
+            .entries
+            .iter()
+            .map(|entry| entry.entry.rel_path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["bundle", "bundle/file.txt"]);
+
+        let link = dir.path().join("link");
+        symlink(&bundle, &link).expect("symlink");
+        let trailing = PathBuf::from(format!("{}/", link.display()));
+        assert!(matches!(
+            scan_roots(&[trailing], 1024),
+            Err(ScanError::NoUsableRoots)
+        ));
     }
 
     #[test]

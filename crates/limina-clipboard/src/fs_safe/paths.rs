@@ -137,13 +137,11 @@ pub fn is_windows_reserved_device(component: &str) -> bool {
 }
 
 fn is_reserved_device_suffix(suffix: &str) -> bool {
-    !suffix.is_empty()
-        && suffix.chars().all(|character| {
-            matches!(
-                character,
-                '1'..='9' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹'
-            )
-        })
+    let mut characters = suffix.chars();
+    let Some(character) = characters.next() else {
+        return false;
+    };
+    characters.next().is_none() && matches!(character, '1'..='9' | '¹' | '²' | '³')
 }
 
 /// Case-fold collision guard for a batch of relative paths. Comparing the
@@ -214,7 +212,7 @@ mod tests {
             ("CLOCK$", PathError::ReservedDevice),
             ("CONFIG$", PathError::ReservedDevice),
             ("COM¹.txt", PathError::ReservedDevice),
-            ("lpt⁹", PathError::ReservedDevice),
+            ("lpt³", PathError::ReservedDevice),
             ("a<b", PathError::IllegalChar),
             ("a>b", PathError::IllegalChar),
             ("a:b", PathError::IllegalChar),
@@ -232,6 +230,8 @@ mod tests {
         }
         assert!(validate_relative_path("photos/2026/图像 1.png").is_ok());
         assert!(validate_relative_path("COM0.txt").is_ok());
+        assert!(validate_relative_path("COM10.txt").is_ok());
+        assert!(validate_relative_path("lpt12").is_ok());
         assert!(validate_relative_path("console.txt").is_ok());
     }
 

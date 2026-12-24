@@ -116,14 +116,31 @@ impl TraversalGuard {
     }
 }
 
+fn open_receive_root(root: &Path) -> Result<OwnedFd, OpenError> {
+    let Some(name) = root.file_name() else {
+        return Err(OpenError::Path(PathError::Empty));
+    };
+    let parent = root
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_fd = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(openat(
+        &parent_fd,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
 /// Open (creating with mode `0700`) a receive directory below `root`,
 /// walking every component with `O_DIRECTORY | O_NOFOLLOW`.
 fn open_receive_parent(root: &Path, parents: &[&str]) -> Result<OwnedFd, OpenError> {
-    let mut dir = open(
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
+    let mut dir = open_receive_root(root)?;
     for component in parents {
         let child = match openat(
             &dir,
@@ -305,15 +322,20 @@ pub fn rename_between(
             AtFlags::empty(),
         )?;
         if let Err(err) = verify_regular_destination(&to_parent, to_last, source_dev, source_ino) {
-            let _ = unlinkat(&to_parent, to_last, AtFlags::empty());
             return Err(err);
         }
         if let Err(err) = unlinkat(&from_parent, from_last, AtFlags::empty()) {
-            let _ = unlinkat(&to_parent, to_last, AtFlags::empty());
+            remove_destination_entry(&to_parent, to_last);
             return Err(err.into());
         }
     }
     Ok(())
+}
+
+fn remove_destination_entry(parent: &OwnedFd, name: &str) {
+    if unlinkat(parent, name, AtFlags::empty()).is_err() {
+        let _ = unlinkat(parent, name, AtFlags::REMOVEDIR);
+    }
 }
 
 fn verify_regular_destination(
@@ -322,12 +344,18 @@ fn verify_regular_destination(
     expected_dev: u64,
     expected_ino: u64,
 ) -> Result<(), OpenError> {
-    let opened = openat(
+    let opened = match openat(
         parent,
         name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    )?;
+    ) {
+        Ok(opened) => opened,
+        Err(err) => {
+            remove_destination_entry(parent, name);
+            return Err(err.into());
+        }
+    };
     let stat = fstat(&opened)?;
     if FileType::from_raw_mode(stat.st_mode).is_file()
         && stat.st_dev == expected_dev
@@ -336,7 +364,7 @@ fn verify_regular_destination(
         Ok(())
     } else {
         drop(opened);
-        let _ = unlinkat(parent, name, AtFlags::empty());
+        remove_destination_entry(parent, name);
         Err(OpenError::NotRegular)
     }
 }
@@ -345,11 +373,7 @@ fn verify_regular_destination(
 /// treated as already removed.
 pub fn remove_receive_file(root: &Path, relative_path: &str) -> Result<(), OpenError> {
     let (last, parents) = split_receive_path(relative_path)?;
-    let mut dir = open(
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
+    let mut dir = open_receive_root(root)?;
     for component in &parents {
         dir = openat(
             &dir,
