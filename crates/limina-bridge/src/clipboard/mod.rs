@@ -298,11 +298,15 @@ impl Worker {
 
     fn cancel_non_inline(&mut self) {
         let mut keep = Vec::new();
+        let cache_root = cache::default_cache_root();
         for (offer_id, inflight) in self.in_flight.drain() {
             if inflight.tier == OfferTier::Inline {
                 keep.push((offer_id, inflight));
             } else {
                 inflight.handle.abort();
+                if let Some(root) = cache_root.as_deref() {
+                    let _ = cache::remove_offer_parts_in(root, &offer_id);
+                }
             }
         }
         for (offer_id, inflight) in keep {
@@ -348,6 +352,9 @@ impl Worker {
             self.local = None;
             self.cancel_all_fetches();
             self.pending_announces.clear();
+            if let Some(root) = cache::default_cache_root() {
+                let _ = cache::remove_all_parts_in(&root);
+            }
         }
         self.evaluate_pending().await;
     }
@@ -703,6 +710,9 @@ impl Worker {
                 self.latest_remote_seqs.remove(&revoke.origin);
                 if let Some(inflight) = self.in_flight.remove(&revoke.offer_id) {
                     inflight.handle.abort();
+                }
+                if let Some(root) = cache::default_cache_root() {
+                    let _ = cache::remove_offer_parts_in(&root, &revoke.offer_id);
                 }
             }
             ClipboardEvent::BulkServeRequest {
