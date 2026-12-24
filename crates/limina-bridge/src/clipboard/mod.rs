@@ -208,6 +208,7 @@ struct Worker {
     latest_remote_seqs: HashMap<PeerId, u64>,
     local_generation: u64,
     backend_enabled: bool,
+    last_connect_error: Option<String>,
 }
 
 async fn run_worker(
@@ -237,6 +238,7 @@ async fn run_worker(
         latest_remote_seqs: HashMap::new(),
         local_generation: 0,
         backend_enabled: false,
+        last_connect_error: None,
     };
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -309,6 +311,16 @@ impl Worker {
         if let Some(peer) = parse_peer_id_hex(&status.local_peer_id) {
             self.local_peer = Some(peer);
         }
+        let connected_ids: std::collections::HashSet<PeerId> = status
+            .peers
+            .iter()
+            .filter(|peer| peer.connected)
+            .filter_map(|peer| parse_peer_id_hex(&peer.peer_id))
+            .collect();
+        self.latest_remote_seqs
+            .retain(|peer, _| connected_ids.contains(peer));
+        self.pending_announces
+            .retain(|peer, _| connected_ids.contains(peer));
         self.status = Some(status);
         if self.backend_enabled != self.enabled {
             self.backend_enabled = self.enabled;
@@ -358,9 +370,28 @@ impl Worker {
             Ok::<_, String>((client, initial, status_rx))
         })
         .await;
-        let Ok(Ok((client, initial, status_rx))) = result else {
-            return;
+        let result = match result {
+            Ok(Ok(value)) => {
+                self.last_connect_error = None;
+                value
+            }
+            Ok(Err(err)) => {
+                if self.last_connect_error.as_deref() != Some(err.as_str()) {
+                    eprintln!("limina-bridge: clipboard control connect failed: {err}");
+                    self.last_connect_error = Some(err);
+                }
+                return;
+            }
+            Err(_) => {
+                let err = "control connect timed out".to_owned();
+                if self.last_connect_error.as_deref() != Some(err.as_str()) {
+                    eprintln!("limina-bridge: clipboard {err}");
+                    self.last_connect_error = Some(err);
+                }
+                return;
+            }
         };
+        let (client, initial, status_rx) = result;
         let clipboard_rx = client.subscribe();
         let clipboard_task = {
             let tx = self.main_tx.clone();
@@ -411,14 +442,16 @@ impl Worker {
     }
 
     async fn on_backend_input(&mut self, input: BackendInput) {
-        self.local_generation = self.local_generation.wrapping_add(1);
-        self.cancel_all_fetches();
         match input {
-            BackendInput::Sensitive => self.on_local_sensitive().await,
+            BackendInput::Sensitive => {
+                self.local_generation = self.local_generation.wrapping_add(1);
+                self.cancel_all_fetches();
+                self.on_local_sensitive().await;
+            }
             BackendInput::Ignored => {
                 self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
                     .await;
-                self.guard.clear_active();
+                self.guard.demote_active(Instant::now());
             }
             BackendInput::Local(capture) => self.on_local_capture(capture).await,
         }
@@ -502,43 +535,49 @@ impl Worker {
                     .await;
                 return;
             };
-            let Ok(html) = normalize_html_bytes(&html_raw) else {
-                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
-                    .await;
-                return;
-            };
             let Ok(plain) = normalize_plain_bytes(&plain_raw) else {
                 self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
                     .await;
                 return;
             };
-            if html.is_empty()
-                || plain.is_empty()
-                || html.len().saturating_add(plain.len()) > CLIPBOARD_TEXT_MAX_BYTES
-            {
-                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
-                    .await;
-                return;
-            }
-            let (Ok(html_str), Ok(plain_str)) =
-                (std::str::from_utf8(&html), std::str::from_utf8(&plain))
-            else {
+            let Ok(plain_str) = std::str::from_utf8(&plain) else {
                 self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
                     .await;
                 return;
             };
-            let fp = ContentFingerprints::rich_text(html_str, plain_str);
-            let hash = rich_content_hash(&html, &plain);
-            let len = (html.len() + plain.len()) as u64;
-            (
-                ClipboardKind::RichText,
-                hash,
-                len,
-                fp,
-                Some(Zeroizing::new(plain)),
-                Some(Zeroizing::new(html)),
-                None,
-            )
+            let html = normalize_html_bytes(&html_raw).ok().filter(|bytes| {
+                !bytes.is_empty()
+                    && bytes.len().saturating_add(plain.len()) <= CLIPBOARD_TEXT_MAX_BYTES
+            });
+            if let Some(html) = html
+                && let Ok(html_str) = std::str::from_utf8(&html)
+            {
+                let fp = ContentFingerprints::rich_text(html_str, plain_str);
+                let hash = rich_content_hash(&html, &plain);
+                let len = (html.len() + plain.len()) as u64;
+                (
+                    ClipboardKind::RichText,
+                    hash,
+                    len,
+                    fp,
+                    Some(Zeroizing::new(plain)),
+                    Some(Zeroizing::new(html)),
+                    None,
+                )
+            } else {
+                let fp = ContentFingerprints::text(plain_str);
+                let hash = representation_hash(&plain);
+                let len = plain.len() as u64;
+                (
+                    ClipboardKind::Text,
+                    hash,
+                    len,
+                    fp,
+                    Some(Zeroizing::new(plain)),
+                    None,
+                    None,
+                )
+            }
         } else if let Some(plain_raw) = capture_plain.take() {
             let Ok(plain) = normalize_plain_bytes(&plain_raw) else {
                 self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
@@ -571,6 +610,8 @@ impl Worker {
         if !self.guard.observe_local(built.3, now) {
             return;
         }
+        self.local_generation = self.local_generation.wrapping_add(1);
+        self.cancel_all_fetches();
         let Ok(offer_id) = new_offer_id() else {
             return;
         };
@@ -795,8 +836,12 @@ impl Worker {
         {
             return;
         }
-        let Ok(data) = done.result else {
-            return;
+        let data = match done.result {
+            Ok(data) => data,
+            Err(err) => {
+                eprintln!("limina-bridge: remote clipboard fetch failed: {err}");
+                return;
+            }
         };
         if done.tier != OfferTier::Inline && !self.status.as_ref().is_some_and(local_holds_focus) {
             return;

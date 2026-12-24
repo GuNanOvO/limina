@@ -691,23 +691,22 @@ fn capture_selection() -> Option<BackendInput> {
             }
         }
         ClipboardClassification::RichText => {
-            let Some((_, html_atom)) = find_target(&targets, &[TEXT_HTML_MIME, "text/html"]) else {
-                return Some(BackendInput::Ignored);
-            };
             let Some((_, plain_atom)) =
                 find_target(&targets, &[TEXT_PLAIN_MIME, "UTF8_STRING", "text/plain"])
             else {
                 return Some(BackendInput::Ignored);
             };
-            let html = read_target(&connection, &atoms, window, html_atom, MAX_TEXT_READ);
-            let plain = read_target(&connection, &atoms, window, plain_atom, MAX_TEXT_READ);
-            match (html, plain) {
-                (Ok(html), Ok(plain)) => BackendInput::Local(LocalCapture {
-                    html: Some(html),
+            let html =
+                find_target(&targets, &[TEXT_HTML_MIME, "text/html"]).and_then(|(_, atom)| {
+                    read_target(&connection, &atoms, window, atom, MAX_TEXT_READ).ok()
+                });
+            match read_target(&connection, &atoms, window, plain_atom, MAX_TEXT_READ) {
+                Ok(plain) => BackendInput::Local(LocalCapture {
+                    html,
                     plain: Some(plain),
                     image: None,
                 }),
-                _ => BackendInput::Ignored,
+                Err(_) => BackendInput::Ignored,
             }
         }
         ClipboardClassification::Text => {
@@ -738,6 +737,15 @@ fn find_target(targets: &[(String, Atom)], preferred: &[&str]) -> Option<(String
         if let Some((name, atom)) = targets
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+        {
+            return Some((name.clone(), *atom));
+        }
+    }
+    for wanted in preferred {
+        let wanted_base = super::base_mime(wanted);
+        if let Some((name, atom)) = targets
+            .iter()
+            .find(|(name, _)| super::base_mime(name) == wanted_base)
         {
             return Some((name.clone(), *atom));
         }

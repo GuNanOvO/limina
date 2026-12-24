@@ -189,6 +189,7 @@ struct WaylandState {
     offers: HashMap<wayland_client::backend::ObjectId, (OfferHandle, Vec<String>)>,
     offer_order: VecDeque<wayland_client::backend::ObjectId>,
     pending_local: Option<PendingLocal>,
+    pending_clear: Option<Instant>,
     capture_offer: Option<OfferHandle>,
     generation: u64,
     remote: Option<RemoteSource>,
@@ -247,6 +248,7 @@ pub(super) fn run(
         offers: HashMap::new(),
         offer_order: VecDeque::new(),
         pending_local: None,
+        pending_clear: None,
         capture_offer: None,
         generation: 0,
         remote: None,
@@ -289,6 +291,11 @@ impl WaylandState {
     }
 
     fn tick(&mut self, now: Instant) {
+        if self.pending_clear.is_some_and(|deadline| now >= deadline) {
+            self.pending_clear = None;
+            self.drop_remote_source();
+            let _ = self.input_tx.blocking_send(BackendInput::Ignored);
+        }
         if self
             .pending_local
             .as_ref()
@@ -363,10 +370,10 @@ impl WaylandState {
             }
             self.generation = self.generation.saturating_add(1);
             self.cancel_pending();
-            self.drop_remote_source();
-            let _ = self.input_tx.blocking_send(BackendInput::Ignored);
+            self.pending_clear = Some(Instant::now() + DEBOUNCE);
             return;
         };
+        self.pending_clear = None;
         let id = event_offer.id();
         let mimes = self
             .offers
@@ -423,6 +430,7 @@ impl WaylandState {
     }
 
     fn cancel_pending(&mut self) {
+        self.pending_clear = None;
         if let Some(pending) = self.pending_local.take() {
             pending.offer.destroy();
         }
@@ -563,6 +571,7 @@ impl WaylandState {
                     (Some(html), Some(plain)) => {
                         vec![(html, MAX_TEXT_READ), (plain, MAX_TEXT_READ)]
                     }
+                    (None, Some(plain)) => vec![(plain, MAX_TEXT_READ)],
                     _ => {
                         pending.offer.destroy();
                         let _ = self.input_tx.blocking_send(BackendInput::Ignored);
@@ -634,13 +643,17 @@ fn read_capture(streams: &[(String, usize, UnixStream)]) -> Option<BackendInput>
     let mut plain = None;
     let mut image = None;
     for (mime, limit, stream) in streams {
-        let bytes = read_pipe(stream, *limit).ok()?;
-        let base = mime
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+        let base = super::base_mime(mime);
+        let bytes = match read_pipe(stream, *limit) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("limina-bridge: clipboard read failed for {mime}: {err}");
+                if base == "text/html" {
+                    continue;
+                }
+                return None;
+            }
+        };
         if base == "image/png"
             || base == "image/webp"
             || base == "image/jpeg"
@@ -660,10 +673,10 @@ fn read_capture(streams: &[(String, usize, UnixStream)]) -> Option<BackendInput>
     }
 }
 
-fn read_pipe(stream: &UnixStream, limit: usize) -> Result<Vec<u8>, ()> {
+fn read_pipe(stream: &UnixStream, limit: usize) -> Result<Vec<u8>, &'static str> {
     stream
         .set_read_timeout(Some(PIPE_READ_TIMEOUT))
-        .map_err(|_| ())?;
+        .map_err(|_| "failed to set read timeout")?;
     let mut out = Vec::new();
     let mut buffer = vec![0u8; 32 * 1024];
     loop {
@@ -671,17 +684,25 @@ fn read_pipe(stream: &UnixStream, limit: usize) -> Result<Vec<u8>, ()> {
             Ok(0) => break,
             Ok(count) => {
                 if out.len().saturating_add(count) > limit {
-                    return Err(());
+                    return Err("payload exceeds read limit");
                 }
-                let chunk = buffer.get(..count).ok_or(())?;
+                let chunk = buffer.get(..count).ok_or("invalid read count")?;
                 out.extend_from_slice(chunk);
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err("pipe read timed out");
+            }
+            Err(_) => return Err("pipe read I/O error"),
         }
     }
     if out.is_empty() {
-        return Err(());
+        return Err("empty payload");
     }
     Ok(out)
 }
@@ -689,6 +710,15 @@ fn read_pipe(stream: &UnixStream, limit: usize) -> Result<Vec<u8>, ()> {
 fn find_mime(mimes: &[String], preferred: &[&str]) -> Option<String> {
     for wanted in preferred {
         if let Some(found) = mimes.iter().find(|mime| mime.eq_ignore_ascii_case(wanted)) {
+            return Some(found.clone());
+        }
+    }
+    for wanted in preferred {
+        let wanted_base = super::base_mime(wanted);
+        if let Some(found) = mimes
+            .iter()
+            .find(|mime| super::base_mime(mime) == wanted_base)
+        {
             return Some(found.clone());
         }
     }
@@ -908,5 +938,27 @@ impl WaylandState {
             self.remote = None;
             self.self_echo_until = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_mime;
+    use limina_proto::{TEXT_HTML_MIME, TEXT_PLAIN_MIME};
+
+    #[test]
+    fn find_mime_matches_parameterized_html_and_text_with_spaces() {
+        let mimes = vec![
+            "text/html; charset=utf-8".to_owned(),
+            "text/plain; charset=utf-8".to_owned(),
+        ];
+        assert_eq!(
+            find_mime(&mimes, &[TEXT_HTML_MIME, "text/html"]).as_deref(),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            find_mime(&mimes, &[TEXT_PLAIN_MIME, "UTF8_STRING", "text/plain"]).as_deref(),
+            Some("text/plain; charset=utf-8")
+        );
     }
 }
