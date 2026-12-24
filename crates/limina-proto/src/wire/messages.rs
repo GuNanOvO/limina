@@ -59,6 +59,11 @@ impl InputDiscrete {
                 "input discrete sequence must be non-zero",
             ));
         }
+        if self.events.len() > 512 {
+            return Err(WireReject::InvalidMessage(
+                "input discrete event batch exceeds 512 events",
+            ));
+        }
         Ok(())
     }
 }

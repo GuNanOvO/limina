@@ -413,6 +413,21 @@ impl FileRangeChunk {
         Ok(())
     }
 
+    fn validate_compression_header(&self) -> WireResult<()> {
+        if !self.compressed {
+            return Ok(());
+        }
+        let declared = compressed_block_uncompressed_len(&self.payload)?;
+        let expected = usize::try_from(self.uncompressed_len)
+            .map_err(|_| WireReject::InvalidCompression("chunk length overflow"))?;
+        if declared != expected {
+            return Err(WireReject::InvalidCompression(
+                "chunk decompressed length mismatch",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn decoded_payload(&self) -> WireResult<Vec<u8>> {
         self.validate()?;
         let expected = usize::try_from(self.uncompressed_len)
@@ -438,9 +453,61 @@ impl FileRangeChunk {
     }
 }
 
+fn compressed_block_uncompressed_len(input: &[u8]) -> WireResult<usize> {
+    let invalid = || WireReject::InvalidCompression("chunk LZ4 block invalid");
+    let mut pos = 0usize;
+    let mut produced = 0usize;
+    loop {
+        let token = usize::from(*input.get(pos).ok_or_else(invalid)?);
+        pos = pos.checked_add(1).ok_or_else(invalid)?;
+        let mut literal_len = token >> 4;
+        if literal_len == 15 {
+            loop {
+                let extra = usize::from(*input.get(pos).ok_or_else(invalid)?);
+                pos = pos.checked_add(1).ok_or_else(invalid)?;
+                literal_len = literal_len.checked_add(extra).ok_or_else(invalid)?;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        let literal_end = pos.checked_add(literal_len).ok_or_else(invalid)?;
+        if literal_end > input.len() {
+            return Err(invalid());
+        }
+        pos = literal_end;
+        produced = produced.checked_add(literal_len).ok_or_else(invalid)?;
+        if pos == input.len() {
+            return Ok(produced);
+        }
+        let offset_end = pos.checked_add(2).ok_or_else(invalid)?;
+        let offset_bytes = input.get(pos..offset_end).ok_or_else(invalid)?;
+        let low = *offset_bytes.first().ok_or_else(invalid)?;
+        let high = *offset_bytes.get(1).ok_or_else(invalid)?;
+        let offset = usize::from(low) | (usize::from(high) << 8);
+        if offset == 0 || offset > produced {
+            return Err(invalid());
+        }
+        pos = offset_end;
+        let mut match_len = token & 0x0f;
+        if match_len == 15 {
+            loop {
+                let extra = usize::from(*input.get(pos).ok_or_else(invalid)?);
+                pos = pos.checked_add(1).ok_or_else(invalid)?;
+                match_len = match_len.checked_add(extra).ok_or_else(invalid)?;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        match_len = match_len.checked_add(4).ok_or_else(invalid)?;
+        produced = produced.checked_add(match_len).ok_or_else(invalid)?;
+    }
+}
+
 pub fn encode_file_range_chunk(chunk: &FileRangeChunk) -> WireResult<Vec<u8>> {
     chunk.validate()?;
-    let _ = chunk.decoded_payload()?;
+    chunk.validate_compression_header()?;
     let payload_len = u32::try_from(chunk.payload.len())
         .map_err(|_| WireReject::InvalidChunk("chunk payload too large"))?;
     let flags = u8::from(chunk.compressed) | (u8::from(chunk.final_chunk) << 1);
@@ -492,7 +559,7 @@ pub fn decode_file_range_chunk(bytes: &[u8]) -> WireResult<FileRangeChunk> {
         digest,
     };
     chunk.validate()?;
-    let _ = chunk.decoded_payload()?;
+    chunk.validate_compression_header()?;
     Ok(chunk)
 }
 

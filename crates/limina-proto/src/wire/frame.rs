@@ -138,6 +138,27 @@ pub fn decode_frame(
     gate_state: GateState,
     raw_frame: &[u8],
 ) -> WireResult<DecodedFrame> {
+    decode_frame_inner(lane, negotiated_caps, gate_state, raw_frame, true)
+}
+
+/// Decode a pre-authentication handshake frame without applying the
+/// post-decode message version check, so version negotiation can report the
+/// peer's advertised application version in `SessionReject`.
+pub fn decode_handshake_frame(raw_frame: &[u8]) -> WireResult<DecodedFrame> {
+    let decoded = decode_frame_inner(StreamKind::Control, 0, GateState::PreAuth, raw_frame, false)?;
+    if !matches!(&decoded.message, WireMessage::SessionHello(_)) {
+        decoded.message.validate()?;
+    }
+    Ok(decoded)
+}
+
+fn decode_frame_inner(
+    lane: StreamKind,
+    negotiated_caps: u64,
+    gate_state: GateState,
+    raw_frame: &[u8],
+    validate_message: bool,
+) -> WireResult<DecodedFrame> {
     let frame_len = read_u32(raw_frame, 0)?;
     if frame_len < 4 {
         return Err(WireReject::FrameLengthUnderflow);
@@ -189,6 +210,8 @@ pub fn decode_frame(
     }
     let payload = raw_frame.get(8..).ok_or(WireReject::Truncated)?;
     let message = decode_body(&spec, payload)?;
-    message.validate()?;
+    if validate_message {
+        message.validate()?;
+    }
     Ok(DecodedFrame { spec, message })
 }
