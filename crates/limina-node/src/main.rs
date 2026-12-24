@@ -12,6 +12,7 @@ mod alignment_store;
 mod audit;
 mod bulk;
 mod cli;
+mod clipboard;
 mod consts;
 mod control;
 mod edge_position;

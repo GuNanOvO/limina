@@ -37,9 +37,7 @@ pub(super) fn clipboard_allowed(runtime: &Runtime) -> bool {
 /// Discard every in-flight clipboard transfer and purge queued clipboard
 /// egress/subscription traffic without broadcasting anything.
 pub(super) fn clear_clipboard_in_flight(runtime: &mut Runtime) {
-    if runtime.clipboard.close_for_gate() {
-        runtime.mesh.close_clipboard();
-    }
+    runtime.clipboard.close_for_gate();
 }
 
 /// Re-check the clipboard gate after a session/network state change and drop
@@ -102,17 +100,6 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             session::on_prepare_for_sleep(runtime, sleeping).await;
             if let Some(ack) = ack {
                 let _ = ack.send(());
-            }
-        }
-        Event::ClipboardLocal { message } => {
-            if clipboard_allowed(runtime) {
-                runtime.clipboard.on_local(message).await;
-            } else {
-                clear_clipboard_in_flight(runtime);
-                tracing::debug!(
-                    target: "limina_node::runtime",
-                    "discarding local clipboard message while session or network is gated"
-                );
             }
         }
         Event::WarpStarted { generation } => runtime.on_warp_started(generation),
@@ -584,7 +571,6 @@ async fn on_outputs_reported(
 }
 
 pub(super) async fn on_outputs_tick(runtime: &mut Runtime) {
-    runtime.clipboard.expire_incoming(Instant::now());
     let (_layout_revision, outputs) = local_outputs(&runtime.network.layout);
     if runtime
         .network

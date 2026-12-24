@@ -2,9 +2,7 @@
 //! and the helper bridge.
 
 use limina_ipc::{Reply, SettingsPatch};
-use limina_proto::{
-    ClipboardMessage, InputEvent, OutputAnnounce, PeerId, SeamKey, Side, TopologyAnnounce,
-};
+use limina_proto::{InputEvent, OutputAnnounce, PeerId, SeamKey, Side, TopologyAnnounce};
 use tokio::sync::oneshot;
 
 use limina_node::session::LogindState;
@@ -45,9 +43,6 @@ pub(crate) enum Event {
     PrepareForSleep {
         sleeping: bool,
         ack: Option<std::sync::mpsc::SyncSender<()>>,
-    },
-    ClipboardLocal {
-        message: ClipboardMessage,
     },
     WarpStarted {
         generation: u32,

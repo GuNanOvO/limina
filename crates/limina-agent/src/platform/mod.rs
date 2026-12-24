@@ -8,7 +8,7 @@
 mod unix;
 #[cfg(any(test, windows))]
 mod windows;
-#[cfg(any(test, windows))]
+#[cfg(windows)]
 mod windows_clipboard;
 #[cfg(windows)]
 mod windows_overlay;
@@ -19,6 +19,12 @@ pub(crate) use unix::{
     shortcuts_inhibitor::ShortcutsInhibitor, shutdown, start_portable_node,
 };
 #[cfg(windows)]
+pub(crate) use windows::clipboard_worker::{
+    claim_mutex as claim_clipboard_worker_mutex, resolve_socket as resolve_clipboard_worker_socket,
+};
+#[cfg(windows)]
+pub(crate) use windows::paths::clipboard_log_candidates;
+#[cfg(windows)]
 pub(crate) use windows::{
     autostart, control, diagnostics, enable_dwm_shadow, limina_service_installed,
     open_network_settings, paths, public_network_active, run_elevated_cli, service,
@@ -26,7 +32,7 @@ pub(crate) use windows::{
     start_portable_node,
 };
 #[cfg(windows)]
-pub(crate) use windows_clipboard::run as run_clipboard;
+pub(crate) use windows_clipboard::run as run_clipboard_worker;
 #[cfg(windows)]
 pub(crate) use windows_overlay::notify as notify_visual_cue;
 

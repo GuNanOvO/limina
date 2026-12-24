@@ -490,7 +490,6 @@ pub(super) async fn run_inner(
     }
     #[cfg(not(windows))]
     let _ = power_events;
-    let (clipboard_tx, _) = broadcast::channel::<ClipboardMessage>(4096);
     let (clipboard_gate_tx, clipboard_gate_rx) =
         tokio::sync::watch::channel(crate::bulk::ClipboardGateState::closed());
     let bulk = Arc::new(crate::bulk::BulkCoordinator::new(Some(mesh.clone())));
@@ -538,6 +537,18 @@ pub(super) async fn run_inner(
         ControlMode::new(!args.service, args.require_signature).with_service_mode(args.service);
     #[cfg(not(windows))]
     let mode = ControlMode::new(false, false);
+    #[cfg(windows)]
+    let mut portable_clipboard_worker = if !args.service && args.clipboard {
+        match crate::windows_service::PortableClipboardWorker::spawn(&socket) {
+            Ok(worker) => Some(worker),
+            Err(err) => {
+                tracing::warn!(%err, "portable clipboard worker unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
     tokio::spawn(serve_control(
         socket,
         mode,
@@ -548,7 +559,6 @@ pub(super) async fn run_inner(
         pairing.clone(),
         events_tx.clone(),
         ControlDeps {
-            clipboard_tx: clipboard_tx.clone(),
             clipboard_gate: clipboard_gate_rx.clone(),
             bulk: bulk.clone(),
             shutdown: shutdown_flag.clone(),
@@ -774,11 +784,8 @@ pub(super) async fn run_inner(
         conflict_cooldown_ms: settings.conflict_cooldown_ms,
         conflict_pointer_preempts: settings.conflict_pointer_preempts,
         conflict_mode: settings.conflict_mode,
-        clipboard: clipboard::ClipboardCoordinator::new(
-            local,
-            mesh.clone(),
+        clipboard: crate::clipboard::ClipboardCoordinator::new(
             args.clipboard,
-            clipboard_tx,
             clipboard_gate_tx,
             bulk,
         ),
@@ -814,6 +821,15 @@ pub(super) async fn run_inner(
     };
     runtime.edge_state.suppress.configure(suppress_rule);
     let result = runtime.run_loop(helper_restart).await;
+    #[cfg(windows)]
+    if let Some(worker) = portable_clipboard_worker.take() {
+        let grace = if result.is_ok() {
+            Duration::from_secs(3)
+        } else {
+            Duration::ZERO
+        };
+        worker.shutdown(grace);
+    }
     #[cfg(windows)]
     if let Some(helper) = portable_helper_guard.take() {
         let grace = if result.is_ok() {

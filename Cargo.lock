@@ -2067,7 +2067,6 @@ dependencies = [
  "getrandom 0.2.17",
  "limina-ipc",
  "limina-proto",
- "rustix 1.1.6",
  "serde_json",
  "sha2",
  "smithay-client-toolkit 0.19.2",

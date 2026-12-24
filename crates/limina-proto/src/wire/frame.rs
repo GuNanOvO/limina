@@ -2,14 +2,13 @@ use crate::wire::cbor::{decode_cbor, decode_postcard, encode_cbor, encode_postca
 use crate::wire::codec::{push_u16, push_u32, read_u16, read_u32};
 use crate::wire::messages::*;
 use crate::wire::registry::{
-    GateState, MSG_CALIBRATION_CLOSE, MSG_CALIBRATION_DRAFT, MSG_CALIBRATION_OPEN,
-    MSG_CLIPBOARD_LEGACY, MSG_DIAG_PING, MSG_DIAG_PONG, MSG_IDENTIFY_SCREEN, MSG_INPUT_APPLIED,
-    MSG_INPUT_DISCRETE, MSG_INPUT_REJECTED, MSG_LEASE_ACK, MSG_LEASE_CLAIM, MSG_LEASE_HANDOFF,
-    MSG_LEASE_HANDOFF_REJECT, MSG_LEASE_HEARTBEAT, MSG_LEASE_POLICY, MSG_LEASE_REJECT,
-    MSG_LEASE_RELEASE, MSG_LEASE_RETURN, MSG_NETWORK_CLOSED, MSG_NETWORK_MEMBER_LEFT,
-    MSG_NETWORK_SNAPSHOT, MSG_OUTPUTS_ANNOUNCE, MSG_PRESENCE_UPDATE, MSG_SESSION_HELLO,
-    MSG_SESSION_REJECT, MSG_TOGGLE_EDGE_SUPPRESS, MSG_TOPOLOGY_ANNOUNCE, MessageSpec,
-    require_message_spec,
+    GateState, MSG_CALIBRATION_CLOSE, MSG_CALIBRATION_DRAFT, MSG_CALIBRATION_OPEN, MSG_DIAG_PING,
+    MSG_DIAG_PONG, MSG_IDENTIFY_SCREEN, MSG_INPUT_APPLIED, MSG_INPUT_DISCRETE, MSG_INPUT_REJECTED,
+    MSG_LEASE_ACK, MSG_LEASE_CLAIM, MSG_LEASE_HANDOFF, MSG_LEASE_HANDOFF_REJECT,
+    MSG_LEASE_HEARTBEAT, MSG_LEASE_POLICY, MSG_LEASE_REJECT, MSG_LEASE_RELEASE, MSG_LEASE_RETURN,
+    MSG_NETWORK_CLOSED, MSG_NETWORK_MEMBER_LEFT, MSG_NETWORK_SNAPSHOT, MSG_OUTPUTS_ANNOUNCE,
+    MSG_PRESENCE_UPDATE, MSG_SESSION_HELLO, MSG_SESSION_REJECT, MSG_TOGGLE_EDGE_SUPPRESS,
+    MSG_TOPOLOGY_ANNOUNCE, MessageSpec, require_message_spec,
 };
 use crate::wire::session::{SessionHello, SessionReject};
 use crate::wire::stream::StreamKind;
@@ -55,7 +54,6 @@ fn encode_body(message: &WireMessage, spec: &MessageSpec) -> WireResult<Vec<u8>>
         WireMessage::CalibrationClose(value) => encode_cbor(value, limit),
         WireMessage::DiagPing(value) => encode_cbor(value, limit),
         WireMessage::DiagPong(value) => encode_cbor(value, limit),
-        WireMessage::ClipboardLegacy(value) => encode_cbor(value, limit),
     }
 }
 
@@ -99,7 +97,6 @@ fn decode_body(spec: &MessageSpec, payload: &[u8]) -> WireResult<WireMessage> {
         MSG_CALIBRATION_CLOSE => Ok(WireMessage::CalibrationClose(decode_cbor(payload, limit)?)),
         MSG_DIAG_PING => Ok(WireMessage::DiagPing(decode_cbor(payload, limit)?)),
         MSG_DIAG_PONG => Ok(WireMessage::DiagPong(decode_cbor(payload, limit)?)),
-        MSG_CLIPBOARD_LEGACY => Ok(WireMessage::ClipboardLegacy(decode_cbor(payload, limit)?)),
         other => Err(WireReject::UnknownMessage(other)),
     }
 }

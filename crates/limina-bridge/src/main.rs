@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 
 mod backend;
-mod clipboard;
 mod control;
 mod gnome;
 mod kwin;
@@ -13,7 +12,7 @@ mod layer_shell;
 mod none;
 mod x11;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use backend::{Backend, EffectiveBackend, Resolution, RouteReason, resolve_backend};
@@ -36,9 +35,6 @@ struct Args {
     /// X11 edge repeat interval in milliseconds.
     #[arg(long, default_value_t = 40)]
     edge_repeat_ms: u64,
-    /// Bridge the Wayland clipboard through the daemon. Off by default.
-    #[arg(long)]
-    clipboard: bool,
 }
 
 /// One control-socket request is a single compact JSON line.
@@ -189,20 +185,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             session_type.as_deref(),
             current_desktop.as_deref(),
         );
-        let mut clipboard = start_clipboard(args.clipboard, socket.as_deref());
-        let result = none::run()
+        none::run()
             .await
-            .map_err(|err| -> Box<dyn std::error::Error> { err.into() });
-        if let Some(clipboard) = clipboard.as_mut() {
-            clipboard.stop();
-        }
-        result?;
+            .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
         return Ok(());
     }
     let socket = socket.ok_or("no control socket configured")?;
-    let mut clipboard = args
-        .clipboard
-        .then(|| clipboard::Clipboard::spawn(socket.clone()));
     let result: Result<(), Box<dyn std::error::Error>> = match resolution.backend {
         EffectiveBackend::Kwin => kwin::run(socket, &args.bus_name).await,
         EffectiveBackend::Gnome => gnome::run(socket)
@@ -231,22 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         EffectiveBackend::None => Ok(()),
     };
-    if let Some(clipboard) = clipboard.as_mut() {
-        clipboard.stop();
-    }
     result
-}
-
-/// Start the opt-in clipboard worker only when a control socket exists.
-fn start_clipboard(enabled: bool, socket: Option<&Path>) -> Option<clipboard::Clipboard> {
-    if !enabled {
-        return None;
-    }
-    let Some(socket) = socket else {
-        eprintln!("limina-bridge: clipboard requested but no control socket configured");
-        return None;
-    };
-    Some(clipboard::Clipboard::spawn(socket.to_owned()))
 }
 
 #[cfg(test)]
@@ -264,7 +237,6 @@ mod tests {
         assert_eq!(args.bus_name, "org.limina.Bridge");
         assert_eq!(args.backend, Backend::Auto);
         assert_eq!(args.edge_repeat_ms, 40);
-        assert!(!args.clipboard);
     }
 
     #[test]
@@ -282,14 +254,12 @@ mod tests {
             "x11",
             "--edge-repeat-ms",
             "125",
-            "--clipboard",
         ])
         .expect("explicit options parse");
         assert_eq!(args.socket.as_deref(), Some(socket.as_path()));
         assert_eq!(args.bus_name, "org.example.Bridge");
         assert_eq!(args.backend, Backend::X11);
         assert_eq!(args.edge_repeat_ms, 125);
-        assert!(args.clipboard);
         assert!(parse_args(&["limina-bridge", "--x11"]).is_err());
     }
 

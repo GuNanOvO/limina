@@ -3,8 +3,7 @@
 #![deny(unsafe_code)]
 
 use limina_proto::{
-    ClipboardMessage, LastPeerError, LayoutAnnounce, OutputAnnounce, PeerId, SeamKey, Side,
-    TopologyAnnounce,
+    LastPeerError, LayoutAnnounce, OutputAnnounce, PeerId, SeamKey, Side, TopologyAnnounce,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -53,8 +52,8 @@ pub use transport::{
 pub use transport::{
     HelperJob, SessionHelper, active_session_id, active_sessions, bind_current_user,
     bind_system_only, current_session_id, process_alive, process_is_elevated,
-    process_is_local_system, resolve_default_control_socket, session_locked,
-    spawn_privileged_session_helper, spawn_session_helper, terminate_process,
+    process_is_local_system, resolve_default_control_socket, send_clipboard_shutdown,
+    session_locked, spawn_privileged_session_helper, spawn_session_helper, terminate_process,
 };
 #[cfg(windows)]
 pub use transport::{connect_privileged, connect_user, verify_authenticode};
@@ -127,8 +126,6 @@ fn default_control_socket_with(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ClipboardEvent {
-    /// Legacy message stream used while clipboard messages travel over Lane 2.
-    Legacy { message: ClipboardMessage },
     /// Local serving proxy request for an inbound remote Lane 3/4 stream.
     BulkServeRequest {
         transfer_id: [u8; 16],
@@ -304,13 +301,9 @@ pub enum Command {
     /// Stream authoritative status snapshots after the acknowledgement. The
     /// initial snapshot is carried in the acknowledgement's `status` field.
     StatusSubscribe,
-    /// Stream remote clipboard offers/chunks to the bridge. The connection
-    /// becomes a subscription after the acknowledgement.
+    /// Stream remote clipboard events to the local clipboard worker. The
+    /// connection becomes a subscription after the acknowledgement.
     ClipboardSubscribe,
-    /// Send a locally captured clipboard offer/chunk to the daemon.
-    ClipboardLocal {
-        message: ClipboardMessage,
-    },
     /// Upgrade this control connection into a self-delimited binary stream
     /// after the daemon acknowledges the command.
     OpenBulkStream {
@@ -1646,20 +1639,6 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&shutdown).expect("encode shutdown"),
             serde_json::json!({"event": "shutdown"})
-        );
-        let legacy = ClipboardEvent::Legacy {
-            message: ClipboardMessage::Complete {
-                transfer_id: [9; 16],
-            },
-        };
-        let legacy_json = serde_json::to_value(&legacy).expect("encode legacy");
-        assert_eq!(
-            legacy_json.get("event").and_then(|v| v.as_str()),
-            Some("legacy")
-        );
-        assert_eq!(
-            serde_json::from_value::<ClipboardEvent>(legacy_json).expect("decode legacy"),
-            legacy
         );
         let open_fetch = Command::OpenBulkStream {
             transfer_id: [4; 16],

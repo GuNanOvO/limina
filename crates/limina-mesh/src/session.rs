@@ -38,7 +38,6 @@ use crate::transport::{
 };
 
 const CONTROL_QUEUE: usize = 256;
-const BULK_QUEUE: usize = 4096;
 const INPUT_QUEUE: usize = 256;
 const COMMAND_QUEUE: usize = 1024;
 const MAX_LANE3_STREAMS_PER_PEER: usize = 8;
@@ -106,7 +105,6 @@ struct SessionEntry {
     connection: PeerSession,
     reliable: mpsc::Sender<MeshMessage>,
     control: mpsc::Sender<MeshMessage>,
-    bulk: mpsc::Sender<(u64, MeshMessage)>,
     tail: Arc<Mutex<SenderTail>>,
     pointer_seq: Arc<AtomicU64>,
     stop: watch::Sender<StopCommand>,
@@ -177,8 +175,6 @@ struct SessionChannels {
     reliable_rx: mpsc::Receiver<MeshMessage>,
     control_tx: mpsc::Sender<MeshMessage>,
     control_rx: mpsc::Receiver<MeshMessage>,
-    bulk_tx: mpsc::Sender<(u64, MeshMessage)>,
-    bulk_rx: mpsc::Receiver<(u64, MeshMessage)>,
     tail: Arc<Mutex<SenderTail>>,
     pointer_seq: Arc<AtomicU64>,
     stop_tx: watch::Sender<StopCommand>,
@@ -189,15 +185,12 @@ impl SessionChannels {
     fn new() -> Self {
         let (reliable_tx, reliable_rx) = mpsc::channel(INPUT_QUEUE);
         let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
-        let (bulk_tx, bulk_rx) = mpsc::channel(BULK_QUEUE);
         let (stop_tx, stop_rx) = watch::channel(StopCommand::RUN);
         Self {
             reliable_tx,
             reliable_rx,
             control_tx,
             control_rx,
-            bulk_tx,
-            bulk_rx,
             tail: Arc::new(Mutex::new(SenderTail::default())),
             pointer_seq: Arc::new(AtomicU64::new(0)),
             stop_tx,
@@ -215,7 +208,6 @@ struct Shared {
     sessions: Sessions,
     events: mpsc::Sender<MeshEvent>,
     next_id: Arc<AtomicU64>,
-    clipboard_epoch: Arc<AtomicU64>,
     handshake_backoff: Arc<Mutex<HandshakeBackoff>>,
     dial_notify: Arc<Notify>,
     local_session_port: u16,
@@ -449,7 +441,6 @@ async fn install_session(
                 connection: session.clone(),
                 reliable: channels.reliable_tx.clone(),
                 control: channels.control_tx.clone(),
-                bulk: channels.bulk_tx.clone(),
                 tail: channels.tail.clone(),
                 pointer_seq: channels.pointer_seq.clone(),
                 stop: channels.stop_tx.clone(),
@@ -1176,7 +1167,6 @@ async fn run_connection_tasks(
     let SessionChannels {
         reliable_rx,
         control_rx,
-        bulk_rx,
         tail,
         pointer_seq,
         stop_rx,
@@ -1210,12 +1200,8 @@ async fn run_connection_tasks(
         session.clone(),
         lane2_writer,
         control_rx,
-        bulk_rx,
         stop_rx.clone(),
-        ControlWriterContext {
-            clipboard_epoch: shared.clipboard_epoch.clone(),
-            capabilities,
-        },
+        ControlWriterContext { capabilities },
         control_drained_tx,
     ));
     let lane1_task = tokio::spawn(run_lane_reader(
@@ -1446,8 +1432,7 @@ async fn process_stream_frame(
         | lw::WireMessage::CalibrationDraft(_)
         | lw::WireMessage::CalibrationClose(_)
         | lw::WireMessage::DiagPing(_)
-        | lw::WireMessage::DiagPong(_)
-        | lw::WireMessage::ClipboardLegacy(_)) => {
+        | lw::WireMessage::DiagPong(_)) => {
             let message = lwp::wire_to_mesh(message, ctx.peer, &ctx.network).map_err(|err| {
                 tracing::warn!(%err, "LWP message conversion failed");
                 CLOSE_PROTOCOL_VIOLATION
@@ -1658,7 +1643,6 @@ struct ReliableWriterContext {
 }
 
 struct ControlWriterContext {
-    clipboard_epoch: Arc<AtomicU64>,
     capabilities: lw::CapabilitySet,
 }
 
@@ -1758,12 +1742,10 @@ async fn run_control_writer(
     session: PeerSession,
     mut writer: LaneWriter,
     mut control_rx: mpsc::Receiver<MeshMessage>,
-    mut bulk_rx: mpsc::Receiver<(u64, MeshMessage)>,
     mut stop: watch::Receiver<StopCommand>,
     ctx: ControlWriterContext,
     drained: oneshot::Sender<()>,
 ) {
-    let mut bulk_open = true;
     loop {
         let mode = stop.borrow().mode;
         if mode != StopMode::Run {
@@ -1771,18 +1753,6 @@ async fn run_control_writer(
                 while let Ok(message) = control_rx.try_recv() {
                     if let Err(err) =
                         write_control_message(&mut writer, &message, ctx.capabilities).await
-                    {
-                        tracing::warn!(%err, "control lane write failed");
-                        if !session.is_closed() {
-                            session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 2 write failed");
-                        }
-                        return;
-                    }
-                }
-                while let Ok((tag, message)) = bulk_rx.try_recv() {
-                    if tag == ctx.clipboard_epoch.load(Ordering::SeqCst)
-                        && let Err(err) =
-                            write_control_message(&mut writer, &message, ctx.capabilities).await
                     {
                         tracing::warn!(%err, "control lane write failed");
                         if !session.is_closed() {
@@ -1807,24 +1777,6 @@ async fn run_control_writer(
                 let Some(message) = message else {
                     return;
                 };
-                if let Err(err) =
-                    write_control_message(&mut writer, &message, ctx.capabilities).await
-                {
-                    tracing::warn!(%err, "control lane write failed");
-                    if !session.is_closed() {
-                        session.close(CLOSE_PROTOCOL_VIOLATION, "Lane 2 write failed");
-                    }
-                    return;
-                }
-            }
-            bulk = bulk_rx.recv(), if bulk_open => {
-                let Some((tag, message)) = bulk else {
-                    bulk_open = false;
-                    continue;
-                };
-                if tag != ctx.clipboard_epoch.load(Ordering::SeqCst) {
-                    continue;
-                }
                 if let Err(err) =
                     write_control_message(&mut writer, &message, ctx.capabilities).await
                 {
@@ -2101,10 +2053,6 @@ async fn answer_policy_denied<P: Send + 'static>(stream: LaneStream, bytes: Vec<
     reader.stop(CLOSE_POLICY_DENIED);
 }
 
-fn clipboard_epoch_matches(tag: Option<u64>, epoch: &AtomicU64) -> bool {
-    tag.is_none_or(|tag| tag == epoch.load(Ordering::SeqCst))
-}
-
 async fn disconnect_peer_session(
     shared: &Shared,
     peer: PeerId,
@@ -2336,16 +2284,10 @@ async fn run_command_loop(
             break;
         };
         match command {
-            Command::Send(target, message, clipboard_tag) => {
-                if !clipboard_epoch_matches(clipboard_tag, &shared.clipboard_epoch) {
-                    continue;
-                }
-                enqueue_to_peer(&shared, target, message, clipboard_tag).await;
+            Command::Send(target, message) => {
+                enqueue_to_peer(&shared, target, message).await;
             }
-            Command::Broadcast(message, clipboard_tag) => {
-                if !clipboard_epoch_matches(clipboard_tag, &shared.clipboard_epoch) {
-                    continue;
-                }
+            Command::Broadcast(message) => {
                 let targets: Vec<PeerId> = shared
                     .sessions
                     .lock()
@@ -2354,7 +2296,7 @@ async fn run_command_loop(
                     .copied()
                     .collect();
                 for target in targets {
-                    enqueue_to_peer(&shared, target, message.clone(), clipboard_tag).await;
+                    enqueue_to_peer(&shared, target, message.clone()).await;
                 }
             }
             Command::Reload => {
@@ -2534,12 +2476,7 @@ async fn run_command_loop(
     }
 }
 
-async fn enqueue_to_peer(
-    shared: &Shared,
-    target: PeerId,
-    message: MeshMessage,
-    clipboard_tag: Option<u64>,
-) {
+async fn enqueue_to_peer(shared: &Shared, target: PeerId, message: MeshMessage) {
     let entry = shared
         .sessions
         .lock()
@@ -2558,16 +2495,6 @@ async fn enqueue_to_peer(
             && let Err(err) = entry.connection.send_datagram(&bytes)
         {
             tracing::debug!(%err, "calibration pointer datagram failed");
-        }
-        return;
-    }
-    if matches!(message, MeshMessage::Clipboard { .. }) {
-        if entry
-            .bulk
-            .try_send((clipboard_tag.unwrap_or(0), message))
-            .is_err()
-        {
-            tracing::debug!("mesh clipboard queue full; dropping message");
         }
         return;
     }
@@ -2861,7 +2788,6 @@ pub async fn start(
         .unwrap_or(bound_port);
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicU64::new(1));
-    let clipboard_epoch = Arc::new(AtomicU64::new(0));
     let handshake_backoff = Arc::new(Mutex::new(HandshakeBackoff::default()));
     let dial_notify = Arc::new(Notify::new());
     let (commands, command_rx) = mpsc::channel::<Command>(COMMAND_QUEUE);
@@ -2873,7 +2799,6 @@ pub async fn start(
         network: network.clone(),
         commands: commands.clone(),
         pointer_commands,
-        clipboard_epoch: clipboard_epoch.clone(),
         listen_port: bound_port,
         port_fallback_from: transport.port_fallback_from(),
         deferred: Arc::new(DeferredCommands::default()),
@@ -2887,7 +2812,6 @@ pub async fn start(
         sessions,
         events,
         next_id,
-        clipboard_epoch,
         handshake_backoff,
         dial_notify,
         local_session_port: advertised_port,
@@ -2907,7 +2831,7 @@ mod tests {
     use super::*;
     use crate::CalibrationSessionId;
     use limina_config::PeerRecord;
-    use limina_proto::{ClipboardChunk, ClipboardMessage, InputEvent};
+    use limina_proto::InputEvent;
     use tempfile::TempDir;
 
     struct TestNode {
@@ -3104,7 +3028,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_nodes_exchange_lanes_and_legacy_clipboard() {
+    async fn two_nodes_exchange_lanes_and_control_messages() {
         let a_dir = tempfile::tempdir().expect("a dir");
         let b_dir = tempfile::tempdir().expect("b dir");
         let a_identity = Arc::new(Identity::load_or_create(a_dir.path()).expect("a identity"));
@@ -3200,26 +3124,6 @@ mod tests {
             calibration,
             MeshMessage::CalibrationPointer { .. }
         ));
-
-        let transfer_id = [0x44; 16];
-        let chunk = ClipboardMessage::Chunk(ClipboardChunk {
-            transfer_id,
-            offset: 0,
-            data: vec![0x5a; 4096],
-        });
-        a.handle
-            .send(
-                b_peer,
-                MeshMessage::Clipboard {
-                    message: chunk.clone(),
-                },
-            )
-            .await;
-        let clipboard = wait_message(&mut b.events, |message| {
-            matches!(message, MeshMessage::Clipboard { .. })
-        })
-        .await;
-        assert_eq!(clipboard, MeshMessage::Clipboard { message: chunk });
 
         for seq in [2u64, 3, 1] {
             a.handle

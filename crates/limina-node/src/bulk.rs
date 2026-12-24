@@ -1929,7 +1929,6 @@ mod tests {
         use limina_ipc::{PeerIdentity, Status};
         use limina_layout::Layout;
         use limina_node::network::NetworkState;
-        use tokio::sync::broadcast;
 
         let dir = tempfile::tempdir().expect("control dir");
         let identity = Arc::new(Identity::load_or_create(dir.path()).expect("identity"));
@@ -1973,9 +1972,7 @@ mod tests {
             .await
             .expect("connect control");
         let connection = listener.accept().await.expect("accept control");
-        let (clipboard_tx, _) = broadcast::channel(8);
         let deps = crate::control::ControlDeps {
-            clipboard_tx,
             clipboard_gate: gate_rx,
             bulk,
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),

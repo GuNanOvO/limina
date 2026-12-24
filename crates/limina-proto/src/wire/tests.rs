@@ -5,8 +5,8 @@ use super::*;
 use crate::wire::cbor::{ByteBuf, decode_cbor, encode_cbor};
 use crate::wire::session::{NegotiationError, negotiate_session};
 use crate::{
-    ClipboardMessage, InputEvent, PeerErrorCode, PeerId, SeamCalibration, SeamEnd, SeamKey, Side,
-    TopologyAnnounce, TopologyEdge, TopologyNode,
+    InputEvent, PeerErrorCode, PeerId, SeamCalibration, SeamEnd, SeamKey, Side, TopologyAnnounce,
+    TopologyEdge, TopologyNode,
 };
 
 fn peer(byte: u8) -> PeerId {
@@ -320,11 +320,6 @@ fn sample_messages() -> Vec<WireMessage> {
         WireMessage::DiagPong(DiagPong {
             seq: 0x0807060504030201,
         }),
-        WireMessage::ClipboardLegacy(ClipboardLegacy {
-            message: ClipboardMessage::Complete {
-                transfer_id: [0x55; 16],
-            },
-        }),
     ]
 }
 
@@ -377,14 +372,14 @@ fn stream_headers_are_big_endian_and_validate_flags_and_meta() {
 }
 
 #[test]
-fn legacy_message_map_covers_all_29_variants_once() {
-    assert_eq!(LEGACY_MESSAGE_MAP.len(), 29);
-    assert_eq!(MESSAGE_SPECS.len(), 28);
+fn legacy_message_map_covers_all_mesh_variants_once() {
+    assert_eq!(LEGACY_MESSAGE_MAP.len(), 28);
+    assert_eq!(MESSAGE_SPECS.len(), 27);
     let names: BTreeSet<&str> = LEGACY_MESSAGE_MAP
         .iter()
         .map(|entry| entry.legacy_name)
         .collect();
-    assert_eq!(names.len(), 29);
+    assert_eq!(names.len(), 28);
     let mut mapped_frames = BTreeSet::new();
     let mut lane0 = None;
     for entry in &LEGACY_MESSAGE_MAP {

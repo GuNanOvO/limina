@@ -78,7 +78,6 @@ use subscription::{clipboard_subscription, status_subscription};
 /// Shared bulk-stream rendezvous state and clipboard gate for control I/O.
 #[derive(Clone)]
 pub(crate) struct ControlDeps {
-    pub(crate) clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
     pub(crate) clipboard_gate: watch::Receiver<ClipboardGateState>,
     pub(crate) bulk: Arc<BulkCoordinator>,
     pub(crate) shutdown: Arc<AtomicBool>,
@@ -416,7 +415,6 @@ pub(crate) async fn handle_control(
             Outcome::ClipboardSubscription => {
                 return clipboard_subscription(
                     connection,
-                    deps.clipboard_tx.clone(),
                     deps.clipboard_gate.clone(),
                     deps.bulk.clone(),
                     deps.shutdown.clone(),

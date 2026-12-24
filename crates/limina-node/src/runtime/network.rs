@@ -3522,18 +3522,6 @@ impl Runtime {
             MeshMessage::Topology { network, topology } => {
                 self.on_topology_message(peer, network, topology).await
             }
-            MeshMessage::Clipboard { message } => {
-                if dispatch::clipboard_allowed(self) {
-                    self.clipboard.on_remote(peer, message).await;
-                } else {
-                    dispatch::clear_clipboard_in_flight(self);
-                    tracing::debug!(
-                        target: "limina_node::runtime",
-                        peer = %hex(&peer.0),
-                        "discarding remote clipboard message while session or network is gated"
-                    );
-                }
-            }
             MeshMessage::CalibrationOpen { network, session } => {
                 self.on_global_open(peer, network, session).await
             }
@@ -4114,7 +4102,7 @@ fn merge_same_epoch_topology(
 mod tests {
     use super::super::network_state::{NetworkRuntimeState, member_info};
     use super::super::{
-        InboundShortcutFilter, InputTelemetry, calibration, clipboard, edge, focus, session_state,
+        InboundShortcutFilter, InputTelemetry, calibration, edge, focus, session_state,
     };
     use super::*;
     use crate::pairing::PairingService;
@@ -4187,7 +4175,6 @@ mod tests {
             audit: None,
         });
         let (input_tx, input_rx) = mpsc::channel(16);
-        let (clipboard_tx, _clipboard_rx) = broadcast::channel(16);
         let (clipboard_gate_tx, _clipboard_gate_rx) =
             tokio::sync::watch::channel(crate::bulk::ClipboardGateState::opened());
         let settings = LocalSettings::default();
@@ -4197,7 +4184,6 @@ mod tests {
         focus_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut outputs_announce = tokio::time::interval(Duration::from_secs(5));
         outputs_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let clipboard_mesh = mesh.clone();
         let runtime = Runtime {
             network: NetworkRuntimeState {
                 peer_store: store,
@@ -4244,11 +4230,8 @@ mod tests {
             conflict_cooldown_ms: settings.conflict_cooldown_ms,
             conflict_pointer_preempts: settings.conflict_pointer_preempts,
             conflict_mode: settings.conflict_mode,
-            clipboard: clipboard::ClipboardCoordinator::new(
-                local,
-                clipboard_mesh,
+            clipboard: crate::clipboard::ClipboardCoordinator::new(
                 false,
-                clipboard_tx,
                 clipboard_gate_tx,
                 Arc::new(crate::bulk::BulkCoordinator::new(None)),
             ),

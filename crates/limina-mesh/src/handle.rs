@@ -1,7 +1,7 @@
 //! Mesh command channel and the cloneable handle handed to callers.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use limina_proto::{InputBatch, PeerId};
@@ -11,8 +11,8 @@ use crate::protocol::{MeshError, MeshMessage};
 use crate::transport::BulkStream;
 
 pub(crate) enum Command {
-    Send(PeerId, MeshMessage, Option<u64>),
-    Broadcast(MeshMessage, Option<u64>),
+    Send(PeerId, MeshMessage),
+    Broadcast(MeshMessage),
     Reload,
     Reconnect,
     SetNetwork(String),
@@ -58,7 +58,6 @@ pub struct MeshHandle {
     pub(crate) network: Arc<Mutex<String>>,
     pub(crate) commands: mpsc::Sender<Command>,
     pub(crate) pointer_commands: mpsc::Sender<(PeerId, InputBatch)>,
-    pub(crate) clipboard_epoch: Arc<AtomicU64>,
     pub(crate) listen_port: u16,
     pub(crate) port_fallback_from: Option<u16>,
     pub(crate) deferred: Arc<DeferredCommands>,
@@ -70,9 +69,7 @@ impl MeshHandle {
     }
 
     pub async fn send(&self, target: PeerId, message: MeshMessage) {
-        let clipboard_epoch = matches!(message, MeshMessage::Clipboard { .. })
-            .then(|| self.clipboard_epoch.load(Ordering::SeqCst));
-        let command = Command::Send(target, message, clipboard_epoch);
+        let command = Command::Send(target, message);
         if self.deferred.running.load(Ordering::SeqCst) {
             let _ = self.defer_control(command);
             return;
@@ -89,9 +86,7 @@ impl MeshHandle {
     }
 
     pub async fn broadcast(&self, message: MeshMessage) {
-        let clipboard_epoch = matches!(message, MeshMessage::Clipboard { .. })
-            .then(|| self.clipboard_epoch.load(Ordering::SeqCst));
-        let command = Command::Broadcast(message, clipboard_epoch);
+        let command = Command::Broadcast(message);
         if self.deferred.running.load(Ordering::SeqCst) {
             let _ = self.defer_control(command);
             return;
@@ -119,12 +114,6 @@ impl MeshHandle {
                 tracing::debug!("mesh pointer channel closed");
             }
         }
-    }
-
-    /// Advance the clipboard gate epoch so queued clipboard frames captured
-    /// before the gate closed are dropped on egress.
-    pub fn close_clipboard(&self) {
-        self.clipboard_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn listen_port(&self) -> u16 {
@@ -355,7 +344,6 @@ mod tests {
             network: Arc::new(Mutex::new("network".to_owned())),
             commands,
             pointer_commands: mpsc::channel(1).0,
-            clipboard_epoch: Arc::new(AtomicU64::new(0)),
             listen_port: 29381,
             port_fallback_from: None,
             deferred: Arc::new(DeferredCommands::default()),
@@ -375,7 +363,6 @@ mod tests {
             network: Arc::new(Mutex::new("network".to_owned())),
             commands,
             pointer_commands,
-            clipboard_epoch: Arc::new(AtomicU64::new(0)),
             listen_port: 29381,
             port_fallback_from: None,
             deferred: Arc::new(DeferredCommands::default()),
