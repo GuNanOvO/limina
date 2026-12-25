@@ -444,6 +444,59 @@ pub fn encode_gnome_copied_files(paths: &[PathBuf]) -> Vec<u8> {
     out.into_bytes()
 }
 
+fn comparison_path(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = canonical.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(stripped) => PathBuf::from(stripped),
+        None => canonical,
+    }
+}
+
+/// Detect clipboard managers such as KDE Connect downgrading a published file
+/// list into the plain-text representation of the same paths.
+pub fn plain_text_matches_files(text: &str, files: &[PathBuf]) -> bool {
+    if files.is_empty() || text.is_empty() {
+        return false;
+    }
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut paths = Vec::new();
+    for raw in trimmed.split('\n') {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if paths.is_empty()
+            && (line.eq_ignore_ascii_case("copy") || line.eq_ignore_ascii_case("cut"))
+        {
+            continue;
+        }
+        if line.starts_with("file://") {
+            let Some(path) = crate::policy::file_uri_to_path(line) else {
+                return false;
+            };
+            paths.push(path);
+        } else {
+            let path = PathBuf::from(line);
+            if !path.is_absolute() {
+                return false;
+            }
+            paths.push(path);
+        }
+    }
+    if paths.len() != files.len() || paths.is_empty() {
+        return false;
+    }
+    let mut left: Vec<PathBuf> = paths.iter().map(|path| comparison_path(path)).collect();
+    let mut right: Vec<PathBuf> = files.iter().map(|path| comparison_path(path)).collect();
+    left.sort();
+    right.sort();
+    left == right
+}
+
 /// One received file offer materialized under the managed cache root.
 #[derive(Debug, Clone)]
 pub struct ReceivedFileOffer {
@@ -776,6 +829,44 @@ mod tests {
         assert!(disk_space_sufficient(15 * gib, 64 * mib));
         assert!(disk_space_sufficient(3 * gib, 2 * gib));
         assert!(!disk_space_sufficient(3 * gib - 1, 2 * gib));
+    }
+
+    #[test]
+    fn plain_text_matches_files_recognizes_downgraded_uri_and_path_forms() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let first = temp.path().join("sky rock.png");
+        let second = temp.path().join("lake.png");
+        std::fs::write(&first, b"one").expect("first file");
+        std::fs::write(&second, b"two").expect("second file");
+        let files = vec![first.clone(), second.clone()];
+
+        let uri_list = String::from_utf8(encode_uri_list(&files)).expect("uri list is utf-8");
+        let single = String::from_utf8(encode_uri_list(std::slice::from_ref(&first)))
+            .expect("single uri is utf-8");
+        let single = single.trim_end_matches(['\r', '\n']);
+        assert!(plain_text_matches_files(
+            single,
+            std::slice::from_ref(&first)
+        ));
+        let display_uri = format!("file://{}", first.display());
+        assert!(plain_text_matches_files(
+            display_uri.as_str(),
+            std::slice::from_ref(&first)
+        ));
+        assert!(plain_text_matches_files(uri_list.as_str(), &files));
+        assert!(plain_text_matches_files(uri_list.trim(), &files));
+
+        let gnome =
+            String::from_utf8(encode_gnome_copied_files(&files)).expect("gnome list is utf-8");
+        assert!(plain_text_matches_files(gnome.as_str(), &files));
+
+        let local_paths = format!("{}\n{}", first.display(), second.display());
+        assert!(plain_text_matches_files(local_paths.as_str(), &files));
+
+        assert!(!plain_text_matches_files(single, &files));
+        assert!(!plain_text_matches_files("unrelated text", &files));
+        assert!(!plain_text_matches_files("", &files));
+        assert!(!plain_text_matches_files(single, &[]));
     }
 
     #[test]

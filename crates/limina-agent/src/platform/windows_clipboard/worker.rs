@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
 use limina_clipboard::file_transfer::{
-    LocalFileOffer, capture_files, receive_offer, serve_lane4_request,
+    LocalFileOffer, capture_files, plain_text_matches_files, receive_offer, serve_lane4_request,
 };
 use limina_clipboard::ipc_client::ClipboardClient;
 use limina_clipboard::loop_guard::{ContentFingerprints, LoopGuard};
@@ -137,6 +137,12 @@ struct RemoteData {
     files_fingerprint: Option<ContentFingerprints>,
 }
 
+struct ActiveFileClipboard {
+    origin: PeerId,
+    offer_id: Option<[u8; 16]>,
+    files: Vec<PathBuf>,
+}
+
 struct Worker {
     socket: PathBuf,
     main_tx: mpsc::Sender<MainEvent>,
@@ -154,6 +160,7 @@ struct Worker {
     guard: LoopGuard,
     local_seq: u64,
     local: Option<Arc<LocalSnapshot>>,
+    active_files: Option<ActiveFileClipboard>,
     pending_announces: HashMap<PeerId, (u64, ClipboardAnnounce)>,
     pending_offer: Option<PendingOffer>,
     accepted_offers: HashMap<[u8; 16], ClipboardAnnounce>,
@@ -190,6 +197,7 @@ pub(super) async fn run(
         guard: LoopGuard::new(),
         local_seq: 0,
         local: None,
+        active_files: None,
         pending_announces: HashMap::new(),
         pending_offer: None,
         accepted_offers: HashMap::new(),
@@ -237,6 +245,7 @@ impl Worker {
             connected.abort();
         }
         self.local = None;
+        self.active_files = None;
         self.cancel_all_fetches();
         self.pending_announces.clear();
         self.pending_offer = None;
@@ -305,6 +314,9 @@ impl Worker {
                 .await;
             self.local = None;
         }
+        if !self.mode.allows_files() {
+            self.active_files = None;
+        }
         if let Some(peer) = parse_peer_id_hex(&status.local_peer_id) {
             self.local_peer = Some(peer);
         }
@@ -345,6 +357,7 @@ impl Worker {
         }
         if !self.enabled {
             self.local = None;
+            self.active_files = None;
             self.cancel_all_fetches();
             self.pending_announces.clear();
             self.pending_offer = None;
@@ -582,11 +595,13 @@ impl Worker {
     async fn on_backend_input(&mut self, input: BackendInput) {
         match input {
             BackendInput::Sensitive => {
+                self.active_files = None;
                 self.local_generation = self.local_generation.wrapping_add(1);
                 self.cancel_all_fetches();
                 self.on_local_sensitive().await;
             }
             BackendInput::Ignored => {
+                self.active_files = None;
                 self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
                     .await;
                 self.guard.demote_active(Instant::now());
@@ -618,13 +633,36 @@ impl Worker {
     }
 
     async fn on_local_sensitive(&mut self) {
+        self.active_files = None;
         self.guard.clear_active();
         self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
             .await;
     }
 
+    fn file_downgrade_payload(&self, capture: &LocalCapture) -> Option<RemotePayload> {
+        if capture.image.is_some() || capture.html.is_some() {
+            return None;
+        }
+        let plain = capture.plain.as_deref()?;
+        let text = std::str::from_utf8(plain).ok()?;
+        let active = self.active_files.as_ref()?;
+        if !plain_text_matches_files(text, &active.files) {
+            return None;
+        }
+        Some(RemotePayload {
+            html: None,
+            plain: None,
+            png: None,
+            files: active.files.clone(),
+        })
+    }
+
     async fn on_local_capture(&mut self, capture: LocalCapture) {
         if !self.enabled {
+            return;
+        }
+        if let Some(payload) = self.file_downgrade_payload(&capture) {
+            let _ = self.ui_tx.send(UiCommand::Publish(payload));
             return;
         }
         let Some(origin) = self.local_peer else {
@@ -749,6 +787,7 @@ impl Worker {
         if !self.guard.observe_local(built.3, now) {
             return;
         }
+        self.active_files = None;
         self.clear_pending_offer().await;
         self.local_generation = self.local_generation.wrapping_add(1);
         self.cancel_all_fetches();
@@ -867,6 +906,11 @@ impl Worker {
                         inflight.handle.abort();
                     }
                     matched = true;
+                }
+                if self.active_files.as_ref().is_some_and(|active| {
+                    active.origin == revoke.origin && active.offer_id == Some(revoke.offer_id)
+                }) {
+                    self.active_files = None;
                 }
                 if matched {
                     self.latest_remote_seqs.remove(&revoke.origin);
@@ -1056,6 +1100,7 @@ impl Worker {
         };
         let max_bytes = u64::from(self.max_file_mib).saturating_mul(1024 * 1024);
         let Ok(offer) = capture_files(offer_id, &paths, max_bytes) else {
+            self.active_files = None;
             self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
                 .await;
             self.guard.demote_active(now);
@@ -1075,6 +1120,7 @@ impl Worker {
         if !self.guard.observe_local(fingerprint, now) {
             return;
         }
+        self.active_files = None;
         self.clear_pending_offer().await;
         self.local_generation = self.local_generation.wrapping_add(1);
         self.cancel_all_fetches();
@@ -1100,7 +1146,14 @@ impl Worker {
         });
         if let Some(client) = self.client() {
             match client.announce(announce).await {
-                Ok(reply) if reply.ok => self.local = Some(snapshot),
+                Ok(reply) if reply.ok => {
+                    self.local = Some(snapshot);
+                    self.active_files = Some(ActiveFileClipboard {
+                        origin,
+                        offer_id: Some(offer_id),
+                        files: paths,
+                    });
+                }
                 Ok(reply) => {
                     tracing::warn!(message = %reply.message, "local file announce rejected");
                     self.guard.clear_active();
@@ -1195,12 +1248,22 @@ impl Worker {
                 .unwrap_or_default();
             notify::spawn_ready("Files ready to paste", &body);
         }
-        let _ = self.ui_tx.send(UiCommand::Publish(RemotePayload {
+        let payload = RemotePayload {
             html: data.html,
             plain: data.plain,
             png: data.png,
             files: data.files,
-        }));
+        };
+        if payload.files.is_empty() {
+            self.active_files = None;
+        } else {
+            self.active_files = Some(ActiveFileClipboard {
+                origin: done.announce.origin,
+                offer_id: Some(done.announce.offer_id),
+                files: payload.files.clone(),
+            });
+        }
+        let _ = self.ui_tx.send(UiCommand::Publish(payload));
     }
 }
 

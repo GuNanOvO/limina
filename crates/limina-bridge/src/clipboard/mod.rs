@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
 use limina_clipboard::file_transfer::{
-    LocalFileOffer, capture_files, receive_offer, serve_lane4_request,
+    LocalFileOffer, capture_files, plain_text_matches_files, receive_offer, serve_lane4_request,
 };
 use limina_clipboard::ipc_client::ClipboardClient;
 use limina_clipboard::loop_guard::{ContentFingerprints, LoopGuard};
@@ -214,6 +214,36 @@ struct RemoteData {
     files_fingerprint: Option<ContentFingerprints>,
 }
 
+struct ActiveFileClipboard {
+    origin: PeerId,
+    seq: u64,
+    offer_id: Option<[u8; 16]>,
+    files: Vec<PathBuf>,
+}
+
+fn file_downgrade_payload(
+    active: Option<&ActiveFileClipboard>,
+    capture: &LocalCapture,
+) -> Option<RemotePayload> {
+    if capture.image.is_some() || capture.html.is_some() {
+        return None;
+    }
+    let plain = capture.plain.as_deref()?;
+    let text = std::str::from_utf8(plain).ok()?;
+    let active = active?;
+    if !plain_text_matches_files(text, &active.files) {
+        return None;
+    }
+    Some(RemotePayload {
+        origin: active.origin,
+        seq: active.seq,
+        html: None,
+        plain: None,
+        png: None,
+        files: active.files.clone(),
+    })
+}
+
 struct Worker {
     socket: PathBuf,
     main_tx: mpsc::Sender<MainEvent>,
@@ -231,6 +261,7 @@ struct Worker {
     guard: LoopGuard,
     local_seq: u64,
     local: Option<Arc<LocalSnapshot>>,
+    active_files: Option<ActiveFileClipboard>,
     pending_announces: HashMap<PeerId, (u64, ClipboardAnnounce)>,
     pending_offer: Option<PendingOffer>,
     accepted_offers: HashMap<[u8; 16], ClipboardAnnounce>,
@@ -266,6 +297,7 @@ async fn run_worker(
         guard: LoopGuard::new(),
         local_seq: 0,
         local: None,
+        active_files: None,
         pending_announces: HashMap::new(),
         pending_offer: None,
         accepted_offers: HashMap::new(),
@@ -312,6 +344,7 @@ impl Worker {
             connected.abort();
         }
         self.local = None;
+        self.active_files = None;
         self.cancel_all_fetches();
         self.pending_announces.clear();
         self.pending_offer = None;
@@ -380,6 +413,9 @@ impl Worker {
                 .await;
             self.local = None;
         }
+        if !self.mode.allows_files() {
+            self.active_files = None;
+        }
         if let Some(peer) = parse_peer_id_hex(&status.local_peer_id) {
             self.local_peer = Some(peer);
         }
@@ -423,6 +459,7 @@ impl Worker {
         }
         if !self.enabled {
             self.local = None;
+            self.active_files = None;
             self.cancel_all_fetches();
             self.pending_announces.clear();
             self.pending_offer = None;
@@ -698,11 +735,13 @@ impl Worker {
     async fn on_backend_input(&mut self, input: BackendInput) {
         match input {
             BackendInput::Sensitive => {
+                self.active_files = None;
                 self.local_generation = self.local_generation.wrapping_add(1);
                 self.cancel_all_fetches();
                 self.on_local_sensitive().await;
             }
             BackendInput::Ignored => {
+                self.active_files = None;
                 self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
                     .await;
                 self.guard.demote_active(Instant::now());
@@ -734,6 +773,7 @@ impl Worker {
     }
 
     async fn on_local_sensitive(&mut self) {
+        self.active_files = None;
         self.guard.clear_active();
         self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
             .await;
@@ -741,6 +781,11 @@ impl Worker {
 
     async fn on_local_capture(&mut self, capture: LocalCapture) {
         if !self.enabled {
+            return;
+        }
+        if let Some(payload) = file_downgrade_payload(self.active_files.as_ref(), &capture) {
+            eprintln!("limina-bridge: restoring file clipboard after text downgrade");
+            let _ = self.backend_tx.send(BackendCommand::Publish(payload)).await;
             return;
         }
         let Some(origin) = self.local_peer else {
@@ -865,6 +910,7 @@ impl Worker {
         if !self.guard.observe_local(built.3, now) {
             return;
         }
+        self.active_files = None;
         self.clear_pending_offer().await;
         self.local_generation = self.local_generation.wrapping_add(1);
         self.cancel_all_fetches();
@@ -986,6 +1032,11 @@ impl Worker {
                         inflight.handle.abort();
                     }
                     matched = true;
+                }
+                if self.active_files.as_ref().is_some_and(|active| {
+                    active.origin == revoke.origin && active.offer_id == Some(revoke.offer_id)
+                }) {
+                    self.active_files = None;
                 }
                 if matched {
                     self.latest_remote_seqs.remove(&revoke.origin);
@@ -1214,6 +1265,7 @@ impl Worker {
         };
         let max_bytes = u64::from(self.max_file_mib).saturating_mul(1024 * 1024);
         let Ok(offer) = capture_files(offer_id, &paths, max_bytes) else {
+            self.active_files = None;
             self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
                 .await;
             self.guard.demote_active(now);
@@ -1233,6 +1285,7 @@ impl Worker {
         if !self.guard.observe_local(fingerprint, now) {
             return;
         }
+        self.active_files = None;
         self.clear_pending_offer().await;
         self.local_generation = self.local_generation.wrapping_add(1);
         self.cancel_all_fetches();
@@ -1260,6 +1313,12 @@ impl Worker {
             match client.announce(announce).await {
                 Ok(reply) if reply.ok => {
                     self.local = Some(snapshot);
+                    self.active_files = Some(ActiveFileClipboard {
+                        origin,
+                        seq: self.local_seq,
+                        offer_id: Some(offer_id),
+                        files: paths,
+                    });
                 }
                 Ok(reply) => {
                     eprintln!(
@@ -1358,15 +1417,25 @@ impl Worker {
                 .unwrap_or_default();
             notify::notify_ready("Files ready to paste".to_owned(), body);
         }
-        let command = BackendCommand::Publish(RemotePayload {
+        let payload = RemotePayload {
             origin: done.announce.origin,
             seq: done.announce.seq,
             html: data.html,
             plain: data.plain,
             png: data.png,
             files: data.files,
-        });
-        let _ = self.backend_tx.send(command).await;
+        };
+        if payload.files.is_empty() {
+            self.active_files = None;
+        } else {
+            self.active_files = Some(ActiveFileClipboard {
+                origin: payload.origin,
+                seq: payload.seq,
+                offer_id: Some(done.announce.offer_id),
+                files: payload.files.clone(),
+            });
+        }
+        let _ = self.backend_tx.send(BackendCommand::Publish(payload)).await;
     }
 }
 
@@ -1574,5 +1643,36 @@ mod tests {
             Some(&[0x89, b'P', b'N', b'G'][..])
         );
         assert!(snapshot.payload_for("image/jpeg").is_none());
+    }
+    #[test]
+    fn downgraded_file_text_restores_original_file_payload() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("sky.png");
+        std::fs::write(&file, b"image").expect("write");
+        let active = ActiveFileClipboard {
+            origin: PeerId([7; 16]),
+            seq: 42,
+            offer_id: Some([9; 16]),
+            files: vec![file],
+        };
+        let file = active.files.first().expect("file");
+        let text = format!("file://{}\n", file.display());
+        let capture = LocalCapture {
+            html: None,
+            plain: Some(text.into_bytes()),
+            image: None,
+        };
+        let payload = file_downgrade_payload(Some(&active), &capture).expect("restore");
+        assert_eq!(payload.origin, active.origin);
+        assert_eq!(payload.seq, active.seq);
+        assert_eq!(payload.files, active.files);
+        assert!(payload.plain.is_none());
+        let unrelated = LocalCapture {
+            html: None,
+            plain: Some(b"hello".to_vec()),
+            image: None,
+        };
+        assert!(file_downgrade_payload(Some(&active), &unrelated).is_none());
+        assert!(file_downgrade_payload(None, &capture).is_none());
     }
 }
