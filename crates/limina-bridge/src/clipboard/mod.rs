@@ -1293,10 +1293,11 @@ impl Worker {
         let data = match done.result {
             Ok(data) => data,
             Err(err) => {
-                if done.tier == OfferTier::Files
-                    && let Some(root) = cache::default_cache_root()
-                {
-                    let _ = cache::remove_offer_parts_in(&root, &done.announce.offer_id);
+                if done.tier == OfferTier::Files {
+                    if let Some(root) = cache::default_cache_root() {
+                        let _ = cache::remove_offer_parts_in(&root, &done.announce.offer_id);
+                    }
+                    notify::notify_ready("File receive failed".to_owned(), err.clone());
                 }
                 eprintln!("limina-bridge: remote clipboard fetch failed: {err}");
                 return;

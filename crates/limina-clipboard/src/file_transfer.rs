@@ -710,8 +710,8 @@ pub async fn receive_offer(
     if total_bytes != expected_total_bytes {
         return Err(ReceiveError::InvalidManifest("manifest total mismatch"));
     }
-    let (available, volume_total) = available_and_total_space(cache_root)?;
-    if !disk_space_sufficient(available, volume_total, total_bytes) {
+    let available = available_space(cache_root)?;
+    if !disk_space_sufficient(available, total_bytes) {
         return Err(ReceiveError::Disk("not enough free disk space".to_owned()));
     }
     let partial_root = cache::prepare_partial_offer_dir(cache_root, &offer_id)?;
@@ -752,15 +752,13 @@ pub async fn receive_offer(
 }
 
 /// Compute whether the volume has room for a transfer plus its safety reserve.
-pub fn disk_space_sufficient(available: u64, total: u64, needed: u64) -> bool {
-    let reserve = (total / 20).max(1024 * 1024 * 1024);
+pub fn disk_space_sufficient(available: u64, needed: u64) -> bool {
+    let reserve = (needed / 20).max(1024 * 1024 * 1024);
     available >= needed.saturating_add(reserve)
 }
 
-pub fn available_and_total_space(path: &std::path::Path) -> io::Result<(u64, u64)> {
-    let available = fs2::available_space(path)?;
-    let total = fs2::total_space(path)?;
-    Ok((available, total))
+pub fn available_space(path: &std::path::Path) -> io::Result<u64> {
+    fs2::available_space(path)
 }
 
 #[cfg(test)]
@@ -769,14 +767,15 @@ mod tests {
 
     #[test]
     fn disk_space_reserve_requires_transfer_plus_five_percent_or_one_gib() {
-        assert!(!disk_space_sufficient(1024 * 1024 * 1024, 4096, 1024));
-        assert!(disk_space_sufficient(1024 * 1024 * 1024 + 2048, 4096, 2048));
-        assert!(!disk_space_sufficient(
-            2 * 1024 * 1024 * 1024,
-            1000,
-            3 * 512 * 1024 * 1024
-        ));
-        assert!(disk_space_sufficient(2 * 1024 * 1024 * 1024, 1000, 100));
+        let gib = 1024 * 1024 * 1024;
+        let mib = 1024 * 1024;
+        assert!(!disk_space_sufficient(gib, 1024));
+        assert!(disk_space_sufficient(gib + 2048, 2048));
+        assert!(!disk_space_sufficient(2 * gib, 3 * 512 * mib));
+        assert!(disk_space_sufficient(2 * gib, 100));
+        assert!(disk_space_sufficient(15 * gib, 64 * mib));
+        assert!(disk_space_sufficient(3 * gib, 2 * gib));
+        assert!(!disk_space_sufficient(3 * gib - 1, 2 * gib));
     }
 
     #[test]
