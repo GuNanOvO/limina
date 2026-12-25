@@ -453,15 +453,13 @@ fn comparison_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Detect clipboard managers such as KDE Connect downgrading a published file
-/// list into the plain-text representation of the same paths.
-pub fn plain_text_matches_files(text: &str, files: &[PathBuf]) -> bool {
-    if files.is_empty() || text.is_empty() {
-        return false;
+fn plain_text_file_paths(text: &str) -> Option<Vec<PathBuf>> {
+    if text.is_empty() {
+        return None;
     }
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let mut paths = Vec::new();
     for raw in trimmed.split('\n') {
@@ -475,23 +473,59 @@ pub fn plain_text_matches_files(text: &str, files: &[PathBuf]) -> bool {
             continue;
         }
         if line.starts_with("file://") {
-            let Some(path) = crate::policy::file_uri_to_path(line) else {
-                return false;
-            };
-            paths.push(path);
+            paths.push(crate::policy::file_uri_to_path(line)?);
         } else {
             let path = PathBuf::from(line);
             if !path.is_absolute() {
-                return false;
+                return None;
             }
             paths.push(path);
         }
     }
-    if paths.len() != files.len() || paths.is_empty() {
+    (!paths.is_empty()).then_some(paths)
+}
+
+fn lowercase_file_name(path: &Path) -> Option<String> {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+}
+
+/// Detect clipboard managers such as KDE Connect downgrading a published file
+/// list into the plain-text representation of the same paths.
+pub fn plain_text_matches_files(text: &str, files: &[PathBuf]) -> bool {
+    let Some(paths) = plain_text_file_paths(text) else {
+        return false;
+    };
+    if paths.len() != files.len() || files.is_empty() {
         return false;
     }
     let mut left: Vec<PathBuf> = paths.iter().map(|path| comparison_path(path)).collect();
     let mut right: Vec<PathBuf> = files.iter().map(|path| comparison_path(path)).collect();
+    left.sort();
+    right.sort();
+    left == right
+}
+
+/// Detect KDE Connect relaying the received-side copy of an active file
+/// clipboard back as plain text while the path root differs across machines.
+pub fn plain_text_matches_file_names(text: &str, files: &[PathBuf]) -> bool {
+    let Some(paths) = plain_text_file_paths(text) else {
+        return false;
+    };
+    if paths.len() != files.len() || files.is_empty() {
+        return false;
+    }
+    let mut left: Vec<String> = paths
+        .iter()
+        .filter_map(|path| lowercase_file_name(path))
+        .collect();
+    let mut right: Vec<String> = files
+        .iter()
+        .filter_map(|path| lowercase_file_name(path))
+        .collect();
+    if left.len() != paths.len() || right.len() != files.len() {
+        return false;
+    }
     left.sort();
     right.sort();
     left == right
@@ -867,6 +901,18 @@ mod tests {
         assert!(!plain_text_matches_files("unrelated text", &files));
         assert!(!plain_text_matches_files("", &files));
         assert!(!plain_text_matches_files(single, &[]));
+
+        let remote_root = temp.path().join("other-machine");
+        let remote = vec![
+            remote_root.join("sky rock.png"),
+            remote_root.join("lake.png"),
+        ];
+        let remote_uri = String::from_utf8(encode_uri_list(&remote)).expect("remote uri");
+        assert!(!plain_text_matches_files(remote_uri.as_str(), &files));
+        assert!(plain_text_matches_file_names(remote_uri.as_str(), &files));
+        assert!(!plain_text_matches_file_names(single, &files));
+        assert!(!plain_text_matches_file_names("unrelated text", &files));
+        assert!(!plain_text_matches_file_names(remote_uri.as_str(), &[]));
     }
 
     #[test]

@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
 use limina_clipboard::file_transfer::{
-    LocalFileOffer, capture_files, plain_text_matches_files, receive_offer, serve_lane4_request,
+    LocalFileOffer, capture_files, plain_text_matches_file_names, plain_text_matches_files,
+    receive_offer, serve_lane4_request,
 };
 use limina_clipboard::ipc_client::ClipboardClient;
 use limina_clipboard::loop_guard::{ContentFingerprints, LoopGuard};
@@ -141,6 +142,26 @@ struct ActiveFileClipboard {
     origin: PeerId,
     offer_id: Option<[u8; 16]>,
     files: Vec<PathBuf>,
+}
+
+fn remote_plain_downgrades_active_files(
+    active: Option<&ActiveFileClipboard>,
+    data: &RemoteData,
+) -> bool {
+    if !data.files.is_empty() || data.png.is_some() || data.html.is_some() {
+        return false;
+    }
+    let Some(text) = data
+        .plain
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+    else {
+        return false;
+    };
+    active.is_some_and(|active| {
+        plain_text_matches_files(text, &active.files)
+            || plain_text_matches_file_names(text, &active.files)
+    })
 }
 
 struct Worker {
@@ -646,12 +667,15 @@ impl Worker {
         let plain = capture.plain.as_deref()?;
         let text = std::str::from_utf8(plain).ok()?;
         let active = self.active_files.as_ref()?;
-        if !plain_text_matches_files(text, &active.files) {
+        if !plain_text_matches_files(text, &active.files)
+            && !plain_text_matches_file_names(text, &active.files)
+        {
             return None;
         }
         Some(RemotePayload {
             html: None,
-            plain: None,
+            // Preserve the triggering text so clipboard managers do not treat the restore as a new change.
+            plain: Some(Zeroizing::new(plain.to_vec())),
             png: None,
             files: active.files.clone(),
         })
@@ -1194,6 +1218,10 @@ impl Worker {
             }
         };
         if done.tier != OfferTier::Inline && !self.status.as_ref().is_some_and(local_holds_focus) {
+            return;
+        }
+        if remote_plain_downgrades_active_files(self.active_files.as_ref(), &data) {
+            tracing::info!("ignoring remote text downgrade of active file clipboard");
             return;
         }
         let now = Instant::now();

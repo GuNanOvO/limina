@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
 use limina_clipboard::file_transfer::{
-    LocalFileOffer, capture_files, plain_text_matches_files, receive_offer, serve_lane4_request,
+    LocalFileOffer, capture_files, plain_text_matches_file_names, plain_text_matches_files,
+    receive_offer, serve_lane4_request,
 };
 use limina_clipboard::ipc_client::ClipboardClient;
 use limina_clipboard::loop_guard::{ContentFingerprints, LoopGuard};
@@ -221,6 +222,26 @@ struct ActiveFileClipboard {
     files: Vec<PathBuf>,
 }
 
+fn remote_plain_downgrades_active_files(
+    active: Option<&ActiveFileClipboard>,
+    data: &RemoteData,
+) -> bool {
+    if !data.files.is_empty() || data.png.is_some() || data.html.is_some() {
+        return false;
+    }
+    let Some(text) = data
+        .plain
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+    else {
+        return false;
+    };
+    active.is_some_and(|active| {
+        plain_text_matches_files(text, &active.files)
+            || plain_text_matches_file_names(text, &active.files)
+    })
+}
+
 fn file_downgrade_payload(
     active: Option<&ActiveFileClipboard>,
     capture: &LocalCapture,
@@ -231,14 +252,17 @@ fn file_downgrade_payload(
     let plain = capture.plain.as_deref()?;
     let text = std::str::from_utf8(plain).ok()?;
     let active = active?;
-    if !plain_text_matches_files(text, &active.files) {
+    if !plain_text_matches_files(text, &active.files)
+        && !plain_text_matches_file_names(text, &active.files)
+    {
         return None;
     }
     Some(RemotePayload {
         origin: active.origin,
         seq: active.seq,
         html: None,
-        plain: None,
+        // Preserve the triggering text so clipboard managers do not treat the restore as a new change.
+        plain: Some(Zeroizing::new(plain.to_vec())),
         png: None,
         files: active.files.clone(),
     })
@@ -1365,6 +1389,10 @@ impl Worker {
         if done.tier != OfferTier::Inline && !self.status.as_ref().is_some_and(local_holds_focus) {
             return;
         }
+        if remote_plain_downgrades_active_files(self.active_files.as_ref(), &data) {
+            eprintln!("limina-bridge: ignoring remote text downgrade of active file clipboard");
+            return;
+        }
         let now = Instant::now();
         let fingerprint = if !data.files.is_empty() {
             match data.files_fingerprint {
@@ -1659,14 +1687,17 @@ mod tests {
         let text = format!("file://{}\n", file.display());
         let capture = LocalCapture {
             html: None,
-            plain: Some(text.into_bytes()),
+            plain: Some(text.as_bytes().to_vec()),
             image: None,
         };
         let payload = file_downgrade_payload(Some(&active), &capture).expect("restore");
         assert_eq!(payload.origin, active.origin);
         assert_eq!(payload.seq, active.seq);
         assert_eq!(payload.files, active.files);
-        assert!(payload.plain.is_none());
+        assert_eq!(
+            payload.plain.as_ref().map(|bytes| bytes.as_slice()),
+            Some(text.as_bytes())
+        );
         let unrelated = LocalCapture {
             html: None,
             plain: Some(b"hello".to_vec()),
@@ -1674,5 +1705,47 @@ mod tests {
         };
         assert!(file_downgrade_payload(Some(&active), &unrelated).is_none());
         assert!(file_downgrade_payload(None, &capture).is_none());
+    }
+
+    #[test]
+    fn remote_plain_downgrade_echo_matches_active_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("sky.png");
+        std::fs::write(&file, b"image").expect("write");
+        let active = ActiveFileClipboard {
+            origin: PeerId([7; 16]),
+            seq: 42,
+            offer_id: Some([9; 16]),
+            files: vec![file.clone()],
+        };
+        let uri = format!("file://{}", file.display()).into_bytes();
+        let data = RemoteData {
+            html: None,
+            plain: Some(Zeroizing::new(uri)),
+            png: None,
+            files: Vec::new(),
+            files_fingerprint: None,
+        };
+        assert!(remote_plain_downgrades_active_files(Some(&active), &data));
+        let other_root = RemoteData {
+            html: None,
+            plain: Some(Zeroizing::new(b"file:///other/root/sky.png".to_vec())),
+            png: None,
+            files: Vec::new(),
+            files_fingerprint: None,
+        };
+        assert!(remote_plain_downgrades_active_files(
+            Some(&active),
+            &other_root
+        ));
+        let unrelated = RemoteData {
+            plain: Some(Zeroizing::new(b"hello".to_vec())),
+            ..data
+        };
+        assert!(!remote_plain_downgrades_active_files(
+            Some(&active),
+            &unrelated
+        ));
+        assert!(!remote_plain_downgrades_active_files(None, &unrelated));
     }
 }
