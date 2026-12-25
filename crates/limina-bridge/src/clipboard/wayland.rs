@@ -62,6 +62,7 @@ type WlrSource = zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
 type WlrOffer = zwlr_data_control_offer_v1::ZwlrDataControlOfferV1;
 
 const DEBOUNCE: Duration = Duration::from_millis(80);
+const FILE_DEBOUNCE: Duration = Duration::from_millis(10);
 const MAX_FILE_LIST_READ: usize = 4 * 1024 * 1024;
 const MAX_OFFERS: usize = 32;
 const MAX_MIMES: usize = 512;
@@ -202,6 +203,7 @@ struct WaylandState {
     pending_local: Option<PendingLocal>,
     pending_clear: Option<Instant>,
     capture_offer: Option<OfferHandle>,
+    capture_is_files: bool,
     generation: u64,
     remote: Option<RemoteSource>,
     self_echo_until: Option<Instant>,
@@ -261,6 +263,7 @@ pub(super) fn run(
         pending_local: None,
         pending_clear: None,
         capture_offer: None,
+        capture_is_files: false,
         generation: 0,
         remote: None,
         self_echo_until: None,
@@ -307,10 +310,11 @@ impl WaylandState {
             self.drop_remote_source();
             let _ = self.input_tx.blocking_send(BackendInput::Ignored);
         }
-        if self
-            .pending_local
-            .as_ref()
-            .is_some_and(|pending| now >= pending.deadline)
+        if self.capture_offer.is_none()
+            && self
+                .pending_local
+                .as_ref()
+                .is_some_and(|pending| now >= pending.deadline)
         {
             let Some(pending) = self.pending_local.take() else {
                 return;
@@ -325,6 +329,7 @@ impl WaylandState {
                 if let Some(offer) = self.capture_offer.take() {
                     offer.destroy();
                 }
+                self.capture_is_files = false;
                 let _ = self.input_tx.blocking_send(result.outcome);
             }
         }
@@ -410,13 +415,35 @@ impl WaylandState {
             return;
         }
         self.self_echo_until = None;
+        let classification = classify_formats(&mimes, None);
+        if self.capture_is_files
+            && self.capture_offer.is_some()
+            && classification != ClipboardClassification::Sensitive
+        {
+            self.drop_remote_source();
+            if let Some(previous) = self.pending_local.replace(PendingLocal {
+                offer: event_offer,
+                mimes,
+                deadline: Instant::now() + DEBOUNCE,
+                generation: self.generation,
+            }) {
+                previous.offer.destroy();
+            }
+            return;
+        }
         self.cancel_pending();
         self.drop_remote_source();
         self.generation = self.generation.saturating_add(1);
+        let deadline = Instant::now()
+            + if classification == ClipboardClassification::FilesCandidate {
+                FILE_DEBOUNCE
+            } else {
+                DEBOUNCE
+            };
         self.pending_local = Some(PendingLocal {
             offer: event_offer,
             mimes,
-            deadline: Instant::now() + DEBOUNCE,
+            deadline,
             generation: self.generation,
         });
     }
@@ -448,6 +475,7 @@ impl WaylandState {
         if let Some(offer) = self.capture_offer.take() {
             offer.destroy();
         }
+        self.capture_is_files = false;
         self.flush();
     }
 
@@ -655,6 +683,7 @@ impl WaylandState {
         if let Some(previous) = self.capture_offer.take() {
             previous.destroy();
         }
+        self.capture_is_files = classification == ClipboardClassification::FilesCandidate;
         self.capture_offer = Some(pending.offer);
         let _ = thread::Builder::new()
             .name("limina-clipboard-capture".to_owned())
