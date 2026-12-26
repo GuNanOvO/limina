@@ -952,7 +952,13 @@ impl AgentApp {
                     });
                 });
         }
-        if let Some(transfer) = model.server.status.clipboard_transfer.clone() {
+        if let Some(transfer) = model
+            .server
+            .status
+            .clipboard_transfer
+            .clone()
+            .filter(|transfer| transfer.error.is_none() && !transfer.completed)
+        {
             egui::TopBottomPanel::top("limina-clipboard-transfer")
                 .frame(
                     egui::Frame::NONE

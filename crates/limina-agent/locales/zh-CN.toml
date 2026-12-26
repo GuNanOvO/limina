@@ -46,6 +46,15 @@ clipboard_decline = "忽略此文件"
 clipboard_transfer = "正在接收文件 {percent}%"
 clipboard_cancel = "取消传输"
 
+[card]
+offer = "来自 {peer} · {size}（{entries} 项）"
+accept = "接收"
+decline = "忽略"
+receiving = "正在接收 {percent}%"
+ready = "已就绪，可按 Ctrl+V 粘贴"
+failed = "文件接收失败"
+cancel = "取消"
+
 [common]
 none = "无"
 unnamed_device = "未命名设备"

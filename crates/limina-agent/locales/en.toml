@@ -46,6 +46,15 @@ clipboard_decline = "Ignore this file"
 clipboard_transfer = "Receiving files {percent}%"
 clipboard_cancel = "Cancel transfer"
 
+[card]
+offer = "From {peer} · {size} ({entries} items)"
+accept = "Receive"
+decline = "Ignore"
+receiving = "Receiving files {percent}%"
+ready = "Ready — press Ctrl+V to paste"
+failed = "Could not receive files"
+cancel = "Cancel"
+
 [common]
 none = "None"
 unnamed_device = "Unnamed device"

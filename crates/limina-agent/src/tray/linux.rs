@@ -7,8 +7,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
 use crate::model::{
-    Action, Model, TrayAction, service_online, tray_can_toggle_presence, tray_icon_state,
-    tray_inactive_networks, tray_presence_away, tray_status_text,
+    Action, Model, TrayAction, service_online, tray_attention, tray_can_toggle_presence,
+    tray_icon_state, tray_inactive_networks, tray_presence_away, tray_status_text,
+    tray_tooltip_text,
 };
 use crate::tray::icons;
 
@@ -40,24 +41,30 @@ impl Tray for AgentTray {
     fn title(&self) -> String {
         self.model
             .lock()
-            .map(|model| tray_status_text(&model))
+            .map(|model| tray_tooltip_text(&model))
             .unwrap_or_else(|_| "Limina".to_owned())
     }
 
     fn icon_name(&self) -> String {
         self.model
             .lock()
-            .map(|model| tray_icon_state(&model).icon_name().to_owned())
+            .map(|model| {
+                if tray_attention(&model) {
+                    String::new()
+                } else {
+                    tray_icon_state(&model).icon_name().to_owned()
+                }
+            })
             .unwrap_or_else(|_| crate::model::TrayIconState::Offline.icon_name().to_owned())
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let state = self
+        let (state, attention) = self
             .model
             .lock()
-            .map(|model| tray_icon_state(&model))
-            .unwrap_or(crate::model::TrayIconState::Offline);
-        vec![icons::ksni_pixmap(state)]
+            .map(|model| (tray_icon_state(&model), tray_attention(&model)))
+            .unwrap_or((crate::model::TrayIconState::Offline, false));
+        vec![icons::ksni_pixmap(state, attention)]
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -86,7 +93,12 @@ impl Tray for AgentTray {
                     tray_can_toggle_presence(&model),
                     tray_inactive_networks(&model),
                     model.server.status.clipboard_pending_offer.clone(),
-                    model.server.status.clipboard_transfer.clone(),
+                    model
+                        .server
+                        .status
+                        .clipboard_transfer
+                        .clone()
+                        .filter(|transfer| transfer.error.is_none() && !transfer.completed),
                 )
             })
             .unwrap_or_else(|_| {
@@ -389,6 +401,8 @@ mod tests {
             receiving: true,
             percent: 42,
             cancellable: true,
+            error: None,
+            completed: false,
         });
         let (mut tray, mut receiver) = tray(model);
         let mut items = Tray::menu(&tray);
@@ -530,6 +544,25 @@ mod tests {
         assert_eq!(offline[0].data.len(), 32 * 32 * 4);
         assert!(offline[0].data.iter().any(|byte| *byte != 0));
         assert_ne!(sharing[0].data, offline[0].data);
+    }
+
+    #[test]
+    fn pending_offer_badges_icon_and_tooltip() {
+        let mut model = online_model("on");
+        model.server.status.clipboard_pending_offer = Some(limina_ipc::ClipboardPendingOfferView {
+            offer_id: [7; 16],
+            peer_id: limina_proto::PeerId([2; 16]),
+            peer_name: "peer-a".to_owned(),
+            entries: 1,
+            total_bytes: 443 * 1024 * 1024,
+            skipped_symlinks: 0,
+        });
+        let (tray, _receiver) = tray(model);
+        assert_eq!(Tray::icon_name(&tray), "");
+        assert!(Tray::title(&tray).contains("peer-a"));
+        let badged = Tray::icon_pixmap(&tray);
+        let base = icons::ksni_pixmap(crate::model::TrayIconState::Sharing, false);
+        assert_ne!(badged[0].data, base.data);
     }
 
     #[test]
