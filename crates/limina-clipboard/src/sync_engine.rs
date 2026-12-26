@@ -36,9 +36,16 @@ pub enum OfferTier {
     Inline,
     /// Larger inline content requiring FocusArrival + 250ms dwell.
     FocusDwell,
-    /// File/folder offer requiring focus; auto pull or confirmation depends on
-    /// `clipboard_auto_file_mib`.
-    Files,
+    /// File/folder offer within the automatic threshold; cancelled when focus leaves.
+    AutoFiles,
+    /// User-confirmed file/folder offer that survives focus changes and local captures.
+    ConfirmedFiles,
+}
+
+impl OfferTier {
+    pub fn is_files(self) -> bool {
+        matches!(self, Self::AutoFiles | Self::ConfirmedFiles)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +124,7 @@ pub fn classify_offer(
     announce.visible_in_mode(mode)?;
     let _ = auto_file_mib;
     if announce.has_files() {
-        Some(OfferTier::Files)
+        Some(OfferTier::AutoFiles)
     } else {
         let inline_limit = if connected_peers == 1 {
             TIER1A_DUAL_BYTES
@@ -174,6 +181,10 @@ impl SyncEngine {
     }
 
     pub fn mark_declined(&mut self, offer_id: [u8; 16]) {
+        self.consumed.record(offer_id);
+    }
+
+    pub fn mark_consumed(&mut self, offer_id: [u8; 16]) {
         self.consumed.record(offer_id);
     }
 
@@ -296,13 +307,11 @@ impl SyncEngine {
             return None;
         }
         let tier = classify_offer(announce, mode, connected_peers, auto_file_mib)?;
-        if announce.has_files() && tier == OfferTier::Files {
+        if announce.has_files() && tier == OfferTier::AutoFiles {
             if files_require_confirmation(announce, auto_file_mib) {
-                let dual_immediate = connected_peers == 1 && local_holds_focus(status);
-                if !(dual_immediate || (self.ready && local_holds_focus(status))) {
+                if !(self.ready && local_holds_focus(status)) {
                     return None;
                 }
-                self.consumed.record(announce.offer_id);
                 return Some(SyncAction {
                     tier,
                     kind: SyncActionKind::Confirm,
@@ -319,7 +328,6 @@ impl SyncEngine {
             if !(self.ready && local_holds_focus(status)) {
                 return None;
             }
-            self.consumed.record(announce.offer_id);
             return Some(SyncAction {
                 tier,
                 kind: SyncActionKind::Fetch,
@@ -327,26 +335,22 @@ impl SyncEngine {
             });
         }
         match tier {
-            OfferTier::Inline => {
-                self.consumed.record(announce.offer_id);
-                Some(SyncAction {
-                    tier,
-                    kind: SyncActionKind::Fetch,
-                    announce: announce.clone(),
-                })
-            }
+            OfferTier::Inline => Some(SyncAction {
+                tier,
+                kind: SyncActionKind::Fetch,
+                announce: announce.clone(),
+            }),
             OfferTier::FocusDwell => {
                 if !(self.ready && local_holds_focus(status)) {
                     return None;
                 }
-                self.consumed.record(announce.offer_id);
                 Some(SyncAction {
                     tier,
                     kind: SyncActionKind::Fetch,
                     announce: announce.clone(),
                 })
             }
-            OfferTier::Files => None,
+            OfferTier::AutoFiles | OfferTier::ConfirmedFiles => None,
         }
     }
 }
@@ -631,12 +635,12 @@ mod tests {
         let auto = file_announce(64 * MIB);
         assert_eq!(
             classify_offer(&auto, ClipboardMode::All, 2, 64),
-            Some(OfferTier::Files)
+            Some(OfferTier::AutoFiles)
         );
         let big = file_announce(64 * MIB + 1);
         assert_eq!(
             classify_offer(&big, ClipboardMode::All, 2, 64),
-            Some(OfferTier::Files)
+            Some(OfferTier::AutoFiles)
         );
         let holding = status(None, Vec::new());
         let not_holding = status(Some(lease("02", 1, "active")), Vec::new());
@@ -786,16 +790,51 @@ mod tests {
     }
 
     #[test]
-    fn dual_peer_confirmation_pending_is_immediate_when_local_holds_focus() {
+    fn confirm_waits_for_ready_dwell_even_with_single_peer() {
         let holding = status(None, Vec::new());
         let mut engine = SyncEngine::new();
         let guard = LoopGuard::new();
         let big = file_announce(200 * MIB);
+        let t0 = Instant::now();
+        assert!(
+            engine
+                .consider_offer(
+                    &big,
+                    &OfferContext {
+                        now: t0,
+                        status: &holding,
+                        connected_peers: 1,
+                        mode: ClipboardMode::All,
+                        auto_file_mib: 64,
+                    },
+                    &guard,
+                    None,
+                )
+                .is_none()
+        );
+        assert_eq!(engine.update_status(None, &holding, t0), FocusTick::Armed);
+        assert!(
+            engine
+                .consider_offer(
+                    &big,
+                    &OfferContext {
+                        now: t0 + FOCUS_DWELL,
+                        status: &holding,
+                        connected_peers: 1,
+                        mode: ClipboardMode::All,
+                        auto_file_mib: 64,
+                    },
+                    &guard,
+                    None,
+                )
+                .is_none()
+        );
+        assert_eq!(engine.poll(&holding, t0 + FOCUS_DWELL), FocusTick::Ready);
         let action = engine
             .consider_offer(
                 &big,
                 &OfferContext {
-                    now: Instant::now(),
+                    now: t0 + FOCUS_DWELL,
                     status: &holding,
                     connected_peers: 1,
                     mode: ClipboardMode::All,
@@ -804,7 +843,37 @@ mod tests {
                 &guard,
                 None,
             )
-            .expect("dual immediate pending");
+            .expect("confirm after dwell");
         assert_eq!(action.kind, SyncActionKind::Confirm);
+    }
+
+    #[test]
+    fn confirm_remains_retryable_until_caller_marks_consumed() {
+        let holding = status(None, Vec::new());
+        let mut engine = SyncEngine::new();
+        let guard = LoopGuard::new();
+        let big = file_announce(200 * MIB);
+        let t0 = Instant::now();
+        engine.update_status(None, &holding, t0);
+        engine.poll(&holding, t0 + FOCUS_DWELL);
+        let ctx = OfferContext {
+            now: t0 + FOCUS_DWELL,
+            status: &holding,
+            connected_peers: 1,
+            mode: ClipboardMode::All,
+            auto_file_mib: 64,
+        };
+        let first = engine
+            .consider_offer(&big, &ctx, &guard, None)
+            .expect("first");
+        assert_eq!(first.kind, SyncActionKind::Confirm);
+        assert!(!engine.consumed().contains(big.offer_id));
+        let second = engine
+            .consider_offer(&big, &ctx, &guard, None)
+            .expect("retry");
+        assert_eq!(second.kind, SyncActionKind::Confirm);
+        engine.mark_consumed(big.offer_id);
+        assert!(engine.consumed().contains(big.offer_id));
+        assert!(engine.consider_offer(&big, &ctx, &guard, None).is_none());
     }
 }

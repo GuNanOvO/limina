@@ -33,6 +33,21 @@ use crate::ipc_client::{ClipboardClient, FetchError};
 
 const STREAM_TIMEOUT: Duration = Duration::from_secs(20);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileTransferProgress {
+    pub transfer_id: [u8; 16],
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+}
+
+pub fn progress_percent(completed_bytes: u64, total_bytes: u64) -> u8 {
+    if total_bytes == 0 {
+        return 0;
+    }
+    let percent = completed_bytes.min(total_bytes).saturating_mul(100) / total_bytes;
+    u8::try_from(percent).unwrap_or(100)
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalFileOffer {
     pub manifest: BulkManifest,
@@ -244,7 +259,7 @@ async fn serve_file_range(
         )
         .await;
     };
-    let Ok(mut file) = fs_safe::open_scanned_source(source) else {
+    let Ok(file) = fs_safe::open_scanned_source(source) else {
         return send_rejection(
             client,
             transfer_id,
@@ -292,19 +307,34 @@ async fn serve_file_range(
     write_all_timed(&mut write, &reply).await?;
 
     let mut hasher = lw::StreamHasher::new(file_size);
-    let mut buffer = vec![0u8; usize::try_from(MAX_FILE_CHUNK_BYTES).unwrap_or(65_536)];
+    let mut file = file;
     let mut prefix = start_offset;
-    while prefix > 0 {
-        let take = usize::try_from(prefix.min(buffer.len() as u64)).unwrap_or(0);
-        let Some(slice) = buffer.get_mut(..take) else {
-            return Err("file buffer overflow".to_owned());
-        };
-        file.read_exact(slice).map_err(|err| err.to_string())?;
-        hasher
-            .update(slice)
-            .map_err(|_| "file size overflow".to_owned())?;
-        prefix = prefix.saturating_sub(take as u64);
+    if prefix > 0 {
+        let (file_back, hasher_back) =
+            tokio::task::spawn_blocking(move || -> Result<(File, lw::StreamHasher), String> {
+                let mut buffer = vec![0u8; 64 * 1024];
+                let mut remaining_prefix = prefix;
+                while remaining_prefix > 0 {
+                    let take =
+                        usize::try_from(remaining_prefix.min(buffer.len() as u64)).unwrap_or(0);
+                    let Some(slice) = buffer.get_mut(..take) else {
+                        return Err("file buffer overflow".to_owned());
+                    };
+                    file.read_exact(slice).map_err(|err| err.to_string())?;
+                    hasher
+                        .update(slice)
+                        .map_err(|_| "file size overflow".to_owned())?;
+                    remaining_prefix = remaining_prefix.saturating_sub(take as u64);
+                }
+                Ok((file, hasher))
+            })
+            .await
+            .map_err(|_| "file prefix task failed".to_owned())??;
+        file = file_back;
+        hasher = hasher_back;
+        prefix = 0;
     }
+    let _ = prefix;
 
     if file_size == start_offset {
         let digest = hasher.finalize();
@@ -315,23 +345,27 @@ async fn serve_file_range(
     } else {
         let mut offset = start_offset;
         while offset < file_size {
-            let take = usize::try_from((file_size - offset).min(buffer.len() as u64)).unwrap_or(0);
-            let Some(slice) = buffer.get_mut(..take) else {
-                return Err("file buffer overflow".to_owned());
-            };
-            file.read_exact(slice).map_err(|err| err.to_string())?;
-            hasher
-                .update(slice)
-                .map_err(|_| "file size overflow".to_owned())?;
+            let take =
+                usize::try_from((file_size - offset).min(MAX_FILE_CHUNK_BYTES as u64)).unwrap_or(0);
+            let final_chunk = offset.saturating_add(take as u64) >= file_size;
+            let (file_back, hasher_back, chunk) = tokio::task::spawn_blocking(
+                move || -> Result<(File, lw::StreamHasher, FileRangeChunk), String> {
+                    let mut slice = vec![0u8; take];
+                    file.read_exact(&mut slice).map_err(|err| err.to_string())?;
+                    hasher
+                        .update(&slice)
+                        .map_err(|_| "file size overflow".to_owned())?;
+                    let digest = final_chunk.then(|| hasher.clone().finalize());
+                    let chunk = FileRangeChunk::from_data(&slice, final_chunk, digest, lz4_allowed)
+                        .map_err(|_| "cannot encode file chunk".to_owned())?;
+                    Ok((file, hasher, chunk))
+                },
+            )
+            .await
+            .map_err(|_| "file chunk task failed".to_owned())??;
+            file = file_back;
+            hasher = hasher_back;
             offset = offset.saturating_add(take as u64);
-            let final_chunk = offset >= file_size;
-            let digest = if final_chunk {
-                Some(hasher.clone().finalize())
-            } else {
-                None
-            };
-            let chunk = FileRangeChunk::from_data(slice, final_chunk, digest, lz4_allowed)
-                .map_err(|_| "cannot encode file chunk".to_owned())?;
             let encoded = lw::encode_file_range_chunk(&chunk).map_err(|err| err.to_string())?;
             write_all_timed(&mut write, &encoded).await?;
         }
@@ -506,6 +540,10 @@ pub fn plain_text_matches_files(text: &str, files: &[PathBuf]) -> bool {
     left == right
 }
 
+pub fn is_file_path_list_text(text: &str) -> bool {
+    plain_text_file_paths(text).is_some()
+}
+
 /// Detect KDE Connect relaying the received-side copy of an active file
 /// clipboard back as plain text while the path root differs across machines.
 pub fn plain_text_matches_file_names(text: &str, files: &[PathBuf]) -> bool {
@@ -663,51 +701,76 @@ fn finish_part_file(
     }
 }
 
-async fn download_file(
-    client: &ClipboardClient,
+struct DownloadContext<'a> {
+    client: &'a ClipboardClient,
     peer_id: limina_proto::PeerId,
     offer_id: [u8; 16],
-    partial_root: &Path,
-    final_root: &Path,
+    partial_root: &'a Path,
+    final_root: &'a Path,
+    total_bytes: u64,
+}
+
+async fn download_file<F>(
+    ctx: &DownloadContext<'_>,
     file_index: usize,
     entry: &lw::BulkEntry,
-) -> Result<(), ReceiveError> {
+    base_done: u64,
+    on_progress: &mut F,
+) -> Result<(), ReceiveError>
+where
+    F: FnMut(FileTransferProgress),
+{
+    let partial_root = ctx.partial_root;
+    let final_root = ctx.final_root;
+    let total_bytes = ctx.total_bytes;
     let part_relative = format!("{}.limina.part", entry.rel_path);
     if let Some(parent) = part_relative.rsplit_once('/').map(|(parent, _)| parent) {
         ensure_partial_dir(partial_root, parent)?;
     }
-    let (mut file, mut offset) = open_part_file(partial_root, &part_relative, entry.size)?;
+    let (file, mut offset) = open_part_file(partial_root, &part_relative, entry.size)?;
     if offset > entry.size {
         return Err(ReceiveError::InvalidManifest(
             "partial file exceeds entry size",
         ));
     }
     let mut hasher = lw::StreamHasher::new(entry.size);
+    let mut file = file;
     if offset > 0 {
-        file.seek(SeekFrom::Start(0))?;
-        let mut remaining = offset;
-        let mut buffer = vec![0u8; 64 * 1024];
-        while remaining > 0 {
-            let take = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(0);
-            let Some(slice) = buffer.get_mut(..take) else {
-                return Err(ReceiveError::Protocol("hash buffer overflow"));
-            };
-            file.read_exact(slice)?;
-            hasher
-                .update(slice)
-                .map_err(|_| ReceiveError::Protocol("file hash overflow"))?;
-            remaining = remaining.saturating_sub(take as u64);
-        }
-        file.seek(SeekFrom::Start(offset))?;
+        let resume_offset = offset;
+        let (file_back, hasher_back) = tokio::task::spawn_blocking(
+            move || -> Result<(File, lw::StreamHasher), ReceiveError> {
+                file.seek(SeekFrom::Start(0))?;
+                let mut remaining = resume_offset;
+                let mut buffer = vec![0u8; 64 * 1024];
+                while remaining > 0 {
+                    let take = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(0);
+                    let Some(slice) = buffer.get_mut(..take) else {
+                        return Err(ReceiveError::Protocol("hash buffer overflow"));
+                    };
+                    file.read_exact(slice)?;
+                    hasher
+                        .update(slice)
+                        .map_err(|_| ReceiveError::Protocol("file hash overflow"))?;
+                    remaining = remaining.saturating_sub(take as u64);
+                }
+                file.seek(SeekFrom::Start(resume_offset))?;
+                Ok((file, hasher))
+            },
+        )
+        .await
+        .map_err(|_| ReceiveError::Io(io::Error::other("file prefix task failed")))??;
+        file = file_back;
+        hasher = hasher_back;
     }
     let file_index_u32 =
         u32::try_from(file_index).map_err(|_| ReceiveError::Protocol("file index overflow"))?;
     let transfer_id = new_transfer_id()?;
     let max_bytes = entry.size.saturating_sub(offset);
-    let mut fetch = client
+    let mut fetch = ctx
+        .client
         .open_lane4_fetch(
-            peer_id,
-            offer_id,
+            ctx.peer_id,
+            ctx.offer_id,
             transfer_id,
             lw::BulkFetchMode::FileRange {
                 file_index: file_index_u32,
@@ -719,6 +782,11 @@ async fn download_file(
     if fetch.total_bytes() != entry.size {
         return Err(ReceiveError::Protocol("file size mismatch"));
     }
+    on_progress(FileTransferProgress {
+        transfer_id,
+        completed_bytes: base_done.saturating_add(offset),
+        total_bytes,
+    });
     loop {
         let chunk = fetch.read_chunk().await?;
         let payload = chunk
@@ -731,13 +799,27 @@ async fn download_file(
         if next > entry.size {
             return Err(ReceiveError::Protocol("file chunk exceeds entry size"));
         }
-        if !payload.is_empty() {
-            file.write_all(&payload)?;
-        }
-        hasher
-            .update(&payload)
-            .map_err(|_| ReceiveError::Protocol("file hash overflow"))?;
+        let (file_back, hasher_back) = tokio::task::spawn_blocking(
+            move || -> Result<(File, lw::StreamHasher), ReceiveError> {
+                if !payload.is_empty() {
+                    file.write_all(&payload)?;
+                }
+                hasher
+                    .update(&payload)
+                    .map_err(|_| ReceiveError::Protocol("file hash overflow"))?;
+                Ok((file, hasher))
+            },
+        )
+        .await
+        .map_err(|_| ReceiveError::Io(io::Error::other("file chunk task failed")))??;
+        file = file_back;
+        hasher = hasher_back;
         offset = next;
+        on_progress(FileTransferProgress {
+            transfer_id,
+            completed_bytes: base_done.saturating_add(offset),
+            total_bytes,
+        });
         if chunk.final_chunk {
             let digest = chunk
                 .digest
@@ -749,14 +831,22 @@ async fn download_file(
                 return Err(ReceiveError::Protocol("file digest mismatch"));
             }
             drop(file);
-            finish_part_file(
-                partial_root,
-                &part_relative,
-                final_root,
-                &entry.rel_path,
-                entry,
-                &digest,
-            )?;
+            let partial_root = partial_root.to_path_buf();
+            let final_root = final_root.to_path_buf();
+            let part_relative = part_relative.clone();
+            let entry = entry.clone();
+            tokio::task::spawn_blocking(move || {
+                finish_part_file(
+                    &partial_root,
+                    &part_relative,
+                    &final_root,
+                    &entry.rel_path,
+                    &entry,
+                    &digest,
+                )
+            })
+            .await
+            .map_err(|_| ReceiveError::Io(io::Error::other("file finalize task failed")))??;
             return Ok(());
         }
     }
@@ -773,6 +863,30 @@ pub async fn receive_offer(
     expected_total_bytes: u64,
     max_total_bytes: u64,
 ) -> Result<ReceivedFileOffer, ReceiveError> {
+    receive_offer_with_progress(
+        client,
+        cache_root,
+        peer_id,
+        offer_id,
+        expected_total_bytes,
+        max_total_bytes,
+        |_| {},
+    )
+    .await
+}
+
+pub async fn receive_offer_with_progress<F>(
+    client: &ClipboardClient,
+    cache_root: &Path,
+    peer_id: limina_proto::PeerId,
+    offer_id: [u8; 16],
+    expected_total_bytes: u64,
+    max_total_bytes: u64,
+    mut on_progress: F,
+) -> Result<ReceivedFileOffer, ReceiveError>
+where
+    F: FnMut(FileTransferProgress),
+{
     cache::prepare_root(cache_root)?;
     let manifest_transfer = new_transfer_id()?;
     let mut manifest_fetch = client
@@ -803,18 +917,19 @@ pub async fn receive_offer(
     }
     let partial_root = cache::prepare_partial_offer_dir(cache_root, &offer_id)?;
     let final_root = cache::prepare_offer_dir(cache_root, &offer_id)?;
+    let mut completed_before = 0u64;
     for (index, entry) in manifest.entries.iter().enumerate() {
         if entry.entry_kind == BulkEntryKind::File {
-            download_file(
+            let context = DownloadContext {
                 client,
                 peer_id,
                 offer_id,
-                &partial_root,
-                &final_root,
-                index,
-                entry,
-            )
-            .await?;
+                partial_root: &partial_root,
+                final_root: &final_root,
+                total_bytes,
+            };
+            download_file(&context, index, entry, completed_before, &mut on_progress).await?;
+            completed_before = completed_before.saturating_add(entry.size);
         }
     }
     for entry in &manifest.entries {
@@ -916,6 +1031,19 @@ mod tests {
     }
 
     #[test]
+    fn file_path_list_text_detection_excludes_prose() {
+        assert!(is_file_path_list_text("file:///tmp/a.png"));
+        assert!(is_file_path_list_text(
+            "file:///tmp/a.png\r\nfile:///tmp/b.png\r\n"
+        ));
+        assert!(is_file_path_list_text("/tmp/a.png\n/tmp/b.png"));
+        assert!(is_file_path_list_text("copy\nfile:///tmp/a.png\n"));
+        assert!(!is_file_path_list_text("hello world"));
+        assert!(!is_file_path_list_text("line one\n/tmp/a.png"));
+        assert!(!is_file_path_list_text(""));
+    }
+
+    #[test]
     fn capture_files_builds_manifest_and_summary_for_folder() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("album");
@@ -935,6 +1063,17 @@ mod tests {
                 .count()
                 == 2
         );
+    }
+
+    #[test]
+    fn capture_rejects_colon_filename_with_explicit_reason() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("screenshot_12:30:00.png");
+        std::fs::write(&file, b"x").expect("file");
+        let err = capture_files([6u8; 16], std::slice::from_ref(&file), 1024)
+            .expect_err("colon filename rejected");
+        assert!(err.contains("unsafe on another platform"));
+        assert!(err.contains("':'"));
     }
 
     #[test]
@@ -1056,16 +1195,25 @@ mod tests {
         let client = ClipboardClient::connect(&socket, "test")
             .await
             .expect("connect");
-        let received = receive_offer(
+        let mut progress = Vec::new();
+        let received = receive_offer_with_progress(
             &client,
             &cache_root,
             PeerId([6u8; 16]),
             offer_id,
             5,
             1024 * 1024,
+            |event| progress.push(event),
         )
         .await
         .expect("receive");
+        assert_eq!(
+            progress
+                .last()
+                .map(|event| progress_percent(event.completed_bytes, event.total_bytes)),
+            Some(100)
+        );
+        assert!(progress.len() >= 2);
         assert_eq!(received.paths, vec![received.directory.join("a.txt")]);
         assert_eq!(
             std::fs::read(received.paths.first().expect("path")).expect("read"),

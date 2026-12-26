@@ -496,9 +496,9 @@ impl ClipboardCoordinator {
             self.pending_offer = Some(pending);
             return Err("pending clipboard offer does not match");
         }
-        self.project_status();
         let offer_id = pending.offer_id;
         self.emit(ClipboardEvent::OfferAccepted { offer_id });
+        self.project_status();
         Ok(offer_id)
     }
 
@@ -666,6 +666,14 @@ mod tests {
                 .expect("status")
                 .clipboard_transfer
                 .is_some()
+        );
+        c.on_transfer_progress(None).expect("progress cleared");
+        assert!(
+            c.status
+                .lock()
+                .expect("status")
+                .clipboard_transfer
+                .is_none()
         );
     }
 

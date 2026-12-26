@@ -1,5 +1,48 @@
 use limina_ipc::{ClipboardPendingOfferView, Status};
 use limina_proto::{ClipboardAnnounce, parse_peer_id_hex};
+use std::collections::{HashMap, VecDeque};
+
+const KNOWN_CONFIRM_CAPACITY: usize = 8;
+
+#[derive(Debug, Default)]
+pub struct KnownConfirmOffers {
+    entries: HashMap<[u8; 16], ClipboardAnnounce>,
+    order: VecDeque<[u8; 16]>,
+}
+
+impl KnownConfirmOffers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, announce: ClipboardAnnounce) {
+        let offer_id = announce.offer_id;
+        if self.entries.insert(offer_id, announce).is_none() {
+            while self.order.len() >= KNOWN_CONFIRM_CAPACITY {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(offer_id);
+        }
+    }
+
+    pub fn get(&self, offer_id: &[u8; 16]) -> Option<&ClipboardAnnounce> {
+        self.entries.get(offer_id)
+    }
+
+    pub fn remove(&mut self, offer_id: [u8; 16]) -> Option<ClipboardAnnounce> {
+        self.order.retain(|existing| existing != &offer_id);
+        self.entries.remove(&offer_id)
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
 
 pub fn view_for_announce(
     announce: &ClipboardAnnounce,
@@ -84,6 +127,32 @@ mod tests {
         assert_eq!(view.entries, 2);
         assert_eq!(view.total_bytes, 1024);
         assert!(!announce.has_text());
+    }
+
+    #[test]
+    fn known_confirm_offers_keep_bounded_order_and_support_removal() {
+        let mut known = KnownConfirmOffers::new();
+        for index in 1..=9u8 {
+            let mut announce = ClipboardAnnounce {
+                offer_id: [index; 16],
+                origin: limina_proto::PeerId([7u8; 16]),
+                seq: u64::from(index),
+                content_hash: [9u8; 32],
+                total_bytes: 1024,
+                kind_flags: CLIPBOARD_HAS_FILES,
+                formats: vec![limina_proto::URI_LIST_MIME.to_owned()],
+                file_summary: None,
+            };
+            announce.seq = u64::from(index);
+            known.insert(announce);
+        }
+        assert!(known.get(&[1; 16]).is_none());
+        assert!(known.get(&[2; 16]).is_some());
+        assert!(known.get(&[9; 16]).is_some());
+        assert!(known.remove([2; 16]).is_some());
+        assert!(known.get(&[2; 16]).is_none());
+        known.clear();
+        assert!(known.get(&[9; 16]).is_none());
     }
 
     #[test]

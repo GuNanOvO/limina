@@ -55,6 +55,10 @@ pub(super) struct ProgressNotice {
     thread: Option<JoinHandle<()>>,
 }
 
+impl ProgressNotice {
+    pub(super) fn update(&self, _percent: u8) {}
+}
+
 impl Drop for ProgressNotice {
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
