@@ -333,6 +333,7 @@ pub(crate) async fn handle_control(
         audit,
         bulk: deps.bulk.clone(),
         clipboard_gate: deps.clipboard_gate.clone(),
+        clipboard_events: deps.clipboard_events.clone(),
     };
     // Keep the control connection alive. The desktop bridge deliberately uses
     // one long-lived socket for Approach/Edge; closing after one request made

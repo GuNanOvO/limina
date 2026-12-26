@@ -658,6 +658,8 @@ mod tests {
             receiving: true,
             percent: 50,
             cancellable: true,
+            error: None,
+            completed: false,
         }))
         .expect("progress");
         assert!(

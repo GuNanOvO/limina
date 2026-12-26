@@ -134,6 +134,10 @@ pub struct ClipboardTransferView {
     pub receiving: bool,
     pub percent: u8,
     pub cancellable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub completed: bool,
 }
 
 /// Pending large-file/folder offer reported by the local clipboard worker.
@@ -162,6 +166,8 @@ pub enum ClipboardEvent {
         offer_id: [u8; 16],
         lane: u8,
         meta_cbor: Vec<u8>,
+        #[serde(default)]
+        lz4_allowed: bool,
     },
     /// The daemon accepted a pending large-file offer for transfer.
     OfferAccepted { offer_id: [u8; 16] },
@@ -1384,7 +1390,7 @@ mod tests {
                 port_fallback_from: None,
                 clipboard_mode: ClipboardMode::All,
                 clipboard_enabled: true,
-                clipboard_auto_file_mib: 64,
+                clipboard_auto_file_mib: 128,
                 clipboard_max_file_mib: 2048,
                 clipboard_hard_disabled: false,
                 clipboard_pending_offer: None,
@@ -1483,7 +1489,7 @@ mod tests {
         let defaults = Status::default();
         assert_eq!(defaults.clipboard_mode, ClipboardMode::All);
         assert!(defaults.clipboard_enabled);
-        assert_eq!(defaults.clipboard_auto_file_mib, 64);
+        assert_eq!(defaults.clipboard_auto_file_mib, 128);
         assert_eq!(defaults.clipboard_max_file_mib, 2048);
         assert!(!defaults.clipboard_hard_disabled);
         let status = Status {
@@ -1505,6 +1511,8 @@ mod tests {
                 receiving: true,
                 percent: 42,
                 cancellable: true,
+                error: None,
+                completed: false,
             }),
             ..Status::default()
         };
@@ -1653,7 +1661,7 @@ mod tests {
             concat!(
                 r#"{"ok":true,"message":"running","status":{"local_peer_id":"","#,
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"listen_port":0,"#,
-                r#""clipboard_mode":"all","clipboard_enabled":true,"clipboard_auto_file_mib":64,"clipboard_max_file_mib":2048,"#,
+                r#""clipboard_mode":"all","clipboard_enabled":true,"clipboard_auto_file_mib":128,"clipboard_max_file_mib":2048,"#,
                 r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","#,
                 r#""peers":[],"networks":[],"peer_outputs":[],"pairing_active":false,"#,
                 r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"edge_push_px":0,"#,
@@ -1847,6 +1855,7 @@ mod tests {
             offer_id: [2; 16],
             lane: 4,
             meta_cbor: vec![0xaa, 0xbb],
+            lz4_allowed: true,
         };
         let encoded = serde_json::to_value(&request).expect("encode bulk serve notice");
         assert_eq!(

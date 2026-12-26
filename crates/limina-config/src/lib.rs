@@ -696,7 +696,7 @@ mod tests {
     fn local_settings_clipboard_defaults_and_validation() {
         let defaults = LocalSettings::default();
         assert_eq!(defaults.clipboard_mode, limina_proto::ClipboardMode::All);
-        assert_eq!(defaults.clipboard_auto_file_mib, 64);
+        assert_eq!(defaults.clipboard_auto_file_mib, 128);
         assert_eq!(defaults.clipboard_max_file_mib, 2048);
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
@@ -712,7 +712,7 @@ mod tests {
             limina_proto::ClipboardMode::TextAndImage
         );
         assert_eq!(loaded.clipboard_auto_file_mib, 0);
-        for (auto, max) in [(257, 2048), (64, 15), (64, 16_385), (65, 64)] {
+        for (auto, max) in [(513, 2048), (128, 15), (128, 16_385), (129, 128)] {
             let invalid = LocalSettings {
                 clipboard_auto_file_mib: auto,
                 clipboard_max_file_mib: max,
@@ -724,8 +724,8 @@ mod tests {
             );
         }
         let valid = LocalSettings {
-            clipboard_auto_file_mib: 256,
-            clipboard_max_file_mib: 256,
+            clipboard_auto_file_mib: 512,
+            clipboard_max_file_mib: 512,
             ..LocalSettings::default()
         };
         valid.validate().expect("valid boundary");

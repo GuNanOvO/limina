@@ -32,8 +32,8 @@ pub const CLIPBOARD_IMAGE_DECODE_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const CLIPBOARD_IMAGE_MAX_EDGE: u32 = 8192;
 pub const CLIPBOARD_IMAGE_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 /// Bounds for the user-configured automatic file threshold.
-pub const CLIPBOARD_AUTO_FILE_MIB_DEFAULT: u32 = 64;
-pub const CLIPBOARD_AUTO_FILE_MIB_MAX: u32 = 256;
+pub const CLIPBOARD_AUTO_FILE_MIB_DEFAULT: u32 = 128;
+pub const CLIPBOARD_AUTO_FILE_MIB_MAX: u32 = 512;
 /// Bounds for the user-configured single-transfer file limit.
 pub const CLIPBOARD_MAX_FILE_MIB_MIN: u32 = 16;
 pub const CLIPBOARD_MAX_FILE_MIB_DEFAULT: u32 = 2048;

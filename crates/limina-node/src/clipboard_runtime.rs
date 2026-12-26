@@ -213,7 +213,7 @@ pub(crate) fn apply_settings_patch(
     }
     if let Some(auto) = patch.clipboard_auto_file_mib {
         if auto > limina_proto::CLIPBOARD_AUTO_FILE_MIB_MAX {
-            return Err("clipboard_auto_file_mib must be <= 256".to_owned());
+            return Err("clipboard_auto_file_mib must be <= 512".to_owned());
         }
         settings.clipboard_auto_file_mib = auto;
     }

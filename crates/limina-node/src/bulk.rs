@@ -100,6 +100,7 @@ pub(crate) struct BulkServeNotice {
     pub(crate) offer_id: [u8; 16],
     pub(crate) lane: u8,
     pub(crate) meta_cbor: Vec<u8>,
+    pub(crate) lz4_allowed: bool,
 }
 
 struct PendingServe {
@@ -266,6 +267,7 @@ impl BulkCoordinator {
             offer_id,
             lane,
             meta_cbor: meta,
+            lz4_allowed,
         };
         if self.serve_tx.send(notice).is_err() {
             self.lock_pending().remove(&transfer_id);

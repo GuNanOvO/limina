@@ -442,7 +442,7 @@ impl LocalSettings {
         }
         if self.clipboard_auto_file_mib > CLIPBOARD_AUTO_FILE_MIB_MAX {
             return Err(ConfigError::InvalidSettings(
-                "clipboard_auto_file_mib must be <= 256".to_owned(),
+                "clipboard_auto_file_mib must be <= 512".to_owned(),
             ));
         }
         if !(CLIPBOARD_MAX_FILE_MIB_MIN..=CLIPBOARD_MAX_FILE_MIB_LIMIT)

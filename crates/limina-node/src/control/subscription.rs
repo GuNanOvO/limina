@@ -101,6 +101,7 @@ pub(super) async fn clipboard_subscription(
                                 offer_id: notice.offer_id,
                                 lane: notice.lane,
                                 meta_cbor: notice.meta_cbor,
+                                lz4_allowed: notice.lz4_allowed,
                             })
                             .await?;
                     }
@@ -202,6 +203,7 @@ mod tests {
             offer_id: [0x33; 16],
             lane: 4,
             meta_cbor: vec![0xaa, 0xbb],
+            lz4_allowed: true,
         });
         let mut line = String::new();
         assert!(client.read_line(&mut line).await.expect("event line") > 0);
@@ -212,8 +214,9 @@ mod tests {
                 transfer_id,
                 offer_id,
                 lane: 4,
+                lz4_allowed,
                 ..
-            } if transfer_id == [0x11; 16] && offer_id == [0x33; 16]
+            } if transfer_id == [0x11; 16] && offer_id == [0x33; 16] && lz4_allowed
         ));
         task.abort();
     }
