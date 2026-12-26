@@ -139,7 +139,7 @@ pub fn classify_offer(
     }
 }
 
-fn files_require_confirmation(announce: &ClipboardAnnounce, auto_file_mib: u32) -> bool {
+pub fn files_require_confirmation(announce: &ClipboardAnnounce, auto_file_mib: u32) -> bool {
     auto_file_mib == 0 || announce.total_bytes > u64::from(auto_file_mib).saturating_mul(MIB)
 }
 
@@ -159,6 +159,8 @@ pub struct SyncEngine {
     holding: bool,
     dwell_deadline: Option<Instant>,
     ready: bool,
+    pending_arrival: bool,
+    arrived_ready: bool,
     consumed: OfferHistory,
     seen: VecDeque<([u8; 16], Instant)>,
 }
@@ -174,6 +176,12 @@ impl SyncEngine {
 
     pub fn ready(&self) -> bool {
         self.ready
+    }
+
+    /// True only after a real cursor arrival has completed its dwell, so a
+    /// passively idle target node never raises a confirmation prompt early.
+    pub fn confirm_ready(&self) -> bool {
+        self.ready && self.arrived_ready
     }
 
     pub fn consumed(&self) -> &OfferHistory {
@@ -229,12 +237,15 @@ impl SyncEngine {
             Some(previous) => cursor_arrived_local(previous, curr),
             None => holding_now,
         };
+        let real_arrival = prev.is_some() && arrived;
         let was_active = self.holding || self.ready || self.dwell_deadline.is_some();
         self.holding = holding_now;
         if !holding_now {
             let cancelled = was_active;
             self.dwell_deadline = None;
             self.ready = false;
+            self.pending_arrival = false;
+            self.arrived_ready = false;
             return if cancelled {
                 FocusTick::Cancelled
             } else {
@@ -244,6 +255,8 @@ impl SyncEngine {
         if arrived {
             self.dwell_deadline = Some(now + FOCUS_DWELL);
             self.ready = false;
+            self.pending_arrival = real_arrival;
+            self.arrived_ready = false;
             return FocusTick::Armed;
         }
         if self.dwell_deadline.is_some() {
@@ -262,6 +275,8 @@ impl SyncEngine {
             self.holding = false;
             self.dwell_deadline = None;
             self.ready = false;
+            self.pending_arrival = false;
+            self.arrived_ready = false;
             return if was_active {
                 FocusTick::Cancelled
             } else {
@@ -281,6 +296,10 @@ impl SyncEngine {
         }
         self.dwell_deadline = None;
         self.ready = true;
+        if self.pending_arrival {
+            self.pending_arrival = false;
+            self.arrived_ready = true;
+        }
         FocusTick::Ready
     }
 
@@ -309,7 +328,7 @@ impl SyncEngine {
         let tier = classify_offer(announce, mode, connected_peers, auto_file_mib)?;
         if announce.has_files() && tier == OfferTier::AutoFiles {
             if files_require_confirmation(announce, auto_file_mib) {
-                if !(self.ready && local_holds_focus(status)) {
+                if !(self.confirm_ready() && local_holds_focus(status)) {
                     return None;
                 }
                 return Some(SyncAction {
@@ -792,6 +811,7 @@ mod tests {
     #[test]
     fn confirm_waits_for_ready_dwell_even_with_single_peer() {
         let holding = status(None, Vec::new());
+        let away = status(Some(lease("02", 1, "active")), Vec::new());
         let mut engine = SyncEngine::new();
         let guard = LoopGuard::new();
         let big = file_announce(200 * MIB);
@@ -812,7 +832,10 @@ mod tests {
                 )
                 .is_none()
         );
-        assert_eq!(engine.update_status(None, &holding, t0), FocusTick::Armed);
+        assert_eq!(
+            engine.update_status(Some(&away), &holding, t0),
+            FocusTick::Armed
+        );
         assert!(
             engine
                 .consider_offer(
@@ -830,6 +853,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(engine.poll(&holding, t0 + FOCUS_DWELL), FocusTick::Ready);
+        assert!(engine.confirm_ready());
         let action = engine
             .consider_offer(
                 &big,
@@ -848,13 +872,65 @@ mod tests {
     }
 
     #[test]
-    fn confirm_remains_retryable_until_caller_marks_consumed() {
+    fn passive_idle_target_defers_confirm_until_real_arrival() {
         let holding = status(None, Vec::new());
+        let away = status(Some(lease("02", 1, "active")), Vec::new());
         let mut engine = SyncEngine::new();
         let guard = LoopGuard::new();
         let big = file_announce(200 * MIB);
         let t0 = Instant::now();
         engine.update_status(None, &holding, t0);
+        engine.poll(&holding, t0 + FOCUS_DWELL);
+        assert!(engine.ready());
+        assert!(!engine.confirm_ready());
+        assert!(
+            engine
+                .consider_offer(
+                    &big,
+                    &OfferContext {
+                        now: t0 + FOCUS_DWELL,
+                        status: &holding,
+                        connected_peers: 1,
+                        mode: ClipboardMode::All,
+                        auto_file_mib: 64,
+                    },
+                    &guard,
+                    None,
+                )
+                .is_none()
+        );
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(
+            engine.update_status(Some(&away), &holding, t1),
+            FocusTick::Armed
+        );
+        assert_eq!(engine.poll(&holding, t1 + FOCUS_DWELL), FocusTick::Ready);
+        let action = engine
+            .consider_offer(
+                &big,
+                &OfferContext {
+                    now: t1 + FOCUS_DWELL,
+                    status: &holding,
+                    connected_peers: 1,
+                    mode: ClipboardMode::All,
+                    auto_file_mib: 64,
+                },
+                &guard,
+                None,
+            )
+            .expect("confirm after crossing into the target");
+        assert_eq!(action.kind, SyncActionKind::Confirm);
+    }
+
+    #[test]
+    fn confirm_remains_retryable_until_caller_marks_consumed() {
+        let holding = status(None, Vec::new());
+        let away = status(Some(lease("02", 1, "active")), Vec::new());
+        let mut engine = SyncEngine::new();
+        let guard = LoopGuard::new();
+        let big = file_announce(200 * MIB);
+        let t0 = Instant::now();
+        engine.update_status(Some(&away), &holding, t0);
         engine.poll(&holding, t0 + FOCUS_DWELL);
         let ctx = OfferContext {
             now: t0 + FOCUS_DWELL,

@@ -91,6 +91,28 @@ pub fn default_legacy_clipboard_root() -> Option<PathBuf> {
     default_cache_base().map(|base| base.join("clipboard"))
 }
 
+#[cfg(any(windows, test))]
+fn windows_v1_legacy_clipboard_root(local_appdata: Option<&Path>) -> Option<PathBuf> {
+    local_appdata
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|base| base.join("Limina").join("Cache").join("clipboard"))
+}
+
+pub fn default_legacy_clipboard_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(root) = default_legacy_clipboard_root() {
+        roots.push(root);
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        && let Some(root) = windows_v1_legacy_clipboard_root(Some(Path::new(&local)))
+        && !roots.contains(&root)
+    {
+        roots.push(root);
+    }
+    roots
+}
+
 pub fn offer_dir_name(offer_id: &[u8; 16]) -> String {
     let mut out = String::with_capacity(32);
     for byte in offer_id {
@@ -216,7 +238,28 @@ pub fn remove_offer_parts_in(root: &Path, offer_id: &[u8; 16]) -> io::Result<usi
 }
 
 pub fn remove_all_parts_in(root: &Path) -> io::Result<usize> {
-    cleanup_orphan_parts(root, None, SystemTime::now())
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|name| name.ends_with(PARTIAL_SUFFIX))
+        {
+            continue;
+        }
+        removed = removed.saturating_add(remove_partial_tree(&entry.path())?);
+    }
+    Ok(removed)
 }
 
 pub fn clear_cache_root(root: &Path) -> io::Result<()> {
@@ -242,10 +285,9 @@ pub fn clear_cache_root(root: &Path) -> io::Result<()> {
 
 pub fn cleanup_orphan_parts(
     root: &Path,
-    active_offer: Option<&[u8; 16]>,
+    _active_offer: Option<&[u8; 16]>,
     now: SystemTime,
 ) -> io::Result<usize> {
-    let active_name = active_offer.map(|id| format!("{}{PARTIAL_SUFFIX}", offer_dir_name(id)));
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -265,13 +307,12 @@ pub fn cleanup_orphan_parts(
         let Some(_) = name.strip_suffix(PARTIAL_SUFFIX) else {
             continue;
         };
-        let is_active = active_name.as_deref() == Some(name);
-        removed = removed.saturating_add(cleanup_partial_dir(&entry.path(), is_active, now)?);
+        removed = removed.saturating_add(cleanup_partial_dir(&entry.path(), now)?);
     }
     Ok(removed)
 }
 
-fn cleanup_partial_dir(dir: &Path, active: bool, now: SystemTime) -> io::Result<usize> {
+fn cleanup_partial_dir(dir: &Path, now: SystemTime) -> io::Result<usize> {
     let mut removed = 0usize;
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(0);
@@ -284,13 +325,13 @@ fn cleanup_partial_dir(dir: &Path, active: bool, now: SystemTime) -> io::Result<
         }
         let path = entry.path();
         if file_type.is_dir() {
-            removed = removed.saturating_add(cleanup_partial_dir(&path, active, now)?);
+            removed = removed.saturating_add(cleanup_partial_dir(&path, now)?);
             continue;
         }
         if !file_type.is_file() {
             continue;
         }
-        let stale = !active || part_is_older_than(&entry.metadata()?, now, PART_RETENTION);
+        let stale = part_is_older_than(&entry.metadata()?, now, PART_RETENTION);
         if stale && fs::remove_file(&path).is_ok() {
             removed = removed.saturating_add(1);
         }
@@ -313,6 +354,7 @@ pub fn enforce_quota(
     pinned_offer: Option<&[u8; 16]>,
 ) -> io::Result<u64> {
     let pinned_name = pinned_offer.map(offer_dir_name);
+    let pinned_partial = pinned_offer.map(|id| format!("{}{PARTIAL_SUFFIX}", offer_dir_name(id)));
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -327,13 +369,8 @@ pub fn enforce_quota(
             continue;
         }
         let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|name| name.ends_with(PARTIAL_SUFFIX))
-        {
-            continue;
-        }
-        let pinned = pinned_name.as_deref() == name.to_str();
+        let pinned =
+            pinned_name.as_deref() == name.to_str() || pinned_partial.as_deref() == name.to_str();
         let dir = entry.path();
         let bytes = directory_size(&dir)?;
         total = total.saturating_add(bytes);
@@ -406,20 +443,19 @@ pub fn startup_maintenance_for(root: &Path, max_file_mib: u32) -> io::Result<()>
 }
 
 pub fn startup_maintenance(max_file_mib: u32) -> io::Result<()> {
-    if let Some(legacy) = default_legacy_clipboard_root()
-        && let Some(root) = default_cache_root()
-        && legacy != root
-    {
+    let Some(root) = default_cache_root() else {
+        return Ok(());
+    };
+    for legacy in default_legacy_clipboard_roots() {
+        if legacy == root {
+            continue;
+        }
         if let Err(error) = clear_legacy_clipboard_root(&legacy)
             && error.kind() != io::ErrorKind::NotFound
         {
             return Err(error);
         }
-        return startup_maintenance_for(&root, max_file_mib);
     }
-    let Some(root) = default_cache_root() else {
-        return Ok(());
-    };
     startup_maintenance_for(&root, max_file_mib)
 }
 
@@ -512,10 +548,13 @@ mod tests {
 
         let now = SystemTime::now();
         let removed = cleanup_orphan_parts(root, Some(&active), now).expect("cleanup orphan parts");
-        assert_eq!(removed, 2);
+        assert_eq!(removed, 1);
         assert!(fresh_part.exists(), "fresh active part is retained");
         assert!(!stale_part.exists(), "five-minute part retention applies");
-        assert!(!orphan_part.exists(), "orphan part is removed");
+        assert!(
+            orphan_part.exists(),
+            "fresh orphan part is retained within retention"
+        );
         assert!(
             complete.exists(),
             "completed files named *.part are untouched"
@@ -588,6 +627,17 @@ mod tests {
         assert!(!old_dir.exists(), "least-recently-used offer is evicted");
         assert!(middle_dir.exists(), "quota stops after one eviction");
         assert!(pinned_dir.exists(), "pinned active offer survives eviction");
+    }
+
+    #[test]
+    fn windows_v1_legacy_clipboard_root_uses_limina_cache_path() {
+        use super::windows_v1_legacy_clipboard_root;
+        assert_eq!(
+            windows_v1_legacy_clipboard_root(Some(Path::new("C:/Users/a/AppData/Local"))),
+            Some(Path::new("C:/Users/a/AppData/Local/Limina/Cache/clipboard").to_path_buf())
+        );
+        assert_eq!(windows_v1_legacy_clipboard_root(None), None);
+        assert_eq!(windows_v1_legacy_clipboard_root(Some(Path::new(""))), None);
     }
 
     #[test]
