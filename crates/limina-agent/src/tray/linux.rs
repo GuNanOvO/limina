@@ -12,6 +12,21 @@ use crate::model::{
 };
 use crate::tray::icons;
 
+fn clipboard_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 pub struct AgentTray {
     pub model: Arc<Mutex<Model>>,
     pub actions: UnboundedSender<Action>,
@@ -50,7 +65,16 @@ impl Tray for AgentTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let (summary, capture_enabled, online, presence_away, can_toggle_presence, networks) = self
+        let (
+            summary,
+            capture_enabled,
+            online,
+            presence_away,
+            can_toggle_presence,
+            networks,
+            pending_offer,
+            transfer,
+        ) = self
             .model
             .lock()
             .map(|model| {
@@ -61,6 +85,8 @@ impl Tray for AgentTray {
                     tray_presence_away(&model),
                     tray_can_toggle_presence(&model),
                     tray_inactive_networks(&model),
+                    model.server.status.clipboard_pending_offer.clone(),
+                    model.server.status.clipboard_transfer.clone(),
                 )
             })
             .unwrap_or_else(|_| {
@@ -71,6 +97,8 @@ impl Tray for AgentTray {
                     false,
                     false,
                     Vec::new(),
+                    None,
+                    None,
                 )
             });
         let mut items = Vec::with_capacity(16);
@@ -82,6 +110,81 @@ impl Tray for AgentTray {
             }
             .into(),
         );
+        if let Some(offer) = pending_offer {
+            let size = clipboard_size(offer.total_bytes);
+            let entries = offer.entries.to_string();
+            items.push(
+                StandardItem {
+                    label: crate::i18n::format(
+                        Key::TrayClipboardOffer,
+                        &[
+                            ("peer", &offer.peer_name),
+                            ("size", &size),
+                            ("entries", &entries),
+                        ],
+                    ),
+                    enabled: true,
+                    icon_name: "document-save".to_owned(),
+                    activate: Box::new({
+                        let sender = self.actions.clone();
+                        let offer_id = offer.offer_id;
+                        move |_| {
+                            let _ = sender.send(Action::ClipboardAcceptOffer(offer_id));
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: t(Key::TrayClipboardDecline).to_owned(),
+                    enabled: true,
+                    icon_name: "window-close".to_owned(),
+                    activate: Box::new({
+                        let sender = self.actions.clone();
+                        let offer_id = offer.offer_id;
+                        move |_| {
+                            let _ = sender.send(Action::ClipboardDeclineOffer(offer_id));
+                        }
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        if let Some(transfer) = transfer {
+            items.push(
+                StandardItem {
+                    label: crate::i18n::format(
+                        Key::TrayClipboardTransfer,
+                        &[("percent", &transfer.percent.to_string())],
+                    ),
+                    enabled: false,
+                    icon_name: "document-save".to_owned(),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            if transfer.cancellable {
+                items.push(
+                    StandardItem {
+                        label: t(Key::TrayClipboardCancel).to_owned(),
+                        enabled: true,
+                        icon_name: "process-stop".to_owned(),
+                        activate: Box::new({
+                            let sender = self.actions.clone();
+                            let transfer_id = transfer.transfer_id;
+                            move |_| {
+                                let _ = sender.send(Action::ClipboardCancelTransfer(transfer_id));
+                            }
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+        }
         items.push(MenuItem::Separator);
         for action in [
             TrayAction::Show,
@@ -266,6 +369,49 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn menu_exposes_pending_offer_and_transfer_cancel() {
+        let mut model = online_model("on");
+        model.server.status.clipboard_pending_offer = Some(limina_ipc::ClipboardPendingOfferView {
+            offer_id: [7; 16],
+            peer_id: limina_proto::PeerId([2; 16]),
+            peer_name: "Studio".to_owned(),
+            entries: 1,
+            total_bytes: 443 * 1024 * 1024,
+            skipped_symlinks: 0,
+        });
+        model.server.status.clipboard_transfer = Some(limina_ipc::ClipboardTransferView {
+            transfer_id: [8; 16],
+            peer_id: limina_proto::PeerId([2; 16]),
+            offer_id: [7; 16],
+            receiving: true,
+            percent: 42,
+            cancellable: true,
+        });
+        let (mut tray, mut receiver) = tray(model);
+        let mut items = Tray::menu(&tray);
+        let size = "443.0 MB";
+        let offer_label = crate::i18n::format(
+            Key::TrayClipboardOffer,
+            &[("peer", "Studio"), ("size", size), ("entries", "1")],
+        );
+        activate(&mut tray, &mut items, &offer_label);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Action::ClipboardAcceptOffer(id)) if id == [7u8; 16]
+        ));
+        activate(&mut tray, &mut items, t(Key::TrayClipboardDecline));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Action::ClipboardDeclineOffer(id)) if id == [7u8; 16]
+        ));
+        activate(&mut tray, &mut items, t(Key::TrayClipboardCancel));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Action::ClipboardCancelTransfer(id)) if id == [8u8; 16]
+        ));
     }
 
     #[test]

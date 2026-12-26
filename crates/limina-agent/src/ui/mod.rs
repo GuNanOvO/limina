@@ -952,6 +952,38 @@ impl AgentApp {
                     });
                 });
         }
+        if let Some(transfer) = model.server.status.clipboard_transfer.clone() {
+            egui::TopBottomPanel::top("limina-clipboard-transfer")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::topbar())
+                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(type_text(
+                            theme::TypeRole::BodyMuted,
+                            crate::i18n::format(
+                                Key::SettingsClipboardTransfer,
+                                &[("percent", &transfer.percent.to_string())],
+                            ),
+                        ));
+                        ui.add(
+                            egui::ProgressBar::new(f32::from(transfer.percent) / 100.0)
+                                .desired_width(160.0)
+                                .show_percentage(),
+                        );
+                        if transfer.cancellable
+                            && AgentApp::compact_button(ui, t(Key::SettingsClipboardCancelTransfer))
+                                .clicked()
+                        {
+                            let _ = self
+                                .actions
+                                .send(Action::ClipboardCancelTransfer(transfer.transfer_id));
+                        }
+                    });
+                });
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(canvas()))
             .show(ctx, |ui| {

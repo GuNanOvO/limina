@@ -1405,6 +1405,7 @@ pub enum Action {
     Reconnect,
     ClipboardAcceptOffer([u8; 16]),
     ClipboardDeclineOffer([u8; 16]),
+    ClipboardCancelTransfer([u8; 16]),
     Operate(String),
     ReleaseTarget,
     TakeFocus,

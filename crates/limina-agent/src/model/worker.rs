@@ -48,6 +48,7 @@ enum ControlJob {
     },
     ClipboardAcceptOffer([u8; 16]),
     ClipboardDeclineOffer([u8; 16]),
+    ClipboardCancelTransfer([u8; 16]),
 }
 
 #[derive(Debug, Clone)]
@@ -466,6 +467,17 @@ async fn run_control_task(
                     },
                 )
                 .await;
+                if let Ok(mut model) = model.lock() {
+                    match result {
+                        Ok(reply) if reply.ok => model.error = None,
+                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                        Err(err) => model.error = Some(err),
+                    }
+                }
+                refresh(&socket, &model).await;
+            }
+            ControlJob::ClipboardCancelTransfer(transfer_id) => {
+                let result = control(&socket, &Command::CancelTransfer { transfer_id }).await;
                 if let Ok(mut model) = model.lock() {
                     match result {
                         Ok(reply) if reply.ok => model.error = None,
@@ -895,6 +907,7 @@ impl Worker {
             | Action::UpdateSettings(_)
             | Action::ClipboardAcceptOffer(_)
             | Action::ClipboardDeclineOffer(_)
+            | Action::ClipboardCancelTransfer(_)
             | Action::PendingControlDone) => self.handle_control(action).await,
             action @ (Action::CalibrationOpen { .. }
             | Action::CalibrationDraft { .. }
@@ -1664,6 +1677,12 @@ impl Worker {
                 let _ = self
                     .control_tx
                     .send(ControlJob::ClipboardDeclineOffer(offer_id))
+                    .await;
+            }
+            Action::ClipboardCancelTransfer(transfer_id) => {
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::ClipboardCancelTransfer(transfer_id))
                     .await;
             }
             Action::PendingControlDone => {}
