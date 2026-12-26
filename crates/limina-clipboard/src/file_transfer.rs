@@ -293,23 +293,10 @@ async fn serve_file_range(
         .await;
     }
     let file_size = entry.size;
-    let remaining = file_size.saturating_sub(start_offset);
-    let reply = encode_reply(
-        &BulkFetchReply::Ok {
-            total_bytes: file_size,
-        },
-        header,
-    )?;
-    let (_read, mut write) = client
-        .open_lane4_serve(transfer_id, header.offer_id, remaining)
-        .await
-        .map_err(|err| err.to_string())?;
-    write_all_timed(&mut write, &reply).await?;
-
     let mut hasher = lw::StreamHasher::new(file_size);
     let mut file = file;
-    let mut prefix = start_offset;
-    if prefix > 0 {
+    if start_offset > 0 {
+        let prefix = start_offset;
         let (file_back, hasher_back) =
             tokio::task::spawn_blocking(move || -> Result<(File, lw::StreamHasher), String> {
                 let mut buffer = vec![0u8; 64 * 1024];
@@ -332,9 +319,19 @@ async fn serve_file_range(
             .map_err(|_| "file prefix task failed".to_owned())??;
         file = file_back;
         hasher = hasher_back;
-        prefix = 0;
     }
-    let _ = prefix;
+    let remaining = file_size.saturating_sub(start_offset);
+    let reply = encode_reply(
+        &BulkFetchReply::Ok {
+            total_bytes: file_size,
+        },
+        header,
+    )?;
+    let (_read, mut write) = client
+        .open_lane4_serve(transfer_id, header.offer_id, remaining)
+        .await
+        .map_err(|err| err.to_string())?;
+    write_all_timed(&mut write, &reply).await?;
 
     if file_size == start_offset {
         let digest = hasher.finalize();

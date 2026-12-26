@@ -54,6 +54,7 @@ const WORKER_EVENT_CHANNEL: usize = 256;
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(25);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+const PENDING_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) enum BackendInput {
     Local(LocalCapture),
@@ -346,6 +347,8 @@ struct Worker {
     accepted_offers: HashMap<[u8; 16], ClipboardAnnounce>,
     known_confirm_offers: KnownConfirmOffers,
     transfer_progress_active: Option<[u8; 16]>,
+    pending_offer_retry_after: Option<([u8; 16], Instant)>,
+    last_pending_error: Option<String>,
     stale_pending_checked: bool,
     cache_maintained: bool,
     in_flight: HashMap<[u8; 16], InFlightFetch>,
@@ -384,6 +387,8 @@ async fn run_worker(
         accepted_offers: HashMap::new(),
         known_confirm_offers: KnownConfirmOffers::new(),
         transfer_progress_active: None,
+        pending_offer_retry_after: None,
+        last_pending_error: None,
         stale_pending_checked: false,
         cache_maintained: false,
         in_flight: HashMap::new(),
@@ -437,6 +442,8 @@ impl Worker {
         self.accepted_offers.clear();
         self.known_confirm_offers.clear();
         self.transfer_progress_active = None;
+        self.pending_offer_retry_after = None;
+        self.last_pending_error = None;
         self.stale_pending_checked = false;
         self.latest_remote_seqs.clear();
         self.backend_enabled = false;
@@ -547,6 +554,8 @@ impl Worker {
             self.active_files = None;
             self.known_confirm_offers.clear();
             self.pending_offer = None;
+            self.pending_offer_retry_after = None;
+            self.last_pending_error = None;
             self.cancel_all_fetches();
             self.clear_reported_progress().await;
         }
@@ -565,6 +574,16 @@ impl Worker {
             .retain(|peer, _| connected_ids.contains(peer));
         let status_pending = status.clipboard_pending_offer.clone();
         self.status = Some(status);
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|status| status.clipboard_transfer.is_some())
+            && self.in_flight.is_empty()
+            && self.transfer_progress_active.is_none()
+            && let Some(client) = self.client()
+        {
+            let _ = client.transfer_progress(None).await;
+        }
         if let Some(pending) = self.pending_offer.as_mut() {
             match status_pending.as_ref() {
                 Some(view) if view.offer_id == pending.announce.offer_id => {
@@ -600,6 +619,8 @@ impl Worker {
             self.pending_offer = None;
             self.accepted_offers.clear();
             self.known_confirm_offers.clear();
+            self.pending_offer_retry_after = None;
+            self.last_pending_error = None;
             self.clear_reported_progress().await;
             if let Some(root) = cache::default_cache_root() {
                 let _ = cache::remove_all_parts_in(&root);
@@ -609,14 +630,32 @@ impl Worker {
     }
 
     async fn clear_pending_offer(&mut self) {
-        if let Some(pending) = self.pending_offer.take() {
-            self.known_confirm_offers.remove(pending.announce.offer_id);
-        } else {
+        if self.pending_offer.take().is_none() {
             return;
         }
         if let Some(client) = self.client() {
             let _ = client.pending_offer(None).await;
         }
+    }
+
+    fn pending_offer_retry_due(&self, offer_id: [u8; 16], now: Instant) -> bool {
+        match self.pending_offer_retry_after {
+            Some((failed_id, retry_at)) if failed_id == offer_id => now >= retry_at,
+            _ => true,
+        }
+    }
+
+    fn record_pending_offer_failure(&mut self, offer_id: [u8; 16], message: String) {
+        if self.last_pending_error.as_deref() != Some(message.as_str()) {
+            eprintln!("limina-bridge: pending clipboard offer failed: {message}");
+        }
+        self.last_pending_error = Some(message);
+        self.pending_offer_retry_after = Some((offer_id, Instant::now() + PENDING_RETRY_INTERVAL));
+    }
+
+    fn clear_pending_offer_failure(&mut self) {
+        self.pending_offer_retry_after = None;
+        self.last_pending_error = None;
     }
 
     async fn request_accept_offer(&mut self, offer_id: [u8; 16]) {
@@ -713,20 +752,25 @@ impl Worker {
         let origin = announce.origin;
         let offer_id = announce.offer_id;
         let mut last_progress_at: Option<Instant> = None;
-        let mut last_percent: Option<u8> = None;
+        let mut last_progress_key: Option<(u8, [u8; 16])> = None;
         let handle = tokio::spawn(async move {
             let result = fetch_remote(&client, &announce_for_task, |progress| {
                 let now = Instant::now();
                 let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
-                if last_percent == Some(percent) && percent < 100 {
+                let key = (percent, progress.transfer_id);
+                if last_progress_key == Some(key) && percent < 100 {
                     return;
                 }
-                let due = last_progress_at
-                    .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_INTERVAL)
+                let transfer_changed =
+                    last_progress_key.is_some_and(|(_, previous)| previous != progress.transfer_id);
+                let due = transfer_changed
+                    || last_progress_at.is_none_or(|last| {
+                        now.saturating_duration_since(last) >= PROGRESS_INTERVAL
+                    })
                     || percent == 100;
                 if due {
                     last_progress_at = Some(now);
-                    last_percent = Some(percent);
+                    last_progress_key = Some(key);
                     let _ = progress_tx.try_send(MainEvent::Progress { offer_id, progress });
                 }
             })
@@ -771,7 +815,8 @@ impl Worker {
             return;
         };
         let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
-        let changed = percent != inflight.percent;
+        let transfer_changed = inflight.transfer_id != Some(progress.transfer_id);
+        let changed = percent != inflight.percent || transfer_changed;
         inflight.transfer_id = Some(progress.transfer_id);
         inflight.percent = percent;
         if !changed && inflight.last_progress_report.is_some() {
@@ -781,9 +826,10 @@ impl Worker {
             notice.update(percent);
         }
         let now = Instant::now();
-        let due = inflight
-            .last_progress_report
-            .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_INTERVAL)
+        let due = transfer_changed
+            || inflight
+                .last_progress_report
+                .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_INTERVAL)
             || percent == 100;
         if !due {
             return;
@@ -1429,20 +1475,26 @@ impl Worker {
                 continue;
             };
             if action.kind == SyncActionKind::Confirm {
+                if !self.pending_offer_retry_due(announce.offer_id, Instant::now()) {
+                    continue;
+                }
                 let Some(view) = pending::view_for_announce(&announce, &status) else {
                     continue;
                 };
                 match client.pending_offer(Some(view.clone())).await {
-                    Ok(reply) if reply.ok => {}
+                    Ok(reply) if reply.ok => self.clear_pending_offer_failure(),
                     Ok(reply) => {
-                        eprintln!(
-                            "limina-bridge: pending clipboard offer rejected: {}",
-                            reply.message
+                        self.record_pending_offer_failure(
+                            announce.offer_id,
+                            format!("pending clipboard offer rejected: {}", reply.message),
                         );
                         continue;
                     }
                     Err(err) => {
-                        eprintln!("limina-bridge: pending clipboard offer failed: {err}");
+                        self.record_pending_offer_failure(
+                            announce.offer_id,
+                            format!("pending clipboard offer failed: {err}"),
+                        );
                         continue;
                     }
                 }
@@ -2045,6 +2097,8 @@ mod tests {
             accepted_offers: HashMap::new(),
             known_confirm_offers: KnownConfirmOffers::new(),
             transfer_progress_active: None,
+            pending_offer_retry_after: None,
+            last_pending_error: None,
             stale_pending_checked: false,
             cache_maintained: true,
             in_flight: HashMap::new(),
@@ -2255,5 +2309,68 @@ mod tests {
             .await;
         assert!(worker.transfer_progress_active.is_none());
         assert!(!worker.in_flight.contains_key(&[0x91; 16]));
+    }
+    #[tokio::test]
+    async fn clearing_pending_offer_retains_known_accept() {
+        let (mut worker, _backend_rx, _main_rx) = test_worker(true);
+        let announce = file_announce([0xa1; 16], 200 * 1024 * 1024);
+        worker.pending_offer = Some(PendingOffer {
+            announce: announce.clone(),
+            _notice: None,
+            acknowledged: true,
+        });
+        worker.known_confirm_offers.insert(announce);
+        worker.clear_pending_offer().await;
+        assert!(worker.pending_offer.is_none());
+        assert!(worker.known_confirm_offers.get(&[0xa1; 16]).is_some());
+        worker.on_offer_accepted([0xa1; 16]).await;
+        assert!(worker.known_confirm_offers.get(&[0xa1; 16]).is_none());
+        assert!(worker.sync.consumed().contains([0xa1; 16]));
+    }
+
+    #[tokio::test]
+    async fn transfer_id_change_reports_progress_at_same_percent() {
+        let (mut worker, _backend_rx, _main_rx) = test_worker(true);
+        let announce = file_announce([0xb1; 16], 100);
+        worker.in_flight.insert(
+            announce.offer_id,
+            dummy_fetch(OfferTier::ConfirmedFiles, announce.origin),
+        );
+        let before = Instant::now();
+        let inflight = worker
+            .in_flight
+            .get_mut(&announce.offer_id)
+            .expect("inflight");
+        inflight.transfer_id = Some([1; 16]);
+        inflight.percent = 5;
+        inflight.last_progress_report = Some(before);
+        worker
+            .on_progress(
+                announce.offer_id,
+                FileTransferProgress {
+                    transfer_id: [2; 16],
+                    completed_bytes: 5,
+                    total_bytes: 100,
+                },
+            )
+            .await;
+        let inflight = worker.in_flight.get(&announce.offer_id).expect("inflight");
+        assert_eq!(inflight.transfer_id, Some([2; 16]));
+        assert_ne!(inflight.last_progress_report, Some(before));
+    }
+
+    #[tokio::test]
+    async fn pending_offer_failure_backoff_is_bounded_and_clears() {
+        let (mut worker, _backend_rx, _main_rx) = test_worker(true);
+        let offer_id = [0xc1; 16];
+        let now = Instant::now();
+        assert!(worker.pending_offer_retry_due(offer_id, now));
+        worker.record_pending_offer_failure(offer_id, "busy".to_owned());
+        assert!(!worker.pending_offer_retry_due(offer_id, now));
+        assert_eq!(worker.last_pending_error.as_deref(), Some("busy"));
+        assert!(worker.pending_offer_retry_due(offer_id, now + Duration::from_secs(2)));
+        worker.clear_pending_offer_failure();
+        assert!(worker.pending_offer_retry_due(offer_id, Instant::now()));
+        assert!(worker.last_pending_error.is_none());
     }
 }

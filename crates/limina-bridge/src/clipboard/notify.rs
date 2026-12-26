@@ -2,6 +2,7 @@
 
 use futures_util::StreamExt;
 use std::collections::HashMap;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use zbus::zvariant::Value;
@@ -136,7 +137,7 @@ pub(crate) fn spawn_offer(
         let mut still_open = true;
         loop {
             tokio::select! {
-                _ = &mut cancel_rx => break,
+                biased;
                 message = actions.next() => {
                     let Some(message) = message else { break; };
                     let Ok((event_id, action)) = message.body().deserialize::<(u32, String)>() else {
@@ -167,10 +168,20 @@ pub(crate) fn spawn_offer(
                         break;
                     }
                 }
+                _ = &mut cancel_rx => break,
             }
         }
-        if still_open && let Err(err) = proxy.call_method("CloseNotification", &(id,)).await {
-            eprintln!("limina-bridge: desktop notification failed: {err}");
+        if still_open {
+            let close = tokio::time::timeout(
+                Duration::from_secs(1),
+                proxy.call_method("CloseNotification", &(id,)),
+            )
+            .await;
+            match close {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => eprintln!("limina-bridge: desktop notification failed: {err}"),
+                Err(_) => eprintln!("limina-bridge: desktop notification failed: close timed out"),
+            }
         }
     }));
     OfferNotice {
@@ -315,34 +326,7 @@ where
         let mut still_open = true;
         loop {
             tokio::select! {
-                _ = &mut cancel_rx => break,
-                update = update_rx.recv() => {
-                    let Some(percent) = update else { break; };
-                    let percent = percent.min(100);
-                    if percent == percentage {
-                        continue;
-                    }
-                    let now = tokio::time::Instant::now();
-                    if percent < 100
-                        && now.duration_since(last_update).as_millis()
-                            < u128::from(PROGRESS_INTERVAL_MS)
-                    {
-                        continue;
-                    }
-                    last_update = now;
-                    percentage = percent;
-                    match send(id, percentage).await {
-                        Ok(reply) => match reply.body().deserialize::<u32>() {
-                            Ok(new_id) => id = new_id,
-                            Err(err) => {
-                                eprintln!("limina-bridge: desktop notification failed: {err}");
-                            }
-                        },
-                        Err(err) => {
-                            eprintln!("limina-bridge: desktop notification failed: {err}");
-                        }
-                    }
-                }
+                biased;
                 message = actions.next() => {
                     let Some(message) = message else { break; };
                     let Ok((event_id, action)) = message.body().deserialize::<(u32, String)>() else {
@@ -367,10 +351,51 @@ where
                         break;
                     }
                 }
+                _ = &mut cancel_rx => break,
+                update = update_rx.recv() => {
+                    let Some(percent) = update else { break; };
+                    let percent = percent.min(100);
+                    if percent == percentage {
+                        continue;
+                    }
+                    let now = tokio::time::Instant::now();
+                    if percent < 100
+                        && now.duration_since(last_update).as_millis()
+                            < u128::from(PROGRESS_INTERVAL_MS)
+                    {
+                        continue;
+                    }
+                    last_update = now;
+                    percentage = percent;
+                    let reply = tokio::select! {
+                        _ = &mut cancel_rx => break,
+                        reply = send(id, percentage) => reply,
+                    };
+                    match reply {
+                        Ok(reply) => match reply.body().deserialize::<u32>() {
+                            Ok(new_id) => id = new_id,
+                            Err(err) => {
+                                eprintln!("limina-bridge: desktop notification failed: {err}");
+                            }
+                        },
+                        Err(err) => {
+                            eprintln!("limina-bridge: desktop notification failed: {err}");
+                        }
+                    }
+                }
             }
         }
-        if still_open && let Err(err) = proxy.call_method("CloseNotification", &(id,)).await {
-            eprintln!("limina-bridge: desktop notification failed: {err}");
+        if still_open {
+            let close = tokio::time::timeout(
+                Duration::from_secs(1),
+                proxy.call_method("CloseNotification", &(id,)),
+            )
+            .await;
+            match close {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => eprintln!("limina-bridge: desktop notification failed: {err}"),
+                Err(_) => eprintln!("limina-bridge: desktop notification failed: close timed out"),
+            }
         }
     });
     ProgressNotice {

@@ -52,6 +52,7 @@ const WORKER_EVENT_CHANNEL: usize = 256;
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(25);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+const PENDING_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 struct LocalSnapshot {
     announce: ClipboardAnnounce,
@@ -241,6 +242,8 @@ struct Worker {
     accepted_offers: HashMap<[u8; 16], ClipboardAnnounce>,
     known_confirm_offers: KnownConfirmOffers,
     transfer_progress_active: Option<[u8; 16]>,
+    pending_offer_retry_after: Option<([u8; 16], Instant)>,
+    last_pending_error: Option<String>,
     stale_pending_checked: bool,
     cache_maintained: bool,
     in_flight: HashMap<[u8; 16], InFlightFetch>,
@@ -280,6 +283,8 @@ pub(super) async fn run(
         accepted_offers: HashMap::new(),
         known_confirm_offers: KnownConfirmOffers::new(),
         transfer_progress_active: None,
+        pending_offer_retry_after: None,
+        last_pending_error: None,
         stale_pending_checked: false,
         cache_maintained: false,
         in_flight: HashMap::new(),
@@ -334,6 +339,8 @@ impl Worker {
         self.accepted_offers.clear();
         self.known_confirm_offers.clear();
         self.transfer_progress_active = None;
+        self.pending_offer_retry_after = None;
+        self.last_pending_error = None;
         self.stale_pending_checked = false;
         self.latest_remote_seqs.clear();
         self.ui_enabled = false;
@@ -444,6 +451,8 @@ impl Worker {
             self.active_files = None;
             self.known_confirm_offers.clear();
             self.pending_offer = None;
+            self.pending_offer_retry_after = None;
+            self.last_pending_error = None;
             self.cancel_all_fetches();
             self.clear_reported_progress().await;
         }
@@ -462,6 +471,16 @@ impl Worker {
             .retain(|peer, _| connected_ids.contains(peer));
         let status_pending = status.clipboard_pending_offer.clone();
         self.status = Some(status);
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|status| status.clipboard_transfer.is_some())
+            && self.in_flight.is_empty()
+            && self.transfer_progress_active.is_none()
+            && let Some(client) = self.client()
+        {
+            let _ = client.transfer_progress(None).await;
+        }
         if let Some(pending) = self.pending_offer.as_mut() {
             match status_pending.as_ref() {
                 Some(view) if view.offer_id == pending.announce.offer_id => {
@@ -494,6 +513,8 @@ impl Worker {
             self.pending_offer = None;
             self.accepted_offers.clear();
             self.known_confirm_offers.clear();
+            self.pending_offer_retry_after = None;
+            self.last_pending_error = None;
             self.clear_reported_progress().await;
             if let Some(root) = cache::default_cache_root() {
                 let _ = cache::remove_all_parts_in(&root);
@@ -503,14 +524,32 @@ impl Worker {
     }
 
     async fn clear_pending_offer(&mut self) {
-        if let Some(pending) = self.pending_offer.take() {
-            self.known_confirm_offers.remove(pending.announce.offer_id);
-        } else {
+        if self.pending_offer.take().is_none() {
             return;
         }
         if let Some(client) = self.client() {
             let _ = client.pending_offer(None).await;
         }
+    }
+
+    fn pending_offer_retry_due(&self, offer_id: [u8; 16], now: Instant) -> bool {
+        match self.pending_offer_retry_after {
+            Some((failed_id, retry_at)) if failed_id == offer_id => now >= retry_at,
+            _ => true,
+        }
+    }
+
+    fn record_pending_offer_failure(&mut self, offer_id: [u8; 16], message: String) {
+        if self.last_pending_error.as_deref() != Some(message.as_str()) {
+            tracing::warn!(message = %message, "pending clipboard offer failed");
+        }
+        self.last_pending_error = Some(message);
+        self.pending_offer_retry_after = Some((offer_id, Instant::now() + PENDING_RETRY_INTERVAL));
+    }
+
+    fn clear_pending_offer_failure(&mut self) {
+        self.pending_offer_retry_after = None;
+        self.last_pending_error = None;
     }
 
     async fn request_accept_offer(&mut self, offer_id: [u8; 16]) {
@@ -587,20 +626,25 @@ impl Worker {
         let origin = announce.origin;
         let offer_id = announce.offer_id;
         let mut last_progress_at: Option<Instant> = None;
-        let mut last_percent: Option<u8> = None;
+        let mut last_progress_key: Option<(u8, [u8; 16])> = None;
         let handle = tokio::spawn(async move {
             let result = fetch_remote(&client, &announce_for_task, |progress| {
                 let now = Instant::now();
                 let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
-                if last_percent == Some(percent) && percent < 100 {
+                let key = (percent, progress.transfer_id);
+                if last_progress_key == Some(key) && percent < 100 {
                     return;
                 }
-                let due = last_progress_at
-                    .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_INTERVAL)
+                let transfer_changed =
+                    last_progress_key.is_some_and(|(_, previous)| previous != progress.transfer_id);
+                let due = transfer_changed
+                    || last_progress_at.is_none_or(|last| {
+                        now.saturating_duration_since(last) >= PROGRESS_INTERVAL
+                    })
                     || percent == 100;
                 if due {
                     last_progress_at = Some(now);
-                    last_percent = Some(percent);
+                    last_progress_key = Some(key);
                     let _ = progress_tx.try_send(MainEvent::Progress { offer_id, progress });
                 }
             })
@@ -645,7 +689,8 @@ impl Worker {
             return;
         };
         let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
-        let changed = percent != inflight.percent;
+        let transfer_changed = inflight.transfer_id != Some(progress.transfer_id);
+        let changed = percent != inflight.percent || transfer_changed;
         inflight.transfer_id = Some(progress.transfer_id);
         inflight.percent = percent;
         if !changed && inflight.last_progress_report.is_some() {
@@ -655,9 +700,10 @@ impl Worker {
             notice.update(percent);
         }
         let now = Instant::now();
-        let due = inflight
-            .last_progress_report
-            .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_INTERVAL)
+        let due = transfer_changed
+            || inflight
+                .last_progress_report
+                .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_INTERVAL)
             || percent == 100;
         if !due {
             return;
@@ -1270,17 +1316,26 @@ impl Worker {
                 continue;
             };
             if action.kind == SyncActionKind::Confirm {
+                if !self.pending_offer_retry_due(announce.offer_id, Instant::now()) {
+                    continue;
+                }
                 let Some(view) = pending::view_for_announce(&announce, &status) else {
                     continue;
                 };
                 match client.pending_offer(Some(view.clone())).await {
-                    Ok(reply) if reply.ok => {}
+                    Ok(reply) if reply.ok => self.clear_pending_offer_failure(),
                     Ok(reply) => {
-                        tracing::warn!(message = %reply.message, "pending clipboard offer rejected");
+                        self.record_pending_offer_failure(
+                            announce.offer_id,
+                            format!("pending clipboard offer rejected: {}", reply.message),
+                        );
                         continue;
                     }
                     Err(err) => {
-                        tracing::warn!(%err, "pending clipboard offer failed");
+                        self.record_pending_offer_failure(
+                            announce.offer_id,
+                            format!("pending clipboard offer failed: {err}"),
+                        );
                         continue;
                     }
                 }
