@@ -34,7 +34,7 @@ impl fmt::Display for ScanError {
             Self::NoUsableRoots => f.write_str("no usable file roots"),
             Self::TooManyEntries => f.write_str("too many file entries"),
             Self::SizeLimit => f.write_str("file offer exceeds size limit"),
-            Self::UnsafePath => f.write_str("unsafe file path"),
+            Self::UnsafePath => f.write_str("path component is unsafe on another platform (including ':' and reserved Windows names)"),
             Self::Collision => f.write_str("case-folded path collision"),
             Self::Io(error) => write!(f, "file scan I/O failed: {error}"),
         }

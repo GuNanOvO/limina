@@ -236,6 +236,7 @@ struct X11State {
     server_time: u32,
     generation: u64,
     pending_local: Option<PendingLocal>,
+    capture_in_flight: bool,
     published: Option<Published>,
     outbound: HashMap<(Window, Atom), OutboundIncr>,
     enabled: bool,
@@ -298,6 +299,7 @@ pub(super) fn run(
         server_time: 1,
         generation: 0,
         pending_local: None,
+        capture_in_flight: false,
         published: None,
         outbound: HashMap::new(),
         enabled: false,
@@ -342,17 +344,19 @@ pub(super) fn run(
 
 impl X11State {
     fn tick(&mut self, now: Instant) {
-        if self
-            .pending_local
-            .as_ref()
-            .is_some_and(|pending| now >= pending.deadline)
+        if !self.capture_in_flight
+            && self
+                .pending_local
+                .as_ref()
+                .is_some_and(|pending| now >= pending.deadline)
         {
             let Some(pending) = self.pending_local.take() else {
                 return;
             };
             let tx = self.capture_tx.clone();
             let generation = pending.generation;
-            let _ = thread::Builder::new()
+            self.capture_in_flight = true;
+            if thread::Builder::new()
                 .name("limina-x11-capture".to_owned())
                 .spawn(move || {
                     let outcome = capture_selection().unwrap_or(BackendInput::Ignored);
@@ -360,7 +364,11 @@ impl X11State {
                         generation,
                         outcome,
                     });
-                });
+                })
+                .is_err()
+            {
+                self.capture_in_flight = false;
+            }
         }
         let expired: Vec<(Window, Atom)> = self
             .outbound
@@ -377,6 +385,7 @@ impl X11State {
 
     fn poll_captures(&mut self) {
         while let Ok(result) = self.capture_rx.try_recv() {
+            self.capture_in_flight = false;
             if result.generation == self.generation {
                 let _ = self.input_tx.blocking_send(result.outcome);
             }
@@ -419,16 +428,26 @@ impl X11State {
         if event.owner == self.window {
             return;
         }
-        self.generation = self.generation.saturating_add(1);
-        self.pending_local = None;
         self.published = None;
         if !self.enabled {
+            self.generation = self.generation.saturating_add(1);
+            self.pending_local = None;
             return;
         }
         if event.owner == NONE {
+            self.generation = self.generation.saturating_add(1);
+            self.pending_local = None;
             let _ = self.input_tx.blocking_send(BackendInput::Ignored);
             return;
         }
+        if self.capture_in_flight {
+            self.pending_local = Some(PendingLocal {
+                deadline: Instant::now() + DEBOUNCE,
+                generation: self.generation,
+            });
+            return;
+        }
+        self.generation = self.generation.saturating_add(1);
         self.pending_local = Some(PendingLocal {
             deadline: Instant::now() + DEBOUNCE,
             generation: self.generation,

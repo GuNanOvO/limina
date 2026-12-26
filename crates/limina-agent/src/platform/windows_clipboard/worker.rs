@@ -20,11 +20,13 @@ use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
 use limina_clipboard::file_transfer::{
-    LocalFileOffer, capture_files, receive_offer, serve_lane4_request,
+    FileTransferProgress, LocalFileOffer, capture_files, is_file_path_list_text,
+    plain_text_matches_file_names, plain_text_matches_files, progress_percent,
+    receive_offer_with_progress, serve_lane4_request,
 };
 use limina_clipboard::ipc_client::ClipboardClient;
 use limina_clipboard::loop_guard::{ContentFingerprints, LoopGuard};
-use limina_clipboard::pending;
+use limina_clipboard::pending::{self, KnownConfirmOffers};
 use limina_clipboard::policy::{
     AnnounceMeta, ClipboardKind, build_announce, normalize_html_bytes,
     normalize_local_image_to_png, normalize_plain_bytes, representation_hash, rich_content_hash,
@@ -32,7 +34,7 @@ use limina_clipboard::policy::{
 use limina_clipboard::sync_engine::{
     FocusTick, OfferContext, OfferTier, SyncActionKind, SyncEngine, local_holds_focus,
 };
-use limina_ipc::{ClipboardEvent, Status};
+use limina_ipc::{ClipboardEvent, ClipboardTransferView, Status};
 use limina_proto::wire as lw;
 use limina_proto::{
     CLIPBOARD_HAS_HTML, CLIPBOARD_HAS_TEXT, CLIPBOARD_TEXT_MAX_BYTES, ClipboardAnnounce,
@@ -49,6 +51,8 @@ use super::{BackendInput, LocalCapture, RemotePayload, UiCommand};
 const WORKER_EVENT_CHANNEL: usize = 256;
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(25);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+const PENDING_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 struct LocalSnapshot {
     announce: ClipboardAnnounce,
@@ -83,6 +87,10 @@ fn base_mime(mime: &str) -> String {
 
 enum MainEvent {
     Fetch(Box<FetchDone>),
+    Progress {
+        offer_id: [u8; 16],
+        progress: FileTransferProgress,
+    },
     Clipboard(ClipboardEvent),
     Status(Box<Status>),
     CancelOffer([u8; 16]),
@@ -113,13 +121,10 @@ struct InFlightFetch {
     handle: JoinHandle<()>,
     tier: OfferTier,
     origin: PeerId,
-    started_at: Instant,
-    notified: bool,
+    transfer_id: Option<[u8; 16]>,
+    percent: u8,
+    last_progress_report: Option<Instant>,
     notice: Option<notify::ProgressNotice>,
-}
-
-fn progress_notice_due(started_at: Instant, now: Instant, notified: bool) -> bool {
-    !notified && now.saturating_duration_since(started_at) >= Duration::from_secs(1)
 }
 
 struct FetchDone {
@@ -135,6 +140,83 @@ struct RemoteData {
     png: Option<Zeroizing<Vec<u8>>>,
     files: Vec<PathBuf>,
     files_fingerprint: Option<ContentFingerprints>,
+}
+
+struct ActiveFileClipboard {
+    origin: PeerId,
+    offer_id: Option<[u8; 16]>,
+    files: Vec<PathBuf>,
+}
+
+fn remote_plain_downgrades_active_files(
+    active: Option<&ActiveFileClipboard>,
+    data: &RemoteData,
+) -> bool {
+    if !data.files.is_empty() || data.png.is_some() || data.html.is_some() {
+        return false;
+    }
+    let Some(text) = data
+        .plain
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+    else {
+        return false;
+    };
+    active.is_some_and(|active| {
+        plain_text_matches_files(text, &active.files)
+            || plain_text_matches_file_names(text, &active.files)
+    })
+}
+
+fn fetch_survives_focus_loss(tier: OfferTier) -> bool {
+    matches!(tier, OfferTier::Inline | OfferTier::ConfirmedFiles)
+}
+
+fn fetch_survives_local_capture(tier: OfferTier) -> bool {
+    matches!(tier, OfferTier::ConfirmedFiles)
+}
+
+fn fetch_requires_focus_to_publish(tier: OfferTier) -> bool {
+    matches!(tier, OfferTier::FocusDwell | OfferTier::AutoFiles)
+}
+
+fn downgraded_path_protected(
+    has_pending: bool,
+    has_file_fetch: bool,
+    capture: &LocalCapture,
+) -> bool {
+    if !has_pending && !has_file_fetch {
+        return false;
+    }
+    if capture.image.is_some() || capture.html.is_some() {
+        return false;
+    }
+    let Some(plain) = capture.plain.as_deref() else {
+        return false;
+    };
+    std::str::from_utf8(plain).is_ok_and(is_file_path_list_text)
+}
+
+fn take_accepted_announce(
+    accepted: &mut HashMap<[u8; 16], ClipboardAnnounce>,
+    pending: &mut Option<PendingOffer>,
+    known: &mut KnownConfirmOffers,
+    offer_id: [u8; 16],
+) -> Option<ClipboardAnnounce> {
+    let mut announce = accepted.remove(&offer_id);
+    if pending
+        .as_ref()
+        .is_some_and(|p| p.announce.offer_id == offer_id)
+        && let Some(taken) = pending.take()
+    {
+        announce = Some(taken.announce);
+    }
+    if announce.is_none() {
+        announce = known.remove(offer_id);
+    } else {
+        let _ = known.remove(offer_id);
+    }
+    announce
 }
 
 struct Worker {
@@ -154,9 +236,14 @@ struct Worker {
     guard: LoopGuard,
     local_seq: u64,
     local: Option<Arc<LocalSnapshot>>,
+    active_files: Option<ActiveFileClipboard>,
     pending_announces: HashMap<PeerId, (u64, ClipboardAnnounce)>,
     pending_offer: Option<PendingOffer>,
     accepted_offers: HashMap<[u8; 16], ClipboardAnnounce>,
+    known_confirm_offers: KnownConfirmOffers,
+    transfer_progress_active: Option<[u8; 16]>,
+    pending_offer_retry_after: Option<([u8; 16], Instant)>,
+    last_pending_error: Option<String>,
     stale_pending_checked: bool,
     cache_maintained: bool,
     in_flight: HashMap<[u8; 16], InFlightFetch>,
@@ -190,9 +277,14 @@ pub(super) async fn run(
         guard: LoopGuard::new(),
         local_seq: 0,
         local: None,
+        active_files: None,
         pending_announces: HashMap::new(),
         pending_offer: None,
         accepted_offers: HashMap::new(),
+        known_confirm_offers: KnownConfirmOffers::new(),
+        transfer_progress_active: None,
+        pending_offer_retry_after: None,
+        last_pending_error: None,
         stale_pending_checked: false,
         cache_maintained: false,
         in_flight: HashMap::new(),
@@ -217,6 +309,9 @@ pub(super) async fn run(
             Some(event) = main_rx.recv() => {
                 match event {
                     MainEvent::Fetch(done) => worker.on_fetch_done(*done).await,
+                    MainEvent::Progress { offer_id, progress } => {
+                        worker.on_progress(offer_id, progress).await
+                    }
                     MainEvent::Clipboard(event) => worker.on_clipboard_event(event).await,
                     MainEvent::Status(status) => worker.on_status(*status).await,
                     MainEvent::CancelOffer(offer_id) => worker.on_cancel_offer(offer_id).await,
@@ -237,10 +332,15 @@ impl Worker {
             connected.abort();
         }
         self.local = None;
+        self.active_files = None;
         self.cancel_all_fetches();
         self.pending_announces.clear();
         self.pending_offer = None;
         self.accepted_offers.clear();
+        self.known_confirm_offers.clear();
+        self.transfer_progress_active = None;
+        self.pending_offer_retry_after = None;
+        self.last_pending_error = None;
         self.stale_pending_checked = false;
         self.latest_remote_seqs.clear();
         self.ui_enabled = false;
@@ -255,7 +355,7 @@ impl Worker {
         let cache_root = cache::default_cache_root();
         for (offer_id, inflight) in self.in_flight.drain() {
             inflight.handle.abort();
-            if inflight.tier == OfferTier::Files
+            if inflight.tier.is_files()
                 && let Some(root) = cache_root.as_deref()
             {
                 let _ = cache::remove_offer_parts_in(root, &offer_id);
@@ -264,20 +364,62 @@ impl Worker {
     }
 
     fn cancel_non_inline(&mut self) {
-        let mut keep = Vec::new();
         let cache_root = cache::default_cache_root();
+        let mut kept = Vec::new();
         for (offer_id, inflight) in self.in_flight.drain() {
-            if inflight.tier == OfferTier::Inline {
-                keep.push((offer_id, inflight));
+            if fetch_survives_focus_loss(inflight.tier) {
+                kept.push((offer_id, inflight));
             } else {
                 inflight.handle.abort();
-                if let Some(root) = cache_root.as_deref() {
+                if inflight.tier.is_files()
+                    && let Some(root) = cache_root.as_deref()
+                {
                     let _ = cache::remove_offer_parts_in(root, &offer_id);
                 }
             }
         }
-        for (offer_id, inflight) in keep {
+        for (offer_id, inflight) in kept {
             self.in_flight.insert(offer_id, inflight);
+        }
+    }
+
+    fn cancel_non_confirmed_fetches(&mut self) {
+        let cache_root = cache::default_cache_root();
+        let mut kept = Vec::new();
+        for (offer_id, inflight) in self.in_flight.drain() {
+            if fetch_survives_local_capture(inflight.tier) {
+                kept.push((offer_id, inflight));
+            } else {
+                inflight.handle.abort();
+                if inflight.tier.is_files()
+                    && let Some(root) = cache_root.as_deref()
+                {
+                    let _ = cache::remove_offer_parts_in(root, &offer_id);
+                }
+            }
+        }
+        for (offer_id, inflight) in kept {
+            self.in_flight.insert(offer_id, inflight);
+        }
+    }
+
+    async fn report_inactive_progress_clear(&mut self) {
+        if self
+            .transfer_progress_active
+            .is_some_and(|offer_id| !self.in_flight.contains_key(&offer_id))
+        {
+            self.transfer_progress_active = None;
+            if let Some(client) = self.client() {
+                let _ = client.transfer_progress(None).await;
+            }
+        }
+    }
+
+    async fn clear_reported_progress(&mut self) {
+        if self.transfer_progress_active.take().is_some()
+            && let Some(client) = self.client()
+        {
+            let _ = client.transfer_progress(None).await;
         }
     }
 
@@ -305,6 +447,15 @@ impl Worker {
                 .await;
             self.local = None;
         }
+        if !self.mode.allows_files() {
+            self.active_files = None;
+            self.known_confirm_offers.clear();
+            self.pending_offer = None;
+            self.pending_offer_retry_after = None;
+            self.last_pending_error = None;
+            self.cancel_all_fetches();
+            self.clear_reported_progress().await;
+        }
         if let Some(peer) = parse_peer_id_hex(&status.local_peer_id) {
             self.local_peer = Some(peer);
         }
@@ -320,6 +471,16 @@ impl Worker {
             .retain(|peer, _| connected_ids.contains(peer));
         let status_pending = status.clipboard_pending_offer.clone();
         self.status = Some(status);
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|status| status.clipboard_transfer.is_some())
+            && self.in_flight.is_empty()
+            && self.transfer_progress_active.is_none()
+            && let Some(client) = self.client()
+        {
+            let _ = client.transfer_progress(None).await;
+        }
         if let Some(pending) = self.pending_offer.as_mut() {
             match status_pending.as_ref() {
                 Some(view) if view.offer_id == pending.announce.offer_id => {
@@ -342,13 +503,19 @@ impl Worker {
         }
         if tick_value == FocusTick::Cancelled {
             self.cancel_non_inline();
+            self.report_inactive_progress_clear().await;
         }
         if !self.enabled {
             self.local = None;
+            self.active_files = None;
             self.cancel_all_fetches();
             self.pending_announces.clear();
             self.pending_offer = None;
             self.accepted_offers.clear();
+            self.known_confirm_offers.clear();
+            self.pending_offer_retry_after = None;
+            self.last_pending_error = None;
+            self.clear_reported_progress().await;
             if let Some(root) = cache::default_cache_root() {
                 let _ = cache::remove_all_parts_in(&root);
             }
@@ -365,12 +532,34 @@ impl Worker {
         }
     }
 
+    fn pending_offer_retry_due(&self, offer_id: [u8; 16], now: Instant) -> bool {
+        match self.pending_offer_retry_after {
+            Some((failed_id, retry_at)) if failed_id == offer_id => now >= retry_at,
+            _ => true,
+        }
+    }
+
+    fn record_pending_offer_failure(&mut self, offer_id: [u8; 16], message: String) {
+        if self.last_pending_error.as_deref() != Some(message.as_str()) {
+            tracing::warn!(message = %message, "pending clipboard offer failed");
+        }
+        self.last_pending_error = Some(message);
+        self.pending_offer_retry_after = Some((offer_id, Instant::now() + PENDING_RETRY_INTERVAL));
+    }
+
+    fn clear_pending_offer_failure(&mut self) {
+        self.pending_offer_retry_after = None;
+        self.last_pending_error = None;
+    }
+
     async fn request_accept_offer(&mut self, offer_id: [u8; 16]) {
         if let Some(pending) = self.pending_offer.as_ref()
             && pending.announce.offer_id == offer_id
         {
             self.accepted_offers
                 .insert(offer_id, pending.announce.clone());
+        } else if let Some(announce) = self.known_confirm_offers.get(&offer_id) {
+            self.accepted_offers.insert(offer_id, announce.clone());
         }
         if let Some(client) = self.client() {
             match client.accept_offer(Some(offer_id)).await {
@@ -392,19 +581,12 @@ impl Worker {
     }
 
     async fn on_offer_accepted(&mut self, offer_id: [u8; 16]) {
-        let announce = self.accepted_offers.remove(&offer_id).or_else(|| {
-            self.pending_offer
-                .take()
-                .filter(|pending| pending.announce.offer_id == offer_id)
-                .map(|pending| pending.announce)
-        });
-        if self
-            .pending_offer
-            .as_ref()
-            .is_some_and(|pending| pending.announce.offer_id == offer_id)
-        {
-            self.pending_offer = None;
-        }
+        let announce = take_accepted_announce(
+            &mut self.accepted_offers,
+            &mut self.pending_offer,
+            &mut self.known_confirm_offers,
+            offer_id,
+        );
         let Some(announce) = announce else {
             return;
         };
@@ -412,8 +594,9 @@ impl Worker {
         if !self.enabled || self.in_flight.contains_key(&offer_id) {
             return;
         }
+        self.sync.mark_consumed(offer_id);
         if let Some(client) = self.client() {
-            self.spawn_fetch(client, announce, OfferTier::Files);
+            self.spawn_fetch(client, announce, OfferTier::ConfirmedFiles);
         }
     }
 
@@ -426,6 +609,8 @@ impl Worker {
         {
             self.pending_offer = None;
         }
+        self.known_confirm_offers.remove(offer_id);
+        self.sync.mark_declined(offer_id);
     }
 
     fn spawn_fetch(
@@ -435,12 +620,35 @@ impl Worker {
         tier: OfferTier,
     ) {
         let tx = self.main_tx.clone();
+        let progress_tx = self.main_tx.clone();
         let announce_for_task = announce.clone();
         let generation = self.local_generation;
         let origin = announce.origin;
         let offer_id = announce.offer_id;
+        let mut last_progress_at: Option<Instant> = None;
+        let mut last_progress_key: Option<(u8, [u8; 16])> = None;
         let handle = tokio::spawn(async move {
-            let result = fetch_remote(&client, &announce_for_task).await;
+            let result = fetch_remote(&client, &announce_for_task, |progress| {
+                let now = Instant::now();
+                let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
+                let key = (percent, progress.transfer_id);
+                if last_progress_key == Some(key) && percent < 100 {
+                    return;
+                }
+                let transfer_changed =
+                    last_progress_key.is_some_and(|(_, previous)| previous != progress.transfer_id);
+                let due = transfer_changed
+                    || last_progress_at.is_none_or(|last| {
+                        now.saturating_duration_since(last) >= PROGRESS_INTERVAL
+                    })
+                    || percent == 100;
+                if due {
+                    last_progress_at = Some(now);
+                    last_progress_key = Some(key);
+                    let _ = progress_tx.try_send(MainEvent::Progress { offer_id, progress });
+                }
+            })
+            .await;
             let _ = tx
                 .send(MainEvent::Fetch(Box::new(FetchDone {
                     announce: announce_for_task,
@@ -450,17 +658,71 @@ impl Worker {
                 })))
                 .await;
         });
+        let notice = if tier.is_files() {
+            let cancel_tx = self.main_tx.clone();
+            Some(notify::spawn(
+                "Receiving files",
+                "Limina is receiving clipboard files",
+                move || {
+                    let _ = cancel_tx.try_send(MainEvent::CancelOffer(offer_id));
+                },
+            ))
+        } else {
+            None
+        };
         self.in_flight.insert(
             offer_id,
             InFlightFetch {
                 handle,
                 tier,
                 origin,
-                started_at: Instant::now(),
-                notified: false,
-                notice: None,
+                transfer_id: None,
+                percent: 0,
+                last_progress_report: None,
+                notice,
             },
         );
+    }
+
+    async fn on_progress(&mut self, offer_id: [u8; 16], progress: FileTransferProgress) {
+        let Some(inflight) = self.in_flight.get_mut(&offer_id) else {
+            return;
+        };
+        let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
+        let transfer_changed = inflight.transfer_id != Some(progress.transfer_id);
+        let changed = percent != inflight.percent || transfer_changed;
+        inflight.transfer_id = Some(progress.transfer_id);
+        inflight.percent = percent;
+        if !changed && inflight.last_progress_report.is_some() {
+            return;
+        }
+        if let Some(notice) = inflight.notice.as_ref() {
+            notice.update(percent);
+        }
+        let now = Instant::now();
+        let due = transfer_changed
+            || inflight
+                .last_progress_report
+                .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_INTERVAL)
+            || percent == 100;
+        if !due {
+            return;
+        }
+        inflight.last_progress_report = Some(now);
+        let origin = inflight.origin;
+        self.transfer_progress_active = Some(offer_id);
+        if let Some(client) = self.client() {
+            let _ = client
+                .transfer_progress(Some(ClipboardTransferView {
+                    transfer_id: progress.transfer_id,
+                    peer_id: origin,
+                    offer_id,
+                    receiving: true,
+                    percent,
+                    cancellable: true,
+                }))
+                .await;
+        }
     }
 
     async fn on_tick(&mut self) {
@@ -473,32 +735,11 @@ impl Worker {
             let polled = self.sync.poll(status, now);
             if polled == FocusTick::Cancelled {
                 self.cancel_non_inline();
+                self.report_inactive_progress_clear().await;
             }
         }
         if self.enabled {
             self.evaluate_pending().await;
-        }
-        let due: Vec<[u8; 16]> = self
-            .in_flight
-            .iter()
-            .filter(|(_, inflight)| {
-                inflight.tier == OfferTier::Files
-                    && progress_notice_due(inflight.started_at, now, inflight.notified)
-            })
-            .map(|(offer_id, _)| *offer_id)
-            .collect();
-        for offer_id in due {
-            if let Some(inflight) = self.in_flight.get_mut(&offer_id) {
-                inflight.notified = true;
-                let tx = self.main_tx.clone();
-                inflight.notice = Some(notify::spawn(
-                    "Receiving files",
-                    "Limina is receiving clipboard files",
-                    move || {
-                        let _ = tx.try_send(MainEvent::CancelOffer(offer_id));
-                    },
-                ));
-            }
         }
     }
 
@@ -506,11 +747,24 @@ impl Worker {
         let Some(inflight) = self.in_flight.remove(&offer_id) else {
             return;
         };
+        let transfer_id = inflight.transfer_id;
+        let was_file = inflight.tier.is_files();
         inflight.handle.abort();
+        drop(inflight);
+        self.known_confirm_offers.remove(offer_id);
         self.pending_announces
             .retain(|_, (_, announce)| announce.offer_id != offer_id);
-        if let Some(root) = cache::default_cache_root() {
+        if was_file && let Some(root) = cache::default_cache_root() {
             let _ = cache::remove_offer_parts_in(&root, &offer_id);
+        }
+        if let Some(client) = self.client() {
+            if let Some(transfer_id) = transfer_id {
+                let _ = client.cancel_transfer(transfer_id).await;
+            }
+            if self.transfer_progress_active == Some(offer_id) {
+                self.transfer_progress_active = None;
+                let _ = client.transfer_progress(None).await;
+            }
         }
     }
 
@@ -582,11 +836,14 @@ impl Worker {
     async fn on_backend_input(&mut self, input: BackendInput) {
         match input {
             BackendInput::Sensitive => {
+                self.active_files = None;
                 self.local_generation = self.local_generation.wrapping_add(1);
-                self.cancel_all_fetches();
+                self.cancel_non_confirmed_fetches();
+                self.report_inactive_progress_clear().await;
                 self.on_local_sensitive().await;
             }
             BackendInput::Ignored => {
+                self.active_files = None;
                 self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
                     .await;
                 self.guard.demote_active(Instant::now());
@@ -618,13 +875,51 @@ impl Worker {
     }
 
     async fn on_local_sensitive(&mut self) {
+        self.active_files = None;
         self.guard.clear_active();
         self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
             .await;
     }
 
+    fn file_downgrade_payload(&self, capture: &LocalCapture) -> Option<RemotePayload> {
+        if capture.image.is_some() || capture.html.is_some() {
+            return None;
+        }
+        let plain = capture.plain.as_deref()?;
+        let text = std::str::from_utf8(plain).ok()?;
+        let active = self.active_files.as_ref()?;
+        if !plain_text_matches_files(text, &active.files)
+            && !plain_text_matches_file_names(text, &active.files)
+        {
+            return None;
+        }
+        Some(RemotePayload {
+            html: None,
+            // Preserve the triggering text so clipboard managers do not treat the restore as a new change.
+            plain: Some(Zeroizing::new(plain.to_vec())),
+            png: None,
+            files: active.files.clone(),
+        })
+    }
+
     async fn on_local_capture(&mut self, capture: LocalCapture) {
         if !self.enabled {
+            return;
+        }
+        if let Some(payload) = self.file_downgrade_payload(&capture) {
+            let _ = self.ui_tx.send(UiCommand::Publish(payload));
+            return;
+        }
+        if downgraded_path_protected(
+            self.pending_offer.is_some(),
+            self.in_flight
+                .values()
+                .any(|inflight| inflight.tier.is_files()),
+            &capture,
+        ) {
+            tracing::info!(
+                "ignoring downgraded file path while file clipboard is pending or transferring"
+            );
             return;
         }
         let Some(origin) = self.local_peer else {
@@ -749,9 +1044,11 @@ impl Worker {
         if !self.guard.observe_local(built.3, now) {
             return;
         }
+        self.active_files = None;
         self.clear_pending_offer().await;
         self.local_generation = self.local_generation.wrapping_add(1);
-        self.cancel_all_fetches();
+        self.cancel_non_confirmed_fetches();
+        self.report_inactive_progress_clear().await;
         let Ok(offer_id) = new_offer_id() else {
             return;
         };
@@ -795,11 +1092,12 @@ impl Worker {
     async fn on_clipboard_event(&mut self, event: ClipboardEvent) {
         match event {
             ClipboardEvent::RemoteAnnounce { announce } => {
-                if self.pending_offer.as_ref().is_some_and(|pending| {
+                if let Some(pending) = self.pending_offer.take_if(|pending| {
                     pending.announce.origin == announce.origin
                         && pending.announce.offer_id != announce.offer_id
                 }) {
-                    self.pending_offer = None;
+                    self.known_confirm_offers.remove(pending.announce.offer_id);
+                    let _ = pending;
                 }
                 if !self.enabled || announce.visible_in_mode(self.mode).is_none() {
                     return;
@@ -822,24 +1120,29 @@ impl Worker {
                 for offer_id in stale {
                     if let Some(inflight) = self.in_flight.remove(&offer_id) {
                         inflight.handle.abort();
-                        if inflight.tier == OfferTier::Files
+                        if inflight.tier.is_files()
                             && let Some(root) = cache::default_cache_root()
                         {
                             let _ = cache::remove_offer_parts_in(&root, &offer_id);
                         }
                     }
                 }
+                self.report_inactive_progress_clear().await;
                 self.pending_announces
                     .insert(announce.origin, (announce.seq, announce));
                 self.evaluate_pending().await;
             }
             ClipboardEvent::RemoteRevoke { revoke } => {
                 let mut matched = false;
-                if self.pending_offer.as_ref().is_some_and(|pending| {
+                if let Some(pending) = self.pending_offer.take_if(|pending| {
                     pending.announce.origin == revoke.origin
                         && pending.announce.offer_id == revoke.offer_id
                 }) {
-                    self.pending_offer = None;
+                    let _ = pending;
+                    self.known_confirm_offers.remove(revoke.offer_id);
+                    matched = true;
+                }
+                if self.known_confirm_offers.remove(revoke.offer_id).is_some() {
                     matched = true;
                 }
                 if self
@@ -868,6 +1171,12 @@ impl Worker {
                     }
                     matched = true;
                 }
+                if self.active_files.as_ref().is_some_and(|active| {
+                    active.origin == revoke.origin && active.offer_id == Some(revoke.offer_id)
+                }) {
+                    self.active_files = None;
+                }
+                self.report_inactive_progress_clear().await;
                 if matched {
                     self.latest_remote_seqs.remove(&revoke.origin);
                     if let Some(root) = cache::default_cache_root() {
@@ -979,6 +1288,18 @@ impl Worker {
         for announce in candidates {
             if announce.has_files() && announce.total_bytes > max_file_bytes {
                 self.pending_announces.remove(&announce.origin);
+                tracing::warn!(
+                    total_mib = announce.total_bytes / (1024 * 1024),
+                    max_mib = self.max_file_mib,
+                    "clipboard file offer exceeds limit"
+                );
+                notify::spawn_ready(
+                    "File too large",
+                    &format!(
+                        "Clipboard file offer exceeds the {} MiB limit",
+                        self.max_file_mib
+                    ),
+                );
                 continue;
             }
             let context = OfferContext {
@@ -995,48 +1316,67 @@ impl Worker {
                 continue;
             };
             if action.kind == SyncActionKind::Confirm {
+                if !self.pending_offer_retry_due(announce.offer_id, Instant::now()) {
+                    continue;
+                }
                 let Some(view) = pending::view_for_announce(&announce, &status) else {
                     continue;
                 };
-                self.pending_announces.remove(&announce.origin);
-                self.pending_offer = None;
-                if let Ok(reply) = client.pending_offer(Some(view.clone())).await {
-                    if !reply.ok {
-                        tracing::warn!(message = %reply.message, "pending clipboard offer rejected");
+                match client.pending_offer(Some(view.clone())).await {
+                    Ok(reply) if reply.ok => self.clear_pending_offer_failure(),
+                    Ok(reply) => {
+                        self.record_pending_offer_failure(
+                            announce.offer_id,
+                            format!("pending clipboard offer rejected: {}", reply.message),
+                        );
                         continue;
                     }
-                    let tx = self.main_tx.clone();
-                    let offer_id = announce.offer_id;
-                    let title = format!("Files from {}", view.peer_name);
-                    let body = pending::notice_body(&view);
-                    let notice = notify::spawn_offer(
-                        &title,
-                        &body,
-                        move || {
-                            let _ = tx.try_send(MainEvent::AcceptOffer(offer_id));
-                        },
-                        || {},
-                    );
-                    self.accepted_offers.remove(&announce.offer_id);
-                    self.stale_pending_checked = true;
-                    self.pending_offer = Some(PendingOffer {
-                        announce,
-                        _notice: Some(notice),
-                        acknowledged: false,
-                    });
+                    Err(err) => {
+                        self.record_pending_offer_failure(
+                            announce.offer_id,
+                            format!("pending clipboard offer failed: {err}"),
+                        );
+                        continue;
+                    }
                 }
+                self.pending_announces.remove(&announce.origin);
+                self.sync.mark_consumed(announce.offer_id);
+                self.known_confirm_offers.insert(announce.clone());
+                self.pending_offer = None;
+                let tx = self.main_tx.clone();
+                let offer_id = announce.offer_id;
+                let title = format!("Files from {}", view.peer_name);
+                let body = pending::notice_body(&view);
+                let notice = notify::spawn_offer(
+                    &title,
+                    &body,
+                    move || {
+                        let _ = tx.try_send(MainEvent::AcceptOffer(offer_id));
+                    },
+                    || {},
+                );
+                self.accepted_offers.remove(&announce.offer_id);
+                self.stale_pending_checked = true;
+                self.pending_offer = Some(PendingOffer {
+                    announce,
+                    _notice: Some(notice),
+                    acknowledged: false,
+                });
                 continue;
             }
             if action.kind != SyncActionKind::Fetch {
                 continue;
             }
-            self.pending_announces.remove(&announce.origin);
             if self.in_flight.contains_key(&announce.offer_id) {
+                self.pending_announces.remove(&announce.origin);
+                self.sync.mark_consumed(announce.offer_id);
                 continue;
             }
             if action.tier != OfferTier::Inline && !local_holds_focus(&status) {
                 continue;
             }
+            self.pending_announces.remove(&announce.origin);
+            self.sync.mark_consumed(announce.offer_id);
             self.spawn_fetch(client.clone(), announce, action.tier);
         }
         self.pending_announces
@@ -1055,11 +1395,26 @@ impl Worker {
             return;
         };
         let max_bytes = u64::from(self.max_file_mib).saturating_mul(1024 * 1024);
-        let Ok(offer) = capture_files(offer_id, &paths, max_bytes) else {
-            self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
-                .await;
-            self.guard.demote_active(now);
-            return;
+        let capture_paths = paths.clone();
+        let offer = match tokio::task::spawn_blocking(move || {
+            capture_files(offer_id, &capture_paths, max_bytes)
+        })
+        .await
+        {
+            Ok(Ok(offer)) => Ok(offer),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("file capture task failed".to_owned()),
+        };
+        let offer = match offer {
+            Ok(offer) => offer,
+            Err(err) => {
+                tracing::warn!(%err, "local file capture skipped");
+                self.active_files = None;
+                self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
+                    .await;
+                self.guard.demote_active(now);
+                return;
+            }
         };
         let summary = offer.summary();
         let entries: Vec<(String, u64)> = offer
@@ -1075,9 +1430,11 @@ impl Worker {
         if !self.guard.observe_local(fingerprint, now) {
             return;
         }
+        self.active_files = None;
         self.clear_pending_offer().await;
         self.local_generation = self.local_generation.wrapping_add(1);
-        self.cancel_all_fetches();
+        self.cancel_non_confirmed_fetches();
+        self.report_inactive_progress_clear().await;
         self.local_seq = self.local_seq.saturating_add(1).max(1);
         let Some(announce) = build_announce(AnnounceMeta {
             offer_id,
@@ -1100,7 +1457,14 @@ impl Worker {
         });
         if let Some(client) = self.client() {
             match client.announce(announce).await {
-                Ok(reply) if reply.ok => self.local = Some(snapshot),
+                Ok(reply) if reply.ok => {
+                    self.local = Some(snapshot);
+                    self.active_files = Some(ActiveFileClipboard {
+                        origin,
+                        offer_id: Some(offer_id),
+                        files: paths,
+                    });
+                }
                 Ok(reply) => {
                     tracing::warn!(message = %reply.message, "local file announce rejected");
                     self.guard.clear_active();
@@ -1114,10 +1478,19 @@ impl Worker {
     }
 
     async fn on_fetch_done(&mut self, done: FetchDone) {
-        if self.in_flight.remove(&done.announce.offer_id).is_none() {
+        let Some(inflight) = self.in_flight.remove(&done.announce.offer_id) else {
             return;
+        };
+        drop(inflight);
+        if self.transfer_progress_active == Some(done.announce.offer_id) {
+            self.transfer_progress_active = None;
+            if let Some(client) = self.client() {
+                let _ = client.transfer_progress(None).await;
+            }
         }
-        if !self.enabled || done.generation != self.local_generation {
+        if !self.enabled
+            || (done.tier != OfferTier::ConfirmedFiles && done.generation != self.local_generation)
+        {
             return;
         }
         if self
@@ -1130,16 +1503,23 @@ impl Worker {
         let data = match done.result {
             Ok(data) => data,
             Err(err) => {
-                if done.tier == OfferTier::Files
-                    && let Some(root) = cache::default_cache_root()
-                {
-                    let _ = cache::remove_offer_parts_in(&root, &done.announce.offer_id);
+                if done.tier.is_files() {
+                    if let Some(root) = cache::default_cache_root() {
+                        let _ = cache::remove_offer_parts_in(&root, &done.announce.offer_id);
+                    }
+                    notify::spawn_ready("File receive failed", &err);
                 }
                 tracing::warn!(%err, "remote clipboard fetch failed");
                 return;
             }
         };
-        if done.tier != OfferTier::Inline && !self.status.as_ref().is_some_and(local_holds_focus) {
+        if fetch_requires_focus_to_publish(done.tier)
+            && !self.status.as_ref().is_some_and(local_holds_focus)
+        {
+            return;
+        }
+        if remote_plain_downgrades_active_files(self.active_files.as_ref(), &data) {
+            tracing::info!("ignoring remote text downgrade of active file clipboard");
             return;
         }
         let now = Instant::now();
@@ -1173,7 +1553,7 @@ impl Worker {
         }
         self.withdraw_local(ClipboardRevokeReason::PolicyChanged)
             .await;
-        if done.tier == OfferTier::Files {
+        if done.tier.is_files() {
             if let Some(root) = cache::default_cache_root() {
                 let _ = cache::enforce_quota(
                     &root,
@@ -1194,19 +1574,33 @@ impl Worker {
                 .unwrap_or_default();
             notify::spawn_ready("Files ready to paste", &body);
         }
-        let _ = self.ui_tx.send(UiCommand::Publish(RemotePayload {
+        let payload = RemotePayload {
             html: data.html,
             plain: data.plain,
             png: data.png,
             files: data.files,
-        }));
+        };
+        if payload.files.is_empty() {
+            self.active_files = None;
+        } else {
+            self.active_files = Some(ActiveFileClipboard {
+                origin: done.announce.origin,
+                offer_id: Some(done.announce.offer_id),
+                files: payload.files.clone(),
+            });
+        }
+        let _ = self.ui_tx.send(UiCommand::Publish(payload));
     }
 }
 
-async fn fetch_remote(
+async fn fetch_remote<F>(
     client: &ClipboardClient,
     announce: &ClipboardAnnounce,
-) -> Result<RemoteData, String> {
+    on_progress: F,
+) -> Result<RemoteData, String>
+where
+    F: FnMut(FileTransferProgress),
+{
     if announce.has_image() {
         let bytes = client
             .fetch_lane3(
@@ -1289,13 +1683,14 @@ async fn fetch_remote(
         })
     } else if announce.has_files() {
         let root = cache::default_cache_root().ok_or("clipboard cache root unavailable")?;
-        let received = receive_offer(
+        let received = receive_offer_with_progress(
             client,
             &root,
             announce.origin,
             announce.offer_id,
             announce.total_bytes,
             announce.total_bytes,
+            on_progress,
         )
         .await
         .map_err(|err| err.to_string())?;
@@ -1335,22 +1730,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn progress_notice_due_after_one_second_only() {
-        let start = Instant::now();
-        assert!(!progress_notice_due(
-            start,
-            start + Duration::from_millis(999),
-            false
+    fn file_tiers_distinguish_focus_and_capture_behavior() {
+        assert!(fetch_survives_focus_loss(OfferTier::ConfirmedFiles));
+        assert!(!fetch_survives_focus_loss(OfferTier::AutoFiles));
+        assert!(fetch_survives_local_capture(OfferTier::ConfirmedFiles));
+        assert!(!fetch_survives_local_capture(OfferTier::AutoFiles));
+        assert!(!fetch_requires_focus_to_publish(OfferTier::ConfirmedFiles));
+        assert!(fetch_requires_focus_to_publish(OfferTier::AutoFiles));
+    }
+
+    #[test]
+    fn paths_are_recognized_as_downgraded_file_text() {
+        assert!(downgraded_path_protected(
+            true,
+            false,
+            &LocalCapture {
+                html: None,
+                plain: Some(b"file:///tmp/a.png".to_vec()),
+                image: None,
+            }
         ));
-        assert!(progress_notice_due(
-            start,
-            start + Duration::from_secs(1),
-            false
-        ));
-        assert!(!progress_notice_due(
-            start,
-            start + Duration::from_secs(2),
-            true
+        assert!(!downgraded_path_protected(
+            false,
+            false,
+            &LocalCapture {
+                html: None,
+                plain: Some(b"file:///tmp/a.png".to_vec()),
+                image: None,
+            }
         ));
     }
 }
