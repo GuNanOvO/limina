@@ -1,13 +1,62 @@
 //! Native Linux desktop notifications with offer actions and cancellable progress.
 
+#![deny(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::wildcard_enum_match_arm,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason
+)]
+
 use futures_util::StreamExt;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use zbus::zvariant::Value;
 
 const PROGRESS_INTERVAL_MS: u64 = 250;
+
+pub(crate) fn card_marker_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(|dir| {
+            PathBuf::from(dir)
+                .join("limina")
+                .join("clipboard-card.active")
+        })
+}
+
+pub(crate) fn card_active() -> bool {
+    let Some(path) = card_marker_path() else {
+        return false;
+    };
+    let live = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|contents| contents.trim().parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+        .is_some_and(|pid| {
+            #[cfg(target_os = "linux")]
+            {
+                std::path::Path::new("/proc").join(pid.to_string()).exists()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = pid;
+                false
+            }
+        });
+    if !live {
+        let _ = std::fs::remove_file(&path);
+    }
+    live
+}
 
 pub(crate) struct ProgressNotice {
     updates: mpsc::Sender<u8>,
@@ -43,8 +92,10 @@ impl Drop for ProgressNotice {
 
 fn base_hints(urgency: u8) -> HashMap<&'static str, Value<'static>> {
     let mut hints = HashMap::new();
-    hints.insert("desktop-entry", Value::from("limina"));
+    hints.insert("desktop-entry", Value::from("limina-agent"));
     hints.insert("urgency", Value::from(urgency));
+    hints.insert("resident", Value::from(true));
+    hints.insert("category", Value::from("transfer"));
     hints
 }
 
@@ -60,6 +111,9 @@ pub(crate) fn spawn_offer(
     on_accept: impl FnOnce() + Send + 'static,
     on_decline: impl FnOnce() + Send + 'static,
 ) -> OfferNotice {
+    if card_active() {
+        return OfferNotice { cancel: None };
+    }
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     drop(tokio::spawn(async move {
         let connection = match zbus::Connection::session().await {
@@ -99,6 +153,8 @@ pub(crate) fn spawn_offer(
         };
         let hints = base_hints(1);
         let actions_list = vec![
+            "default".to_owned(),
+            "Receive".to_owned(),
             "accept".to_owned(),
             "Accept".to_owned(),
             "decline".to_owned(),
@@ -144,7 +200,7 @@ pub(crate) fn spawn_offer(
                         eprintln!("limina-bridge: desktop notification failed: invalid action signal");
                         continue;
                     };
-                    if event_id == id && action == "accept" {
+                    if event_id == id && (action == "accept" || action == "default") {
                         if let Some(callback) = accept_cb.take() {
                             callback();
                         }
@@ -190,6 +246,21 @@ pub(crate) fn spawn_offer(
 }
 
 pub(crate) fn notify_ready(title: String, body: String) {
+    notify_with_icon(title, body, "emblem-ok-symbolic", true);
+}
+
+pub(crate) fn notify_error(title: String, body: String) {
+    notify_with_icon(title, body, "dialog-warning", true);
+}
+
+pub(crate) fn notify_notice(title: String, body: String) {
+    notify_with_icon(title, body, "dialog-warning", true);
+}
+
+fn notify_with_icon(title: String, body: String, icon: &'static str, gate: bool) {
+    if gate && card_active() {
+        return;
+    }
     tokio::spawn(async move {
         let connection = match zbus::Connection::session().await {
             Ok(connection) => connection,
@@ -217,16 +288,7 @@ pub(crate) fn notify_ready(title: String, body: String) {
         if let Err(err) = proxy
             .call_method(
                 "Notify",
-                &(
-                    "Limina",
-                    0u32,
-                    "emblem-ok-symbolic",
-                    title,
-                    body,
-                    actions,
-                    hints,
-                    5000i32,
-                ),
+                &("Limina", 0u32, icon, title, body, actions, hints, 5000i32),
             )
             .await
         {
@@ -239,6 +301,13 @@ pub(crate) fn spawn<F>(title: String, body: String, on_cancel: F) -> ProgressNot
 where
     F: FnOnce() + Send + 'static,
 {
+    if card_active() {
+        return ProgressNotice {
+            updates: mpsc::channel(1).0,
+            cancel: None,
+            _task: tokio::spawn(async {}),
+        };
+    }
     let (update_tx, mut update_rx) = mpsc::channel::<u8>(4);
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     let task = tokio::spawn(async move {

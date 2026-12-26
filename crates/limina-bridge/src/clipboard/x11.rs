@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
 use limina_clipboard::file_transfer::{
-    decode_file_paths, encode_gnome_copied_files, encode_uri_list,
+    FileListRejection, classify_file_paths, encode_gnome_copied_files, encode_uri_list,
 };
 use limina_clipboard::policy::{ClipboardClassification, classify_formats};
 use limina_proto::{
@@ -666,6 +666,17 @@ impl X11State {
     }
 }
 
+fn text_fallback_capture(html: Option<Vec<u8>>, plain: Option<Vec<u8>>) -> BackendInput {
+    match (html, plain) {
+        (html, Some(plain)) => BackendInput::Local(LocalCapture {
+            html,
+            plain: Some(plain),
+            image: None,
+        }),
+        _ => BackendInput::Ignored,
+    }
+}
+
 fn capture_selection() -> Option<BackendInput> {
     let (connection, _screen) = x11rb::connect(None).ok()?;
     let atoms = Atoms::load(&connection, true).ok()?;
@@ -721,6 +732,12 @@ fn capture_selection() -> Option<BackendInput> {
         }
     }
     let names: Vec<String> = targets.iter().map(|(name, _)| name.clone()).collect();
+    if names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(limina_proto::LIMINA_ORIGIN_MIME))
+    {
+        return Some(BackendInput::Ignored);
+    }
     let classification = classify_formats(&names, None);
     if classification == ClipboardClassification::Sensitive {
         return Some(BackendInput::Sensitive);
@@ -783,15 +800,29 @@ fn capture_selection() -> Option<BackendInput> {
             else {
                 return Some(BackendInput::Ignored);
             };
-            match read_target(&connection, &atoms, window, atom, MAX_FILE_LIST_READ) {
+            let decoded = match read_target(&connection, &atoms, window, atom, MAX_FILE_LIST_READ) {
                 Ok(bytes) => {
                     let roots: Vec<PathBuf> = cache::default_cache_root().into_iter().collect();
-                    match decode_file_paths(&mime, &bytes, &roots) {
-                        Some(paths) => BackendInput::LocalFiles(paths),
-                        None => BackendInput::Ignored,
-                    }
+                    classify_file_paths(&mime, &bytes, &roots)
                 }
-                Err(_) => BackendInput::Ignored,
+                Err(_) => Err(FileListRejection::NotFileList),
+            };
+            match decoded {
+                Ok(paths) => BackendInput::LocalFiles(paths),
+                Err(FileListRejection::Rejected) => BackendInput::Ignored,
+                Err(FileListRejection::NotFileList) => {
+                    let html = find_target(&targets, &[TEXT_HTML_MIME, "text/html"]).and_then(
+                        |(_, atom)| {
+                            read_target(&connection, &atoms, window, atom, MAX_TEXT_READ).ok()
+                        },
+                    );
+                    let plain =
+                        find_target(&targets, &[TEXT_PLAIN_MIME, "UTF8_STRING", "text/plain"])
+                            .and_then(|(_, atom)| {
+                                read_target(&connection, &atoms, window, atom, MAX_TEXT_READ).ok()
+                            });
+                    text_fallback_capture(html, plain)
+                }
             }
         }
         ClipboardClassification::Ignored => BackendInput::Ignored,
@@ -937,5 +968,30 @@ fn wait_selection_notify(
             return Err("selection request timed out".to_owned());
         }
         thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::text_fallback_capture;
+    use crate::clipboard::BackendInput;
+
+    #[test]
+    fn url_uri_candidate_falls_back_to_plain_text() {
+        match text_fallback_capture(None, Some(b"https://example.com".to_vec())) {
+            BackendInput::Local(capture) => {
+                assert_eq!(
+                    capture.plain.as_deref(),
+                    Some(b"https://example.com".as_slice())
+                );
+            }
+            BackendInput::LocalFiles(_) | BackendInput::Sensitive | BackendInput::Ignored => {
+                panic!("expected plain text fallback")
+            }
+        }
+        assert!(matches!(
+            text_fallback_capture(Some(b"<a>x</a>".to_vec()), None),
+            BackendInput::Ignored
+        ));
     }
 }

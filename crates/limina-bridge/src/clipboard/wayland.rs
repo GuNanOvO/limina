@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
 use limina_clipboard::file_transfer::{
-    decode_file_paths, encode_gnome_copied_files, encode_uri_list,
+    FileListRejection, classify_file_paths, encode_gnome_copied_files, encode_uri_list,
 };
 use limina_clipboard::policy::{ClipboardClassification, classify_formats};
 use limina_proto::{
@@ -560,7 +560,7 @@ impl WaylandState {
             .trim()
             .to_ascii_lowercase();
         if mime.eq_ignore_ascii_case(LIMINA_ORIGIN_MIME) {
-            write_fd(fd, remote.origin.to_vec());
+            write_fd(fd, &remote.origin);
             return;
         }
         let bytes = if base == "text/plain" || base == "utf8_string" {
@@ -580,11 +580,11 @@ impl WaylandState {
             return;
         };
         if bytes.len() <= DIRECT_WRITE_LIMIT {
-            write_fd(fd, bytes.as_slice().to_vec());
+            write_fd(fd, bytes.as_slice());
         } else {
             let _ = thread::Builder::new()
                 .name("limina-clipboard-pipe".to_owned())
-                .spawn(move || write_fd(fd, bytes.as_slice().to_vec()));
+                .spawn(move || write_fd(fd, bytes.as_slice()));
         }
     }
 
@@ -651,14 +651,26 @@ impl WaylandState {
                 return;
             }
             ClipboardClassification::FilesCandidate => {
-                match find_mime(&pending.mimes, &[GNOME_COPIED_FILES_MIME, URI_LIST_MIME]) {
-                    Some(mime) => vec![(mime, MAX_FILE_LIST_READ)],
-                    None => {
-                        pending.offer.destroy();
-                        let _ = self.input_tx.blocking_send(BackendInput::Ignored);
-                        return;
+                let Some(mime) =
+                    find_mime(&pending.mimes, &[GNOME_COPIED_FILES_MIME, URI_LIST_MIME])
+                else {
+                    pending.offer.destroy();
+                    let _ = self.input_tx.blocking_send(BackendInput::Ignored);
+                    return;
+                };
+                let mut targets = vec![(mime, MAX_FILE_LIST_READ)];
+                if let Some(plain) = find_mime(
+                    &pending.mimes,
+                    &[TEXT_PLAIN_MIME, "UTF8_STRING", "text/plain"],
+                ) {
+                    let html = find_mime(&pending.mimes, &[TEXT_HTML_MIME, "text/html"])
+                        .map(|html| (html, MAX_TEXT_READ));
+                    if let Some(html) = html {
+                        targets.push(html);
                     }
+                    targets.push((plain, MAX_TEXT_READ));
                 }
+                targets
             }
             ClipboardClassification::Ignored => {
                 pending.offer.destroy();
@@ -697,30 +709,31 @@ impl WaylandState {
     }
 }
 
-fn write_fd(fd: OwnedFd, data: Vec<u8>) {
+fn write_fd(fd: OwnedFd, data: &[u8]) {
     let mut file = File::from(fd);
-    let _ = file.write_all(&data);
+    let buffer = zeroize::Zeroizing::new(data.to_vec());
+    let _ = file.write_all(buffer.as_slice());
 }
 
 fn read_capture(streams: &[(String, usize, UnixStream)]) -> Option<BackendInput> {
     let mut html = None;
     let mut plain = None;
     let mut image = None;
+    let mut file_list: Option<(String, Vec<u8>)> = None;
     for (mime, limit, stream) in streams {
         let base = super::base_mime(mime);
         let bytes = match read_pipe(stream, *limit) {
             Ok(bytes) => bytes,
             Err(err) => {
                 eprintln!("limina-bridge: clipboard read failed for {mime}: {err}");
-                if base == "text/html" {
-                    continue;
-                }
-                return None;
+                continue;
             }
         };
         if base == URI_LIST_MIME || base == GNOME_COPIED_FILES_MIME {
-            let roots: Vec<PathBuf> = cache::default_cache_root().into_iter().collect();
-            return decode_file_paths(mime, &bytes, &roots).map(BackendInput::LocalFiles);
+            if file_list.is_none() {
+                file_list = Some((mime.clone(), bytes));
+            }
+            continue;
         }
         if base == "image/png"
             || base == "image/webp"
@@ -732,6 +745,14 @@ fn read_capture(streams: &[(String, usize, UnixStream)]) -> Option<BackendInput>
             html = Some(bytes);
         } else {
             plain = Some(bytes);
+        }
+    }
+    if let Some((mime, bytes)) = file_list {
+        let roots: Vec<PathBuf> = cache::default_cache_root().into_iter().collect();
+        match classify_file_paths(&mime, &bytes, &roots) {
+            Ok(paths) => return Some(BackendInput::LocalFiles(paths)),
+            Err(FileListRejection::Rejected) => return Some(BackendInput::Ignored),
+            Err(FileListRejection::NotFileList) => {}
         }
     }
     if image.is_some() || html.is_some() || plain.is_some() {
@@ -1006,8 +1027,10 @@ impl WaylandState {
             .remote
             .as_ref()
             .is_some_and(|remote| remote.source.id() == *source_id)
+            && let Some(remote) = self.remote.take()
         {
-            self.remote = None;
+            remote.source.destroy();
+            self.flush();
             self.self_echo_until = None;
         }
     }
@@ -1015,8 +1038,54 @@ impl WaylandState {
 
 #[cfg(test)]
 mod tests {
-    use super::find_mime;
+    use super::{BackendInput, URI_LIST_MIME, find_mime, read_capture};
     use limina_proto::{TEXT_HTML_MIME, TEXT_PLAIN_MIME};
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    fn capture_stream(mime: &str, bytes: &[u8]) -> (String, usize, UnixStream) {
+        let (read_end, write_end) = UnixStream::pair().expect("socketpair");
+        let fd: OwnedFd = write_end.into();
+        let mut file = std::fs::File::from(fd);
+        file.write_all(bytes).expect("write fixture");
+        drop(file);
+        (mime.to_owned(), 1024 * 1024, read_end)
+    }
+
+    #[test]
+    fn non_file_uri_candidate_falls_back_to_plain_text() {
+        let streams = vec![
+            capture_stream(URI_LIST_MIME, b"https://example.com/path\r\n"),
+            capture_stream(TEXT_PLAIN_MIME, b"https://example.com/path"),
+        ];
+        match read_capture(&streams) {
+            Some(BackendInput::Local(capture)) => {
+                assert_eq!(
+                    capture.plain.as_deref(),
+                    Some(b"https://example.com/path".as_slice())
+                );
+                assert!(capture.image.is_none());
+            }
+            _ => panic!("expected plain-text fallback"),
+        }
+    }
+
+    #[test]
+    fn local_file_uri_list_still_wins_over_plain_fallback() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("note.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let uri = format!("file://{}\r\n", file.display());
+        let streams = vec![
+            capture_stream(URI_LIST_MIME, uri.as_bytes()),
+            capture_stream(TEXT_PLAIN_MIME, uri.as_bytes()),
+        ];
+        match read_capture(&streams) {
+            Some(BackendInput::LocalFiles(paths)) => assert_eq!(paths, vec![file]),
+            _ => panic!("expected local file list"),
+        }
+    }
 
     #[test]
     fn find_mime_matches_parameterized_html_and_text_with_spaces() {
