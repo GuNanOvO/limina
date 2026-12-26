@@ -104,13 +104,19 @@ fn cursor_arrived_local(prev: &Status, curr: &Status) -> bool {
 
 impl ClipboardCardTracker {
     pub(crate) fn update(&mut self, curr: &Status, now: Instant) -> Option<CardContent> {
-        if self.prev.is_none() && !active_inbounds(curr).is_empty() {
+        let prev = self.prev.as_ref();
+        let inbound_now = !active_inbounds(curr).is_empty();
+        let inbound_before = prev.is_some_and(|prev| !active_inbounds(prev).is_empty());
+        if prev.is_none() && inbound_now {
             self.arrival_deadline = Some(now + FOCUS_DWELL);
             self.arrival_ready = false;
-        } else if let Some(prev) = self.prev.as_ref()
+        } else if let Some(prev) = prev
             && cursor_arrived_local(prev, curr)
         {
             self.arrival_deadline = Some(now + FOCUS_DWELL);
+            self.arrival_ready = false;
+        } else if inbound_before && !inbound_now {
+            self.arrival_deadline = None;
             self.arrival_ready = false;
         }
         if !local_holds_focus(curr) {
@@ -497,6 +503,41 @@ mod tests {
         assert_eq!(tracker.update(&idle, t1 + Duration::from_millis(10)), None);
         assert!(matches!(
             tracker.update(&idle, t1 + Duration::from_millis(260)),
+            Some(CardContent::Offer { .. })
+        ));
+    }
+
+    #[test]
+    fn target_arrival_gate_resets_after_inbound_lease_ends() {
+        let mut tracker = ClipboardCardTracker::default();
+        let idle = Status::default();
+        let inbound = Status {
+            inbounds: vec![lease("active")],
+            ..idle.clone()
+        };
+        let t0 = Instant::now();
+        assert!(tracker.update(&inbound, t0).is_none());
+        assert!(
+            tracker
+                .update(&inbound, t0 + Duration::from_millis(260))
+                .is_none()
+        );
+        assert!(
+            tracker
+                .update(&idle, t0 + Duration::from_millis(300))
+                .is_none()
+        );
+        let offer = Status {
+            inbounds: vec![lease("active")],
+            ..offer_status()
+        };
+        assert!(
+            tracker
+                .update(&offer, t0 + Duration::from_millis(310))
+                .is_none()
+        );
+        assert!(matches!(
+            tracker.update(&offer, t0 + Duration::from_millis(580)),
             Some(CardContent::Offer { .. })
         ));
     }
