@@ -22,7 +22,7 @@ smithay-client-toolkit.workspace = true
 tokio.workspace = true
 wayland-client.workspace = true
 wayland-protocols = { workspace = true, features = ["client", "staging"] }
-wayland-protocols-wlr = { version = "=0.3.9", default-features = false, features = ["client"] }
+wayland-protocols-wlr = { version = "=0.3.12", default-features = false, features = ["client"] }
 x11rb.workspace = true
 zbus.workspace = true
 zeroize.workspace = true
