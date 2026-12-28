@@ -138,6 +138,9 @@ pub struct ClipboardTransferView {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub completed: bool,
+    /// Smoothed recent transfer rate in bytes per second, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_second: Option<u64>,
     /// Bounded top-level names of the files being transferred.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
@@ -1520,6 +1523,7 @@ mod tests {
                 cancellable: true,
                 error: None,
                 completed: false,
+                bytes_per_second: Some(10 * 1024 * 1024),
                 names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
             }),
             ..Status::default()
@@ -1527,6 +1531,7 @@ mod tests {
         let json = serde_json::to_string(&status).expect("encode");
         assert!(json.contains(r#""clipboard_mode":"off""#), "{json}");
         assert!(json.contains(r#""clipboard_hard_disabled":true"#), "{json}");
+        assert!(json.contains(r#""bytes_per_second":10485760"#), "{json}");
         let decoded: Status = serde_json::from_str(&json).expect("decode");
         assert_eq!(
             decoded.clipboard_pending_offer,
@@ -1556,12 +1561,14 @@ mod tests {
                 cancellable: true,
                 error: None,
                 completed: false,
+                bytes_per_second: None,
                 names: Vec::new(),
             }),
             ..Status::default()
         };
         let json = serde_json::to_string(&legacy).expect("encode legacy");
         assert!(!json.contains("\"names\""));
+        assert!(!json.contains("\"bytes_per_second\""));
         let status: Status = serde_json::from_str(&json).expect("legacy status");
         assert!(
             status

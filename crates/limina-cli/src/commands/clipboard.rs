@@ -199,6 +199,7 @@ mod tests {
                 cancellable: true,
                 error: None,
                 completed: false,
+                bytes_per_second: None,
                 names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
             }),
             ..Status::default()

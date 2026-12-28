@@ -668,6 +668,7 @@ mod tests {
             cancellable: true,
             error: None,
             completed: false,
+            bytes_per_second: Some(8 * 1024 * 1024),
             names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
         }))
         .expect("progress");

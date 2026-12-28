@@ -22,9 +22,9 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 #[cfg(not(unix))]
 use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
 use crate::cache;
@@ -32,6 +32,55 @@ use crate::fs_safe::{self, ScannedOffer, ScannedSource};
 use crate::ipc_client::{ClipboardClient, FetchError};
 
 const STREAM_TIMEOUT: Duration = Duration::from_secs(20);
+
+const MIN_RATE_SAMPLE: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, Default)]
+pub struct TransferRate {
+    last: Option<(Instant, u64, [u8; 16])>,
+    smoothed: Option<u64>,
+}
+
+impl TransferRate {
+    pub fn observe(
+        &mut self,
+        transfer_id: [u8; 16],
+        completed_bytes: u64,
+        now: Instant,
+    ) -> Option<u64> {
+        let Some((last_time, last_bytes, last_id)) = self.last else {
+            self.last = Some((now, completed_bytes, transfer_id));
+            return None;
+        };
+        if last_id != transfer_id {
+            self.last = Some((now, completed_bytes, transfer_id));
+            self.smoothed = None;
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(last_time);
+        if elapsed < MIN_RATE_SAMPLE {
+            return self.smoothed;
+        }
+        let millis = u64::try_from(elapsed.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let delta = completed_bytes.saturating_sub(last_bytes);
+        let instant = u64::try_from(u128::from(delta).saturating_mul(1000) / u128::from(millis))
+            .unwrap_or(u64::MAX);
+        let smoothed = match self.smoothed {
+            Some(previous) => {
+                previous
+                    .saturating_mul(3)
+                    .saturating_add(instant.saturating_mul(2))
+                    / 5
+            }
+            None => instant,
+        };
+        self.last = Some((now, completed_bytes, transfer_id));
+        self.smoothed = Some(smoothed);
+        Some(smoothed)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileTransferProgress {
@@ -1800,6 +1849,32 @@ mod tests {
             .expect_err("colon filename rejected");
         assert!(err.contains("unsafe on another platform"));
         assert!(err.contains("':'"));
+    }
+
+    #[test]
+    fn transfer_rate_tracks_progress_and_resets_between_transfers() {
+        use std::time::Instant;
+
+        let mut rate = TransferRate::default();
+        let t0 = Instant::now();
+        assert_eq!(rate.observe([1; 16], 0, t0), None);
+        assert_eq!(
+            rate.observe([1; 16], 10 * 1024 * 1024, t0 + Duration::from_secs(1)),
+            Some(10 * 1024 * 1024)
+        );
+        assert_eq!(
+            rate.observe([1; 16], 20 * 1024 * 1024, t0 + Duration::from_secs(2)),
+            Some(10 * 1024 * 1024)
+        );
+        assert_eq!(
+            rate.observe(
+                [1; 16],
+                21 * 1024 * 1024,
+                t0 + Duration::from_secs(2) + Duration::from_millis(100)
+            ),
+            Some(10 * 1024 * 1024)
+        );
+        assert_eq!(rate.observe([2; 16], 0, t0 + Duration::from_secs(3)), None);
     }
 
     #[test]

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
 use limina_clipboard::file_transfer::{
-    FileTransferProgress, LocalFileOffer, capture_files, is_file_path_list_text,
+    FileTransferProgress, LocalFileOffer, TransferRate, capture_files, is_file_path_list_text,
     plain_text_matches_file_names, plain_text_matches_files, progress_percent,
     receive_offer_with_progress, serve_lane4_request,
 };
@@ -131,6 +131,8 @@ struct InFlightFetch {
     started_at: Instant,
     transfer_id: Option<[u8; 16]>,
     percent: u8,
+    bytes_per_second: Option<u64>,
+    rate: TransferRate,
     last_progress_report: Option<Instant>,
     notice: Option<notify::ProgressNotice>,
 }
@@ -730,9 +732,6 @@ impl Worker {
                 let now = Instant::now();
                 let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
                 let key = (percent, progress.transfer_id);
-                if last_progress_key == Some(key) && percent < 100 {
-                    return;
-                }
                 let transfer_changed =
                     last_progress_key.is_some_and(|(_, previous)| previous != progress.transfer_id);
                 let due = transfer_changed
@@ -766,6 +765,8 @@ impl Worker {
                 started_at: Instant::now(),
                 transfer_id: None,
                 percent: 0,
+                bytes_per_second: None,
+                rate: TransferRate::default(),
                 last_progress_report: None,
                 notice: None,
             },
@@ -797,25 +798,24 @@ impl Worker {
     }
 
     async fn on_progress(&mut self, offer_id: [u8; 16], progress: FileTransferProgress) {
-        let (percent, transfer_changed, changed, ready_to_report) = {
+        let now = Instant::now();
+        let (percent, transfer_changed, bytes_per_second, ready_to_report) = {
             let Some(inflight) = self.in_flight.get_mut(&offer_id) else {
                 return;
             };
             let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
             let transfer_changed = inflight.transfer_id != Some(progress.transfer_id);
-            let changed = percent != inflight.percent || transfer_changed;
+            let bytes_per_second =
+                inflight
+                    .rate
+                    .observe(progress.transfer_id, progress.completed_bytes, now);
             inflight.transfer_id = Some(progress.transfer_id);
             inflight.percent = percent;
+            inflight.bytes_per_second = bytes_per_second;
             let ready_to_report = inflight.started_at.elapsed() >= PROGRESS_NOTICE_DELAY;
-            (percent, transfer_changed, changed, ready_to_report)
+            (percent, transfer_changed, bytes_per_second, ready_to_report)
         };
-        if !ready_to_report
-            || (!changed
-                && self
-                    .in_flight
-                    .get(&offer_id)
-                    .is_some_and(|i| i.last_progress_report.is_some()))
-        {
+        if !ready_to_report {
             return;
         }
         self.ensure_progress_notice(offer_id);
@@ -825,7 +825,6 @@ impl Worker {
         if let Some(notice) = inflight.notice.as_ref() {
             notice.update(percent);
         }
-        let now = Instant::now();
         let due = transfer_changed
             || inflight
                 .last_progress_report
@@ -849,6 +848,7 @@ impl Worker {
                     cancellable: true,
                     error: None,
                     completed: false,
+                    bytes_per_second,
                     names,
                 }))
                 .await;
@@ -874,7 +874,8 @@ impl Worker {
                 self.report_inactive_progress_clear().await;
             }
         }
-        let due: Vec<([u8; 16], [u8; 16], PeerId, u8)> = self
+        type DueProgress = ([u8; 16], [u8; 16], PeerId, u8, Option<u64>);
+        let due: Vec<DueProgress> = self
             .in_flight
             .iter()
             .filter(|(_, inflight)| {
@@ -883,12 +884,18 @@ impl Worker {
                     && inflight.started_at.elapsed() >= PROGRESS_NOTICE_DELAY
             })
             .filter_map(|(offer_id, inflight)| {
-                inflight
-                    .transfer_id
-                    .map(|transfer_id| (*offer_id, transfer_id, inflight.origin, inflight.percent))
+                inflight.transfer_id.map(|transfer_id| {
+                    (
+                        *offer_id,
+                        transfer_id,
+                        inflight.origin,
+                        inflight.percent,
+                        inflight.bytes_per_second,
+                    )
+                })
             })
             .collect();
-        for (offer_id, transfer_id, origin, percent) in due {
+        for (offer_id, transfer_id, origin, percent, bytes_per_second) in due {
             self.ensure_progress_notice(offer_id);
             if let Some(inflight) = self.in_flight.get_mut(&offer_id) {
                 inflight.last_progress_report = Some(now);
@@ -910,6 +917,7 @@ impl Worker {
                         cancellable: true,
                         error: None,
                         completed: false,
+                        bytes_per_second,
                         names,
                     }))
                     .await;
@@ -1871,6 +1879,7 @@ impl Worker {
                                 cancellable: false,
                                 error: Some(err.message.clone()),
                                 completed: false,
+                                bytes_per_second: None,
                                 names,
                             }))
                             .await;
@@ -1988,6 +1997,7 @@ impl Worker {
                     cancellable: false,
                     error: None,
                     completed: true,
+                    bytes_per_second: None,
                     names,
                 }))
                 .await;

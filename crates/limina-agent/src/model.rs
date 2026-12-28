@@ -2264,6 +2264,10 @@ pub fn tray_status_text(model: &Model) -> String {
     }
 }
 
+pub fn clipboard_rate_label(bytes_per_second: u64) -> String {
+    format!("{}/s", clipboard_size_label(bytes_per_second))
+}
+
 pub fn clipboard_size_label(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;

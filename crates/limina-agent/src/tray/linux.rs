@@ -404,6 +404,7 @@ mod tests {
             cancellable: true,
             error: None,
             completed: false,
+            bytes_per_second: None,
             names: vec!["archive.tar".to_owned()],
         });
         let (mut tray, mut receiver) = tray(model);

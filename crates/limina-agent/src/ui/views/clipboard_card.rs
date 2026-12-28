@@ -12,7 +12,7 @@ use crate::ui::theme::{
 };
 
 pub(crate) const CARD_WIDTH_U32: u32 = 380;
-pub(crate) const CARD_HEIGHT_U32: u32 = 176;
+pub(crate) const CARD_HEIGHT_U32: u32 = 184;
 pub(crate) const CARD_WIDTH: f32 = CARD_WIDTH_U32 as f32;
 pub(crate) const CARD_HEIGHT: f32 = CARD_HEIGHT_U32 as f32;
 
@@ -35,6 +35,7 @@ pub(crate) enum CardContent {
         transfer_id: Option<[u8; 16]>,
         percent: u8,
         cancellable: bool,
+        bytes_per_second: Option<u64>,
         names: Vec<String>,
     },
     Ready {
@@ -204,6 +205,7 @@ impl ClipboardCardTracker {
                 transfer_id: Some(transfer.transfer_id),
                 percent: transfer.percent,
                 cancellable: transfer.cancellable,
+                bytes_per_second: transfer.bytes_per_second,
                 names: transfer.names.clone(),
             });
         }
@@ -232,6 +234,7 @@ impl ClipboardCardTracker {
                     transfer_id: None,
                     percent: 0,
                     cancellable: false,
+                    bytes_per_second: None,
                     names: pending.map(|offer| offer.names.clone()).unwrap_or_default(),
                 });
             }
@@ -514,9 +517,13 @@ fn transfer_notice_ui(
     ui: &mut egui::Ui,
     percent: u8,
     cancellable: bool,
+    bytes_per_second: Option<u64>,
     names: &[String],
     show_close: bool,
 ) -> Option<NoticeAction> {
+    let meta = bytes_per_second
+        .filter(|rate| *rate > 0)
+        .map(crate::model::clipboard_rate_label);
     if let Some(action) = notice_header(
         ui,
         NoticeHeader {
@@ -524,7 +531,7 @@ fn transfer_notice_ui(
             tone: theme::accent(),
             soft: theme::accent_soft(),
             title: crate::i18n::t(Key::CardReceiving).to_owned(),
-            meta: None,
+            meta,
             trailing: Some(format!("{percent}%")),
             show_close,
         },
@@ -627,6 +634,7 @@ pub(crate) fn clipboard_transfer_banner(
                 ui,
                 transfer.percent,
                 transfer.cancellable,
+                transfer.bytes_per_second,
                 &transfer.names,
                 false,
             );
@@ -662,9 +670,17 @@ pub(crate) fn clipboard_card_ui(ctx: &egui::Context, content: &CardContent) -> O
                     CardContent::Receiving {
                         percent,
                         cancellable,
+                        bytes_per_second,
                         names,
                         ..
-                    } => transfer_notice_ui(ui, *percent, *cancellable, names, false),
+                    } => transfer_notice_ui(
+                        ui,
+                        *percent,
+                        *cancellable,
+                        *bytes_per_second,
+                        names,
+                        false,
+                    ),
                     CardContent::Ready { names } => ready_notice_ui(ui, names, true),
                     CardContent::Failed { message, names, .. } => {
                         failed_notice_ui(ui, message, names, true)
@@ -725,6 +741,7 @@ mod tests {
                 transfer_id: Some([8; 16]),
                 percent: 42,
                 cancellable: true,
+                bytes_per_second: Some(10 * 1024 * 1024),
                 names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
             },
             CardContent::Ready {
@@ -755,6 +772,12 @@ mod tests {
                 texts.iter().any(|text| text == "first.bin"),
                 "file name missing from {content:?}: {texts:?}"
             );
+            if matches!(content, CardContent::Receiving { .. }) {
+                assert!(
+                    texts.iter().any(|text| text == "10.0 MB/s"),
+                    "transfer rate missing from {content:?}: {texts:?}"
+                );
+            }
         }
     }
 
@@ -791,6 +814,42 @@ mod tests {
         let texts = rendered_texts(&output);
         assert!(texts.iter().any(|text| text == "first.bin"), "{texts:?}");
         assert!(texts.iter().any(|text| text == "third.bin"), "{texts:?}");
+    }
+
+    #[test]
+    fn main_window_transfer_banner_shows_rate() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let transfer = limina_ipc::ClipboardTransferView {
+            transfer_id: [8; 16],
+            peer_id: limina_proto::PeerId([2; 16]),
+            offer_id: [7; 16],
+            receiving: true,
+            percent: 42,
+            cancellable: true,
+            error: None,
+            completed: false,
+            bytes_per_second: Some(10 * 1024 * 1024),
+            names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(540.0, 560.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(clipboard_transfer_banner(ui, &transfer).is_none());
+            });
+        });
+        assert_text_fits_horizontally(&output, "clipboard transfer banner");
+        let texts = rendered_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "10.0 MB/s"),
+            "transfer rate missing: {texts:?}"
+        );
     }
 
     fn lease(state: &str) -> LeaseView {
@@ -905,6 +964,37 @@ mod tests {
     }
 
     #[test]
+    fn receiving_card_carries_transfer_rate() {
+        let mut tracker = ClipboardCardTracker::default();
+        let status = Status {
+            clipboard_transfer: Some(limina_ipc::ClipboardTransferView {
+                transfer_id: [8; 16],
+                peer_id: limina_proto::PeerId([2; 16]),
+                offer_id: [7; 16],
+                receiving: true,
+                percent: 42,
+                cancellable: true,
+                error: None,
+                completed: false,
+                bytes_per_second: Some(10 * 1024 * 1024),
+                names: vec!["big.bin".to_owned()],
+            }),
+            ..Status::default()
+        };
+        assert_eq!(
+            tracker.update(&status, Instant::now()),
+            Some(CardContent::Receiving {
+                offer_id: [7; 16],
+                transfer_id: Some([8; 16]),
+                percent: 42,
+                cancellable: true,
+                bytes_per_second: Some(10 * 1024 * 1024),
+                names: vec!["big.bin".to_owned()],
+            })
+        );
+    }
+
+    #[test]
     fn transfer_completion_briefly_shows_ready_card() {
         let mut tracker = ClipboardCardTracker::default();
         let mut progress = Status {
@@ -917,6 +1007,7 @@ mod tests {
                 cancellable: true,
                 error: None,
                 completed: false,
+                bytes_per_second: None,
                 names: vec!["big.bin".to_owned()],
             }),
             ..Status::default()
