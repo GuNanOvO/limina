@@ -188,6 +188,7 @@ mod tests {
                 entries: 3,
                 total_bytes: 4096,
                 skipped_symlinks: 1,
+                names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
             }),
             clipboard_transfer: Some(ClipboardTransferView {
                 transfer_id: [6; 16],
@@ -198,6 +199,7 @@ mod tests {
                 cancellable: true,
                 error: None,
                 completed: false,
+                names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
             }),
             ..Status::default()
         }

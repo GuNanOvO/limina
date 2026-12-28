@@ -205,6 +205,7 @@ struct InFlightFetch {
     handle: JoinHandle<()>,
     tier: OfferTier,
     origin: PeerId,
+    names: Vec<String>,
     started_at: Instant,
     transfer_id: Option<[u8; 16]>,
     percent: u8,
@@ -852,6 +853,11 @@ impl Worker {
         let generation = self.local_generation;
         let origin = announce.origin;
         let offer_id = announce.offer_id;
+        let names = announce
+            .file_summary
+            .as_ref()
+            .map(|summary| summary.preview_names.clone())
+            .unwrap_or_default();
         let mut last_progress_at: Option<Instant> = None;
         let mut last_progress_key: Option<(u8, [u8; 16])> = None;
         let handle = tokio::spawn(async move {
@@ -891,6 +897,7 @@ impl Worker {
                 handle,
                 tier,
                 origin,
+                names,
                 started_at: Instant::now(),
                 transfer_id: None,
                 percent: 0,
@@ -964,6 +971,7 @@ impl Worker {
         }
         inflight.last_progress_report = Some(now);
         let origin = inflight.origin;
+        let names = inflight.names.clone();
         self.transfer_progress_active = Some(offer_id);
         if let Some(client) = self.client() {
             let _ = client
@@ -976,6 +984,7 @@ impl Worker {
                     cancellable: true,
                     error: None,
                     completed: false,
+                    names,
                 }))
                 .await;
         }
@@ -1020,6 +1029,11 @@ impl Worker {
                 inflight.last_progress_report = Some(now);
             }
             self.transfer_progress_active = Some(offer_id);
+            let names = self
+                .in_flight
+                .get(&offer_id)
+                .map(|inflight| inflight.names.clone())
+                .unwrap_or_default();
             if let Some(client) = self.client() {
                 let _ = client
                     .transfer_progress(Some(ClipboardTransferView {
@@ -1031,6 +1045,7 @@ impl Worker {
                         cancellable: true,
                         error: None,
                         completed: false,
+                        names,
                     }))
                     .await;
             }
@@ -1993,6 +2008,12 @@ impl Worker {
                     }
                     notify::notify_error("File receive failed".to_owned(), err.message.clone());
                     if let Some(client) = self.client() {
+                        let names = done
+                            .announce
+                            .file_summary
+                            .as_ref()
+                            .map(|summary| summary.preview_names.clone())
+                            .unwrap_or_default();
                         let _ = client
                             .transfer_progress(Some(ClipboardTransferView {
                                 transfer_id: last_transfer_id.unwrap_or([0; 16]),
@@ -2003,6 +2024,7 @@ impl Worker {
                                 cancellable: false,
                                 error: Some(err.message.clone()),
                                 completed: false,
+                                names,
                             }))
                             .await;
                         self.transfer_progress_active = Some(done.announce.offer_id);
@@ -2071,12 +2093,18 @@ impl Worker {
             let body = done
                 .announce
                 .file_summary
+                .as_ref()
                 .map(|summary| {
-                    format!(
+                    let counts = format!(
                         "{} items, {}",
                         summary.entries,
                         pending::format_size(summary.total_bytes)
-                    )
+                    );
+                    if summary.preview_names.is_empty() {
+                        counts
+                    } else {
+                        format!("{}\n{counts}", summary.preview_names.join(", "))
+                    }
                 })
                 .unwrap_or_default();
             notify::notify_ready("Files ready to paste".to_owned(), body);
@@ -2103,6 +2131,12 @@ impl Worker {
         if done.tier.is_files()
             && let Some(client) = self.client()
         {
+            let names = done
+                .announce
+                .file_summary
+                .as_ref()
+                .map(|summary| summary.preview_names.clone())
+                .unwrap_or_default();
             let _ = client
                 .transfer_progress(Some(ClipboardTransferView {
                     transfer_id: last_transfer_id.unwrap_or([0; 16]),
@@ -2113,6 +2147,7 @@ impl Worker {
                     cancellable: false,
                     error: None,
                     completed: true,
+                    names,
                 }))
                 .await;
             self.transfer_progress_active = Some(done.announce.offer_id);
@@ -2414,6 +2449,7 @@ mod tests {
                 entries: 1,
                 total_bytes,
                 skipped_symlinks: 0,
+                preview_names: vec!["file.bin".to_owned()],
             }),
         }
     }
@@ -2491,6 +2527,7 @@ mod tests {
             handle: tokio::spawn(async {}),
             tier,
             origin,
+            names: Vec::new(),
             started_at: Instant::now(),
             transfer_id: None,
             percent: 0,

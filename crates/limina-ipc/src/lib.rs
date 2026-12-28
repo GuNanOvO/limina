@@ -138,6 +138,9 @@ pub struct ClipboardTransferView {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub completed: bool,
+    /// Bounded top-level names of the files being transferred.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
 }
 
 /// Pending large-file/folder offer reported by the local clipboard worker.
@@ -149,6 +152,9 @@ pub struct ClipboardPendingOfferView {
     pub entries: u32,
     pub total_bytes: u64,
     pub skipped_symlinks: u32,
+    /// Bounded top-level display names for identifying the offer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
 }
 
 /// A clipboard event streamed to a subscribed clipboard worker connection.
@@ -1503,6 +1509,7 @@ mod tests {
                 entries: 3,
                 total_bytes: 4096,
                 skipped_symlinks: 1,
+                names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
             }),
             clipboard_transfer: Some(ClipboardTransferView {
                 transfer_id: [6; 16],
@@ -1513,6 +1520,7 @@ mod tests {
                 cancellable: true,
                 error: None,
                 completed: false,
+                names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
             }),
             ..Status::default()
         };
@@ -1525,6 +1533,50 @@ mod tests {
             status.clipboard_pending_offer
         );
         assert_eq!(decoded.clipboard_transfer, status.clipboard_transfer);
+    }
+
+    #[test]
+    fn status_clipboard_views_accept_legacy_payloads_without_names() {
+        let legacy = Status {
+            clipboard_pending_offer: Some(ClipboardPendingOfferView {
+                offer_id: [4; 16],
+                peer_id: PeerId([5; 16]),
+                peer_name: "desk".to_owned(),
+                entries: 1,
+                total_bytes: 10,
+                skipped_symlinks: 0,
+                names: Vec::new(),
+            }),
+            clipboard_transfer: Some(ClipboardTransferView {
+                transfer_id: [6; 16],
+                peer_id: PeerId([5; 16]),
+                offer_id: [4; 16],
+                receiving: true,
+                percent: 1,
+                cancellable: true,
+                error: None,
+                completed: false,
+                names: Vec::new(),
+            }),
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&legacy).expect("encode legacy");
+        assert!(!json.contains("\"names\""));
+        let status: Status = serde_json::from_str(&json).expect("legacy status");
+        assert!(
+            status
+                .clipboard_pending_offer
+                .expect("offer")
+                .names
+                .is_empty()
+        );
+        assert!(
+            status
+                .clipboard_transfer
+                .expect("transfer")
+                .names
+                .is_empty()
+        );
     }
 
     #[test]

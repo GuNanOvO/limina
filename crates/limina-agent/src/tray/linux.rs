@@ -393,6 +393,7 @@ mod tests {
             entries: 1,
             total_bytes: 443 * 1024 * 1024,
             skipped_symlinks: 0,
+            names: vec!["archive.tar".to_owned()],
         });
         model.server.status.clipboard_transfer = Some(limina_ipc::ClipboardTransferView {
             transfer_id: [8; 16],
@@ -403,6 +404,7 @@ mod tests {
             cancellable: true,
             error: None,
             completed: false,
+            names: vec!["archive.tar".to_owned()],
         });
         let (mut tray, mut receiver) = tray(model);
         let mut items = Tray::menu(&tray);
@@ -556,6 +558,7 @@ mod tests {
             entries: 1,
             total_bytes: 443 * 1024 * 1024,
             skipped_symlinks: 0,
+            names: vec!["archive.tar".to_owned()],
         });
         let (tray, _receiver) = tray(model);
         assert_eq!(Tray::icon_name(&tray), "");

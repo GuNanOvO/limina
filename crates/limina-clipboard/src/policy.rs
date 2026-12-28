@@ -511,7 +511,7 @@ pub fn rich_content_hash(html: &[u8], plain: &[u8]) -> [u8; 32] {
 }
 
 /// Inputs for building a canonical clipboard announcement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnounceMeta {
     pub offer_id: [u8; 16],
     pub origin: limina_proto::PeerId,
@@ -710,6 +710,7 @@ mod tests {
                 entries: 1,
                 total_bytes: 5,
                 skipped_symlinks: 0,
+                preview_names: vec!["note.txt".to_owned()],
             }),
         ))
         .expect("files");

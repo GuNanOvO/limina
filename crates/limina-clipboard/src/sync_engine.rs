@@ -432,6 +432,7 @@ mod tests {
                 entries: 1,
                 total_bytes: bytes,
                 skipped_symlinks: 0,
+                preview_names: vec!["file.bin".to_owned()],
             }),
         }
     }

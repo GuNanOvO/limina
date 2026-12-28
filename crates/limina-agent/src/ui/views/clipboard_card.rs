@@ -5,10 +5,14 @@ use limina_ipc::Status;
 use crate::i18n::Key;
 use crate::model::Action;
 use crate::ui::AgentApp;
-use crate::ui::theme::{self, TypeRole, type_text};
+use crate::ui::icons::{self, Glyph};
+use crate::ui::theme::{
+    self, CORNER_RADIUS, HAIRLINE, RECT_RADIUS, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TypeRole,
+    type_text,
+};
 
-pub(crate) const CARD_WIDTH_U32: u32 = 340;
-pub(crate) const CARD_HEIGHT_U32: u32 = 88;
+pub(crate) const CARD_WIDTH_U32: u32 = 380;
+pub(crate) const CARD_HEIGHT_U32: u32 = 176;
 pub(crate) const CARD_WIDTH: f32 = CARD_WIDTH_U32 as f32;
 pub(crate) const CARD_HEIGHT: f32 = CARD_HEIGHT_U32 as f32;
 
@@ -24,17 +28,22 @@ pub(crate) enum CardContent {
         peer_name: String,
         entries: u32,
         total_bytes: u64,
+        names: Vec<String>,
     },
     Receiving {
         offer_id: [u8; 16],
         transfer_id: Option<[u8; 16]>,
         percent: u8,
         cancellable: bool,
+        names: Vec<String>,
     },
-    Ready,
+    Ready {
+        names: Vec<String>,
+    },
     Failed {
         offer_id: [u8; 16],
         message: String,
+        names: Vec<String>,
     },
 }
 
@@ -62,6 +71,7 @@ pub(crate) struct ClipboardCardTracker {
     dismissed_failure: Option<[u8; 16]>,
     ready_until: Option<Instant>,
     ready_dismissed: bool,
+    ready_names: Vec<String>,
     completed_seen: Option<[u8; 16]>,
     pending_first_seen: Option<([u8; 16], Instant)>,
     optimistic: Option<OptimisticReceive>,
@@ -169,6 +179,7 @@ impl ClipboardCardTracker {
                 return Some(CardContent::Failed {
                     offer_id: transfer.offer_id,
                     message: error.clone(),
+                    names: transfer.names.clone(),
                 });
             }
             self.dismissed_failure = None;
@@ -178,9 +189,12 @@ impl ClipboardCardTracker {
                     self.completed_seen = Some(transfer.offer_id);
                     self.ready_until = Some(now + READY_HOLD);
                     self.ready_dismissed = false;
+                    self.ready_names = transfer.names.clone();
                 }
                 if !self.ready_dismissed {
-                    return Some(CardContent::Ready);
+                    return Some(CardContent::Ready {
+                        names: self.ready_names.clone(),
+                    });
                 }
                 return None;
             }
@@ -190,6 +204,7 @@ impl ClipboardCardTracker {
                 transfer_id: Some(transfer.transfer_id),
                 percent: transfer.percent,
                 cancellable: transfer.cancellable,
+                names: transfer.names.clone(),
             });
         }
 
@@ -198,7 +213,9 @@ impl ClipboardCardTracker {
                 if self.ready_dismissed {
                     return None;
                 }
-                return Some(CardContent::Ready);
+                return Some(CardContent::Ready {
+                    names: self.ready_names.clone(),
+                });
             }
             self.ready_until = None;
             self.ready_dismissed = false;
@@ -215,6 +232,7 @@ impl ClipboardCardTracker {
                     transfer_id: None,
                     percent: 0,
                     cancellable: false,
+                    names: pending.map(|offer| offer.names.clone()).unwrap_or_default(),
                 });
             }
             self.optimistic = None;
@@ -236,6 +254,7 @@ impl ClipboardCardTracker {
                 peer_name: offer.peer_name.clone(),
                 entries: offer.entries,
                 total_bytes: offer.total_bytes,
+                names: offer.names.clone(),
             });
         }
         if curr.clipboard_transfer.is_none() {
@@ -252,16 +271,7 @@ impl ClipboardCardTracker {
         now: Instant,
     ) -> Option<Action> {
         match (content, event) {
-            (
-                CardContent::Offer {
-                    offer_id,
-                    peer_name,
-                    entries,
-                    total_bytes,
-                },
-                CardEvent::Accept,
-            ) => {
-                let _ = (peer_name, entries, total_bytes);
+            (CardContent::Offer { offer_id, .. }, CardEvent::Accept) => {
                 self.optimistic = Some(OptimisticReceive {
                     offer_id: *offer_id,
                     started_at: now,
@@ -292,7 +302,7 @@ impl ClipboardCardTracker {
                 Some(Action::ClipboardCancelTransfer(*transfer_id))
             }
             (CardContent::Receiving { .. }, CardEvent::Close) => None,
-            (CardContent::Ready, CardEvent::Close) => {
+            (CardContent::Ready { .. }, CardEvent::Close) => {
                 self.ready_dismissed = true;
                 None
             }
@@ -318,141 +328,354 @@ fn size_label(bytes: u64) -> String {
     crate::model::clipboard_size_label(bytes)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeAction {
+    Accept,
+    Decline,
+    Cancel,
+    Close,
+}
+
+fn icon_tile(ui: &mut egui::Ui, glyph: Glyph, tone: egui::Color32, soft: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, RECT_RADIUS, soft);
+    painter.rect_stroke(
+        rect,
+        RECT_RADIUS,
+        egui::Stroke::new(HAIRLINE, tone),
+        egui::StrokeKind::Inside,
+    );
+    icons::paint(painter, rect.center(), glyph, 16.0, tone);
+}
+
+struct NoticeHeader {
+    glyph: Glyph,
+    tone: egui::Color32,
+    soft: egui::Color32,
+    title: String,
+    meta: Option<String>,
+    trailing: Option<String>,
+    show_close: bool,
+}
+
+fn notice_header(ui: &mut egui::Ui, header: NoticeHeader) -> Option<NoticeAction> {
+    let NoticeHeader {
+        glyph,
+        tone,
+        soft,
+        title,
+        meta,
+        trailing,
+        show_close,
+    } = header;
+    let mut close = None;
+    ui.horizontal_top(|ui| {
+        icon_tile(ui, glyph, tone, soft);
+        ui.add_space(SPACE_2);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let close_reserve = if show_close { 28.0 } else { 0.0 };
+                let trailing_reserve = if trailing.is_some() { 44.0 } else { 0.0 };
+                let title_width =
+                    (ui.available_width() - close_reserve - trailing_reserve).max(60.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(title_width, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(type_text(TypeRole::SectionTitle, title)).truncate(),
+                        );
+                    },
+                );
+                if let Some(trailing) = trailing {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(theme::semibold(trailing, 14.0));
+                    });
+                }
+                if show_close {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if AgentApp::icon_button(ui, Glyph::Close, crate::i18n::t(Key::CommonClose))
+                            .clicked()
+                        {
+                            close = Some(NoticeAction::Close);
+                        }
+                    });
+                }
+            });
+            if let Some(meta) = meta {
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(type_text(TypeRole::Caption, meta)).truncate());
+            }
+        });
+    });
+    close
+}
+
+fn notice_file_list(ui: &mut egui::Ui, names: &[String], max_rows: usize) {
+    let visible: Vec<&String> = names
+        .iter()
+        .filter(|name| !name.trim().is_empty())
+        .take(max_rows)
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+    ui.add_space(SPACE_2);
+    egui::Frame::new()
+        .fill(theme::canvas())
+        .stroke(egui::Stroke::new(HAIRLINE, theme::border()))
+        .corner_radius(CORNER_RADIUS)
+        .inner_margin(egui::Margin::symmetric(SPACE_2 as i8, SPACE_1 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (index, name) in visible.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(1.0);
+                }
+                ui.add(egui::Label::new(type_text(TypeRole::Body, (*name).clone())).truncate());
+            }
+        });
+}
+
+fn notice_progress_bar(ui: &mut egui::Ui, percent: u8) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, RECT_RADIUS, theme::canvas());
+    let fraction = f32::from(percent.min(100)) / 100.0;
+    if fraction > 0.0 {
+        let filled =
+            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * fraction, rect.height()));
+        painter.rect_filled(filled, RECT_RADIUS, theme::accent());
+    }
+    painter.rect_stroke(
+        rect,
+        RECT_RADIUS,
+        egui::Stroke::new(HAIRLINE, theme::border()),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn offer_notice_ui(
+    ui: &mut egui::Ui,
+    peer_name: &str,
+    entries: u32,
+    total_bytes: u64,
+    names: &[String],
+    show_close: bool,
+    compact: bool,
+) -> Option<NoticeAction> {
+    let size = size_label(total_bytes);
+    let meta = if entries == 1 {
+        crate::i18n::format(Key::CardOfferMetaOne, &[("size", &size)])
+    } else {
+        crate::i18n::format(
+            Key::CardOfferMeta,
+            &[("size", &size), ("entries", &entries.to_string())],
+        )
+    };
+    if let Some(action) = notice_header(
+        ui,
+        NoticeHeader {
+            glyph: Glyph::Download,
+            tone: theme::accent(),
+            soft: theme::accent_soft(),
+            title: crate::i18n::format(Key::CardOffer, &[("peer", peer_name)]),
+            meta: Some(meta),
+            trailing: None,
+            show_close,
+        },
+    ) {
+        return Some(action);
+    }
+    notice_file_list(ui, names, if compact { 2 } else { 3 });
+    ui.add_space(SPACE_2);
+    let mut chosen = None;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if AgentApp::compact_primary_button(
+            ui,
+            icons::with_text(Glyph::Download, crate::i18n::t(Key::CardAccept)),
+        )
+        .clicked()
+        {
+            chosen = Some(NoticeAction::Accept);
+        }
+        if AgentApp::compact_button(ui, crate::i18n::t(Key::CardDecline)).clicked() {
+            chosen = Some(NoticeAction::Decline);
+        }
+    });
+    chosen
+}
+
+fn transfer_notice_ui(
+    ui: &mut egui::Ui,
+    percent: u8,
+    cancellable: bool,
+    names: &[String],
+    show_close: bool,
+) -> Option<NoticeAction> {
+    if let Some(action) = notice_header(
+        ui,
+        NoticeHeader {
+            glyph: Glyph::Download,
+            tone: theme::accent(),
+            soft: theme::accent_soft(),
+            title: crate::i18n::t(Key::CardReceiving).to_owned(),
+            meta: None,
+            trailing: Some(format!("{percent}%")),
+            show_close,
+        },
+    ) {
+        return Some(action);
+    }
+    notice_file_list(ui, names, 2);
+    ui.add_space(SPACE_2);
+    notice_progress_bar(ui, percent);
+    if !cancellable {
+        return None;
+    }
+    ui.add_space(SPACE_2);
+    let mut chosen = None;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if AgentApp::compact_button(ui, crate::i18n::t(Key::CardCancel)).clicked() {
+            chosen = Some(NoticeAction::Cancel);
+        }
+    });
+    chosen
+}
+
+fn ready_notice_ui(ui: &mut egui::Ui, names: &[String], show_close: bool) -> Option<NoticeAction> {
+    if let Some(action) = notice_header(
+        ui,
+        NoticeHeader {
+            glyph: Glyph::Check,
+            tone: theme::success(),
+            soft: theme::success_soft(),
+            title: crate::i18n::t(Key::CardReady).to_owned(),
+            meta: Some(crate::i18n::t(Key::CardReadyHint).to_owned()),
+            trailing: None,
+            show_close,
+        },
+    ) {
+        return Some(action);
+    }
+    notice_file_list(ui, names, 3);
+    None
+}
+
+fn failed_notice_ui(
+    ui: &mut egui::Ui,
+    message: &str,
+    names: &[String],
+    show_close: bool,
+) -> Option<NoticeAction> {
+    if let Some(action) = notice_header(
+        ui,
+        NoticeHeader {
+            glyph: Glyph::Warning,
+            tone: theme::error_tone(),
+            soft: theme::error_soft(),
+            title: crate::i18n::t(Key::CardFailed).to_owned(),
+            meta: Some(message.to_owned()),
+            trailing: None,
+            show_close,
+        },
+    ) {
+        return Some(action);
+    }
+    notice_file_list(ui, names, 3);
+    None
+}
+
+pub(crate) fn clipboard_offer_banner(
+    ui: &mut egui::Ui,
+    offer: &limina_ipc::ClipboardPendingOfferView,
+) -> Option<NoticeAction> {
+    let mut action = None;
+    theme::card_frame()
+        .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_3 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            action = offer_notice_ui(
+                ui,
+                &offer.peer_name,
+                offer.entries,
+                offer.total_bytes,
+                &offer.names,
+                false,
+                false,
+            );
+        });
+    action
+}
+
+pub(crate) fn clipboard_transfer_banner(
+    ui: &mut egui::Ui,
+    transfer: &limina_ipc::ClipboardTransferView,
+) -> Option<NoticeAction> {
+    let mut action = None;
+    theme::card_frame()
+        .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_3 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            action = transfer_notice_ui(
+                ui,
+                transfer.percent,
+                transfer.cancellable,
+                &transfer.names,
+                false,
+            );
+        });
+    action
+}
+
 pub(crate) fn clipboard_card_ui(ctx: &egui::Context, content: &CardContent) -> Option<CardEvent> {
     let mut event = None;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
         .show(ctx, |ui| {
-            let frame = egui::Frame::NONE
-                .fill(theme::card_bg())
-                .stroke(egui::Stroke::new(1.0_f32, theme::border()))
-                .corner_radius(12.0)
-                .inner_margin(egui::Margin::symmetric(14, 10))
+            let frame = theme::card_frame()
+                .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_3 as i8))
                 .shadow(egui::Shadow {
-                    offset: [0, 4],
-                    blur: 18,
+                    offset: [0, 2],
+                    blur: 8,
                     spread: 0,
-                    color: egui::Color32::from_black_alpha(48),
+                    color: egui::Color32::from_black_alpha(32),
                 });
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.set_height(ui.available_height());
-                match content {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let action = match content {
                     CardContent::Offer {
                         peer_name,
                         entries,
                         total_bytes,
+                        names,
                         ..
-                    } => {
-                        ui.horizontal(|ui| {
-                            let title = crate::i18n::format(
-                                Key::CardOffer,
-                                &[
-                                    ("peer", peer_name),
-                                    ("size", &size_label(*total_bytes)),
-                                    ("entries", &entries.to_string()),
-                                ],
-                            );
-                            ui.add(
-                                egui::Label::new(type_text(TypeRole::SectionTitle, title))
-                                    .truncate(),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if AgentApp::compact_button(ui, "×").clicked() {
-                                        event = Some(CardEvent::Close);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(6.0);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if AgentApp::compact_button(ui, crate::i18n::t(Key::CardAccept))
-                                .clicked()
-                            {
-                                event = Some(CardEvent::Accept);
-                            }
-                            if AgentApp::compact_button(ui, crate::i18n::t(Key::CardDecline))
-                                .clicked()
-                            {
-                                event = Some(CardEvent::Decline);
-                            }
-                        });
-                    }
+                    } => offer_notice_ui(ui, peer_name, *entries, *total_bytes, names, true, true),
                     CardContent::Receiving {
                         percent,
                         cancellable,
+                        names,
                         ..
-                    } => {
-                        ui.horizontal(|ui| {
-                            let label = crate::i18n::format(
-                                Key::CardReceiving,
-                                &[("percent", &percent.to_string())],
-                            );
-                            ui.label(type_text(TypeRole::Body, label));
-                            if *cancellable {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if AgentApp::compact_button(
-                                            ui,
-                                            crate::i18n::t(Key::CardCancel),
-                                        )
-                                        .clicked()
-                                        {
-                                            event = Some(CardEvent::Cancel);
-                                        }
-                                    },
-                                );
-                            }
-                        });
-                        ui.add_space(8.0);
-                        ui.add(
-                            egui::ProgressBar::new(f32::from(*percent) / 100.0)
-                                .desired_width(f32::INFINITY)
-                                .show_percentage(),
-                        );
+                    } => transfer_notice_ui(ui, *percent, *cancellable, names, false),
+                    CardContent::Ready { names } => ready_notice_ui(ui, names, true),
+                    CardContent::Failed { message, names, .. } => {
+                        failed_notice_ui(ui, message, names, true)
                     }
-                    CardContent::Ready => {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("✓").size(18.0).color(theme::success()));
-                            ui.label(type_text(TypeRole::Body, crate::i18n::t(Key::CardReady)));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if AgentApp::compact_button(ui, "×").clicked() {
-                                        event = Some(CardEvent::Close);
-                                    }
-                                },
-                            );
-                        });
-                    }
-                    CardContent::Failed { message, .. } => {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Label::new(type_text(
-                                    TypeRole::Body,
-                                    crate::i18n::t(Key::CardFailed),
-                                ))
-                                .truncate(),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if AgentApp::compact_button(ui, "×").clicked() {
-                                        event = Some(CardEvent::Close);
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(type_text(TypeRole::Caption, message.clone()))
-                                .truncate(),
-                        );
-                    }
-                }
+                };
+                event = action.map(|action| match action {
+                    NoticeAction::Accept => CardEvent::Accept,
+                    NoticeAction::Decline => CardEvent::Decline,
+                    NoticeAction::Cancel => CardEvent::Cancel,
+                    NoticeAction::Close => CardEvent::Close,
+                });
             });
         });
     event
@@ -461,7 +684,114 @@ pub(crate) fn clipboard_card_ui(ctx: &egui::Context, content: &CardContent) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::assert_text_fits_horizontally;
     use limina_ipc::{ClipboardPendingOfferView, LeaseView};
+
+    fn rendered_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn visit(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            visit(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn notification_cards_render_file_names_within_bounds() {
+        let contents = [
+            CardContent::Offer {
+                offer_id: [7; 16],
+                peer_name: "Studio".to_owned(),
+                entries: 4,
+                total_bytes: 443 * 1024 * 1024,
+                names: vec![
+                    "first.bin".to_owned(),
+                    "这是一个非常非常长用于检查截断与边界的文件名.tar.gz".to_owned(),
+                    "third.bin".to_owned(),
+                ],
+            },
+            CardContent::Receiving {
+                offer_id: [7; 16],
+                transfer_id: Some([8; 16]),
+                percent: 42,
+                cancellable: true,
+                names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
+            },
+            CardContent::Ready {
+                names: vec!["first.bin".to_owned()],
+            },
+            CardContent::Failed {
+                offer_id: [7; 16],
+                message: "connection reset".to_owned(),
+                names: vec!["first.bin".to_owned()],
+            },
+        ];
+        for content in contents {
+            let ctx = egui::Context::default();
+            AgentApp::install_style(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(CARD_WIDTH, CARD_HEIGHT),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                assert!(clipboard_card_ui(ctx, &content).is_none());
+            });
+            assert_text_fits_horizontally(&output, "clipboard notification card");
+            let texts = rendered_texts(&output);
+            assert!(
+                texts.iter().any(|text| text == "first.bin"),
+                "file name missing from {content:?}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn main_window_offer_banner_lists_file_names() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let offer = ClipboardPendingOfferView {
+            offer_id: [7; 16],
+            peer_id: limina_proto::PeerId([2; 16]),
+            peer_name: "Studio".to_owned(),
+            entries: 3,
+            total_bytes: 443 * 1024 * 1024,
+            skipped_symlinks: 0,
+            names: vec![
+                "first.bin".to_owned(),
+                "second.bin".to_owned(),
+                "third.bin".to_owned(),
+            ],
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(540.0, 560.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(clipboard_offer_banner(ui, &offer).is_none());
+            });
+        });
+        assert_text_fits_horizontally(&output, "clipboard offer banner");
+        let texts = rendered_texts(&output);
+        assert!(texts.iter().any(|text| text == "first.bin"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "third.bin"), "{texts:?}");
+    }
 
     fn lease(state: &str) -> LeaseView {
         LeaseView {
@@ -483,6 +813,7 @@ mod tests {
                 entries: 1,
                 total_bytes: 443 * 1024 * 1024,
                 skipped_symlinks: 0,
+                names: vec!["archive.tar".to_owned()],
             }),
             ..Status::default()
         }
@@ -586,15 +917,23 @@ mod tests {
                 cancellable: true,
                 error: None,
                 completed: false,
+                names: vec!["big.bin".to_owned()],
             }),
             ..Status::default()
         };
         let t0 = Instant::now();
-        assert_eq!(tracker.update(&progress, t0), Some(CardContent::Ready));
+        assert_eq!(
+            tracker.update(&progress, t0),
+            Some(CardContent::Ready {
+                names: vec!["big.bin".to_owned()]
+            })
+        );
         progress.clipboard_transfer = None;
         assert_eq!(
             tracker.update(&progress, t0 + Duration::from_millis(100)),
-            Some(CardContent::Ready)
+            Some(CardContent::Ready {
+                names: vec!["big.bin".to_owned()]
+            })
         );
         assert_eq!(
             tracker.update(&progress, t0 + READY_HOLD + Duration::from_millis(1)),

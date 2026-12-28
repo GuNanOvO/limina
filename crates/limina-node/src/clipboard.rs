@@ -470,7 +470,14 @@ impl ClipboardCoordinator {
             && (view.offer_id == [0u8; 16]
                 || view.entries == 0
                 || view.total_bytes
-                    > u64::from(limina_proto::CLIPBOARD_MAX_FILE_MIB_LIMIT) * 1024 * 1024)
+                    > u64::from(limina_proto::CLIPBOARD_MAX_FILE_MIB_LIMIT) * 1024 * 1024
+                || view.names.len() > limina_proto::FILE_OFFER_PREVIEW_NAMES_MAX
+                || view.names.len() > view.entries as usize
+                || view.names.iter().any(|name| {
+                    name.trim().is_empty()
+                        || name.len() > limina_proto::FILE_OFFER_PREVIEW_NAME_MAX_BYTES
+                        || name.chars().any(char::is_control)
+                }))
         {
             return Err("invalid pending clipboard offer");
         }
@@ -638,6 +645,7 @@ mod tests {
             entries: 2,
             total_bytes: 4096,
             skipped_symlinks: 0,
+            names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
         };
         c.on_pending_offer(Some(view.clone())).expect("pending");
         assert_eq!(c.accept_offer(None), Ok([7; 16]));
@@ -660,6 +668,7 @@ mod tests {
             cancellable: true,
             error: None,
             completed: false,
+            names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
         }))
         .expect("progress");
         assert!(

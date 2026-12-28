@@ -52,6 +52,7 @@ pub fn progress_percent(completed_bytes: u64, total_bytes: u64) -> u8 {
 pub struct LocalFileOffer {
     pub manifest: BulkManifest,
     pub sources: Vec<Option<ScannedSource>>,
+    pub preview_names: Vec<String>,
 }
 
 impl LocalFileOffer {
@@ -60,6 +61,7 @@ impl LocalFileOffer {
             entries: u32::try_from(self.manifest.entries.len()).unwrap_or(u32::MAX),
             total_bytes: fs_safe::manifest_total_bytes(&self.manifest).unwrap_or(0),
             skipped_symlinks: self.manifest.skipped_symlinks,
+            preview_names: self.preview_names.clone(),
         }
     }
 }
@@ -83,7 +85,24 @@ fn capture_manifest(
     let (manifest, sources) = scanned
         .into_manifest(offer_id)
         .map_err(|err| err.to_string())?;
-    Ok(LocalFileOffer { manifest, sources })
+    let mut names = Vec::new();
+    for entry in &manifest.entries {
+        let Some(top) = entry.rel_path.split('/').next() else {
+            continue;
+        };
+        if !names.iter().any(|name| name == top) {
+            names.push(top.to_owned());
+            if names.len() >= limina_proto::FILE_OFFER_PREVIEW_NAMES_MAX {
+                break;
+            }
+        }
+    }
+    let preview_names = limina_proto::sanitize_file_preview_names(names);
+    Ok(LocalFileOffer {
+        manifest,
+        sources,
+        preview_names,
+    })
 }
 
 fn encode_reply(reply: &BulkFetchReply, header: &BulkFetchHeader) -> Result<Vec<u8>, String> {
@@ -1759,6 +1778,8 @@ mod tests {
             capture_files([3u8; 16], std::slice::from_ref(&root), 1024 * 1024).expect("capture");
         assert_eq!(offer.summary().entries, 4);
         assert_eq!(offer.summary().total_bytes, 11);
+        assert_eq!(offer.summary().preview_names, vec!["album".to_owned()]);
+        assert_eq!(offer.preview_names, vec!["album".to_owned()]);
         assert_eq!(offer.sources.len(), 4);
         assert!(
             offer
@@ -1791,7 +1812,10 @@ mod tests {
         {
             let link = temp.path().join("link");
             std::os::unix::fs::symlink(&file, &link).expect("symlink");
-            assert!(capture_files([5u8; 16], &[link], 1024).is_err());
+            assert!(capture_files([5u8; 16], std::slice::from_ref(&link), 1024).is_err());
+            let mixed = capture_files([5u8; 16], &[link, file], 1024).expect("mixed roots");
+            assert_eq!(mixed.preview_names, vec!["big.bin".to_owned()]);
+            assert!(mixed.summary().validate());
         }
     }
     #[tokio::test]

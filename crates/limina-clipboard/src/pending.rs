@@ -51,7 +51,7 @@ pub fn view_for_announce(
     if !announce.has_files() {
         return None;
     }
-    let summary = announce.file_summary?;
+    let summary = announce.file_summary.as_ref()?;
     let peer_name = status
         .peers
         .iter()
@@ -66,6 +66,7 @@ pub fn view_for_announce(
         entries: summary.entries,
         total_bytes: summary.total_bytes,
         skipped_symlinks: summary.skipped_symlinks,
+        names: summary.preview_names.clone(),
     })
 }
 
@@ -85,11 +86,16 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 pub fn notice_body(offer: &ClipboardPendingOfferView) -> String {
-    format!(
+    let counts = format!(
         "{} items, {}",
         offer.entries,
         format_size(offer.total_bytes)
-    )
+    );
+    if offer.names.is_empty() {
+        counts
+    } else {
+        format!("{}\n{counts}", offer.names.join(", "))
+    }
 }
 
 #[cfg(test)]
@@ -120,12 +126,15 @@ mod tests {
                 entries: 2,
                 total_bytes: 1024,
                 skipped_symlinks: 0,
+                preview_names: vec!["one.bin".to_owned(), "two.bin".to_owned()],
             }),
         };
         let view = view_for_announce(&announce, &status).expect("pending view");
         assert_eq!(view.peer_name, "Studio");
         assert_eq!(view.entries, 2);
         assert_eq!(view.total_bytes, 1024);
+        assert_eq!(view.names, ["one.bin", "two.bin"]);
+        assert!(notice_body(&view).contains("one.bin"));
         assert!(!announce.has_text());
     }
 
