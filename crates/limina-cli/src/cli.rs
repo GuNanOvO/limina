@@ -23,7 +23,9 @@ const HELP_EXAMPLES: &str = "EXAMPLES
   limina remote-sas on
   limina visual-cues on
   limina capture off
-  limina game-mode on";
+  limina game-mode on
+  limina peer pin desk 203.0.113.10:29381
+  limina peer unpin desk";
 
 const HELP_TEMPLATE: &str = "{about-with-newline}\n{usage-heading} {usage}\n\n{before-help}Options:\n{options}{after-help}\n";
 
@@ -159,6 +161,12 @@ pub(crate) enum CommandLine {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Manage fixed connection addresses for paired devices.
+    #[command(next_help_heading = "PAIRING & NETWORKS")]
+    Peer {
+        #[command(subcommand)]
+        action: PeerCommand,
     },
     /// Show or edit the active network layout.
     #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
@@ -790,6 +798,28 @@ pub(crate) enum NetworkCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub(crate) enum PeerCommand {
+    /// Pin a paired device to a fixed connection address.
+    Pin {
+        /// Device name, full ID, or unique ID prefix.
+        peer: String,
+        /// Connection address (host:port or [IPv6]:port).
+        address: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear a paired device's fixed connection address.
+    Unpin {
+        /// Device name, full ID, or unique ID prefix.
+        peer: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub(crate) enum PairCommand {
     /// Generate a one-time code and wait for another device.
     Start {
@@ -974,6 +1004,9 @@ impl CommandLine {
                 | TopologyCommand::Unlink { json, .. }
                 | TopologyCommand::Move { json, .. } => *json,
             },
+            Self::Peer { action } => match action {
+                PeerCommand::Pin { json, .. } | PeerCommand::Unpin { json, .. } => *json,
+            },
             Self::Network { action } => match action {
                 NetworkCommand::List { json }
                 | NetworkCommand::Create { json, .. }
@@ -1061,6 +1094,22 @@ mod tests {
 
     #[test]
     fn parses_status_and_peers_commands() {
+        assert!(matches!(
+            parse_cli(&["limina", "peer", "pin", "desk", "203.0.113.10:29381"]),
+            CommandLine::Peer {
+                action: PeerCommand::Pin {
+                    peer,
+                    address,
+                    json: false,
+                }
+            } if peer == "desk" && address == "203.0.113.10:29381"
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "peer", "unpin", "desk", "--json"]),
+            CommandLine::Peer {
+                action: PeerCommand::Unpin { peer, json: true }
+            } if peer == "desk"
+        ));
         assert!(matches!(
             parse_cli(&["limina", "status"]),
             CommandLine::Status {
@@ -1854,7 +1903,7 @@ mod tests {
                 "STATUS & DIAGNOSTICS",
                 &["status", "peers", "diag", "discover"],
             ),
-            ("PAIRING & NETWORKS", &["pair", "network"]),
+            ("PAIRING & NETWORKS", &["pair", "network", "peer"]),
             (
                 "TOPOLOGY & SWITCHING",
                 &[

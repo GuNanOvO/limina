@@ -1,5 +1,6 @@
 use super::*;
 use crate::pairing::lock_recover;
+use crate::peer_endpoints::{connected_endpoint_address, persist_peer_endpoint, unix_ms_now};
 use limina_proto::PeerErrorCode;
 
 /// A persistence failure carrying an optional machine-readable rejection code.
@@ -93,11 +94,97 @@ where
 /// unpersisted closures are still rejected by the normal epoch checks.
 pub(super) const AUTHORITATIVE_TOMBSTONE_EPOCH: u64 = u64::MAX;
 
-fn unix_ms_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
+pub(super) async fn on_set_peer_pinned_address(
+    runtime: &mut Runtime,
+    peer_id: String,
+    address: Option<String>,
+    reply: oneshot::Sender<Reply>,
+) {
+    let Some(network) = lock_recover(&runtime.network.network_state)
+        .active()
+        .map(ToOwned::to_owned)
+    else {
+        let _ = reply.send(Reply::coded(
+            ReplyCode::NoActiveNetwork,
+            "no active network",
+        ));
+        return;
+    };
+    let Some(peer) = parse_peer(&peer_id) else {
+        let _ = reply.send(Reply::coded(
+            ReplyCode::InvalidSettings,
+            "peer id must be 32 hexadecimal characters",
+        ));
+        return;
+    };
+    let normalized = match address.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(value) => match limina_config::PeerEndpoint::new(
+            value,
+            limina_config::EndpointSource::Pinned,
+            0,
+            None,
+        ) {
+            Ok(endpoint) => Some(endpoint.address),
+            Err(_) => {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::InvalidSettings,
+                    "connection address must be 1..=256 characters without spaces or control characters",
+                ));
+                return;
+            }
+        },
+    };
+    let clearing = normalized.is_none();
+    let store = Arc::clone(&runtime.network.peer_store);
+    let network_for_store = network.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut store = lock_recover(&store);
+        if store.get_in(&network_for_store, peer).is_none() {
+            return Ok(None);
+        }
+        store
+            .set_pinned_address(&network_for_store, peer, normalized.as_deref())
+            .map(Some)
+    })
+    .await;
+    let changed = match outcome {
+        Ok(Ok(Some(changed))) => changed,
+        Ok(Ok(None)) => {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::InvalidSettings,
+                "peer is not a member of the active network",
+            ));
+            return;
+        }
+        Ok(Err(err)) => {
+            let _ = reply.send(Reply::coded(ReplyCode::PeerStoreFailed, err.to_string()));
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(%err, "peer pin persistence task failed");
+            let _ = reply.send(Reply::coded(
+                ReplyCode::PeerStoreFailed,
+                "peer store update failed",
+            ));
+            return;
+        }
+    };
+    refresh_network_status_for(runtime);
+    if changed && lock_recover(&runtime.network.network_state).active() == Some(network.as_str()) {
+        runtime.mesh.reload();
+    }
+    let status = runtime
+        .shared_status
+        .lock()
+        .ok()
+        .map(|status| status.clone());
+    let message = if clearing {
+        "fixed connection address cleared"
+    } else {
+        "fixed connection address saved"
+    };
+    let _ = reply.send(Reply::ok(message, status));
 }
 
 fn record_snapshot_rejection(
@@ -1381,28 +1468,41 @@ impl Runtime {
                 generation: _,
             } => {
                 if self.network.connected.contains(&peer) {
-                    let mut store = lock_recover(&self.network.peer_store);
-                    if let Some(mut record) = store.get_in(&network, peer).cloned() {
-                        let port = if record.session_port != 0 {
-                            record.session_port
-                        } else {
-                            address.port()
-                        };
-                        let updated = std::net::SocketAddr::new(address.ip(), port).to_string();
-                        if record.address.as_deref() != Some(updated.as_str()) {
-                            record.address = Some(updated);
-                            if let Err(err) = store.upsert(record) {
-                                tracing::warn!(
-                                    target: "limina_node::runtime",
-                                    peer=%hex(&peer.0),
-                                    %network,
-                                    %err,
-                                    "migrated peer address could not be persisted"
-                                );
-                            } else {
-                                self.shared_status.mark_dirty();
-                            }
-                        }
+                    let stored_port = lock_recover(&self.network.peer_store)
+                        .get_in(&network, peer)
+                        .map(|record| record.session_port)
+                        .unwrap_or(0);
+                    let port = if stored_port != 0 {
+                        stored_port
+                    } else {
+                        address.port()
+                    };
+                    let updated = std::net::SocketAddr::new(address.ip(), port).to_string();
+                    let last_rtt_ms = self
+                        .input_telemetry
+                        .mesh_rtt
+                        .get(&peer)
+                        .map(|(srtt, _)| *srtt);
+                    match persist_peer_endpoint(
+                        &self.network.peer_store,
+                        network.clone(),
+                        peer,
+                        None,
+                        0,
+                        Some(updated),
+                        last_rtt_ms,
+                    )
+                    .await
+                    {
+                        Ok(Some(true)) => refresh_network_status_for(self),
+                        Ok(_) => {}
+                        Err(err) => tracing::warn!(
+                            target: "limina_node::runtime",
+                            peer=%hex(&peer.0),
+                            %network,
+                            %err,
+                            "migrated peer address could not be persisted"
+                        ),
                     }
                 }
             }
@@ -2911,10 +3011,10 @@ impl Runtime {
         let active = lock_recover(&self.network.network_state)
             .active()
             .map(ToOwned::to_owned);
-        let stored_name = lock_recover(&self.network.peer_store)
+        let stored = lock_recover(&self.network.peer_store)
             .get_in(&network, peer)
-            .map(|record| record.name.clone());
-        let Some(stored_name) = stored_name else {
+            .map(|record| (record.name.clone(), record.session_port));
+        let Some((stored_name, stored_session_port)) = stored else {
             tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, "disconnecting non-member from stale connected event");
             self.mesh.disconnect(peer);
             return;
@@ -2945,41 +3045,36 @@ impl Runtime {
         }
         let peer_name =
             limina_node::naming::trusted_peer_name(Some(&stored_name), Some(&peer_name));
+        let endpoint = connected_endpoint_address(
+            remote_addr,
+            announced_session_port,
+            stored_session_port,
+            incoming,
+        )
+        .map(|address| address.to_string());
+        let last_rtt_ms = self
+            .input_telemetry
+            .mesh_rtt
+            .get(&peer)
+            .map(|(srtt, _)| *srtt);
+        if let Err(err) = persist_peer_endpoint(
+            &self.network.peer_store,
+            network.clone(),
+            peer,
+            Some(peer_name.clone()),
+            announced_session_port,
+            endpoint,
+            last_rtt_ms,
+        )
+        .await
         {
-            let mut store = lock_recover(&self.network.peer_store);
-            if let Some(mut record) = store.get_in(&network, peer).cloned() {
-                let mut changed = false;
-                if record.name != peer_name {
-                    record.name = peer_name.clone();
-                    changed = true;
-                }
-                if incoming {
-                    let port = if announced_session_port != 0 {
-                        announced_session_port
-                    } else {
-                        record.session_port
-                    };
-                    if port != 0 {
-                        let address = std::net::SocketAddr::new(remote_addr.ip(), port).to_string();
-                        if record.address.as_deref() != Some(address.as_str())
-                            || record.session_port != port
-                        {
-                            record.address = Some(address);
-                            record.session_port = port;
-                            changed = true;
-                        }
-                    }
-                }
-                if changed && let Err(err) = store.upsert(record) {
-                    tracing::warn!(
-                        target: "limina_node::runtime",
-                        peer=%hex(&peer.0),
-                        %network,
-                        %err,
-                        "connected peer address could not be persisted"
-                    );
-                }
-            }
+            tracing::warn!(
+                target: "limina_node::runtime",
+                peer=%hex(&peer.0),
+                %network,
+                %err,
+                "connected peer endpoint could not be persisted"
+            );
         }
         if peer_is_active_control(self, peer) {
             suppress::clear(self);

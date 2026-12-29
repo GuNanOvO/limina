@@ -192,6 +192,11 @@ pub(crate) enum Event {
         name: String,
         reply: oneshot::Sender<Reply>,
     },
+    SetPeerPinnedAddress {
+        peer_id: String,
+        address: Option<String>,
+        reply: oneshot::Sender<Reply>,
+    },
     Away {
         reply: oneshot::Sender<Reply>,
     },

@@ -265,6 +265,7 @@ pub(crate) fn command_kind(command: &Command) -> Option<&'static str> {
         Command::NetworkRemoveMember { .. } => Some("network_remove_member"),
         Command::SetTopology { .. } => Some("set_topology"),
         Command::SetDeviceName { .. } => Some("set_device_name"),
+        Command::SetPeerPinnedAddress { .. } => Some("set_peer_pinned_address"),
         Command::SetEdgeSuppress { .. } => Some("set_edge_suppress"),
         Command::SetGameMode { .. } => Some("set_game_mode"),
         Command::ClipboardSubscribe => Some("clipboard_subscribe"),
@@ -430,6 +431,29 @@ mod tests {
             }),
             Some("report_touchpad_prefs")
         );
+        assert_eq!(
+            command_kind(&Command::SetPeerPinnedAddress {
+                peer_id: "ab".repeat(16),
+                address: Some("203.0.113.10:29381".to_owned()),
+            }),
+            Some("set_peer_pinned_address")
+        );
+    }
+
+    #[test]
+    fn pinned_address_audit_records_command_kind_without_address_payload() {
+        let dir = private_tempdir();
+        let path = dir.path().join("audit.jsonl");
+        let audit = AuditLog::open_with_limit(&path, 4096).expect("open audit");
+        audit
+            .control_start("set_peer_pinned_address")
+            .expect("start");
+        audit
+            .control_command("set_peer_pinned_address", "ok", None)
+            .expect("finish");
+        let text = fs::read_to_string(&path).expect("audit text");
+        assert!(text.contains("\"operation\":\"set_peer_pinned_address\""));
+        assert!(!text.contains("203.0.113.10:29381"));
     }
 
     #[test]

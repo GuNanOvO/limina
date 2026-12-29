@@ -11,6 +11,10 @@ enum ControlJob {
     },
     UpdateSettings(SettingsPatch),
     SetDeviceName(String),
+    SetPeerPinnedAddress {
+        peer_id: String,
+        address: Option<String>,
+    },
     SetTopology {
         topology: limina_proto::TopologyAnnounce,
         expected_network_id: String,
@@ -530,6 +534,10 @@ async fn run_control_task(
                 set_device_name(&socket, &model, name).await;
                 refresh(&socket, &model).await;
             }
+            ControlJob::SetPeerPinnedAddress { peer_id, address } => {
+                set_peer_pinned_address(&socket, &model, peer_id, address).await;
+                refresh(&socket, &model).await;
+            }
             ControlJob::SetTopology {
                 topology,
                 expected_network_id,
@@ -946,6 +954,7 @@ impl Worker {
             | Action::ShowLayout
             | Action::ShowAbout) => self.handle_navigation(action).await,
             action @ (Action::SetDeviceName(_)
+            | Action::SetPeerPinnedAddress { .. }
             | Action::IdentifyScreen { .. }
             | Action::SetTopology { .. }
             | Action::NetworkCreate
@@ -1680,6 +1689,12 @@ impl Worker {
         match action {
             Action::SetDeviceName(name) => {
                 let _ = self.control_tx.send(ControlJob::SetDeviceName(name)).await;
+            }
+            Action::SetPeerPinnedAddress { peer_id, address } => {
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::SetPeerPinnedAddress { peer_id, address })
+                    .await;
             }
             Action::IdentifyScreen { peer, output } => {
                 let _ = self

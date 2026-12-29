@@ -27,6 +27,7 @@ mod layout_projection;
 mod locate_cursor;
 mod mdns_discovery;
 mod pairing;
+mod peer_endpoints;
 mod platform;
 mod runtime;
 mod runtime_support;

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -124,6 +124,7 @@ pub struct UiDraftState {
     pub device_name_draft: Option<String>,
     pub network_name_draft: Option<String>,
     pub network_name_target: Option<String>,
+    pub peer_pinned_address_drafts: BTreeMap<String, String>,
     pub receiver_version: u64,
     pub device_name_version: u64,
     pub network_name_version: u64,
@@ -141,6 +142,39 @@ impl UiDraftState {
     pub(crate) fn touch_network_name(&mut self) {
         self.network_name_version = self.network_name_version.wrapping_add(1);
     }
+
+    pub(crate) fn sync_peer_pinned_addresses(&mut self, previous: &Status, fresh: &Status) {
+        let mut remove = Vec::new();
+        for (peer_id, draft) in &mut self.peer_pinned_address_drafts {
+            match status_peer_pinned_address(fresh, peer_id) {
+                None => remove.push(peer_id.clone()),
+                Some(new_pin) => {
+                    let old = status_peer_pinned_address(previous, peer_id)
+                        .flatten()
+                        .unwrap_or_default();
+                    if *draft == old {
+                        *draft = new_pin.unwrap_or_default();
+                    }
+                }
+            }
+        }
+        for peer_id in remove {
+            self.peer_pinned_address_drafts.remove(&peer_id);
+        }
+    }
+}
+
+fn status_peer_pinned_address(status: &Status, peer_id: &str) -> Option<Option<String>> {
+    let matches = |candidate: &str| candidate.trim().eq_ignore_ascii_case(peer_id.trim());
+    if let Some(peer) = status.peers.iter().find(|peer| matches(&peer.peer_id)) {
+        return Some(peer.pinned_address.clone());
+    }
+    status
+        .networks
+        .iter()
+        .flat_map(|network| network.members.iter())
+        .find(|peer| matches(&peer.peer_id))
+        .map(|peer| peer.pinned_address.clone())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1671,6 +1705,10 @@ pub enum Action {
     ShowSettings,
     ShowAbout,
     SetDeviceName(String),
+    SetPeerPinnedAddress {
+        peer_id: String,
+        address: Option<String>,
+    },
     UpdateSettings(SettingsPatch),
     IdentifyScreen {
         peer: String,
@@ -2601,6 +2639,20 @@ pub fn normalized_device_name(raw: &str) -> Result<String, String> {
     }
 }
 
+pub fn validate_pinned_address(raw: &str) -> Result<Option<String>, String> {
+    let address = raw.trim();
+    if address.is_empty() {
+        return Ok(None);
+    }
+    if address.len() > 256
+        || address.chars().any(char::is_control)
+        || address.chars().any(char::is_whitespace)
+    {
+        return Err(t(Key::ErrorPinnedAddressInvalid).to_owned());
+    }
+    Ok(Some(address.to_owned()))
+}
+
 pub fn network_name_error(raw: &str) -> Option<String> {
     let name = raw.trim();
     if raw.chars().any(char::is_control) || name.is_empty() || name.len() > 128 {
@@ -2962,6 +3014,118 @@ mod tests {
         let model = model.lock().expect("model mutex");
         assert_eq!(model.server.status.local_name.as_deref(), Some("Studio"));
         assert!(model.draft.device_name_draft.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_dispatches_set_peer_pinned_address_action() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let peer_id = "cc".repeat(16);
+        let request_peer = peer_id.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, line) = mock_accept_command(&listener).await;
+                let expected = format!(
+                    "{{\"cmd\":\"set_peer_pinned_address\",\"peer_id\":\"{request_peer}\",\"address\":\"203.0.113.10:29381\"}}\n"
+                );
+                if line == expected {
+                    let status = Status {
+                        peers: vec![limina_ipc::PeerView {
+                            peer_id: request_peer,
+                            name: "desk".to_owned(),
+                            address: Some("203.0.113.10:29381".to_owned()),
+                            pinned_address: Some("203.0.113.10:29381".to_owned()),
+                            connected: true,
+                            app_version: None,
+                            rtt_ms: None,
+                            rttvar_ms: None,
+                        }],
+                        ..Default::default()
+                    };
+                    let reply = serde_json::to_string(&Reply::ok("saved", Some(status)))
+                        .expect("serialize pin reply")
+                        + "\n";
+                    stream
+                        .write_all(reply.as_bytes())
+                        .await
+                        .expect("write pin reply");
+                    break;
+                }
+                assert_eq!(line, "{\"cmd\":\"status\"}\n");
+                stream
+                    .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
+                    .await
+                    .expect("write status reply");
+            }
+        });
+        let model = Arc::new(Mutex::new(Model {
+            server: ServerState {
+                status: Status {
+                    peers: vec![limina_ipc::PeerView {
+                        peer_id: peer_id.clone(),
+                        name: "desk".to_owned(),
+                        address: None,
+                        pinned_address: None,
+                        connected: true,
+                        app_version: None,
+                        rtt_ms: None,
+                        rttvar_ms: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+            draft: UiDraftState {
+                peer_pinned_address_drafts: [(peer_id.clone(), "unsaved".to_owned())].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::SetPeerPinnedAddress {
+                peer_id: peer_id.clone(),
+                address: Some("203.0.113.10:29381".to_owned()),
+            })
+            .expect("queue pin");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("control server completes")
+            .expect("control server");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let done = model
+                    .lock()
+                    .map(|model| {
+                        model.server.status.peers.iter().any(|peer| {
+                            peer.peer_id == peer_id
+                                && peer.pinned_address.as_deref() == Some("203.0.113.10:29381")
+                        }) && !model
+                            .draft
+                            .peer_pinned_address_drafts
+                            .contains_key(&peer_id)
+                    })
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker handles pin reply");
+        worker_handle.abort();
+        let _ = worker_handle.await;
     }
 
     #[cfg(unix)]
@@ -3572,6 +3736,7 @@ mod tests {
                 peer_id: remote.clone(),
                 name: "Desk".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -3672,6 +3837,7 @@ mod tests {
                 peer_id: "02".repeat(16),
                 name: "Desk".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -3929,6 +4095,7 @@ mod tests {
                     peer_id: studio.clone(),
                     name: "Studio".to_owned(),
                     address: None,
+                    pinned_address: None,
                     connected: true,
                     app_version: None,
                     rtt_ms: None,
@@ -3938,6 +4105,7 @@ mod tests {
                     peer_id: laptop.clone(),
                     name: "Laptop".to_owned(),
                     address: None,
+                    pinned_address: None,
                     connected: true,
                     app_version: None,
                     rtt_ms: None,
@@ -3947,6 +4115,7 @@ mod tests {
                     peer_id: unnamed.clone(),
                     name: "Unnamed device".to_owned(),
                     address: None,
+                    pinned_address: None,
                     connected: false,
                     app_version: None,
                     rtt_ms: None,
@@ -3994,6 +4163,7 @@ mod tests {
                 peer_id: remote.clone(),
                 name: String::new(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -4026,6 +4196,193 @@ mod tests {
             normalized_device_name(" Studio ").expect("valid device name"),
             "Studio"
         );
+    }
+
+    #[test]
+    fn pinned_address_validation_and_draft_sync_match_daemon_rules() {
+        set_lang(Lang::En);
+        assert_eq!(
+            validate_pinned_address(" 203.0.113.10:29381 ").expect("host port"),
+            Some("203.0.113.10:29381".to_owned())
+        );
+        assert_eq!(
+            validate_pinned_address("[2001:db8::1]:29381").expect("IPv6 host port"),
+            Some("[2001:db8::1]:29381".to_owned())
+        );
+        assert_eq!(validate_pinned_address("   ").expect("empty clears"), None);
+        for invalid in [
+            "bad address:1".to_owned(),
+            "bad\taddress:1".to_owned(),
+            "bad\naddress:1".to_owned(),
+            "a".repeat(257),
+        ] {
+            assert!(
+                validate_pinned_address(&invalid).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+
+        let peer = "aa".repeat(16);
+        let status = |pinned: Option<&str>| Status {
+            peers: vec![limina_ipc::PeerView {
+                peer_id: peer.clone(),
+                name: "desk".to_owned(),
+                address: None,
+                pinned_address: pinned.map(str::to_owned),
+                connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
+            }],
+            ..Status::default()
+        };
+        let previous = status(Some("203.0.113.10:29381"));
+        let mut draft = UiDraftState::default();
+        draft
+            .peer_pinned_address_drafts
+            .insert(peer.clone(), "203.0.113.10:29381".to_owned());
+        let fresh = status(Some("203.0.113.20:29381"));
+        draft.sync_peer_pinned_addresses(&previous, &fresh);
+        assert_eq!(
+            draft
+                .peer_pinned_address_drafts
+                .get(&peer)
+                .map(String::as_str),
+            Some("203.0.113.20:29381")
+        );
+
+        draft
+            .peer_pinned_address_drafts
+            .insert(peer.clone(), "203.0.113.99:29381".to_owned());
+        let newer = status(Some("203.0.113.30:29381"));
+        draft.sync_peer_pinned_addresses(&fresh, &newer);
+        assert_eq!(
+            draft
+                .peer_pinned_address_drafts
+                .get(&peer)
+                .map(String::as_str),
+            Some("203.0.113.99:29381")
+        );
+        draft.sync_peer_pinned_addresses(&newer, &Status::default());
+        assert!(draft.peer_pinned_address_drafts.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_peer_pinned_address_updates_status_and_clears_draft() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let peer_id = "bb".repeat(16);
+        let request_peer = peer_id.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, request) = mock_accept_command(&listener).await;
+            assert_eq!(
+                request,
+                format!(
+                    "{{\"cmd\":\"set_peer_pinned_address\",\"peer_id\":\"{request_peer}\",\"address\":\"203.0.113.10:29381\"}}\n"
+                )
+            );
+            let status = Status {
+                peers: vec![limina_ipc::PeerView {
+                    peer_id: request_peer,
+                    name: "desk".to_owned(),
+                    address: Some("203.0.113.10:29381".to_owned()),
+                    pinned_address: Some("203.0.113.10:29381".to_owned()),
+                    connected: true,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
+                }],
+                ..Default::default()
+            };
+            let reply = serde_json::to_string(&Reply::ok("saved", Some(status)))
+                .expect("serialize pin reply")
+                + "\n";
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write pin reply");
+        });
+        let model = Arc::new(Mutex::new(Model {
+            server: ServerState {
+                status: Status {
+                    peers: vec![limina_ipc::PeerView {
+                        peer_id: peer_id.clone(),
+                        name: "desk".to_owned(),
+                        address: None,
+                        pinned_address: None,
+                        connected: true,
+                        app_version: None,
+                        rtt_ms: None,
+                        rttvar_ms: None,
+                    }],
+                    ..Status::default()
+                },
+            },
+            draft: UiDraftState {
+                peer_pinned_address_drafts: [(peer_id.clone(), "unsaved".to_owned())].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        set_peer_pinned_address(
+            &socket,
+            &model,
+            peer_id.clone(),
+            Some(" 203.0.113.10:29381 ".to_owned()),
+        )
+        .await;
+        server.await.expect("control server completes");
+        {
+            let model = model.lock().expect("model mutex");
+            assert_eq!(
+                model.server.status.peers[0].pinned_address.as_deref(),
+                Some("203.0.113.10:29381")
+            );
+            assert!(
+                !model
+                    .draft
+                    .peer_pinned_address_drafts
+                    .contains_key(&peer_id)
+            );
+            assert_eq!(
+                model.notice.as_deref(),
+                Some(t(Key::NoticePinnedAddressUpdated))
+            );
+            assert!(model.error.is_none());
+            assert!(!model.busy);
+        }
+
+        let invalid = Arc::new(Mutex::new(Model {
+            draft: UiDraftState {
+                peer_pinned_address_drafts: [(peer_id.clone(), "bad address:1".to_owned())].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        set_peer_pinned_address(
+            Path::new("/nonexistent/limina-agent-test.sock"),
+            &invalid,
+            peer_id.clone(),
+            Some("bad address:1".to_owned()),
+        )
+        .await;
+        let invalid = invalid.lock().expect("model mutex");
+        assert_eq!(
+            invalid.error.as_deref(),
+            Some(t(Key::ErrorPinnedAddressInvalid))
+        );
+        assert_eq!(
+            invalid
+                .draft
+                .peer_pinned_address_drafts
+                .get(&peer_id)
+                .map(String::as_str),
+            Some("bad address:1")
+        );
+        assert!(!invalid.busy);
     }
 
     #[test]
@@ -4834,6 +5191,7 @@ mod tests {
             peer_id: remote.clone(),
             name: "Laptop".to_owned(),
             address: None,
+            pinned_address: None,
             connected: true,
             app_version: None,
             rtt_ms: None,
@@ -4846,6 +5204,7 @@ mod tests {
             peer_id: local.clone(),
             name: "Studio".to_owned(),
             address: None,
+            pinned_address: None,
             connected: true,
             app_version: None,
             rtt_ms: None,
@@ -4901,6 +5260,7 @@ mod tests {
             peer_id: "02".repeat(16),
             name: "Laptop".to_owned(),
             address: None,
+            pinned_address: None,
             connected: true,
             app_version: None,
             rtt_ms: None,
@@ -5616,6 +5976,7 @@ mod tests {
                 peer_id: remote_id.to_owned(),
                 name: "Desk".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -5846,6 +6207,7 @@ mod tests {
             peer_id: id.repeat(32),
             name: id.to_owned(),
             address: None,
+            pinned_address: None,
             connected,
             app_version: None,
             rtt_ms: None,

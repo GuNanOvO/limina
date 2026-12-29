@@ -6639,7 +6639,7 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
-    async fn authenticated_inbound_connection_heals_address_but_not_certificate_pin() {
+    async fn authenticated_connections_record_learned_endpoints_and_preserve_certificate_pin() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
@@ -6687,8 +6687,209 @@ mod runtime_event_tests {
             .await;
         let store = runtime.network.peer_store.lock().expect("peer store mutex");
         let record = store.get_in(&home, peer).expect("record");
-        assert_eq!(record.address.as_deref(), Some("192.0.2.55:7444"));
+        assert_eq!(record.address.as_deref(), Some("192.0.2.66:7555"));
+        assert_eq!(record.session_port, 7555);
+        assert!(
+            record
+                .candidate_addresses
+                .iter()
+                .any(|endpoint| endpoint.address == "192.0.2.55:7444")
+        );
+        assert!(
+            record
+                .candidate_addresses
+                .iter()
+                .any(|endpoint| endpoint.address == "192.0.2.66:7555")
+        );
         assert_eq!(record.cert, cert);
+    }
+
+    #[tokio::test]
+    async fn pinned_address_survives_connected_and_migrated_endpoint_updates() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let (peer, cert) = valid_snapshot_identity(0x6a);
+        let record = PeerRecord::new_with_cert(peer, "peer", cert)
+            .expect("peer record")
+            .with_address("192.0.2.1:29381")
+            .expect("legacy address")
+            .with_pinned_address("203.0.113.10:29381")
+            .expect("pin address")
+            .with_network(home.clone())
+            .expect("network");
+        runtime
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .upsert(record)
+            .expect("store peer");
+        runtime.input_telemetry.mesh_rtt.insert(peer, (12, 3));
+        runtime
+            .on_connected(
+                peer,
+                "peer".to_owned(),
+                home.clone(),
+                "192.0.2.55:49152".parse().expect("connected address"),
+                7444,
+                true,
+            )
+            .await;
+        {
+            let store = runtime.network.peer_store.lock().expect("peer store mutex");
+            let record = store.get_in(&home, peer).expect("stored peer");
+            assert_eq!(record.pinned_address.as_deref(), Some("203.0.113.10:29381"));
+            assert_eq!(record.address.as_deref(), Some("203.0.113.10:29381"));
+            assert_eq!(
+                record
+                    .candidate_addresses
+                    .first()
+                    .map(|endpoint| endpoint.source),
+                Some(limina_config::EndpointSource::Pinned)
+            );
+            let learned = record
+                .candidate_addresses
+                .iter()
+                .find(|endpoint| endpoint.address == "192.0.2.55:7444")
+                .expect("learned connected endpoint");
+            assert_eq!(learned.source, limina_config::EndpointSource::Learned);
+            assert_eq!(learned.last_rtt_ms, Some(12));
+        }
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            let view = status
+                .peers
+                .iter()
+                .find(|view| view.peer_id == hex(&peer.0))
+                .expect("peer view");
+            assert_eq!(view.pinned_address.as_deref(), Some("203.0.113.10:29381"));
+            assert_eq!(view.address.as_deref(), Some("203.0.113.10:29381"));
+        }
+        runtime.network.connected.insert(peer);
+        runtime
+            .on_mesh_event(MeshEvent::AddressChanged {
+                peer,
+                network: home.clone(),
+                address: "192.0.2.77:50000".parse().expect("migrated address"),
+                generation: 1,
+            })
+            .await;
+        {
+            let store = runtime.network.peer_store.lock().expect("peer store mutex");
+            let record = store.get_in(&home, peer).expect("stored peer");
+            assert_eq!(record.pinned_address.as_deref(), Some("203.0.113.10:29381"));
+            assert_eq!(record.address.as_deref(), Some("203.0.113.10:29381"));
+            let migrated = record
+                .candidate_addresses
+                .iter()
+                .find(|endpoint| endpoint.address == "192.0.2.77:7444")
+                .expect("migrated learned endpoint");
+            assert_eq!(migrated.last_rtt_ms, Some(12));
+        }
+        let status = runtime.shared_status.lock().expect("status");
+        let view = status
+            .peers
+            .iter()
+            .find(|view| view.peer_id == hex(&peer.0))
+            .expect("peer view");
+        assert_eq!(view.pinned_address.as_deref(), Some("203.0.113.10:29381"));
+    }
+
+    #[tokio::test]
+    async fn set_and_clear_pinned_address_command_persists_status_and_rejects_bad_input() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let (peer, cert) = valid_snapshot_identity(0x6b);
+        let record = PeerRecord::new_with_cert(peer, "peer", cert)
+            .expect("peer record")
+            .with_address("198.51.100.10:29381")
+            .expect("legacy address")
+            .with_network(home.clone())
+            .expect("network");
+        let path = runtime
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .path()
+            .to_path_buf();
+        runtime
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .upsert(record)
+            .expect("store peer");
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        super::network::on_set_peer_pinned_address(
+            runtime,
+            hex(&peer.0),
+            Some(" 203.0.113.10:29381 ".to_owned()),
+            reply_tx,
+        )
+        .await;
+        let reply = reply_rx.await.expect("pin reply");
+        assert!(reply.ok, "{reply:?}");
+        let status = reply.status.as_ref().expect("pin status");
+        let view = status
+            .peers
+            .iter()
+            .find(|view| view.peer_id == hex(&peer.0))
+            .expect("peer view");
+        assert_eq!(view.pinned_address.as_deref(), Some("203.0.113.10:29381"));
+        assert_eq!(view.address.as_deref(), Some("203.0.113.10:29381"));
+        let reloaded = PeerStore::load(&path).expect("reload pinned store");
+        assert_eq!(
+            reloaded
+                .get_in(&home, peer)
+                .and_then(|record| record.pinned_address.as_deref()),
+            Some("203.0.113.10:29381")
+        );
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        super::network::on_set_peer_pinned_address(
+            runtime,
+            hex(&peer.0),
+            Some("   ".to_owned()),
+            reply_tx,
+        )
+        .await;
+        let reply = reply_rx.await.expect("clear reply");
+        assert!(reply.ok, "{reply:?}");
+        let status = reply.status.as_ref().expect("clear status");
+        let view = status
+            .peers
+            .iter()
+            .find(|view| view.peer_id == hex(&peer.0))
+            .expect("peer view");
+        assert_eq!(view.pinned_address, None);
+        let reloaded = PeerStore::load(&path).expect("reload cleared store");
+        assert_eq!(
+            reloaded
+                .get_in(&home, peer)
+                .and_then(|record| record.pinned_address.as_deref()),
+            None
+        );
+
+        let unknown = PeerId([0x99; 16]);
+        for (peer_id, address) in [
+            (hex(&unknown.0), Some("203.0.113.10:29381".to_owned())),
+            (hex(&peer.0), Some("bad address:1".to_owned())),
+            (
+                "not-a-peer".to_owned(),
+                Some("203.0.113.10:29381".to_owned()),
+            ),
+        ] {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            super::network::on_set_peer_pinned_address(runtime, peer_id, address, reply_tx).await;
+            let reply = reply_rx.await.expect("rejected reply");
+            assert!(!reply.ok);
+        }
     }
 
     #[tokio::test]

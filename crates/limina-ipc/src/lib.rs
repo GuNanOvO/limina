@@ -265,6 +265,13 @@ pub enum Command {
     SetDeviceName {
         name: String,
     },
+    /// Pin a paired device to a fixed connection address; `None` or an empty
+    /// address clears the pin. Persisted in the local peer store.
+    SetPeerPinnedAddress {
+        peer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+    },
     /// Temporarily leave the active network without dropping membership.
     Away,
     /// Return from Away to the active network.
@@ -1180,6 +1187,8 @@ pub struct PeerView {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_address: Option<String>,
     pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
@@ -1464,8 +1473,32 @@ mod tests {
             &format!(r#"{{"cmd":"operate","target":"{target}"}}"#),
         );
         round_trip_json(&Command::ReleaseTarget, r#"{"cmd":"release_target"}"#);
-
-        // The new variants are additive: earlier payloads still decode.
+        round_trip_json(
+            &Command::SetPeerPinnedAddress {
+                peer_id: target.clone(),
+                address: Some("203.0.113.10:29381".to_owned()),
+            },
+            &format!(
+                r#"{{"cmd":"set_peer_pinned_address","peer_id":"{target}","address":"203.0.113.10:29381"}}"#
+            ),
+        );
+        round_trip_json(
+            &Command::SetPeerPinnedAddress {
+                peer_id: target.clone(),
+                address: None,
+            },
+            &format!(r#"{{"cmd":"set_peer_pinned_address","peer_id":"{target}"}}"#),
+        );
+        assert_eq!(
+            serde_json::from_str::<Command>(&format!(
+                r#"{{"cmd":"set_peer_pinned_address","peer_id":"{target}","address":null}}"#
+            ))
+            .expect("clear pin with explicit null"),
+            Command::SetPeerPinnedAddress {
+                peer_id: target,
+                address: None,
+            }
+        );
         assert_eq!(
             serde_json::from_str::<Command>(r#"{"cmd":"take_focus"}"#).expect("take focus"),
             Command::TakeFocus
@@ -1492,6 +1525,7 @@ mod tests {
             peer_id: "01010101010101010101010101010101".to_owned(),
             name: "desk".to_owned(),
             address: Some("192.0.2.20:29381".to_owned()),
+            pinned_address: Some("203.0.113.10:29381".to_owned()),
             connected: true,
             app_version: Some("0.4.0".to_owned()),
             rtt_ms: Some(12),
@@ -1499,13 +1533,14 @@ mod tests {
         };
         round_trip_json(
             &peer,
-            r#"{"peer_id":"01010101010101010101010101010101","name":"desk","address":"192.0.2.20:29381","connected":true,"app_version":"0.4.0","rtt_ms":12,"rttvar_ms":4}"#,
+            r#"{"peer_id":"01010101010101010101010101010101","name":"desk","address":"192.0.2.20:29381","pinned_address":"203.0.113.10:29381","connected":true,"app_version":"0.4.0","rtt_ms":12,"rttvar_ms":4}"#,
         );
         let legacy: PeerView = serde_json::from_str(
             r#"{"peer_id":"01010101010101010101010101010101","name":"desk","connected":false}"#,
         )
         .expect("legacy peer view");
         assert_eq!(legacy.app_version, None);
+        assert_eq!(legacy.pinned_address, None);
         assert_eq!(legacy.rtt_ms, None);
         assert_eq!(legacy.rttvar_ms, None);
     }
@@ -1547,6 +1582,7 @@ mod tests {
                     peer_id: "01010101010101010101010101010101".to_owned(),
                     name: "desk".to_owned(),
                     address: Some("192.0.2.20:29381".to_owned()),
+                    pinned_address: None,
                     connected: true,
                     app_version: Some("0.4.0".to_owned()),
                     rtt_ms: Some(12),
@@ -2167,6 +2203,7 @@ mod tests {
                 peer_id: "02020202020202020202020202020202".to_owned(),
                 name: "laptop".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,

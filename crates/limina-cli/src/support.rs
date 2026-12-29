@@ -360,11 +360,7 @@ fn add_device_candidate(entries: &mut Vec<(String, String)>, id: &str, name: &st
     }
 }
 
-pub(crate) fn resolve_operate_target(status: &Status, target: &str) -> Result<String, String> {
-    let needle = target.trim();
-    if needle.is_empty() {
-        return Err("device target must not be empty".to_owned());
-    }
+fn device_entries(status: &Status) -> Vec<(String, String)> {
     let mut entries: Vec<(String, String)> = Vec::new();
     add_device_candidate(
         &mut entries,
@@ -384,13 +380,24 @@ pub(crate) fn resolve_operate_target(status: &Status, target: &str) -> Result<St
             add_device_candidate(&mut entries, &member.peer_id, &member.name);
         }
     }
+    entries
+}
+
+fn resolve_device_target(
+    status: &Status,
+    target: &str,
+    local_error: impl Fn(&str) -> String,
+) -> Result<String, String> {
+    let needle = target.trim();
+    if needle.is_empty() {
+        return Err("device target must not be empty".to_owned());
+    }
+    let entries = device_entries(status);
     let local_id = status.local_peer_id.trim().to_ascii_lowercase();
     let reject_local = |id: &str| -> Result<String, String> {
         if !local_id.is_empty() && id == local_id {
-            return Err(format!(
-                "cannot operate this device ({}); use --release or another device",
-                candidate_label(entries.iter().find(|(candidate, _)| candidate == id))
-            ));
+            let label = candidate_label(entries.iter().find(|(candidate, _)| candidate == id));
+            return Err(local_error(&label));
         }
         Ok(id.to_owned())
     };
@@ -429,6 +436,18 @@ pub(crate) fn resolve_operate_target(status: &Status, target: &str) -> Result<St
         "unknown device {target:?}; candidates: {}",
         device_candidates(&entries.iter().collect::<Vec<_>>())
     ))
+}
+
+pub(crate) fn resolve_operate_target(status: &Status, target: &str) -> Result<String, String> {
+    resolve_device_target(status, target, |label| {
+        format!("cannot operate this device ({label}); use --release or another device")
+    })
+}
+
+pub(crate) fn resolve_peer_target(status: &Status, target: &str) -> Result<String, String> {
+    resolve_device_target(status, target, |label| {
+        format!("cannot pin this device ({label}); choose another device")
+    })
 }
 
 fn candidate_label(entry: Option<&(String, String)>) -> String {
@@ -923,6 +942,7 @@ mod tests {
             peer_id: hex(&[byte; 16]),
             name: name.to_owned(),
             address: None,
+            pinned_address: None,
             connected: true,
             app_version: None,
             rtt_ms: None,

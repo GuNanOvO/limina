@@ -2142,6 +2142,7 @@ mod lifecycle_tests {
                 peer_id: hex(&peer.0),
                 name: "member".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,

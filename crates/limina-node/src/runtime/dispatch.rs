@@ -445,6 +445,11 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             reply,
         } => super::network::remove_member(runtime, network_id, peer_id, reply).await,
         Event::SetDeviceName { name, reply } => runtime.on_set_device_name(name, reply).await,
+        Event::SetPeerPinnedAddress {
+            peer_id,
+            address,
+            reply,
+        } => super::network::on_set_peer_pinned_address(runtime, peer_id, address, reply).await,
         Event::Away { reply } => runtime.on_away(reply).await,
         Event::ResumeNetwork { reply } => runtime.on_resume_network(reply).await,
         Event::SetTopology {

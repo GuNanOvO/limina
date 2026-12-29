@@ -3123,6 +3123,7 @@ mod tests {
             peer_id: "02".repeat(16),
             name: "Desk".to_owned(),
             address: None,
+            pinned_address: None,
             connected: true,
             app_version: None,
             rtt_ms: None,

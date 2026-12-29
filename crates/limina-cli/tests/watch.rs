@@ -20,6 +20,7 @@ fn peer(peer_id: &str, name: &str, connected: bool) -> PeerView {
         peer_id: peer_id.to_owned(),
         name: name.to_owned(),
         address: None,
+        pinned_address: None,
         connected,
         app_version: None,
         rtt_ms: None,

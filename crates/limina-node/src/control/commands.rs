@@ -234,6 +234,14 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
             })
             .await,
         ),
+        Command::SetPeerPinnedAddress { peer_id, address } => Outcome::Reply(
+            request(&context.events, |reply| Event::SetPeerPinnedAddress {
+                peer_id,
+                address,
+                reply,
+            })
+            .await,
+        ),
         Command::Away => {
             Outcome::Reply(request(&context.events, |reply| Event::Away { reply }).await)
         }

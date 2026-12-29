@@ -619,6 +619,7 @@ mod tests {
                 peer_id: "0123456789abcdef0123456789abcdef".to_owned(),
                 name: "secret-laptop".to_owned(),
                 address: Some("198.51.100.7:29381".to_owned()),
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,

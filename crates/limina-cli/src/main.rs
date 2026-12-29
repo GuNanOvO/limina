@@ -13,8 +13,8 @@ use limina_ipc::Command;
 
 use cli::{Cli, CommandLine, FocusCommand, ToggleAction};
 use commands::{
-    clipboard, diag, discover, focus, network, pair, reset, settings, setup, status, topology,
-    watch,
+    clipboard, diag, discover, focus, network, pair, peer, reset, settings, setup, status,
+    topology, watch,
 };
 use support::{fail_for, resolve_socket, send_reply};
 
@@ -84,6 +84,7 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
         CommandLine::Peers { json } => status::peers_command(&socket, json),
         CommandLine::Topology { action } => topology::topology_command(&socket, action),
         CommandLine::Network { action } => network::network_command(&socket, action),
+        CommandLine::Peer { action } => peer::peer_command(&socket, action),
         CommandLine::Pair { action } => pair::pair_command(&socket, action).await,
         CommandLine::Focus { action, json } => {
             let json = json
