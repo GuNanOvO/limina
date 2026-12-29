@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use limina_discovery::mdns::{self, MAX_PACKET_BYTES, MDNS_ADDR_V4};
+use limina_discovery::mdns::{
+    self, MAX_PACKET_BYTES, MAX_RECV_BYTES, MDNS_ADDR_V4, ResponseLimiter, ResponseQueue,
+};
 use limina_discovery::{Announcement, InterfaceFilter};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -15,18 +17,24 @@ const PERIODIC_ADVERTISEMENT_TICKS: u64 = 10;
 pub(crate) struct QueryResponse {
     pub(crate) packet: Vec<u8>,
     pub(crate) target: SocketAddr,
+    pub(crate) legacy: bool,
 }
 
 pub(crate) async fn start_responders(shared: Arc<Mutex<Announcement>>, shutdown: Arc<AtomicBool>) {
-    spawn(shared.clone(), InterfaceFilter::from_env(), shutdown);
+    spawn(
+        shared.clone(),
+        InterfaceFilter::from_env(),
+        shutdown.clone(),
+    );
     match limina_discovery::bind(limina_discovery::DISCOVERY_PORT).await {
         Ok(socket) => {
+            let shutdown = shutdown.clone();
             tokio::spawn(async move {
-                if let Err(err) = limina_discovery::serve_dynamic(socket, shared).await {
+                if let Err(err) = mdns::serve_broadcast_dynamic(socket, shared, shutdown).await {
                     tracing::warn!(
                         target: "limina_node::runtime",
                         %err,
-                        "discovery responder stopped"
+                        "discovery responder failed"
                     );
                 }
             });
@@ -56,18 +64,21 @@ async fn serve(
     filter: InterfaceFilter,
     shutdown: Arc<AtomicBool>,
 ) {
-    let socket = match mdns::bind_v4(&filter).await {
-        Ok(socket) => socket,
+    let sockets = match mdns::bind_v4(&filter).await {
+        Ok(sockets) => sockets,
         Err(err) => {
             tracing::warn!(
                 target: "limina_node::runtime",
                 %err,
-                "mDNS discovery port unavailable"
+                "mDNS discovery disabled: no matching interface or bind failed"
             );
             return;
         }
     };
-    let mut buffer = vec![0u8; MAX_PACKET_BYTES];
+    let started = tokio::time::Instant::now();
+    let mut limiter = ResponseLimiter::new();
+    let mut queue = ResponseQueue::new();
+    let mut buffer = vec![0u8; MAX_RECV_BYTES];
     let mut check = tokio::time::interval(CHECK_INTERVAL);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_announced: Option<Announcement> = None;
@@ -76,13 +87,17 @@ async fn serve(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
+        let next_due = queue.next_due();
         tokio::select! {
-            received = socket.recv_from(&mut buffer) => {
-                let (len, source) = match received {
+            received = sockets.recv_from(&mut buffer) => {
+                let (len, source, interface) = match received {
                     Ok(received) => received,
                     Err(err) if is_transient_recv_error(&err) => continue,
                     Err(_) => break,
                 };
+                if len > MAX_PACKET_BYTES {
+                    continue;
+                }
                 let packet = buffer.get(..len).unwrap_or(&[]);
                 let Some(current) = snapshot(&shared) else {
                     continue;
@@ -91,11 +106,11 @@ async fn serve(
                 let Some(response) = response_for_query(packet, source, &current, &addresses) else {
                     continue;
                 };
-                tokio::time::sleep(mdns::response_jitter()).await;
-                if shutdown.load(Ordering::Acquire) {
-                    break;
+                if !limiter.allow(started.elapsed(), source.ip(), response.legacy) {
+                    continue;
                 }
-                let _ = socket.send_to(&response.packet, response.target).await;
+                let due = tokio::time::Instant::now() + mdns::response_jitter();
+                let _ = queue.push(response.packet, response.target, interface, due);
             }
             _ = check.tick() => {
                 ticks_since_announce = ticks_since_announce.saturating_add(1);
@@ -109,9 +124,17 @@ async fn serve(
                 let Ok(packet) = mdns::build_advertisement(&current, &addresses) else {
                     continue;
                 };
-                let _ = socket.send_to(&packet, MDNS_ADDR_V4).await;
+                let _ = sockets.send_multicast(&packet).await;
                 last_announced = Some(current);
                 ticks_since_announce = 0;
+            }
+            _ = mdns::wait_until_due(next_due) => {
+                let now = tokio::time::Instant::now();
+                while let Some(pending) = queue.pop_due(now) {
+                    let _ = sockets
+                        .send_to(pending.interface, &pending.packet, pending.target)
+                        .await;
+                }
             }
         }
     }
@@ -135,14 +158,12 @@ pub(crate) fn response_for_query(
         return None;
     }
     let payload = mdns::build_advertisement(announcement, addresses).ok()?;
-    let target = if mdns::query_requests_unicast(&message, source) {
-        source
-    } else {
-        MDNS_ADDR_V4
-    };
+    let legacy = mdns::query_requests_unicast(&message, source);
+    let target = if legacy { source } else { MDNS_ADDR_V4 };
     Some(QueryResponse {
         packet: payload,
         target,
+        legacy,
     })
 }
 
@@ -214,6 +235,7 @@ mod tests {
         let response = response_for_query(&query, source, &current, &test_addresses())
             .expect("matching response");
         assert_eq!(response.target, MDNS_ADDR_V4);
+        assert!(!response.legacy);
         let entries = txt_entries(&response.packet);
         assert!(entries.iter().any(|entry| entry == "name=Desk"));
         assert!(entries.iter().any(|entry| entry == "net=01234567"));
@@ -241,6 +263,7 @@ mod tests {
         let response = response_for_query(&query, legacy_source, &current, &test_addresses())
             .expect("legacy unicast response");
         assert_eq!(response.target, legacy_source);
+        assert!(response.legacy);
 
         let mut qu_message = mdns::decode_message(&query).expect("query decode");
         qu_message.questions[0].qclass |= 0x8000;
@@ -248,6 +271,7 @@ mod tests {
         let response = response_for_query(&qu_query, source, &current, &test_addresses())
             .expect("qu response");
         assert_eq!(response.target, source);
+        assert!(response.legacy);
     }
 
     #[test]

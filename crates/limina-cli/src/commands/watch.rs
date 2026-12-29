@@ -186,7 +186,7 @@ fn connected_peers(status: &Value) -> Vec<PeerState> {
 
 fn diff_snapshots(previous: &SnapshotState, current: &SnapshotState) -> Vec<WatchEvent> {
     let mut events = Vec::new();
-    if previous.focus.peer != current.focus.peer {
+    if previous.focus != current.focus {
         events.push(WatchEvent::FocusChanged {
             from: previous.focus.clone(),
             to: current.focus.clone(),
@@ -275,10 +275,18 @@ enum ReadOutcome {
     Failed(io::Error),
 }
 
+#[derive(Debug)]
 enum WatchFailure {
     Reply(Box<Reply>),
+    Retryable(String),
     Message(String),
     ClosedPipe,
+}
+
+impl WatchFailure {
+    fn is_retryable(&self) -> bool {
+        matches!(self, Self::Retryable(_))
+    }
 }
 
 pub(crate) fn watch_command(socket: &Path, json: bool, raw: bool, reconnect: bool) -> ExitCode {
@@ -287,7 +295,9 @@ pub(crate) fn watch_command(socket: &Path, json: bool, raw: bool, reconnect: boo
     match watch(socket, json, raw, reconnect, &mut out) {
         Ok(()) | Err(WatchFailure::ClosedPipe) => ExitCode::SUCCESS,
         Err(WatchFailure::Reply(reply)) => fail_reply_for(reply.as_ref(), json),
-        Err(WatchFailure::Message(message)) => fail_for(json, message),
+        Err(WatchFailure::Retryable(message) | WatchFailure::Message(message)) => {
+            fail_for(json, message)
+        }
     }
 }
 
@@ -319,10 +329,7 @@ fn watch(
                 client = reconnect_and_emit(socket, &mut backoff, json, raw, out, &mut previous)?;
             }
             ReadOutcome::Invalid(message) => {
-                if !reconnect {
-                    return Err(WatchFailure::Message(message));
-                }
-                client = reconnect_and_emit(socket, &mut backoff, json, raw, out, &mut previous)?;
+                return Err(WatchFailure::Message(message));
             }
             ReadOutcome::Failed(err) => {
                 if !reconnect {
@@ -345,15 +352,18 @@ fn reconnect_and_emit(
     out: &mut impl Write,
     previous: &mut Option<SnapshotState>,
 ) -> Result<BlockingControlClient, WatchFailure> {
-    let (client, snapshot) = reconnect_subscription(socket, backoff, json, out)?;
+    let (client, snapshot) = reconnect_subscription(socket, backoff, json, raw, out)?;
     emit_snapshot(out, &snapshot, previous, json, raw)?;
     Ok(client)
 }
 
+/// Reopen the status stream. Diff mode emits a `reconnected` event; raw mode
+/// stays snapshot-only so every output line remains a complete Status object.
 fn reconnect_subscription(
     socket: &Path,
     backoff: &mut Backoff,
     json: bool,
+    raw: bool,
     out: &mut impl Write,
 ) -> Result<(BlockingControlClient, Snapshot), WatchFailure> {
     let mut attempts: u32 = 0;
@@ -363,20 +373,23 @@ fn reconnect_subscription(
         match open_subscription(socket) {
             Ok((client, snapshot)) => {
                 backoff.reset();
-                write_event(out, &WatchEvent::Reconnected { attempts }, json)?;
+                if !raw {
+                    write_event(out, &WatchEvent::Reconnected { attempts }, json)?;
+                }
                 return Ok((client, snapshot));
             }
-            Err(_) => continue,
+            Err(error) if error.is_retryable() => continue,
+            Err(error) => return Err(error),
         }
     }
 }
 
 fn open_subscription(socket: &Path) -> Result<(BlockingControlClient, Snapshot), WatchFailure> {
     let mut client = BlockingControlClient::connect(socket)
-        .map_err(|err| WatchFailure::Message(control_connection_error(socket, &err)))?;
+        .map_err(|err| WatchFailure::Retryable(control_connection_error(socket, &err)))?;
     let hello = client
         .handshake(env!("CARGO_PKG_VERSION"))
-        .map_err(|err| WatchFailure::Message(control_connection_error(socket, &err)))?;
+        .map_err(|err| WatchFailure::Retryable(control_connection_error(socket, &err)))?;
     if !hello.ok {
         return Err(WatchFailure::Message(
             if hello.code == Some(ReplyCode::VersionMismatch) {
@@ -390,7 +403,7 @@ fn open_subscription(socket: &Path) -> Result<(BlockingControlClient, Snapshot),
         .map_err(|err| WatchFailure::Message(format!("cannot encode Limina command: {err}")))?;
     let response = client
         .request(&request)
-        .map_err(|err| WatchFailure::Message(control_connection_error(socket, &err)))?;
+        .map_err(|err| WatchFailure::Retryable(control_connection_error(socket, &err)))?;
     let trimmed = response.trim();
     let reply: Reply = serde_json::from_str(trimmed).map_err(|err| invalid_reply(socket, &err))?;
     if !reply.ok {
@@ -668,6 +681,19 @@ mod tests {
     }
 
     #[test]
+    fn focus_changed_tracks_mode_even_when_peer_is_unchanged() {
+        let before = base_snapshot();
+        let mut after = before.clone();
+        after.focus.mode = "Focus: away".to_owned();
+        let events = diff_snapshots(&before, &after);
+        assert_eq!(events.len(), 1);
+        let value = serde_json::to_value(&events[0]).expect("encode event");
+        assert_eq!(event_name(&value), "focus_changed");
+        assert_eq!(value["from"]["mode"], "Focus: self");
+        assert_eq!(value["to"]["mode"], "Focus: away");
+    }
+
+    #[test]
     fn snapshot_diff_ignores_unrelated_fields_and_handles_missing_fields() {
         let before = base_snapshot();
         let after = SnapshotState::from_status(&json!({
@@ -779,6 +805,167 @@ mod tests {
         assert_eq!(delays, vec![500, 1000, 2000, 4000, 5000, 5000, 5000]);
         backoff.reset();
         assert_eq!(backoff.next_delay(), Duration::from_millis(500));
+    }
+
+    #[cfg(unix)]
+    fn read_test_line(reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>) -> String {
+        use std::io::BufRead as _;
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).expect("read test line");
+        assert!(read > 0, "mock server closed before request");
+        line
+    }
+
+    #[cfg(unix)]
+    fn write_test_line(stream: &mut std::os::unix::net::UnixStream, line: &str) {
+        use std::io::Write as _;
+        stream
+            .write_all(line.as_bytes())
+            .expect("write test line bytes");
+        stream.write_all(b"\n").expect("write test newline");
+        stream.flush().expect("flush test line");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_version_mismatch_is_fatal_without_retry_loop() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("watch-version.sock");
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader =
+                std::io::BufReader::new(stream.try_clone().expect("clone mock stream"));
+            let hello = read_test_line(&mut reader);
+            let hello: Value = serde_json::from_str(hello.trim()).expect("hello json");
+            assert_eq!(hello["cmd"], "hello");
+            let reply = limina_ipc::version_mismatch_reply(Some(1));
+            write_test_line(
+                &mut stream,
+                &serde_json::to_string(&reply).expect("encode version reply"),
+            );
+        });
+        let path_for_worker = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut backoff = Backoff::new();
+            let mut out = Vec::new();
+            let result =
+                reconnect_subscription(&path_for_worker, &mut backoff, true, false, &mut out);
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("fatal version mismatch must not loop");
+        match result {
+            Err(WatchFailure::Message(message)) => {
+                assert!(message.to_lowercase().contains("version"), "{message}");
+            }
+            Err(WatchFailure::Reply(reply)) => {
+                panic!("unexpected reply error: {}", reply.message);
+            }
+            Err(WatchFailure::Retryable(message)) => {
+                panic!("version mismatch must not be retryable: {message}");
+            }
+            Err(WatchFailure::ClosedPipe) => panic!("unexpected closed pipe"),
+            Ok(_) => panic!("unexpected success"),
+        }
+        server.join().expect("mock server");
+        worker.join().expect("mock worker");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_reply_rejection_is_fatal_without_retry_loop() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("watch-reject.sock");
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader =
+                std::io::BufReader::new(stream.try_clone().expect("clone mock stream"));
+            let _hello = read_test_line(&mut reader);
+            write_test_line(
+                &mut stream,
+                &serde_json::to_string(&Reply::ok("hello", None)).expect("encode hello reply"),
+            );
+            let subscribe = read_test_line(&mut reader);
+            let subscribe: Value = serde_json::from_str(subscribe.trim()).expect("subscribe json");
+            assert_eq!(subscribe["cmd"], "status_subscribe");
+            let rejection = Reply::error("status subscribe rejected");
+            write_test_line(
+                &mut stream,
+                &serde_json::to_string(&rejection).expect("encode rejection"),
+            );
+        });
+        let path_for_worker = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut backoff = Backoff::new();
+            let mut out = Vec::new();
+            let result =
+                reconnect_subscription(&path_for_worker, &mut backoff, true, false, &mut out);
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("rejected subscription must not loop");
+        match result {
+            Err(WatchFailure::Reply(reply)) => {
+                assert!(!reply.ok);
+                assert!(reply.message.contains("rejected"));
+            }
+            Err(WatchFailure::Message(message)) => {
+                panic!("expected reply rejection, got message: {message}");
+            }
+            Err(WatchFailure::Retryable(message)) => {
+                panic!("reply rejection must not be retryable: {message}");
+            }
+            Err(WatchFailure::ClosedPipe) => panic!("unexpected closed pipe"),
+            Ok(_) => panic!("unexpected success"),
+        }
+        server.join().expect("mock server");
+        worker.join().expect("mock worker");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconnect_raw_mode_omits_reconnected_envelope() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("watch-raw.sock");
+        let listener = UnixListener::bind(&path).expect("bind mock socket");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader =
+                std::io::BufReader::new(stream.try_clone().expect("clone mock stream"));
+            let _hello = read_test_line(&mut reader);
+            write_test_line(
+                &mut stream,
+                &serde_json::to_string(&Reply::ok("hello", None)).expect("encode hello reply"),
+            );
+            let _subscribe = read_test_line(&mut reader);
+            let reply = Reply::ok("status subscribed", Some(limina_ipc::Status::default()));
+            write_test_line(
+                &mut stream,
+                &serde_json::to_string(&reply).expect("encode subscribe reply"),
+            );
+        });
+        let mut out = Vec::new();
+        let mut backoff = Backoff::new();
+        let mut previous = None;
+        reconnect_and_emit(&path, &mut backoff, true, true, &mut out, &mut previous)
+            .expect("raw reconnect snapshot");
+        let text = String::from_utf8(out).expect("utf8 output");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(!text.contains("\"reconnected\""), "{text}");
+        let value: Value = serde_json::from_str(lines[0]).expect("raw status json");
+        assert!(value.is_object());
+        assert!(value.get("event").is_none());
+        server.join().expect("mock server");
     }
 
     #[test]

@@ -17,18 +17,23 @@
     clippy::allow_attributes_without_reason
 )]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use limina_proto::{PeerId, parse_peer_id_hex};
+use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use crate::{
-    Announcement, DEFAULT_PAIR_PORT, Discovered, InterfaceFilter, PROTOCOL_VERSION, push_discovered,
+    Announcement, DEFAULT_PAIR_PORT, Discovered, InterfaceFilter, PROTOCOL_VERSION, QUERY,
+    push_discovered,
 };
 
 /// Standard multicast DNS port.
@@ -45,6 +50,10 @@ pub const MDNS_ADDR_V6: SocketAddr = SocketAddr::new(IpAddr::V6(MDNS_IPV6), MDNS
 pub const SERVICE_TYPE: &str = "_limina._udp.local.";
 /// Maximum accepted or emitted mDNS datagram, in bytes.
 pub const MAX_PACKET_BYTES: usize = 1500;
+/// Receive buffer size used to detect datagrams larger than the packet limit.
+pub const MAX_RECV_BYTES: usize = MAX_PACKET_BYTES + 1;
+/// Maximum queued delayed responses.
+pub const MAX_PENDING_RESPONSES: usize = 8;
 /// Hard upper bound on followed DNS compression pointer hops.
 pub const MAX_COMPRESSION_HOPS: usize = 16;
 /// Minimum randomized response delay.
@@ -64,6 +73,13 @@ const MAX_DEVICE_NAME_BYTES: usize = 128;
 const MAX_QUESTIONS: usize = 32;
 const MAX_RECORDS: usize = 128;
 const QUERY_INTERVAL: Duration = Duration::from_millis(500);
+const RESPONSE_RATE_WINDOW: Duration = Duration::from_secs(1);
+const MAX_RESPONSES_GLOBAL: u32 = 32;
+const MAX_LEGACY_GLOBAL: u32 = 4;
+const MAX_RESPONSES_PER_SOURCE: u32 = 4;
+const MAX_LEGACY_PER_SOURCE: u32 = 1;
+const MAX_TRACKED_SOURCES: usize = 256;
+const BROADCAST_SHUTDOWN_POLL: Duration = Duration::from_millis(250);
 
 /// Structured codec or validation error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -612,42 +628,164 @@ pub fn local_addresses(filter: &InterfaceFilter) -> Vec<IpAddr> {
     addresses
 }
 
-/// Bind the IPv4 multicast DNS socket with shared-bind semantics and join
-/// `224.0.0.251` on interfaces allowed by `filter`.
-pub async fn bind_v4(filter: &InterfaceFilter) -> std::io::Result<UdpSocket> {
-    let socket = bind_shared(
+/// Select the IPv4 interfaces allowed by `filter` for multicast DNS.
+pub fn select_ipv4_interfaces(
+    interfaces: &[crate::InterfaceAddress],
+    filter: &InterfaceFilter,
+) -> Vec<Ipv4Addr> {
+    let mut selected: Vec<Ipv4Addr> = interfaces
+        .iter()
+        .filter(|interface| {
+            !interface.address.is_unspecified() && filter.allows_any(interface.names())
+        })
+        .map(|interface| interface.address)
+        .collect();
+    selected.sort();
+    selected.dedup();
+    selected
+}
+
+#[derive(Debug)]
+struct MdnsV4Interface {
+    interface: Ipv4Addr,
+    socket: UdpSocket,
+}
+
+/// One multicast DNS socket per selected IPv4 interface, each configured with
+/// its own outgoing multicast interface and joined to `224.0.0.251:5353`.
+#[derive(Debug)]
+pub struct MdnsV4Sockets {
+    interfaces: Vec<MdnsV4Interface>,
+}
+
+impl MdnsV4Sockets {
+    pub fn interfaces(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
+        self.interfaces.iter().map(|entry| entry.interface)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.interfaces.is_empty()
+    }
+
+    pub async fn recv_from(
+        &self,
+        buffer: &mut [u8],
+    ) -> std::io::Result<(usize, SocketAddr, Ipv4Addr)> {
+        poll_fn(|cx| {
+            for entry in &self.interfaces {
+                let mut read = ReadBuf::new(buffer);
+                match entry.socket.poll_recv_from(cx, &mut read) {
+                    Poll::Ready(Ok(source)) => {
+                        return Poll::Ready(Ok((read.filled().len(), source, entry.interface)));
+                    }
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => {}
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    pub async fn send_multicast(&self, packet: &[u8]) -> std::io::Result<()> {
+        if self.interfaces.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no mDNS interfaces selected",
+            ));
+        }
+        let mut sent = 0usize;
+        let mut last_error = None;
+        for entry in &self.interfaces {
+            match entry.socket.send_to(packet, MDNS_ADDR_V4).await {
+                Ok(_) => sent += 1,
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if sent > 0 {
+            Ok(())
+        } else if let Some(error) = last_error {
+            Err(error)
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no mDNS interfaces selected",
+            ))
+        }
+    }
+
+    pub async fn send_to(
+        &self,
+        interface: Ipv4Addr,
+        packet: &[u8],
+        target: SocketAddr,
+    ) -> std::io::Result<()> {
+        let Some(entry) = self
+            .interfaces
+            .iter()
+            .find(|entry| entry.interface == interface)
+        else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "mDNS interface is not selected",
+            ));
+        };
+        entry.socket.send_to(packet, target).await.map(|_| ())
+    }
+}
+
+/// Bind one shared multicast DNS socket per IPv4 interface selected by `filter`.
+/// Returns an error when no interfaces match; it never falls back to the
+/// default multicast route because that route can be an excluded/VPN interface.
+pub async fn bind_v4(filter: &InterfaceFilter) -> std::io::Result<MdnsV4Sockets> {
+    bind_selected_v4(&select_ipv4_interfaces(
+        &crate::interface_addresses(),
+        filter,
+    ))
+}
+
+fn bind_selected_v4(selected: &[Ipv4Addr]) -> std::io::Result<MdnsV4Sockets> {
+    if selected.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no IPv4 interfaces matched the mDNS discovery filter",
+        ));
+    }
+    let mut interfaces = Vec::with_capacity(selected.len());
+    for address in selected {
+        let socket = bind_interface_v4(*address).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("mDNS bind failed on {address}: {error}"),
+            )
+        })?;
+        interfaces.push(MdnsV4Interface {
+            interface: *address,
+            socket,
+        });
+    }
+    Ok(MdnsV4Sockets { interfaces })
+}
+
+fn bind_interface_v4(interface: Ipv4Addr) -> std::io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(
         socket2::Domain::IPV4,
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, MDNS_PORT)),
-        false,
-    )
-    .await?;
-    let interfaces = crate::interface_addresses();
-    let mut joined = 0usize;
-    let mut last_error = None;
-    for interface in &interfaces {
-        if !filter.allows_any(interface.names()) {
-            continue;
-        }
-        match socket.join_multicast_v4(MDNS_IPV4, interface.address) {
-            Ok(()) => joined += 1,
-            Err(error) => last_error = Some(error),
-        }
-    }
-    if joined == 0 && !filter.is_explicit() {
-        match socket.join_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED) {
-            Ok(()) => joined += 1,
-            Err(error) => last_error = Some(error),
-        }
-    }
-    if joined == 0
-        && let Some(error) = last_error
-    {
-        return Err(error);
-    }
-    Ok(socket)
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.set_multicast_loop_v4(true)?;
+    socket.set_multicast_if_v4(&interface)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, MDNS_PORT)).into())?;
+    socket.join_multicast_v4(&MDNS_IPV4, &interface)?;
+    UdpSocket::from_std(socket.into())
 }
 
 /// Bind the optional IPv6 multicast DNS socket with shared-bind semantics.
+/// IPv6 support is bind/join-only; query and advertisement helpers stay IPv4.
 pub async fn bind_v6(filter: &InterfaceFilter) -> std::io::Result<UdpSocket> {
     let socket = bind_shared(
         socket2::Domain::IPV6,
@@ -714,88 +852,108 @@ async fn bind_shared(
     UdpSocket::from_std(socket.into())
 }
 
-/// Send one PTR query to the IPv4 multicast group.
-pub async fn send_query(socket: &UdpSocket) -> std::io::Result<()> {
+/// Send one PTR query to every selected IPv4 interface's multicast group.
+pub async fn send_query(sockets: &MdnsV4Sockets) -> std::io::Result<()> {
     let packet = build_query().map_err(invalid_data)?;
-    socket.send_to(&packet, MDNS_ADDR_V4).await.map(|_| ())
+    sockets.send_multicast(&packet).await
 }
 
-/// Send one advertisement to the IPv4 multicast group.
+/// Send one advertisement to every selected IPv4 interface's multicast group.
 pub async fn send_advertisement(
-    socket: &UdpSocket,
+    sockets: &MdnsV4Sockets,
     announcement: &Announcement,
     addresses: &[IpAddr],
 ) -> std::io::Result<()> {
     let packet = build_advertisement(announcement, addresses).map_err(invalid_data)?;
-    socket.send_to(&packet, MDNS_ADDR_V4).await.map(|_| ())
+    sockets.send_multicast(&packet).await
 }
 
 /// Send one advertisement using addresses allowed by `filter`.
 pub async fn announce(
-    socket: &UdpSocket,
+    sockets: &MdnsV4Sockets,
     announcement: &Announcement,
     filter: &InterfaceFilter,
 ) -> std::io::Result<()> {
     let addresses = local_addresses(filter);
-    send_advertisement(socket, announcement, &addresses).await
+    send_advertisement(sockets, announcement, &addresses).await
 }
 
 /// Reply to matching multicast DNS queries using the latest announcement
 /// snapshot, with randomized `20..=120ms` response jitter.
 pub async fn serve_dynamic(
-    socket: UdpSocket,
+    sockets: MdnsV4Sockets,
     announcement: Arc<Mutex<Announcement>>,
     filter: InterfaceFilter,
 ) -> std::io::Result<()> {
-    let mut buffer = vec![0u8; MAX_PACKET_BYTES];
+    let started = Instant::now();
+    let mut limiter = ResponseLimiter::new();
+    let mut queue = ResponseQueue::new();
+    let mut buffer = vec![0u8; MAX_RECV_BYTES];
     loop {
-        let (len, source) = match socket.recv_from(&mut buffer).await {
-            Ok(received) => received,
-            Err(error) if crate::is_transient_recv_error(&error) => continue,
-            Err(error) => return Err(error),
-        };
-        let Ok(message) = decode_message(buffer.get(..len).unwrap_or(&[])) else {
-            continue;
-        };
-        if !is_query_message(&message) {
-            continue;
+        let next_due = queue.next_due();
+        tokio::select! {
+            received = sockets.recv_from(&mut buffer) => {
+                let (len, source, interface) = match received {
+                    Ok(received) => received,
+                    Err(error) if crate::is_transient_recv_error(&error) => continue,
+                    Err(error) => return Err(error),
+                };
+                if len > MAX_PACKET_BYTES {
+                    continue;
+                }
+                let Ok(message) = decode_message(buffer.get(..len).unwrap_or(&[])) else {
+                    continue;
+                };
+                if !is_query_message(&message) {
+                    continue;
+                }
+                let current = announcement
+                    .lock()
+                    .ok()
+                    .and_then(|current| current.valid().then(|| current.clone()));
+                let Some(current) = current else {
+                    continue;
+                };
+                if !query_matches_service(&message, &current) {
+                    continue;
+                }
+                let legacy = query_requests_unicast(&message, source);
+                if !limiter.allow(started.elapsed(), source.ip(), legacy) {
+                    continue;
+                }
+                let addresses = local_addresses(&filter);
+                let Ok(packet) = build_advertisement(&current, &addresses) else {
+                    continue;
+                };
+                let target = if legacy { source } else { MDNS_ADDR_V4 };
+                let due = Instant::now() + response_jitter();
+                let _ = queue.push(packet, target, interface, due);
+            }
+            _ = wait_until_due(next_due) => {
+                let now = Instant::now();
+                while let Some(pending) = queue.pop_due(now) {
+                    let _ = sockets
+                        .send_to(pending.interface, &pending.packet, pending.target)
+                        .await;
+                }
+            }
         }
-        let current = announcement
-            .lock()
-            .ok()
-            .and_then(|current| current.valid().then(|| current.clone()));
-        let Some(current) = current else {
-            continue;
-        };
-        if !query_matches_service(&message, &current) {
-            continue;
-        }
-        let addresses = local_addresses(&filter);
-        let Ok(packet) = build_advertisement(&current, &addresses) else {
-            continue;
-        };
-        let target = if query_requests_unicast(&message, source) {
-            source
-        } else {
-            MDNS_ADDR_V4
-        };
-        tokio::time::sleep(response_jitter()).await;
-        let _ = socket.send_to(&packet, target).await;
     }
 }
 
-/// Query the LAN and collect untrusted candidates until `timeout` elapses.
+/// Query each selected interface and collect untrusted candidates until
+/// `timeout` elapses.
 pub async fn discover(
     timeout: Duration,
     filter: &InterfaceFilter,
 ) -> std::io::Result<Vec<Discovered>> {
-    let socket = bind_v4(filter).await?;
+    let sockets = bind_v4(filter).await?;
     let query = build_query().map_err(invalid_data)?;
-    let _ = socket.send_to(&query, MDNS_ADDR_V4).await;
+    sockets.send_multicast(&query).await?;
     let deadline = Instant::now() + timeout;
     let mut next_query = Instant::now() + QUERY_INTERVAL;
     let mut peers = Vec::new();
-    let mut buffer = vec![0u8; MAX_PACKET_BYTES];
+    let mut buffer = vec![0u8; MAX_RECV_BYTES];
     loop {
         let now = Instant::now();
         if now >= deadline {
@@ -804,12 +962,15 @@ pub async fn discover(
         let next = next_query.min(deadline);
         let wait = next.saturating_duration_since(now);
         tokio::select! {
-            received = socket.recv_from(&mut buffer) => {
-                let (len, source) = match received {
+            received = sockets.recv_from(&mut buffer) => {
+                let (len, source, _interface) = match received {
                     Ok(received) => received,
                     Err(error) if crate::is_transient_recv_error(&error) => continue,
                     Err(_) => break,
                 };
+                if len > MAX_PACKET_BYTES {
+                    continue;
+                }
                 let packet = buffer.get(..len).unwrap_or(&[]);
                 if let Ok(candidates) = parse_candidates(packet, source) {
                     let _ = merge_discovered(&mut peers, candidates);
@@ -819,12 +980,189 @@ pub async fn discover(
                 if Instant::now() >= deadline {
                     break;
                 }
-                let _ = socket.send_to(&query, MDNS_ADDR_V4).await;
+                let _ = sockets.send_multicast(&query).await;
                 next_query = Instant::now() + QUERY_INTERVAL;
             }
         }
     }
     Ok(peers)
+}
+
+#[derive(Debug, Default)]
+struct SourceResponseBudget {
+    total: u32,
+    legacy: u32,
+}
+
+/// Per-source and global response-rate limiter with a stricter bucket for
+/// legacy/unicast requests that can be abused as reflection traffic.
+#[derive(Debug)]
+pub struct ResponseLimiter {
+    window_start: Duration,
+    global: u32,
+    legacy_global: u32,
+    sources: HashMap<IpAddr, SourceResponseBudget>,
+}
+
+impl ResponseLimiter {
+    pub fn new() -> Self {
+        Self {
+            window_start: Duration::ZERO,
+            global: 0,
+            legacy_global: 0,
+            sources: HashMap::new(),
+        }
+    }
+
+    pub fn allow(&mut self, now: Duration, source: IpAddr, legacy: bool) -> bool {
+        if now.saturating_sub(self.window_start) >= RESPONSE_RATE_WINDOW {
+            self.window_start = now;
+            self.global = 0;
+            self.legacy_global = 0;
+            self.sources.clear();
+        }
+        if self.global >= MAX_RESPONSES_GLOBAL {
+            return false;
+        }
+        if legacy && self.legacy_global >= MAX_LEGACY_GLOBAL {
+            return false;
+        }
+        if !self.sources.contains_key(&source) && self.sources.len() >= MAX_TRACKED_SOURCES {
+            return false;
+        }
+        let budget = self.sources.entry(source).or_default();
+        if budget.total >= MAX_RESPONSES_PER_SOURCE
+            || (legacy && budget.legacy >= MAX_LEGACY_PER_SOURCE)
+        {
+            return false;
+        }
+        self.global = self.global.saturating_add(1);
+        budget.total = budget.total.saturating_add(1);
+        if legacy {
+            self.legacy_global = self.legacy_global.saturating_add(1);
+            budget.legacy = budget.legacy.saturating_add(1);
+        }
+        true
+    }
+}
+
+impl Default for ResponseLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingResponse {
+    pub packet: Vec<u8>,
+    pub target: SocketAddr,
+    pub interface: Ipv4Addr,
+    pub due: Instant,
+}
+
+/// Bounded delayed-response queue. Duplicate destinations on the same
+/// interface are coalesced and overflow is dropped rather than blocking.
+#[derive(Debug, Default)]
+pub struct ResponseQueue {
+    pending: VecDeque<PendingResponse>,
+}
+
+impl ResponseQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub fn push(
+        &mut self,
+        packet: Vec<u8>,
+        target: SocketAddr,
+        interface: Ipv4Addr,
+        due: Instant,
+    ) -> bool {
+        if self.pending.len() >= MAX_PENDING_RESPONSES {
+            return false;
+        }
+        if self
+            .pending
+            .iter()
+            .any(|entry| entry.target == target && entry.interface == interface)
+        {
+            return false;
+        }
+        self.pending.push_back(PendingResponse {
+            packet,
+            target,
+            interface,
+            due,
+        });
+        true
+    }
+
+    pub fn next_due(&self) -> Option<Instant> {
+        self.pending.iter().map(|entry| entry.due).min()
+    }
+
+    pub fn pop_due(&mut self, now: Instant) -> Option<PendingResponse> {
+        let index = self.pending.iter().position(|entry| entry.due <= now)?;
+        self.pending.remove(index)
+    }
+}
+
+/// Wait for an optional response deadline; `None` waits forever.
+pub async fn wait_until_due(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Shutdown-aware responder for the existing UDP `29383` broadcast discovery
+/// protocol.
+pub async fn serve_broadcast_dynamic(
+    socket: UdpSocket,
+    announcement: Arc<Mutex<Announcement>>,
+    shutdown: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let mut buffer = vec![0u8; MAX_RECV_BYTES];
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        tokio::select! {
+            received = socket.recv_from(&mut buffer) => {
+                let (len, source) = match received {
+                    Ok(received) => received,
+                    Err(error) if crate::is_transient_recv_error(&error) => continue,
+                    Err(error) => return Err(error),
+                };
+                if len > MAX_PACKET_BYTES {
+                    continue;
+                }
+                let packet = buffer.get(..len).unwrap_or(&[]);
+                if packet != QUERY {
+                    continue;
+                }
+                let current = announcement
+                    .lock()
+                    .ok()
+                    .and_then(|acknowledgement| acknowledgement.valid().then(|| acknowledgement.clone()));
+                if let Some(current) = current
+                    && let Ok(payload) = serde_json::to_vec(&current)
+                {
+                    let _ = socket.send_to(&payload, source).await;
+                }
+            }
+            _ = tokio::time::sleep(BROADCAST_SHUTDOWN_POLL) => {}
+        }
+    }
 }
 
 fn invalid_data(error: MdnsError) -> std::io::Error {
@@ -1755,6 +2093,195 @@ mod tests {
         let candidates = parse_candidates(&packet, source).expect("candidates");
         assert_eq!(merge_discovered(&mut peers, candidates), 1);
         assert_eq!(peers.len(), 3);
+    }
+
+    fn test_interface(name: &str, octets: [u8; 4]) -> crate::InterfaceAddress {
+        crate::InterfaceAddress {
+            name: name.to_owned(),
+            aliases: Vec::new(),
+            address: Ipv4Addr::from(octets),
+            prefix_len: 24,
+            broadcast: None,
+        }
+    }
+
+    #[test]
+    fn interface_selection_respects_filter_and_composes_multi_interface() {
+        let interfaces = vec![
+            test_interface("eth0", [192, 0, 2, 10]),
+            test_interface("eth1", [198, 51, 100, 20]),
+            test_interface("wg0", [203, 0, 113, 5]),
+            test_interface("docker0", [192, 0, 2, 20]),
+            test_interface("eth1", [198, 51, 100, 20]),
+        ];
+        assert_eq!(
+            select_ipv4_interfaces(&interfaces, &InterfaceFilter::default()),
+            vec![
+                Ipv4Addr::new(192, 0, 2, 10),
+                Ipv4Addr::new(198, 51, 100, 20)
+            ]
+        );
+        let explicit_empty = InterfaceFilter {
+            include: Vec::new(),
+            exclude: vec!["eth*".to_owned()],
+        };
+        assert!(select_ipv4_interfaces(&interfaces, &explicit_empty).is_empty());
+        let explicit_exclude = InterfaceFilter {
+            include: Vec::new(),
+            exclude: vec!["eth0".to_owned()],
+        };
+        assert_eq!(
+            select_ipv4_interfaces(&interfaces, &explicit_exclude),
+            vec![Ipv4Addr::new(198, 51, 100, 20)]
+        );
+        let explicit_include = InterfaceFilter {
+            include: vec!["wg0".to_owned()],
+            exclude: Vec::new(),
+        };
+        assert_eq!(
+            select_ipv4_interfaces(&interfaces, &explicit_include),
+            vec![
+                Ipv4Addr::new(192, 0, 2, 10),
+                Ipv4Addr::new(198, 51, 100, 20),
+                Ipv4Addr::new(203, 0, 113, 5)
+            ]
+        );
+        let error = bind_selected_v4(&[]).expect_err("empty selection must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn response_limiter_bounds_legacy_and_global_amplification() {
+        let source = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let mut limiter = ResponseLimiter::new();
+        assert!(limiter.allow(Duration::ZERO, source, true));
+        assert!(!limiter.allow(Duration::ZERO, source, true));
+        for _ in 0..3 {
+            assert!(limiter.allow(Duration::ZERO, source, false));
+        }
+        assert!(!limiter.allow(Duration::ZERO, source, false));
+        assert!(limiter.allow(Duration::from_secs(1), source, true));
+
+        let mut legacy = ResponseLimiter::new();
+        for octet in 1..=4u8 {
+            let peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, octet));
+            assert!(legacy.allow(Duration::ZERO, peer, true));
+        }
+        assert!(!legacy.allow(
+            Duration::ZERO,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
+            true
+        ));
+
+        let mut global = ResponseLimiter::new();
+        for octet in 1..=32u8 {
+            let peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, octet));
+            assert!(global.allow(Duration::ZERO, peer, false));
+        }
+        assert!(!global.allow(
+            Duration::ZERO,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 33)),
+            false
+        ));
+    }
+
+    #[test]
+    fn response_queue_is_bounded_deduplicated_and_deadline_ordered() {
+        let now = Instant::now();
+        let interface = Ipv4Addr::new(192, 0, 2, 10);
+        let target = SocketAddr::from(([192, 0, 2, 20], MDNS_PORT));
+        let mut queue = ResponseQueue::new();
+        assert!(queue.push(vec![1], target, interface, now + Duration::from_millis(20)));
+        assert!(!queue.push(vec![2], target, interface, now + Duration::from_millis(30)));
+        for index in 0..(MAX_PENDING_RESPONSES - 1) {
+            let octet = u8::try_from(index).expect("octet");
+            let other = SocketAddr::from(([192, 0, 2, 30 + octet], MDNS_PORT));
+            assert!(queue.push(vec![3], other, interface, now + Duration::from_millis(40)));
+        }
+        assert_eq!(queue.len(), MAX_PENDING_RESPONSES);
+        assert!(!queue.push(
+            vec![4],
+            SocketAddr::from(([198, 51, 100, 1], MDNS_PORT)),
+            interface,
+            now
+        ));
+        assert_eq!(queue.next_due(), Some(now + Duration::from_millis(20)));
+        assert!(queue.pop_due(now).is_none());
+        let popped = queue
+            .pop_due(now + Duration::from_millis(25))
+            .expect("first due response");
+        assert_eq!(popped.target, target);
+        assert_eq!(popped.interface, interface);
+    }
+
+    #[test]
+    fn query_matching_accepts_service_instance_and_target_only() {
+        let announcement = active_announcement();
+        for name in [
+            SERVICE_TYPE.to_owned(),
+            format!("{SHORT_PEER}.{SERVICE_TYPE}"),
+            format!("{SHORT_PEER}.local."),
+        ] {
+            let query = DnsMessage {
+                id: 0,
+                flags: 0,
+                questions: vec![DnsQuestion {
+                    name,
+                    qtype: RecordType::Ptr,
+                    qclass: DNS_CLASS_IN,
+                }],
+                answers: Vec::new(),
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+            };
+            assert!(query_matches_service(&query, &announcement));
+        }
+        let unrelated = DnsMessage {
+            id: 0,
+            flags: 0,
+            questions: vec![DnsQuestion {
+                name: "_other._tcp.local.".to_owned(),
+                qtype: RecordType::Ptr,
+                qclass: DNS_CLASS_IN,
+            }],
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        };
+        assert!(!query_matches_service(&unrelated, &announcement));
+    }
+
+    #[tokio::test]
+    async fn broadcast_responder_replies_and_honors_shutdown() {
+        let responder = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind responder");
+        let responder_addr = responder.local_addr().expect("responder address");
+        let shared = Arc::new(Mutex::new(active_announcement()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(serve_broadcast_dynamic(responder, shared, shutdown.clone()));
+        let client = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind client");
+        client
+            .send_to(QUERY, responder_addr)
+            .await
+            .expect("send query");
+        let mut buffer = [0u8; 1024];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buffer))
+            .await
+            .expect("reply timeout")
+            .expect("receive reply");
+        let announcement: Announcement =
+            serde_json::from_slice(buffer.get(..len).expect("reply slice"))
+                .expect("decode announcement");
+        assert_eq!(announcement.peer_id, PEER);
+        shutdown.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("shutdown timeout")
+            .expect("join responder")
+            .expect("responder result");
     }
 
     #[test]

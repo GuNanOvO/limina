@@ -326,6 +326,31 @@ pub(super) fn paint_eye_controls(
     toggled
 }
 
+fn edge_touches_hidden_output(
+    nodes: &[limina_proto::TopologyNode],
+    edge: &limina_proto::TopologyEdge,
+) -> bool {
+    nodes.iter().any(|node| {
+        (node.peer == edge.from && node.hidden_outputs.contains(&edge.from_output))
+            || (node.peer == edge.to && node.hidden_outputs.contains(&edge.to_output))
+    })
+}
+
+fn visible_edge_tuples(
+    nodes: &[limina_proto::TopologyNode],
+    edges: &[limina_proto::TopologyEdge],
+) -> Vec<(
+    limina_proto::PeerId,
+    limina_proto::Side,
+    limina_proto::PeerId,
+)> {
+    edges
+        .iter()
+        .filter(|edge| !edge_touches_hidden_output(nodes, edge))
+        .map(|edge| (edge.from, edge.side, edge.to))
+        .collect()
+}
+
 pub(super) fn seam_edges(
     topology: &limina_layout::Topology,
     nodes: &[limina_proto::TopologyNode],
@@ -351,28 +376,14 @@ pub(super) fn seam_edges(
             }
         }
         match preview.sync_edges_from_positions(limina_proto::PeerId(drag.peer), sizes) {
-            Ok(Some(announce)) => announce
-                .edges
-                .iter()
-                .map(|edge| (edge.from, edge.side, edge.to))
-                .collect(),
-            Ok(None) => preview
-                .edges()
-                .iter()
-                .map(|edge| (edge.from, edge.side, edge.to))
-                .collect(),
+            Ok(Some(announce)) => visible_edge_tuples(nodes, &announce.edges),
+            Ok(None) => visible_edge_tuples(nodes, preview.edges()),
             Err(_) => Vec::new(),
         }
+    } else if let Some(pending) = pending {
+        pending.edges.clone()
     } else {
-        pending
-            .map(|pending| pending.edges.clone())
-            .unwrap_or_else(|| {
-                topology
-                    .edges()
-                    .iter()
-                    .map(|edge| (edge.from, edge.side, edge.to))
-                    .collect()
-            })
+        visible_edge_tuples(nodes, topology.edges())
     }
 }
 
@@ -758,6 +769,37 @@ mod tests {
                 (remote, limina_proto::Side::Left, local),
             ]
         );
+    }
+
+    #[test]
+    fn seam_edges_hides_edges_touching_hidden_outputs() {
+        let local = peer(1);
+        let remote = peer(2);
+        let mut topology = topology_with(&[local, remote]);
+        topology
+            .set_position(local, local, 0, 0)
+            .expect("local position");
+        topology
+            .set_position(local, remote, 100, 0)
+            .expect("remote position");
+        topology
+            .set_edge(local, local, limina_proto::Side::Right, remote)
+            .expect("edge");
+        let positions = BTreeMap::from([
+            (local.0, egui::pos2(0.0, 0.0)),
+            (remote.0, egui::pos2(100.0, 0.0)),
+        ]);
+        let sizes = [(local, 100, 100), (remote, 100, 100)];
+        let nodes = topology.nodes().to_vec();
+        assert_eq!(
+            seam_edges(&topology, &nodes, &positions, None, None, &sizes).len(),
+            2
+        );
+        topology
+            .set_hidden_outputs(local, local, &[0])
+            .expect("hide output");
+        let nodes = topology.nodes().to_vec();
+        assert!(seam_edges(&topology, &nodes, &positions, None, None, &sizes).is_empty());
     }
 
     #[test]

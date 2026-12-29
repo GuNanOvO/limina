@@ -347,6 +347,18 @@ impl Topology {
         local: PeerId,
         sizes: &[(PeerId, i32, i32)],
     ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.sync_edges_from_positions_with_outputs(local, sizes, &[])
+    }
+
+    /// Position-based edge sync with known per-peer outputs. A node is skipped
+    /// only when every known output is hidden; when no outputs are supplied,
+    /// the legacy fallback output `0` is treated as the only known output.
+    pub fn sync_edges_from_positions_with_outputs(
+        &mut self,
+        local: PeerId,
+        sizes: &[(PeerId, i32, i32)],
+        outputs_by_peer: &[(PeerId, Vec<OutputAnnounce>)],
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
         self.ensure_revision_room()?;
         if self
             .announce
@@ -364,12 +376,12 @@ impl Topology {
             .announce
             .nodes
             .iter()
-            .filter(|node| !node.hidden_outputs.contains(&0))
+            .filter(|node| node_has_visible_known_output(node, outputs_by_peer))
             .map(|node| node.peer)
             .collect();
         let mut rectangles: HashMap<PeerId, (i32, i32, i32, i32)> = HashMap::new();
         for node in &self.announce.nodes {
-            if node.hidden_outputs.contains(&0) {
+            if !node_has_visible_known_output(node, outputs_by_peer) {
                 continue;
             }
             let (width, height) = sizes
@@ -1530,10 +1542,22 @@ fn node_has_visible_output(
     node: &TopologyNode,
     outputs_by_peer: &std::collections::HashMap<PeerId, Vec<OutputAnnounce>>,
 ) -> bool {
-    match outputs_by_peer
-        .get(&node.peer)
-        .filter(|outputs| !outputs.is_empty())
-    {
+    node_has_visible_output_list(node, outputs_by_peer.get(&node.peer).map(Vec::as_slice))
+}
+
+fn node_has_visible_known_output(
+    node: &TopologyNode,
+    outputs_by_peer: &[(PeerId, Vec<OutputAnnounce>)],
+) -> bool {
+    let outputs = outputs_by_peer
+        .iter()
+        .find(|(peer, _)| *peer == node.peer)
+        .map(|(_, outputs)| outputs.as_slice());
+    node_has_visible_output_list(node, outputs)
+}
+
+fn node_has_visible_output_list(node: &TopologyNode, outputs: Option<&[OutputAnnounce]>) -> bool {
+    match outputs.filter(|outputs| !outputs.is_empty()) {
         Some(outputs) => outputs
             .iter()
             .any(|output| !node.hidden_outputs.contains(&output.id)),
@@ -2279,6 +2303,28 @@ mod tests {
             .expect("position sync")
             .expect("edges rebuilt");
         assert_eq!(topology.edges().len(), 2);
+    }
+
+    #[test]
+    fn dragging_keeps_multi_output_node_with_visible_output_after_hiding_primary() {
+        let (mut topology, a, b, _) = hidden_pair();
+        let sizes = [(a, 1920, 1080), (b, 1920, 1080)];
+        topology
+            .set_hidden_outputs(a, a, &[0])
+            .expect("hide output")
+            .expect("changed");
+        let outputs = vec![
+            (
+                a,
+                vec![fixture_output(a, 0, 0, 0), fixture_output(a, 1, 1920, 0)],
+            ),
+            (b, vec![fixture_output(b, 0, 0, 0)]),
+        ];
+        let synced = topology
+            .sync_edges_from_positions_with_outputs(a, &sizes, &outputs)
+            .expect("position sync")
+            .expect("visible output keeps node active");
+        assert_eq!(synced.edges.len(), 2);
     }
 
     #[test]
