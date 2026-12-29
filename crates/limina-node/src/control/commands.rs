@@ -55,6 +55,7 @@ pub(super) enum Outcome {
     DirectFileReceiveSubscription {
         reply: Reply,
         events: tokio::sync::broadcast::Receiver<DirectFileReceiveEvent>,
+        replay: Vec<DirectFileReceiveEvent>,
     },
     /// Hand the connection to the authoritative status subscription stream.
     StatusSubscription,
@@ -433,10 +434,14 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
                 Outcome::Reply(reply)
             }
         }
-        Command::DirectFileReceiveSubscribe => Outcome::DirectFileReceiveSubscription {
-            reply: Reply::ok("direct file receive subscribed", None),
-            events: context.direct.subscribe_receive(),
-        },
+        Command::DirectFileReceiveSubscribe => {
+            let (events, replay) = context.direct.subscribe_receive_with_replay();
+            Outcome::DirectFileReceiveSubscription {
+                reply: Reply::ok("direct file receive subscribed", None),
+                events,
+                replay,
+            }
+        }
         Command::RespondDirectFileOffer {
             offer_id,
             accepted,
@@ -926,10 +931,16 @@ mod tests {
 
         let test = control_context(false);
         let outcome = execute(Command::DirectFileReceiveSubscribe, &test.context).await;
-        let Outcome::DirectFileReceiveSubscription { reply, mut events } = outcome else {
+        let Outcome::DirectFileReceiveSubscription {
+            reply,
+            mut events,
+            replay,
+        } = outcome
+        else {
             panic!("expected direct receive subscription");
         };
         assert!(reply.ok, "{}", reply.message);
+        assert!(replay.is_empty());
         let peer = PeerId([0x66; 16]);
         let offer = DirectFileOffer {
             offer_id: [0x12; 16],
@@ -972,6 +983,57 @@ mod tests {
                 .pending_direct_offers
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn direct_file_receive_subscribe_replays_pending_and_accepted_offers() {
+        use limina_ipc::DirectFileReceiveEvent;
+        use limina_proto::{DirectFileOffer, FileOfferSummary, PeerId};
+
+        let test = control_context(false);
+        let peer = PeerId([0x68; 16]);
+        let pending_id = [0x13; 16];
+        let accepted_id = [0x14; 16];
+        for offer_id in [pending_id, accepted_id] {
+            test.context
+                .direct
+                .handle_offer(
+                    peer,
+                    DirectFileOffer {
+                        offer_id,
+                        origin: peer,
+                        file_summary: FileOfferSummary {
+                            entries: 1,
+                            total_bytes: 5,
+                            skipped_symlinks: 0,
+                            preview_names: vec!["a.bin".to_owned()],
+                        },
+                    },
+                    "desk".to_owned(),
+                    true,
+                    false,
+                )
+                .await;
+        }
+        test.context
+            .direct
+            .respond_offer(accepted_id, true, None, true)
+            .await
+            .expect("accept direct offer");
+        let outcome = execute(Command::DirectFileReceiveSubscribe, &test.context).await;
+        let Outcome::DirectFileReceiveSubscription { reply, replay, .. } = outcome else {
+            panic!("expected direct receive subscription");
+        };
+        assert!(reply.ok, "{}", reply.message);
+        assert_eq!(replay.len(), 2);
+        assert!(replay.iter().any(|event| matches!(
+            event,
+            DirectFileReceiveEvent::Offer { offer } if offer.offer_id == pending_id
+        )));
+        assert!(replay.iter().any(|event| matches!(
+            event,
+            DirectFileReceiveEvent::DownloadGranted { offer } if offer.offer_id == accepted_id
+        )));
     }
 
     #[tokio::test]

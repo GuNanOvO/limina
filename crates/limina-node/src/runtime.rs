@@ -13198,6 +13198,113 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn direct_file_offer_rejects_active_clipboard_offer_id() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.clipboard.enabled = true;
+        runtime.clipboard.mode = limina_proto::ClipboardMode::All;
+        runtime.clipboard.open_gate();
+        let offer_id = [0x7a; 16];
+        runtime
+            .clipboard
+            .on_local_announce(limina_proto::ClipboardAnnounce {
+                offer_id,
+                origin: runtime.local,
+                seq: 1,
+                content_hash: [9; 32],
+                total_bytes: 5,
+                kind_flags: limina_proto::CLIPBOARD_HAS_TEXT,
+                formats: vec![limina_proto::TEXT_PLAIN_MIME.to_owned()],
+                file_summary: None,
+            })
+            .await
+            .expect("clipboard announce");
+        let peer = PeerId([0x7b; 16]);
+        runtime.clipboard.direct.take_sent();
+        crate::direct_send::on_offer(
+            runtime,
+            peer,
+            limina_proto::DirectFileOffer {
+                offer_id,
+                origin: peer,
+                file_summary: limina_proto::FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 5,
+                    skipped_symlinks: 0,
+                    preview_names: Vec::new(),
+                },
+            },
+        )
+        .await;
+        assert!(runtime.clipboard.direct.pending_views().is_empty());
+        assert!(runtime.clipboard.direct.take_sent().iter().any(|(target, message)| {
+            *target == peer
+                && matches!(
+                    message,
+                    limina_mesh::MeshMessage::DirectFileDecision { decision }
+                        if decision.offer_id == offer_id
+                            && !decision.accepted
+                            && decision.reason.as_deref() == Some("direct offer id conflict")
+                )
+        }));
+    }
+
+    #[tokio::test]
+    async fn direct_file_accept_enforces_receiver_size_limit() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.settings.clipboard_max_file_mib = 1;
+        let peer = PeerId([0x78; 16]);
+        let offer_id = [0x79; 16];
+        runtime
+            .clipboard
+            .direct
+            .handle_offer(
+                peer,
+                limina_proto::DirectFileOffer {
+                    offer_id,
+                    origin: peer,
+                    file_summary: limina_proto::FileOfferSummary {
+                        entries: 1,
+                        total_bytes: 2 * 1024 * 1024,
+                        skipped_symlinks: 0,
+                        preview_names: Vec::new(),
+                    },
+                },
+                "desk".to_owned(),
+                true,
+                false,
+            )
+            .await;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        crate::direct_send::on_respond(runtime, offer_id, true, None, reply_tx).await;
+        let reply = reply_rx.await.expect("respond reply");
+        assert!(!reply.ok);
+        assert!(
+            reply.message.contains("maximum transfer size"),
+            "{}",
+            reply.message
+        );
+        assert!(runtime.clipboard.direct.pending_views().is_empty());
+        assert!(!matches!(
+            runtime.clipboard.direct.fetch_auth(peer, offer_id),
+            crate::direct_send::DirectFetchAuth::Accepted { .. }
+        ));
+        assert!(runtime.clipboard.direct.take_sent().iter().any(|(target, message)| {
+            *target == peer
+                && matches!(
+                    message,
+                    limina_mesh::MeshMessage::DirectFileDecision { decision }
+                        if decision.offer_id == offer_id
+                            && !decision.accepted
+                            && decision.reason.as_deref() == Some("file offer exceeds receiver size limit")
+                )
+        }));
+    }
+
+    #[tokio::test]
     async fn member_removal_preserves_other_inbound_sources() {
         let FakeHelper {
             handle,

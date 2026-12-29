@@ -444,11 +444,16 @@ pub(crate) async fn handle_control(
                 )
                 .await;
             }
-            Outcome::DirectFileReceiveSubscription { reply, events } => {
+            Outcome::DirectFileReceiveSubscription {
+                reply,
+                events,
+                replay,
+            } => {
                 return direct_file_receive_subscription(
                     connection,
                     reply,
                     events,
+                    replay,
                     deps.shutdown.clone(),
                 )
                 .await;
@@ -461,6 +466,18 @@ pub(crate) async fn handle_control(
                     crate::bulk::BulkRoute::Clipboard => deps.clipboard_gate.clone(),
                 };
                 if let Err(err) = connection.write_json_line(&upgrade.reply).await {
+                    if upgrade.route == crate::bulk::BulkRoute::Direct {
+                        let served = matches!(
+                            &upgrade.direction,
+                            crate::bulk::BulkUpgradeDirection::ServeOffer { .. }
+                        );
+                        deps.bulk.notify_direct_finished(
+                            upgrade.offer_id,
+                            transfer_id,
+                            served,
+                            false,
+                        );
+                    }
                     deps.bulk.remove_active(transfer_id);
                     upgrade
                         .stream

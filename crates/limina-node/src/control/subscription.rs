@@ -91,10 +91,15 @@ pub(super) async fn direct_file_receive_subscription(
     mut connection: ControlConnection,
     reply: Reply,
     mut events: broadcast::Receiver<DirectFileReceiveEvent>,
+    replay: Vec<DirectFileReceiveEvent>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
     connection.write_json_line(&reply).await?;
+    for event in &replay {
+        connection.write_json_line(event).await?;
+    }
     let (mut reader, mut write) = connection.into_split();
+    let mut replayed = replay;
     let mut discard = String::new();
     let mut shutdown_tick = tokio::time::interval(Duration::from_millis(50));
     shutdown_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -102,7 +107,13 @@ pub(super) async fn direct_file_receive_subscription(
         tokio::select! {
             biased;
             event = events.recv() => match event {
-                Ok(event) => write.write_json_line(&event).await?,
+                Ok(event) => {
+                    if let Some(index) = replayed.iter().position(|seen| seen == &event) {
+                        replayed.remove(index);
+                    } else {
+                        write.write_json_line(&event).await?;
+                    }
+                }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "direct file receive subscriber lagged");
                 }
@@ -451,6 +462,7 @@ mod tests {
             connection,
             limina_ipc::Reply::ok("direct file receive subscribed", None),
             events,
+            Vec::new(),
             shutdown,
         ));
         let mut ack = String::new();
@@ -498,6 +510,77 @@ mod tests {
         assert!(matches!(
             event,
             DirectFileReceiveEvent::Revoke { offer_id: got } if got == offer_id
+        ));
+        drop(client);
+        task.await
+            .expect("subscription task")
+            .expect("subscription result");
+    }
+
+    #[tokio::test]
+    async fn direct_file_receive_subscription_writes_replay_before_live_events() {
+        use limina_ipc::{DirectFileReceiveEvent, PendingDirectOffer};
+
+        let (_dir, mut client, connection) = connected_control().await;
+        let offer = PendingDirectOffer {
+            offer_id: [0x45; 16],
+            peer_id: PeerId([0x22; 16]),
+            peer_name: "desk".to_owned(),
+            entries: 1,
+            total_bytes: 5,
+            skipped_symlinks: 0,
+            names: vec!["a.bin".to_owned()],
+        };
+        let replay = vec![
+            DirectFileReceiveEvent::Offer {
+                offer: offer.clone(),
+            },
+            DirectFileReceiveEvent::DownloadGranted {
+                offer: offer.clone(),
+            },
+        ];
+        let (events_tx, events) = tokio::sync::broadcast::channel(4);
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = tokio::spawn(direct_file_receive_subscription(
+            connection,
+            limina_ipc::Reply::ok("direct file receive subscribed", None),
+            events,
+            replay,
+            shutdown,
+        ));
+        let mut line = String::new();
+        assert!(client.read_line(&mut line).await.expect("ack") > 0);
+        let ack: limina_ipc::Reply = serde_json::from_str(line.trim()).expect("ack json");
+        assert!(ack.ok);
+        line.clear();
+        assert!(client.read_line(&mut line).await.expect("replay offer") > 0);
+        let event: DirectFileReceiveEvent =
+            serde_json::from_str(line.trim()).expect("replay offer json");
+        assert!(matches!(
+            event,
+            DirectFileReceiveEvent::Offer { offer: got } if got.offer_id == offer.offer_id
+        ));
+        line.clear();
+        assert!(client.read_line(&mut line).await.expect("replay grant") > 0);
+        let event: DirectFileReceiveEvent =
+            serde_json::from_str(line.trim()).expect("replay grant json");
+        assert!(matches!(
+            event,
+            DirectFileReceiveEvent::DownloadGranted { offer: got }
+                if got.offer_id == offer.offer_id
+        ));
+        events_tx
+            .send(DirectFileReceiveEvent::Revoke {
+                offer_id: offer.offer_id,
+            })
+            .expect("broadcast revoke");
+        line.clear();
+        assert!(client.read_line(&mut line).await.expect("live revoke") > 0);
+        let event: DirectFileReceiveEvent =
+            serde_json::from_str(line.trim()).expect("live revoke json");
+        assert!(matches!(
+            event,
+            DirectFileReceiveEvent::Revoke { offer_id } if offer_id == offer.offer_id
         ));
         drop(client);
         task.await

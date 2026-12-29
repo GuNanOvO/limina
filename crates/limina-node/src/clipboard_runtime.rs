@@ -195,7 +195,7 @@ pub(crate) async fn on_incoming_bulk(
         return;
     }
     crate::direct_send::enforce_gate(runtime).await;
-    if runtime.clipboard.direct.is_outgoing_target(peer, offer_id) {
+    if runtime.clipboard.direct.is_known_offer_id(&offer_id) {
         let direct = runtime.clipboard.direct.clone();
         tokio::spawn(async move {
             direct

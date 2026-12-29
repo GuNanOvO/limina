@@ -222,6 +222,11 @@ pub enum DirectFileEvent {
         #[serde(default)]
         lz4_allowed: bool,
     },
+    StreamFinished {
+        transfer_id: [u8; 16],
+        #[serde(default)]
+        ok: bool,
+    },
     TransferCancelled {
         transfer_id: [u8; 16],
     },
@@ -2434,6 +2439,29 @@ mod tests {
             serde_json::from_value::<DirectFileEvent>(sender_json.clone())
                 .expect("decode serve event"),
             sender_event
+        );
+        let finished = DirectFileEvent::StreamFinished {
+            transfer_id: [5; 16],
+            ok: true,
+        };
+        let finished_json = serde_json::to_value(&finished).expect("encode finished event");
+        assert_eq!(finished_json["event"], "stream_finished");
+        assert_eq!(finished_json["ok"], true);
+        assert_eq!(
+            serde_json::from_value::<DirectFileEvent>(finished_json).expect("decode finished"),
+            finished
+        );
+        let legacy_finished: DirectFileEvent = serde_json::from_value(serde_json::json!({
+            "event": "stream_finished",
+            "transfer_id": serde_json::to_value([5u8; 16]).expect("transfer id JSON"),
+        }))
+        .expect("decode legacy finished");
+        assert_eq!(
+            legacy_finished,
+            DirectFileEvent::StreamFinished {
+                transfer_id: [5; 16],
+                ok: false,
+            }
         );
         let decision = DirectFileEvent::Decision {
             offer_id: [1; 16],
