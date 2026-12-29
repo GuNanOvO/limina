@@ -32,7 +32,7 @@ use crate::protocol::{MeshError, MeshEvent, MeshMessage};
 use crate::transport::{
     AUX_HEADER_LIMIT, CLOSE_DUPLICATE_REPLACED, CLOSE_NETWORK_MISMATCH, CLOSE_NORMAL,
     CLOSE_POLICY_DENIED, CLOSE_PROTOCOL_VIOLATION, CLOSE_QUOTA_OR_SPACE,
-    CLOSE_UNTRUSTED_OR_REMOVED, CLOSE_USER_CANCELLED, CLOSE_VERSION_MISMATCH,
+    CLOSE_UNTRUSTED_OR_REMOVED, CLOSE_USER_CANCELLED, CLOSE_VERSION_MISMATCH, FrameReadState,
     LANE4_SAMPLE_INTERVAL, Lane4RateLimiter, LaneHeaderError, LaneReader, LaneStream, LaneWriter,
     LinkStats, PeerSession, PeerTransport, StreamKind, read_lane_header,
 };
@@ -220,6 +220,8 @@ struct Shared {
 struct HandshakeOutcome {
     control: LaneStream,
     input: LaneStream,
+    initial_control_frame: Option<Vec<u8>>,
+    initial_control_bytes: Vec<u8>,
     peer_name: String,
     session_port: u16,
     capabilities: lw::CapabilitySet,
@@ -244,10 +246,11 @@ impl HandshakeBackoff {
     fn record_failure(&mut self, peer: PeerId, now: Instant) -> Duration {
         let failures = self.failures.entry(peer).or_insert(0);
         *failures = failures.saturating_add(1);
-        let shift = (*failures).saturating_sub(1).min(16);
-        let delay = HANDSHAKE_BACKOFF_INITIAL
-            .saturating_mul(1u32 << shift)
-            .min(HANDSHAKE_BACKOFF_MAX);
+        let index = usize::try_from((*failures).saturating_sub(1)).unwrap_or(usize::MAX);
+        let delay = HANDSHAKE_BACKOFF_STEPS
+            .get(index)
+            .copied()
+            .unwrap_or(HANDSHAKE_BACKOFF_MAX);
         self.retry_at.insert(peer, now + delay);
         delay
     }
@@ -266,20 +269,17 @@ impl HandshakeBackoff {
 const INITIAL_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_ERROR_BACKOFF: Duration = Duration::from_millis(500);
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
-const HANDSHAKE_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+const HANDSHAKE_BACKOFF_STEPS: [Duration; 5] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
 const HANDSHAKE_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 fn next_error_backoff(current: Duration) -> Duration {
     (current * 2).min(MAX_ERROR_BACKOFF)
-}
-
-fn handshake_failure_is_non_transient(code: PeerErrorCode) -> bool {
-    matches!(
-        code,
-        PeerErrorCode::VersionMismatch
-            | PeerErrorCode::NetworkMismatch
-            | PeerErrorCode::CertificateMismatch
-    )
 }
 
 fn close_code_for_error_code(code: PeerErrorCode) -> u32 {
@@ -565,10 +565,64 @@ async fn read_control_frame_or_reject_datagram(
     session: &PeerSession,
     control: &mut LaneStream,
 ) -> Result<Option<Vec<u8>>, ()> {
+    let mut frame_state = FrameReadState::default();
     tokio::select! {
-        frame = control.read_raw_frame() => frame.map_err(|_| ()),
+        biased;
+        frame = control.read_raw_frame_incremental(&mut frame_state) => frame.map_err(|_| ()),
+        _ = session.accept_lane_raw() => Err(()),
         _ = session.recv_datagram() => Err(()),
-        _ = session.accept_lane() => Err(()),
+    }
+}
+
+enum HandshakeWait {
+    Lane(Result<LaneStream, MeshError>),
+    Frame(Result<Option<Vec<u8>>, MeshError>),
+    Datagram,
+}
+
+async fn buffer_or_reject_early_control_frame(
+    session: &PeerSession,
+    shared: &Arc<Shared>,
+    peer: &PeerId,
+    network: &str,
+    capabilities: u64,
+    raw: &[u8],
+    initial_control_frame: &mut Option<Vec<u8>>,
+) -> Result<(), PeerErrorCode> {
+    match decode_handshake_frame(raw) {
+        Ok(lw::WireMessage::SessionReject(reject)) => {
+            let code = reject.code;
+            emit_handshake_failure(
+                &shared.events,
+                Some(*peer),
+                network,
+                code,
+                reject.app_version,
+            )
+            .await;
+            session.close(close_code_for_error_code(code), reject.message.as_str());
+            Err(code)
+        }
+        Ok(lw::WireMessage::SessionHello(_)) => Err(PeerErrorCode::Protocol),
+        _ => {
+            if lw::decode_frame(
+                lw::StreamKind::Control,
+                capabilities,
+                lw::GateState::ActiveNetworkOnly,
+                raw,
+            )
+            .is_ok()
+            {
+                tracing::debug!(
+                    peer = %lwp::peer_hex(*peer),
+                    "buffering early Lane 2 control frame during handshake"
+                );
+                *initial_control_frame = Some(raw.to_vec());
+                Ok(())
+            } else {
+                Err(PeerErrorCode::Protocol)
+            }
+        }
     }
 }
 
@@ -787,6 +841,8 @@ async fn client_handshake(
     Ok(HandshakeOutcome {
         control,
         input,
+        initial_control_frame: None,
+        initial_control_bytes: Vec::new(),
         peer_name: remote_hello.device_name,
         session_port: remote_hello.session_port,
         capabilities: negotiated.capabilities,
@@ -804,9 +860,16 @@ async fn server_handshake(
     local_hello: &lw::SessionHello,
     hello_frame: &[u8],
 ) -> Result<HandshakeOutcome, PeerErrorCode> {
-    let first = tokio::select! {
-        lane = session.accept_lane() => lane.map_err(|_| ()),
+    let raw_first = tokio::select! {
+        biased;
+        lane = session.accept_lane_raw() => lane.map_err(|_| ()),
         _ = session.recv_datagram() => Err(()),
+    };
+    let first = match raw_first {
+        Ok(stream) => PeerSession::accept_lane_from_stream(stream)
+            .await
+            .map_err(|_| ()),
+        Err(()) => Err(()),
     };
     let mut control = match first {
         Ok(accepted) if accepted.kind == StreamKind::Control && accepted.meta.is_empty() => {
@@ -945,35 +1008,62 @@ async fn server_handshake(
         .await;
         return Err(PeerErrorCode::TlsHandshake);
     }
-    let input = tokio::select! {
-        lane = session.accept_lane() => match lane {
-            Ok(accepted) if accepted.kind == StreamKind::Input && accepted.meta.is_empty() => {
-                Ok(accepted.stream)
-            }
-            Ok(_) | Err(_) => Err(PeerErrorCode::Protocol),
-        },
-        frame = control.read_raw_frame() => match frame {
-            Ok(Some(raw)) => match decode_handshake_frame(&raw) {
-                Ok(lw::WireMessage::SessionReject(reject)) => {
-                    let code = reject.code;
-                    emit_handshake_failure(
-                        &shared.events,
-                        Some(*peer),
-                        network,
-                        code,
-                        reject.app_version,
-                    )
-                    .await;
-                    session.close(close_code_for_error_code(code), reject.message.as_str());
-                    Err(code)
+    let capabilities = negotiated.capabilities.bits();
+    let mut initial_control_frame: Option<Vec<u8>> = None;
+    let mut frame_state = FrameReadState::default();
+    let input_result = loop {
+        let selected = if initial_control_frame.is_none() {
+            tokio::select! {
+                biased;
+                lane = session.accept_lane_raw() => HandshakeWait::Lane(lane),
+                frame = control.read_raw_frame_incremental(&mut frame_state) => {
+                    HandshakeWait::Frame(frame)
                 }
-                _ => Err(PeerErrorCode::Protocol),
-            },
-            Ok(None) | Err(_) => Err(PeerErrorCode::Protocol),
-        },
-        _ = session.recv_datagram() => Err(PeerErrorCode::Protocol),
+                _ = session.recv_datagram() => HandshakeWait::Datagram,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                lane = session.accept_lane_raw() => HandshakeWait::Lane(lane),
+                _ = session.recv_datagram() => HandshakeWait::Datagram,
+            }
+        };
+        match selected {
+            HandshakeWait::Lane(Ok(stream)) => {
+                let accepted = match PeerSession::accept_lane_from_stream(stream).await {
+                    Ok(accepted)
+                        if accepted.kind == StreamKind::Input && accepted.meta.is_empty() =>
+                    {
+                        accepted
+                    }
+                    _ => break Err(PeerErrorCode::Protocol),
+                };
+                break Ok((accepted.stream, frame_state.into_buffer()));
+            }
+            HandshakeWait::Frame(Ok(Some(raw))) => {
+                if let Err(code) = buffer_or_reject_early_control_frame(
+                    session,
+                    shared,
+                    peer,
+                    network,
+                    capabilities,
+                    &raw,
+                    &mut initial_control_frame,
+                )
+                .await
+                {
+                    break Err(code);
+                }
+            }
+            HandshakeWait::Frame(Ok(None)) | HandshakeWait::Frame(Err(_)) => {
+                break Err(PeerErrorCode::Protocol);
+            }
+            HandshakeWait::Lane(Err(_)) | HandshakeWait::Datagram => {
+                break Err(PeerErrorCode::Protocol);
+            }
+        }
     };
-    let input = match input {
+    let (input, initial_control_bytes) = match input_result {
         Ok(stream) => stream,
         Err(code) => {
             if code == PeerErrorCode::Protocol {
@@ -986,6 +1076,8 @@ async fn server_handshake(
     Ok(HandshakeOutcome {
         control,
         input,
+        initial_control_frame,
+        initial_control_bytes,
         peer_name: remote_hello.device_name,
         session_port: remote_hello.session_port,
         capabilities: negotiated.capabilities,
@@ -1065,6 +1157,13 @@ async fn handle_connection(
         .await;
         return Some(PeerErrorCode::Unauthenticated);
     }
+    if !outgoing {
+        shared
+            .handshake_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reset_peer(peer);
+    }
     let session = PeerSession::new(connection, peer, remote_addr, outgoing);
     let outcome = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -1074,11 +1173,15 @@ async fn handle_connection(
     {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(code)) => {
-            tracing::warn!(peer = %lwp::peer_hex(peer), ?code, "mesh L1 handshake failed");
+            if code == PeerErrorCode::TlsHandshake {
+                tracing::debug!(peer = %lwp::peer_hex(peer), ?code, "mesh L1 handshake failed");
+            } else {
+                tracing::warn!(peer = %lwp::peer_hex(peer), ?code, "mesh L1 handshake failed");
+            }
             return Some(code);
         }
         Err(_) => {
-            tracing::warn!(peer = %lwp::peer_hex(peer), "mesh L1 handshake timed out");
+            tracing::debug!(peer = %lwp::peer_hex(peer), "mesh L1 handshake timed out");
             session.close(CLOSE_PROTOCOL_VIOLATION, "handshake timeout");
             emit_handshake_failure(
                 &shared.events,
@@ -1159,6 +1262,8 @@ async fn run_connection_tasks(
     let HandshakeOutcome {
         control,
         input,
+        initial_control_frame,
+        initial_control_bytes,
         capabilities,
         network,
         ..
@@ -1209,12 +1314,16 @@ async fn run_connection_tasks(
         session.clone(),
         lane1_reader,
         reader_ctx.clone(),
+        None,
+        Vec::new(),
     ));
     let lane2_task = tokio::spawn(run_lane_reader(
         StreamKind::Control,
         session.clone(),
         lane2_reader,
         reader_ctx.clone(),
+        initial_control_frame,
+        initial_control_bytes,
     ));
     let datagram_task = tokio::spawn(run_datagram_reader(
         session.clone(),
@@ -1317,14 +1426,21 @@ async fn run_lane_reader(
     session: PeerSession,
     mut reader: LaneReader,
     ctx: Arc<ReaderCtx>,
+    mut initial_frame: Option<Vec<u8>>,
+    initial_bytes: Vec<u8>,
 ) {
+    let mut frame_state = FrameReadState::from_buffer(initial_bytes);
     let wire_lane = match kind {
         StreamKind::Input => lw::StreamKind::Input,
         StreamKind::Control => lw::StreamKind::Control,
         StreamKind::Lane3 | StreamKind::Lane4 | StreamKind::Unknown(_) => return,
     };
     loop {
-        match reader.read_raw_frame().await {
+        let next = match initial_frame.take() {
+            Some(raw) => Ok(Some(raw)),
+            None => reader.read_raw_frame_incremental(&mut frame_state).await,
+        };
+        match next {
             Ok(Some(raw)) => {
                 if let Err(code) = process_stream_frame(wire_lane, &raw, &ctx).await {
                     if !session.is_closed() {
@@ -2542,9 +2658,26 @@ async fn enqueue_to_peer(shared: &Shared, target: PeerId, message: MeshMessage) 
 }
 
 async fn dial_peer(shared: Arc<Shared>, target: PeerId, address: String) {
-    let Ok(resolved) = tokio::net::lookup_host(&address).await else {
-        tracing::warn!(%address, "mesh peer hostname resolution failed");
-        return;
+    let record_failure = |code: PeerErrorCode| {
+        let delay = shared
+            .handshake_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_failure(target, Instant::now());
+        tracing::debug!(
+            peer = %lwp::peer_hex(target),
+            code = ?code,
+            retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            "mesh dial failed; backing off peer"
+        );
+    };
+    let resolved = match tokio::net::lookup_host(&address).await {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            tracing::debug!(%address, %err, "mesh peer hostname resolution failed");
+            record_failure(PeerErrorCode::TlsHandshake);
+            return;
+        }
     };
     let mut connected = None;
     let mut last_error = None;
@@ -2564,21 +2697,6 @@ async fn dial_peer(shared: Arc<Shared>, target: PeerId, address: String) {
             }
         }
     }
-    let record_failure = |code: PeerErrorCode| {
-        if handshake_failure_is_non_transient(code) {
-            let delay = shared
-                .handshake_backoff
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record_failure(target, Instant::now());
-            tracing::warn!(
-                peer = %lwp::peer_hex(target),
-                code = ?code,
-                retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                "mesh handshake failed; backing off peer"
-            );
-        }
-    };
     let Some((connection, remote_addr)) = connected else {
         if let Some(err) = last_error {
             let code = transport_failure_code(&err);
@@ -2589,6 +2707,8 @@ async fn dial_peer(shared: Arc<Shared>, target: PeerId, address: String) {
                 .clone();
             emit_handshake_failure(&shared.events, Some(target), &network, code, None).await;
             record_failure(code);
+        } else {
+            record_failure(PeerErrorCode::TlsHandshake);
         }
         tracing::debug!(peer = %lwp::peer_hex(target), "mesh peer has no reachable resolved address");
         return;
@@ -3037,6 +3157,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn handshake_backoff_steps_and_resets() {
+        let now = Instant::now();
+        let peer = PeerId([0x31; 16]);
+        let other = PeerId([0x32; 16]);
+        let mut backoff = HandshakeBackoff::default();
+        let mut at = now;
+        for seconds in [2u64, 4, 8, 15, 30, 30] {
+            let delay = backoff.record_failure(peer, at);
+            assert_eq!(delay, Duration::from_secs(seconds));
+            assert!(!backoff.retry_allowed(peer, at + delay - Duration::from_millis(1)));
+            assert!(backoff.retry_allowed(peer, at + delay));
+            at += delay;
+        }
+        assert_eq!(backoff.record_failure(other, now), Duration::from_secs(2));
+        assert!(!backoff.retry_allowed(other, now));
+        assert!(backoff.retry_allowed(peer, at));
+        backoff.reset_peer(peer);
+        assert!(backoff.retry_allowed(peer, now));
+        assert_eq!(backoff.record_failure(peer, now), Duration::from_secs(2));
+        backoff.clear();
+        assert!(backoff.retry_allowed(peer, now));
+        assert!(backoff.retry_allowed(other, now));
+        assert_eq!(backoff.record_failure(other, now), Duration::from_secs(2));
+    }
+
     #[tokio::test]
     async fn two_nodes_exchange_lanes_and_control_messages() {
         let a_dir = tempfile::tempdir().expect("a dir");
@@ -3301,6 +3447,154 @@ mod tests {
                 panic!("unexpected close: {other:?}")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn early_lane2_control_frame_before_lane1_accept_is_consumed() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let connection = transport
+            .connect(server_addr, limina_tls::SERVER_NAME)
+            .await
+            .expect("raw connect");
+        let session = PeerSession::new(connection, server_peer, server_addr, true);
+        let mut control = session
+            .open_lane(StreamKind::Control, &[])
+            .await
+            .expect("lane 2");
+        let mut hello = lwp::session_hello("raw-client", "net", 29381);
+        hello.capabilities = lw::CAP_INPUT_V1;
+        let frame =
+            lwp::encode_wire_message(&lw::WireMessage::SessionHello(hello)).expect("encode hello");
+        control.write_raw_frame(&frame).await.expect("write hello");
+        let raw = control
+            .read_raw_frame()
+            .await
+            .expect("read hello")
+            .expect("hello frame");
+        let decoded = decode_handshake_frame(&raw).expect("decode handshake");
+        assert!(matches!(decoded, lw::WireMessage::SessionHello(_)));
+
+        let early = MeshMessage::NetworkMemberPresence {
+            network: "net".to_owned(),
+            epoch: 1,
+            peer: lwp::peer_hex(client_peer),
+            away: false,
+        };
+        let (lane, frame) = lwp::encode_message_frame(&early).expect("encode early");
+        assert_eq!(lane, lw::StreamKind::Control);
+        control.write_raw_frame(&frame).await.expect("write early");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _input = session
+            .open_lane(StreamKind::Input, &[])
+            .await
+            .expect("lane 1");
+        wait_connected(&mut server.events, client_peer).await;
+        let received = wait_message(&mut server.events, |message| {
+            matches!(message, MeshMessage::NetworkMemberPresence { epoch: 1, .. })
+        })
+        .await;
+        assert!(matches!(
+            received,
+            MeshMessage::NetworkMemberPresence { epoch: 1, .. }
+        ));
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn early_lane2_split_frame_survives_concurrent_lane1_open() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let connection = transport
+            .connect(server_addr, limina_tls::SERVER_NAME)
+            .await
+            .expect("raw connect");
+        let session = PeerSession::new(connection, server_peer, server_addr, true);
+        let mut control = session
+            .open_lane(StreamKind::Control, &[])
+            .await
+            .expect("lane 2");
+        let mut hello = lwp::session_hello("raw-client", "net", 29381);
+        hello.capabilities = lw::CAP_INPUT_V1;
+        let frame =
+            lwp::encode_wire_message(&lw::WireMessage::SessionHello(hello)).expect("encode hello");
+        control.write_raw_frame(&frame).await.expect("write hello");
+        let _ = control
+            .read_raw_frame()
+            .await
+            .expect("read hello")
+            .expect("hello frame");
+        let early = MeshMessage::NetworkMemberPresence {
+            network: "net".to_owned(),
+            epoch: 1,
+            peer: lwp::peer_hex(client_peer),
+            away: false,
+        };
+        let (_, early_frame) = lwp::encode_message_frame(&early).expect("encode early");
+        let split = early_frame.len() / 2;
+        control
+            .send
+            .write_all(early_frame.get(..split).expect("early prefix"))
+            .await
+            .expect("write early prefix");
+        let _input = session
+            .open_lane(StreamKind::Input, &[])
+            .await
+            .expect("lane 1");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        control
+            .send
+            .write_all(early_frame.get(split..).expect("early suffix"))
+            .await
+            .expect("write early suffix");
+        wait_connected(&mut server.events, client_peer).await;
+        let received = wait_message(&mut server.events, |message| {
+            matches!(message, MeshMessage::NetworkMemberPresence { epoch: 1, .. })
+        })
+        .await;
+        assert!(matches!(
+            received,
+            MeshMessage::NetworkMemberPresence { .. }
+        ));
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn invalid_early_lane2_frame_still_closes_with_protocol_violation() {
+        let (_server, _client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let connection = transport
+            .connect(server_addr, limina_tls::SERVER_NAME)
+            .await
+            .expect("raw connect");
+        let session = PeerSession::new(connection, server_peer, server_addr, true);
+        let mut control = session
+            .open_lane(StreamKind::Control, &[])
+            .await
+            .expect("lane 2");
+        let hello = lwp::session_hello("raw-client", "net", 29381);
+        let frame =
+            lwp::encode_wire_message(&lw::WireMessage::SessionHello(hello)).expect("encode hello");
+        control.write_raw_frame(&frame).await.expect("write hello");
+        let raw = control
+            .read_raw_frame()
+            .await
+            .expect("read hello")
+            .expect("hello frame");
+        let decoded = decode_handshake_frame(&raw).expect("decode handshake");
+        assert!(matches!(decoded, lw::WireMessage::SessionHello(_)));
+
+        let mut invalid = Vec::new();
+        invalid.extend_from_slice(&4u32.to_be_bytes());
+        invalid.extend_from_slice(&0xffffu16.to_be_bytes());
+        invalid.extend_from_slice(&0u16.to_be_bytes());
+        control
+            .write_raw_frame(&invalid)
+            .await
+            .expect("write invalid early");
+        assert_eq!(close_code(&session).await, CLOSE_PROTOCOL_VIOLATION);
     }
 
     #[tokio::test]
