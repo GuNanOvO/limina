@@ -3254,8 +3254,18 @@ mod tests {
     }
 
     fn reserve_udp() -> SocketAddr {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve udp");
-        socket.local_addr().expect("udp addr")
+        static RESERVED: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<u16>>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        loop {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve udp");
+            let addr = socket.local_addr().expect("udp addr");
+            let mut reserved = RESERVED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if reserved.insert(addr.port()) {
+                return addr;
+            }
+        }
     }
 
     fn record(

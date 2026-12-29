@@ -3004,7 +3004,7 @@ mod tests {
     fn direct_offer_timeout_is_a_decline_event() {
         assert!(matches!(
             direct_offer_timeout_event([0x44; 16]),
-            MainEvent::DirectDecline([0x44; 16])
+            MainEvent::DirectDecline(offer_id) if offer_id == [0x44; 16]
         ));
     }
 

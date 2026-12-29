@@ -52,7 +52,9 @@ mod tests {
     use super::*;
     use crate::support::hex;
     use crate::test_support::peer;
-    use limina_ipc::{PeerView, Reply};
+    use limina_ipc::PeerView;
+    #[cfg(unix)]
+    use limina_ipc::Reply;
 
     fn status() -> Status {
         Status {

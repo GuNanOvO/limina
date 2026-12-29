@@ -334,8 +334,10 @@ fn wide_ptr_to_path(raw: *const u16) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let mut len = 0usize;
     while len < 32_768 {
-        // SAFETY: `raw` is a valid NUL-terminated UTF-16 buffer owned by the caller.
-        let unit = unsafe { *raw.add(len) };
+        // SAFETY: `len` stays within the caller-provided buffer bound checked by the loop.
+        let ptr = unsafe { raw.add(len) };
+        // SAFETY: `ptr` points at an element inside the caller's UTF-16 buffer.
+        let unit = unsafe { *ptr };
         if unit == 0 {
             break;
         }
