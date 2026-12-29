@@ -237,6 +237,8 @@ pub(super) struct Shared {
     /// Emit raw relative displacement to the local monitor. Armed by the
     /// daemon only while an edge push barrier is pending.
     pub(super) push_track: AtomicBool,
+    /// Emit raw relative displacement to the local monitor for shake detection.
+    pub(super) shake_track: AtomicBool,
     /// False until a non-absolute Raw Input report proves relative motion.
     pub(super) raw_relative_seen: AtomicBool,
     /// Set while a `WM_APP_DRAIN` wakeup is in flight so a burst of hook
@@ -299,6 +301,7 @@ impl Shared {
             raw_absolute: Mutex::new(RawAbsoluteTracker::new()),
             buttons: AtomicU8::new(0),
             push_track: AtomicBool::new(false),
+            shake_track: AtomicBool::new(false),
             raw_relative_seen: AtomicBool::new(false),
             wake_pending: AtomicBool::new(false),
             pressed: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -1220,6 +1223,10 @@ fn raw_input_is_physical(extra_information: usize) -> bool {
     extra_information != INJECT_TAG
 }
 
+fn paused_relative_tracking(shared: &Shared) -> bool {
+    shared.push_track.load(Ordering::Relaxed) || shared.shake_track.load(Ordering::Relaxed)
+}
+
 /// A null handle cannot distinguish virtual/RDP/tablet or third-party injected
 /// devices. Keep one stable ambiguous source bucket instead of incorporating
 /// transient report flags/extra data, which would split one device into stale
@@ -1281,8 +1288,9 @@ fn handle_raw_input(lparam: LPARAM) {
                 }
                 // While the local desktop owns the cursor, Raw Input still
                 // reports device displacement after the pointer clamps at an
-                // outer edge. Feed it to the push barrier only while armed.
-                if shared.push_track.load(Ordering::Relaxed)
+                // outer edge. Feed it to push barriers and shake detection
+                // only while armed.
+                if paused_relative_tracking(shared)
                     && let Some((dx, dy)) =
                         raw_relative_delta(mouse.usFlags, mouse.lLastX, mouse.lLastY)
                 {
@@ -1716,10 +1724,10 @@ mod tests {
         EV_REL, EV_SYN, EventQueue, INJECT_TAG, KeyDestination, PRESSED_WORDS, Shared,
         cancel_resume, claim_resume, clear_preheld, clear_preheld_bit, enqueue_local,
         is_limina_injected, key_destination, merge_paused_preheld, note_external_injection,
-        note_pressed, observes_mouse_monitor, paused_mouse_key_event, physical_key_destination,
-        preheld_event_passthrough, raw_input_is_physical, raw_mouse_source, reset_conflict_state,
-        snapshot_preheld_from, track_paused_event, track_paused_unmapped, trip_input_conflict,
-        unmapped_preheld_passthrough, vk_to_evdev,
+        note_pressed, observes_mouse_monitor, paused_mouse_key_event, paused_relative_tracking,
+        physical_key_destination, preheld_event_passthrough, raw_input_is_physical,
+        raw_mouse_source, reset_conflict_state, snapshot_preheld_from, track_paused_event,
+        track_paused_unmapped, trip_input_conflict, unmapped_preheld_passthrough, vk_to_evdev,
     };
     use crate::EV_KEY;
     use crate::windows_convert::{
@@ -1747,6 +1755,21 @@ mod tests {
         assert!(shared.paused.load(Ordering::Acquire));
         assert!(!shared.conflict_active.load(Ordering::Acquire));
         assert!(!shared.ignore_third_party_injected.load(Ordering::Acquire));
+        assert!(!shared.push_track.load(Ordering::Acquire));
+        assert!(!shared.shake_track.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn paused_relative_tracking_accepts_either_arm() {
+        let shared = Shared::new();
+        assert!(!paused_relative_tracking(&shared));
+        shared.shake_track.store(true, Ordering::Release);
+        assert!(paused_relative_tracking(&shared));
+        shared.shake_track.store(false, Ordering::Release);
+        shared.push_track.store(true, Ordering::Release);
+        assert!(paused_relative_tracking(&shared));
+        shared.push_track.store(false, Ordering::Release);
+        assert!(!paused_relative_tracking(&shared));
     }
 
     #[test]

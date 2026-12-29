@@ -336,6 +336,8 @@ struct ClientState {
     last_local_pointer_activity: Option<Instant>,
     /// Whether the daemon asked for post-edge displacement samples.
     push_track: bool,
+    /// Whether the daemon asked for displacement samples for shake detection.
+    shake_track: bool,
     monitor_requested: bool,
     monitor_retry: Option<mpsc::Receiver<()>>,
     monitor_retry_attempt: u32,
@@ -396,6 +398,14 @@ impl HelperBackend for UnixBackend {
 
     async fn push_track(&mut self, enabled: bool) -> Reply {
         handle_push_track(&mut self.state, enabled).await
+    }
+
+    async fn query_cursor_position(&mut self) -> Reply {
+        handle_query_cursor_position()
+    }
+
+    async fn set_shake_tracking(&mut self, enabled: bool) -> Reply {
+        handle_set_shake_tracking(&mut self.state, enabled).await
     }
 
     async fn configure_touchpad(
@@ -561,6 +571,7 @@ async fn start_monitor_state(state: &mut ClientState) -> Result<(bool, bool), St
                     state.local_activity = new_monitor.take_activity();
                     state.last_local_pointer_activity = None;
                     new_monitor.set_push_tracking(state.push_track);
+                    new_monitor.set_shake_tracking(state.shake_track);
                     let push_available = new_monitor.push_available();
                     state.monitor = Some(new_monitor);
                     state.input_presence = Some(present);
@@ -675,6 +686,7 @@ pub(crate) async fn handle_client(stream: UnixStream) -> io::Result<()> {
         local_activity: None,
         last_local_pointer_activity: None,
         push_track: false,
+        shake_track: false,
         monitor_requested: false,
         monitor_retry: None,
         monitor_retry_attempt: 0,
@@ -859,6 +871,7 @@ async fn handle_monitor_local(state: &mut ClientState) -> Reply {
     state.local_activity = None;
     state.last_local_pointer_activity = None;
     state.push_track = false;
+    state.shake_track = false;
     state.monitor_requested = true;
     state.monitor_retry = None;
     state.monitor_retry_attempt = 0;
@@ -886,6 +899,7 @@ async fn handle_monitor_stop(state: &mut ClientState) -> Reply {
     state.monitor_retry = None;
     state.monitor_retry_attempt = 0;
     state.push_track = false;
+    state.shake_track = false;
     if let Some(mut old) = state.monitor.take() {
         old.stop();
     }
@@ -907,6 +921,29 @@ async fn handle_push_track(state: &mut ClientState, enabled: bool) -> Reply {
         "push tracking disarmed"
     })
     .with_follow_up(WireMessage::PointerState { buttons })
+}
+
+async fn handle_set_shake_tracking(state: &mut ClientState, enabled: bool) -> Reply {
+    state.shake_track = enabled;
+    if let Some(monitor) = state.monitor.as_ref() {
+        monitor.set_shake_tracking(enabled);
+    }
+    Reply::ok(if enabled {
+        "shake tracking armed"
+    } else {
+        "shake tracking disarmed"
+    })
+}
+
+fn handle_query_cursor_position() -> Reply {
+    cursor_position_reply(x11_query_pointer_position())
+}
+
+fn cursor_position_reply(result: io::Result<(i32, i32)>) -> Reply {
+    match result {
+        Ok((x, y)) => Reply::ok(format!(r#"{{"x":{x},"y":{y}}}"#)),
+        Err(_) => Reply::error("cursor position unavailable"),
+    }
 }
 
 async fn handle_configure_touchpad(
@@ -1168,7 +1205,7 @@ async fn handle_local_activity(
             }
         }
         Some(LocalMonitorEvent::PointerMotion { dx, dy }) => {
-            if state.push_track
+            if (state.push_track || state.shake_track)
                 && tokio::time::timeout(
                     std::time::Duration::from_secs(2),
                     out.send(WireMessage::LocalPointerDelta { dx, dy }),
@@ -1244,6 +1281,20 @@ async fn handle_local_activity(
     true
 }
 
+fn x11_query_pointer_position() -> io::Result<(i32, i32)> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let (connection, screen_number) =
+        x11rb::connect(None).map_err(|err| io::Error::other(format!("X11 connect: {err}")))?;
+    let root = connection.setup().roots[screen_number].root;
+    let reply = connection
+        .query_pointer(root)
+        .map_err(|err| io::Error::other(format!("X11 query pointer: {err}")))?
+        .reply()
+        .map_err(|err| io::Error::other(format!("X11 query pointer: {err}")))?;
+    Ok((i32::from(reply.root_x), i32::from(reply.root_y)))
+}
+
 fn x11_warp_absolute(events: &[InputEvent]) -> io::Result<()> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::ConnectionExt as _;
@@ -1312,6 +1363,7 @@ mod tests {
                 local_activity: None,
                 last_local_pointer_activity: None,
                 push_track: false,
+                shake_track: false,
                 monitor_requested: false,
                 monitor_retry: None,
                 monitor_retry_attempt: 0,
@@ -1768,6 +1820,75 @@ mod tests {
         assert_eq!(
             rx.recv().await,
             Some(WireMessage::PointerCapability { available: true })
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn cursor_position_reply_carries_json_or_fallback() {
+        assert_eq!(
+            cursor_position_reply(Ok((1280, -76))),
+            Reply::ok(r#"{"x":1280,"y":-76}"#)
+        );
+        assert_eq!(
+            cursor_position_reply(Err(std::io::Error::other("no display"))),
+            Reply::error("cursor position unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn shake_tracking_updates_monitor_and_resets_with_monitor_stop() {
+        let (mut state, _prewarm_rx) = test_state(false, false);
+        state.monitor = Some(LocalMonitor::test_noop());
+        assert_eq!(
+            handle_set_shake_tracking(&mut state, true).await,
+            Reply::ok("shake tracking armed")
+        );
+        assert!(state.shake_track);
+        assert!(!state.push_track);
+        state.push_track = true;
+        assert_eq!(
+            handle_monitor_stop(&mut state).await,
+            Reply::ok("monitor stopped")
+        );
+        assert!(!state.push_track);
+        assert!(!state.shake_track);
+    }
+
+    #[tokio::test]
+    async fn shake_only_motion_forwards_local_pointer_delta() {
+        let (mut state, _prewarm_rx) = test_state(false, false);
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(
+            handle_local_activity(
+                &mut state,
+                &tx,
+                Some(LocalMonitorEvent::PointerMotion { dx: 4, dy: -2 })
+            )
+            .await
+        );
+        assert!(rx.try_recv().is_err());
+        state.shake_track = true;
+        assert!(
+            handle_local_activity(
+                &mut state,
+                &tx,
+                Some(LocalMonitorEvent::PointerMotion { dx: 4, dy: -2 })
+            )
+            .await
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Ok(WireMessage::LocalPointerDelta { dx: 4, dy: -2 })
+        );
+        state.shake_track = false;
+        assert!(
+            handle_local_activity(
+                &mut state,
+                &tx,
+                Some(LocalMonitorEvent::PointerMotion { dx: 1, dy: 1 })
+            )
+            .await
         );
         assert!(rx.try_recv().is_err());
     }

@@ -119,6 +119,13 @@ fn restored_edge_key(monitors: &[DisplayMonitor], position: Option<(i32, i32)>) 
     edge_key(&display::edges_at(monitors, x, y, 1))
 }
 
+fn cursor_position_reply(position: Option<(i32, i32)>) -> Reply {
+    match position {
+        Some((x, y)) => Reply::ok(format!(r#"{{"x":{x},"y":{y}}}"#)),
+        None => Reply::error("cursor position unavailable"),
+    }
+}
+
 #[derive(Debug, Default)]
 struct EdgeLatch {
     last_edge: Option<EdgeKey>,
@@ -1280,6 +1287,7 @@ impl HelperBackend for WindowsState {
     async fn monitor_stop(&mut self) -> Reply {
         if let Some(capture) = self.capture.as_ref() {
             capture.set_push_tracking(false);
+            capture.set_shake_tracking(false);
         }
         Reply::ok("ok")
     }
@@ -1295,6 +1303,25 @@ impl HelperBackend for WindowsState {
             "push tracking disarmed"
         })
         .with_follow_up(WireMessage::PointerState { buttons })
+    }
+
+    async fn query_cursor_position(&mut self) -> Reply {
+        let position = display::cursor_position().and_then(|(x, y)| {
+            let monitors = display::monitors();
+            display::logical_cursor_position(&monitors, x, y)
+        });
+        cursor_position_reply(position)
+    }
+
+    async fn set_shake_tracking(&mut self, enabled: bool) -> Reply {
+        if let Some(capture) = self.capture.as_ref() {
+            capture.set_shake_tracking(enabled);
+        }
+        Reply::ok(if enabled {
+            "shake tracking armed"
+        } else {
+            "shake tracking disarmed"
+        })
     }
 
     async fn apply(&mut self, batch: &InputBatch) -> Reply {
@@ -1776,8 +1803,9 @@ mod tests {
     use super::{
         EdgeLatch, EdgeTransition, INPUT_BATCH_LIMIT, LOCAL_POINTER_ACTIVITY_INTERVAL,
         MessageWriter, MouseKeysActivation, Outbox, batch_has_pointer_motion, batch_is_warp,
-        batch_resets_edge_latch, fill_input_batch, first_request_is_shutdown,
-        local_pointer_activity_due, pipe_matches_session, release_before_lock, restored_edge_key,
+        batch_resets_edge_latch, cursor_position_reply, fill_input_batch,
+        first_request_is_shutdown, local_pointer_activity_due, pipe_matches_session,
+        release_before_lock, restored_edge_key,
     };
     use limina_helper::WireMessage;
     use limina_input::syn_report::SynReportCoalescer;
@@ -1836,6 +1864,18 @@ mod tests {
         })
         .await
         .expect("writer failure observed");
+    }
+
+    #[test]
+    fn cursor_reply_formats_position_or_fallback() {
+        assert_eq!(
+            cursor_position_reply(Some((320, -45))),
+            limina_helper::dispatch::Reply::ok(r#"{"x":320,"y":-45}"#)
+        );
+        assert_eq!(
+            cursor_position_reply(None),
+            limina_helper::dispatch::Reply::error("cursor position unavailable")
+        );
     }
 
     #[test]

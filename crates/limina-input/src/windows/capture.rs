@@ -115,6 +115,11 @@ impl Capture {
         self.shared.buttons.load(Ordering::Acquire)
     }
 
+    /// Arm or disarm raw relative displacement for shake detection.
+    pub fn set_shake_tracking(&self, enabled: bool) {
+        self.shared.shake_track.store(enabled, Ordering::Release);
+    }
+
     /// Enable or disable strict isolation of third-party injected input while
     /// capture is active. Disabled by default so remappers keep working.
     pub fn set_ignore_third_party_injected(&self, enabled: bool) {

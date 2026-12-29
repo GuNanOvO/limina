@@ -424,6 +424,12 @@ mod tests {
         async fn push_track(&mut self, _enabled: bool) -> limina_helper::dispatch::Reply {
             limina_helper::dispatch::Reply::ok("ok")
         }
+        async fn query_cursor_position(&mut self) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::error("cursor position unavailable")
+        }
+        async fn set_shake_tracking(&mut self, _enabled: bool) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
         async fn configure_touchpad(
             &mut self,
             _enabled: bool,

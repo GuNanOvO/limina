@@ -583,7 +583,8 @@ pub enum LocalMonitorEvent {
     Key(WireEvent),
     Pointer,
     /// Unthrottled relative displacement from one physical event. Emitted
-    /// only while push tracking is armed so an idle monitor costs nothing.
+    /// only while push or shake tracking is armed so an idle monitor costs
+    /// nothing.
     PointerMotion {
         dx: i32,
         dy: i32,
@@ -612,6 +613,7 @@ pub struct LocalMonitor {
     buttons: Arc<AtomicU8>,
     push_available: Arc<AtomicBool>,
     push_track: Arc<AtomicBool>,
+    shake_track: Arc<AtomicBool>,
     activity: Option<tokio::sync::mpsc::Receiver<LocalMonitorEvent>>,
 }
 
@@ -672,6 +674,7 @@ struct MonitorShared {
     touchpad_streams: Arc<AtomicUsize>,
     push_available: Arc<AtomicBool>,
     push_track: Arc<AtomicBool>,
+    shake_track: Arc<AtomicBool>,
     last_relative_motion: Arc<StdMutex<Option<Instant>>>,
     last_absolute_motion: Arc<StdMutex<Option<Instant>>>,
     started_at: Instant,
@@ -787,6 +790,26 @@ fn reports_relative_motion(device: &Device) -> bool {
     device.supported_relative_axes().is_some_and(|axes| {
         axes.contains(RelativeAxisCode::REL_X) && axes.contains(RelativeAxisCode::REL_Y)
     })
+}
+
+fn relative_tracking_enabled(shared: &MonitorShared) -> bool {
+    shared.push_track.load(Ordering::Acquire) || shared.shake_track.load(Ordering::Acquire)
+}
+
+async fn monitor_relative_event(shared: &MonitorShared, relative: bool, wire: &WireEvent) -> bool {
+    if relative {
+        *lock_recover(&shared.last_relative_motion) = Some(Instant::now());
+    }
+    if !relative_tracking_enabled(shared) {
+        return true;
+    }
+    let Some((dx, dy)) = relative_pointer_delta(wire.code, wire.value) else {
+        return true;
+    };
+    if dx == 0 && dy == 0 {
+        return true;
+    }
+    send_monitor_event(shared, LocalMonitorEvent::PointerMotion { dx, dy }).await
 }
 
 fn refresh_push_availability(shared: &MonitorShared) -> Option<bool> {
@@ -918,15 +941,7 @@ fn spawn_local_monitor_stream(
                     continue;
                 }
                 EV_REL => {
-                    if relative {
-                        *lock_recover(&shared.last_relative_motion) = Some(Instant::now());
-                    }
-                    if shared.push_track.load(Ordering::Acquire)
-                        && let Some((dx, dy)) = relative_pointer_delta(wire.code, wire.value)
-                        && (dx != 0 || dy != 0)
-                        && !send_monitor_event(&shared, LocalMonitorEvent::PointerMotion { dx, dy })
-                            .await
-                    {
+                    if !monitor_relative_event(&shared, relative, &wire).await {
                         break;
                     }
                 }
@@ -1058,7 +1073,7 @@ fn spawn_local_touchpad_monitor_stream(
                         {
                             break;
                         }
-                        if shared.push_track.load(Ordering::Acquire)
+                        if relative_tracking_enabled(&shared)
                             && !send_monitor_event(
                                 &shared,
                                 LocalMonitorEvent::PointerMotion { dx, dy },
@@ -1218,6 +1233,7 @@ impl LocalMonitor {
             touchpad_streams: Arc::new(AtomicUsize::new(0)),
             push_available: Arc::new(AtomicBool::new(false)),
             push_track: Arc::new(AtomicBool::new(false)),
+            shake_track: Arc::new(AtomicBool::new(false)),
             last_relative_motion: Arc::new(StdMutex::new(None)),
             last_absolute_motion: Arc::new(StdMutex::new(None)),
             started_at: Instant::now(),
@@ -1246,6 +1262,7 @@ impl LocalMonitor {
             buttons: shared.buttons,
             push_available: shared.push_available,
             push_track: shared.push_track,
+            shake_track: shared.shake_track,
             activity: Some(receiver),
         })
     }
@@ -1256,9 +1273,14 @@ impl LocalMonitor {
 
     /// Arm or disarm unthrottled relative-displacement reporting. Button
     /// transitions are always delivered; displacement is only sampled while
-    /// a push-through barrier is waiting for it.
+    /// a push-through barrier or shake detection is waiting for it.
     pub fn set_push_tracking(&self, enabled: bool) {
         self.push_track.store(enabled, Ordering::Release);
+    }
+
+    /// Arm or disarm relative-displacement reporting for shake detection.
+    pub fn set_shake_tracking(&self, enabled: bool) {
+        self.shake_track.store(enabled, Ordering::Release);
     }
 
     /// Whether a watched physical device reports relative axes.
@@ -1298,6 +1320,7 @@ impl LocalMonitor {
             buttons: Arc::new(AtomicU8::new(0)),
             push_available: Arc::new(AtomicBool::new(false)),
             push_track: Arc::new(AtomicBool::new(false)),
+            shake_track: Arc::new(AtomicBool::new(false)),
             activity: None,
         }
     }
@@ -3818,6 +3841,7 @@ mod tests {
             touchpad_streams: Arc::new(AtomicUsize::new(0)),
             push_available: Arc::new(AtomicBool::new(false)),
             push_track: Arc::new(AtomicBool::new(false)),
+            shake_track: Arc::new(AtomicBool::new(false)),
             last_relative_motion: Arc::new(StdMutex::new(None)),
             last_absolute_motion: Arc::new(StdMutex::new(None)),
             started_at: Instant::now(),
@@ -4444,6 +4468,7 @@ mod tests {
             touchpad_streams: Arc::new(AtomicUsize::new(0)),
             push_available: Arc::new(AtomicBool::new(true)),
             push_track: Arc::new(AtomicBool::new(false)),
+            shake_track: Arc::new(AtomicBool::new(false)),
             last_relative_motion: Arc::new(StdMutex::new(None)),
             last_absolute_motion: Arc::new(StdMutex::new(None)),
             started_at: Instant::now(),
@@ -4482,6 +4507,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_monitor_shake_tracking_reports_motion_without_push_tracking() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let monitor = LocalMonitor::test_noop();
+        let shared = MonitorShared {
+            sender: Arc::new(tokio::sync::Mutex::new(Some(tx))),
+            presence: Arc::new(tokio::sync::Mutex::new(MonitorPresence::default())),
+            pointer_activity: Arc::new(StdMutex::new(None)),
+            buttons: monitor.buttons.clone(),
+            relative_streams: Arc::new(AtomicUsize::new(1)),
+            touchpad_streams: Arc::new(AtomicUsize::new(0)),
+            push_available: monitor.push_available.clone(),
+            push_track: monitor.push_track.clone(),
+            shake_track: monitor.shake_track.clone(),
+            last_relative_motion: Arc::new(StdMutex::new(None)),
+            last_absolute_motion: Arc::new(StdMutex::new(None)),
+            started_at: Instant::now(),
+            typing_ms: Arc::new(AtomicU64::new(0)),
+            known: Arc::new(StdMutex::new(BTreeMap::new())),
+            next_token: Arc::new(AtomicU64::new(0)),
+            rescan: Arc::new(tokio::sync::Notify::new()),
+            tasks: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let dx_event = event(EV_REL, 0, 7);
+        assert!(monitor_relative_event(&shared, true, &dx_event).await);
+        assert!(rx.try_recv().is_err());
+        monitor.set_shake_tracking(true);
+        assert!(!monitor.push_track.load(Ordering::Acquire));
+        assert!(monitor.shake_track.load(Ordering::Acquire));
+        assert!(monitor_relative_event(&shared, true, &dx_event).await);
+        assert_eq!(
+            rx.try_recv(),
+            Ok(LocalMonitorEvent::PointerMotion { dx: 7, dy: 0 })
+        );
+        monitor.set_shake_tracking(false);
+        assert!(monitor_relative_event(&shared, true, &event(EV_REL, 1, -3)).await);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn touchpad_only_monitor_reports_push_source_and_motion() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let shared = MonitorShared {
@@ -4493,6 +4557,7 @@ mod tests {
             touchpad_streams: Arc::new(AtomicUsize::new(0)),
             push_available: Arc::new(AtomicBool::new(false)),
             push_track: Arc::new(AtomicBool::new(true)),
+            shake_track: Arc::new(AtomicBool::new(false)),
             last_relative_motion: Arc::new(StdMutex::new(None)),
             last_absolute_motion: Arc::new(StdMutex::new(None)),
             started_at: Instant::now(),

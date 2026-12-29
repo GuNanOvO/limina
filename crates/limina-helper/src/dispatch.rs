@@ -112,6 +112,10 @@ pub trait HelperBackend {
     async fn monitor_stop(&mut self) -> Reply;
     /// Arm or disarm post-edge relative displacement reporting.
     async fn push_track(&mut self, enabled: bool) -> Reply;
+    /// Query the current global pointer position in logical coordinates.
+    async fn query_cursor_position(&mut self) -> Reply;
+    /// Arm or disarm relative displacement reporting for shake detection.
+    async fn set_shake_tracking(&mut self, enabled: bool) -> Reply;
     async fn apply(&mut self, batch: &InputBatch) -> Reply;
     async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply>;
 
@@ -162,6 +166,8 @@ pub async fn handle<B: HelperBackend>(request: Request, backend: &mut B) -> Opti
         Request::MonitorLocal => Some(backend.monitor_local().await),
         Request::MonitorStop => Some(backend.monitor_stop().await),
         Request::PushTrack { enabled } => Some(backend.push_track(enabled).await),
+        Request::QueryCursorPosition => Some(backend.query_cursor_position().await),
+        Request::SetShakeTracking { enabled } => Some(backend.set_shake_tracking(enabled).await),
         Request::Apply { batch } => Some(backend.apply(&batch).await),
         Request::ApplyFast { batch } => {
             drop(backend.apply_fast(&batch).await);
@@ -204,6 +210,8 @@ mod tests {
         fast_applied: Vec<InputEvent>,
         lock_supported: bool,
         touchpad: Option<(bool, bool, bool)>,
+        cursor_position: Option<(i32, i32)>,
+        shake_tracking: Option<bool>,
     }
 
     impl HelperBackend for FakeBackend {
@@ -261,6 +269,20 @@ mod tests {
         async fn push_track(&mut self, _enabled: bool) -> Reply {
             self.calls.push("push_track");
             Reply::ok("push tracking")
+        }
+
+        async fn query_cursor_position(&mut self) -> Reply {
+            self.calls.push("query_cursor_position");
+            match self.cursor_position {
+                Some((x, y)) => Reply::ok(format!(r#"{{"x":{x},"y":{y}}}"#)),
+                None => Reply::error("cursor position unavailable"),
+            }
+        }
+
+        async fn set_shake_tracking(&mut self, enabled: bool) -> Reply {
+            self.calls.push("set_shake_tracking");
+            self.shake_tracking = Some(enabled);
+            Reply::ok("shake tracking updated")
         }
 
         async fn apply(&mut self, batch: &InputBatch) -> Reply {
@@ -423,6 +445,34 @@ mod tests {
         );
         assert_eq!(backend.calls, ["configure_touchpad"]);
         assert_eq!(backend.touchpad, Some((false, true, true)));
+    }
+
+    #[tokio::test]
+    async fn cursor_and_shake_requests_route_to_the_backend() {
+        let mut backend = FakeBackend {
+            cursor_position: Some((120, -40)),
+            ..FakeBackend::default()
+        };
+        assert_eq!(
+            handle(Request::QueryCursorPosition, &mut backend).await,
+            Some(Reply::ok(r#"{"x":120,"y":-40}"#))
+        );
+        assert_eq!(
+            handle(Request::SetShakeTracking { enabled: true }, &mut backend).await,
+            Some(Reply::ok("shake tracking updated"))
+        );
+        assert_eq!(
+            backend.calls,
+            ["query_cursor_position", "set_shake_tracking"]
+        );
+        assert_eq!(backend.shake_tracking, Some(true));
+
+        let mut unavailable = FakeBackend::default();
+        assert_eq!(
+            handle(Request::QueryCursorPosition, &mut unavailable).await,
+            Some(Reply::error("cursor position unavailable"))
+        );
+        assert_eq!(unavailable.calls, ["query_cursor_position"]);
     }
 
     #[tokio::test]

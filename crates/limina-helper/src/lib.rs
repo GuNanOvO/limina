@@ -43,7 +43,8 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
 /// value rather than interpreting an incompatible request stream. Version 16
-/// adds Linux touchpad translation configuration. Version 15 adds
+/// adds Linux touchpad translation configuration, cursor position queries, and
+/// shake tracking. Version 15 adds
 /// display-sleep inhibition, session-info reporting, injection-conflict
 /// reporting, and the third-party injection policy. Version 14 widened
 /// `InputBatch.epoch` to `u64`; version 13 added `PushTrack`, batched helper
@@ -99,6 +100,13 @@ pub enum Request {
     /// Arm or disarm unthrottled relative pointer displacement reporting for
     /// the post-edge push barrier.
     PushTrack {
+        enabled: bool,
+    },
+    /// Query the global pointer position in logical desktop coordinates.
+    QueryCursorPosition,
+    /// Arm or disarm relative pointer displacement reporting for shake
+    /// detection.
+    SetShakeTracking {
         enabled: bool,
     },
     Release,
@@ -186,8 +194,8 @@ pub enum WireMessage {
     LocalPointerButtons {
         buttons: u8,
     },
-    /// One unthrottled relative pointer displacement sample while push
-    /// tracking is armed.
+    /// One unthrottled relative pointer displacement sample while push or
+    /// shake tracking is armed.
     LocalPointerDelta {
         dx: i32,
         dy: i32,
@@ -943,6 +951,17 @@ impl HelperClient {
             .map(|_| ())
     }
 
+    pub async fn query_cursor_position(&mut self) -> io::Result<(i32, i32)> {
+        let message = self.request(Request::QueryCursorPosition).await?;
+        parse_cursor_position(&message)
+    }
+
+    pub async fn set_shake_tracking(&mut self, enabled: bool) -> io::Result<()> {
+        self.request(Request::SetShakeTracking { enabled })
+            .await
+            .map(|_| ())
+    }
+
     pub async fn stop_local_monitor(&mut self) -> io::Result<()> {
         self.request(Request::MonitorStop).await.map(|_| ())
     }
@@ -1126,11 +1145,22 @@ impl Drop for HelperClient {
     }
 }
 
+fn parse_cursor_position(message: &str) -> io::Result<(i32, i32)> {
+    #[derive(Deserialize)]
+    struct CursorPosition {
+        x: i32,
+        y: i32,
+    }
+    let position: CursorPosition = serde_json::from_str(message)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok((position.x, position.y))
+}
+
 #[cfg(test)]
 mod protocol_version_tests {
     use super::{
         EdgeCandidate, MAX_EVENTS_PER_APPLY_LINE, MAX_HELPER_LINE_BYTES, PACKAGE_VERSION,
-        PROTOCOL_VERSION, Request, WireMessage, wire_version,
+        PROTOCOL_VERSION, Request, WireMessage, parse_cursor_position, wire_version,
     };
     use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
 
@@ -1196,6 +1226,52 @@ mod protocol_version_tests {
                 natural_scroll: true,
             }
         ));
+    }
+
+    #[test]
+    fn cursor_and_shake_requests_round_trip() {
+        let query = serde_json::to_string(&Request::QueryCursorPosition).unwrap();
+        assert_eq!(query, r#"{"cmd":"query_cursor_position"}"#);
+        assert!(matches!(
+            serde_json::from_str::<Request>(&query).unwrap(),
+            Request::QueryCursorPosition
+        ));
+        for enabled in [true, false] {
+            let line = serde_json::to_string(&Request::SetShakeTracking { enabled }).unwrap();
+            assert_eq!(
+                line,
+                format!(r#"{{"cmd":"set_shake_tracking","enabled":{enabled}}}"#)
+            );
+            assert!(matches!(
+                serde_json::from_str::<Request>(&line).unwrap(),
+                Request::SetShakeTracking { enabled: decoded } if decoded == enabled
+            ));
+        }
+    }
+
+    #[test]
+    fn cursor_position_reply_parsing_is_bounded() {
+        assert_eq!(
+            parse_cursor_position(r#"{"x":12,"y":-34}"#).unwrap(),
+            (12, -34)
+        );
+        assert_eq!(
+            parse_cursor_position(r#"{"x":-2147483648,"y":2147483647}"#).unwrap(),
+            (i32::MIN, i32::MAX)
+        );
+        for invalid in [
+            "",
+            "{}",
+            r#"{"x":1}"#,
+            r#"{"x":2147483648,"y":0}"#,
+            r#"{"x":0,"y":-2147483649}"#,
+            r#"{"x":"1","y":2}"#,
+            r#"{"x":1.5,"y":2}"#,
+            "not json",
+        ] {
+            let err = parse_cursor_position(invalid).expect_err(invalid);
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
