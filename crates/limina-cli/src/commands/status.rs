@@ -103,6 +103,14 @@ fn fit_column(value: &str, width: usize) -> String {
     }
 }
 
+fn rtt_label(rtt_ms: u32) -> String {
+    if rtt_ms == 0 {
+        "<1 ms".to_owned()
+    } else {
+        format!("{rtt_ms} ms")
+    }
+}
+
 fn peer_lines(status: &Status) -> Vec<String> {
     let mut lines = Vec::with_capacity(status.peers.len() + 2);
     lines.push(format!(
@@ -133,6 +141,16 @@ fn peer_lines(status: &Status) -> Vec<String> {
         ));
         for line in output_summary_lines(status, &peer.peer_id) {
             lines.push(format!("  {line}"));
+        }
+        if peer.connected {
+            if let Some(rtt_ms) = peer.rtt_ms {
+                lines.push(format!("  latency: {}", rtt_label(rtt_ms)));
+            }
+            if let Some(version) = peer.app_version.as_deref()
+                && limina_ipc::significant_version_difference(env!("CARGO_PKG_VERSION"), version)
+            {
+                lines.push(format!("  version: {version}"));
+            }
         }
     }
     lines
@@ -181,12 +199,18 @@ mod tests {
                     name: "Desk".to_owned(),
                     address: Some("192.0.2.20:29381".to_owned()),
                     connected: true,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
                 },
                 PeerView {
                     peer_id: hex(&peer(3).0),
                     name: "Tablet".to_owned(),
                     address: None,
                     connected: false,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
                 },
             ],
             ..Status::default()
@@ -266,6 +290,9 @@ mod tests {
                 name: "Desk".to_owned(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             ..Status::default()
         };
@@ -421,6 +448,9 @@ mod tests {
                 name: "desk".to_owned(),
                 address: Some("192.0.2.20:29381".to_owned()),
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             ..Status::default()
         };
@@ -444,6 +474,36 @@ mod tests {
     }
 
     #[test]
+    fn peer_lines_show_latency_and_version_mismatch() {
+        let local_id = hex(&peer(1).0);
+        let remote_id = hex(&peer(2).0);
+        let status = Status {
+            local_peer_id: local_id,
+            local_name: Some("Studio".to_owned()),
+            peers: vec![PeerView {
+                peer_id: remote_id,
+                name: "Desk".to_owned(),
+                address: Some("192.0.2.20:29381".to_owned()),
+                connected: true,
+                app_version: Some("0.5.0".to_owned()),
+                rtt_ms: Some(0),
+                rttvar_ms: Some(2),
+            }],
+            ..Status::default()
+        };
+        let text = peer_lines(&status).join("\n");
+        assert!(text.contains("latency: <1 ms"), "{text}");
+        assert!(text.contains("version: 0.5.0"), "{text}");
+
+        let mut compatible = status;
+        compatible.peers[0].app_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+        compatible.peers[0].rtt_ms = Some(12);
+        let text = peer_lines(&compatible).join("\n");
+        assert!(text.contains("latency: 12 ms"), "{text}");
+        assert!(!text.contains("version:"), "{text}");
+    }
+
+    #[test]
     fn peer_lines_show_output_ids_and_resolutions() {
         let local_id = hex(&peer(1).0);
         let remote_id = hex(&peer(2).0);
@@ -455,6 +515,9 @@ mod tests {
                 name: "Desk".to_owned(),
                 address: Some("192.0.2.20:29381".to_owned()),
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             peer_outputs: vec![
                 PeerOutputs {
@@ -508,6 +571,9 @@ mod tests {
                 name: "desk".to_owned(),
                 address: Some("192.0.2.20:29381".to_owned()),
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             ..Status::default()
         };

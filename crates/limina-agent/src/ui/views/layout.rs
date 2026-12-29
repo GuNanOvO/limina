@@ -17,6 +17,14 @@ use super::super::icons::{self, Glyph};
 use super::super::theme::*;
 use super::status::{device_name_control, peer_error_label, pending_indicator};
 
+fn peer_rtt_label(rtt_ms: u32) -> String {
+    if rtt_ms == 0 {
+        "<1 ms".to_owned()
+    } else {
+        format!("{rtt_ms} ms")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayoutErrorCode {
     Outdated,
@@ -657,16 +665,16 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         ui.add_space(SPACE_3);
         for node in &nodes {
             let is_local = local == Some(node.peer);
-            let connected = (is_local
-                || model
-                    .server
-                    .status
-                    .peers
-                    .iter()
-                    .any(|peer| peer.peer_id == peer_hex(node.peer) && peer.connected))
+            let full_id = peer_hex(node.peer);
+            let peer_view = model
+                .server
+                .status
+                .peers
+                .iter()
+                .find(|peer| peer.peer_id == full_id);
+            let connected = (is_local || peer_view.is_some_and(|peer| peer.connected))
                 && node.presence == limina_proto::NodePresence::Active;
             let available = node.presence == limina_proto::NodePresence::Active;
-            let full_id = peer_hex(node.peer);
             let frame = card_frame()
                 .fill(if !available { disabled_bg() } else { card_bg() })
                 .stroke(egui::Stroke::new(
@@ -701,6 +709,15 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                                 .color(accent_dark()),
                         );
                     }
+                    if connected
+                        && !is_local
+                        && let Some(rtt_ms) = peer_view.and_then(|peer| peer.rtt_ms)
+                    {
+                        ui.label(
+                            type_text(TypeRole::Caption, peer_rtt_label(rtt_ms))
+                                .color(muted_tone()),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if copy_id_button(ui, &full_id) {
                             copied_id = Some(full_id.clone());
@@ -717,6 +734,21 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 {
                     ui.add_space(SPACE_1);
                     ui.label(secondary(peer_error_label(error)).color(error_tone()));
+                }
+                if !is_local
+                    && connected
+                    && let Some(version) = peer_view
+                        .and_then(|peer| peer.app_version.as_deref())
+                        .filter(|version| {
+                            limina_ipc::significant_version_difference(
+                                env!("CARGO_PKG_VERSION"),
+                                version,
+                            )
+                        })
+                {
+                    ui.add_space(SPACE_1);
+                    let label = i18n::format(Key::LayoutPeerVersion, &[("version", version)]);
+                    ui.label(secondary(label).color(muted_tone()));
                 }
                 ui.add_space(SPACE_2);
                 let available = ui.available_width();
@@ -1279,6 +1311,51 @@ mod tests {
     }
 
     #[test]
+    fn device_card_shows_live_latency_and_version() {
+        let mut model = multi_device_model();
+        let remote = limina_proto::PeerId([2; 16]);
+        model.server.status.peers = vec![limina_ipc::PeerView {
+            peer_id: peer_hex(remote),
+            name: "desk".to_owned(),
+            address: None,
+            connected: true,
+            app_version: Some("0.5.0".to_owned()),
+            rtt_ms: Some(0),
+            rttvar_ms: Some(2),
+        }];
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let render_texts = |model: &mut Model| {
+            let ctx = egui::Context::default();
+            AgentApp::install_style(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1800.0));
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let output = layout_frame(&ctx, screen, model, &actions, Vec::new());
+                texts.clear();
+                for clipped in &output.shapes {
+                    collect_shape_texts(&clipped.shape, &mut texts);
+                }
+            }
+            texts
+        };
+        let texts = render_texts(&mut model);
+        assert!(
+            texts.iter().any(|text| text.contains("<1 ms")),
+            "latency missing: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("0.5.0")),
+            "version hint missing: {texts:?}"
+        );
+
+        model.server.status.peers[0].app_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+        model.server.status.peers[0].rtt_ms = Some(12);
+        let texts = render_texts(&mut model);
+        assert!(texts.iter().any(|text| text.contains("12 ms")));
+        assert!(!texts.iter().any(|text| text.contains("0.5.0")));
+    }
+
+    #[test]
     fn single_device_layout_hides_neighbor_grid_and_offers_add_and_rename() {
         let (mut model, unassigned) = single_device_model();
         let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
@@ -1624,12 +1701,18 @@ mod tests {
                     name: "b".to_owned(),
                     address: None,
                     connected: b_connected,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
                 },
                 limina_ipc::PeerView {
                     peer_id: peer_hex(c),
                     name: "c".to_owned(),
                     address: None,
                     connected: true,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
                 },
             ]
         };
@@ -1733,12 +1816,18 @@ mod tests {
                 name: "middle".to_owned(),
                 address: None,
                 connected: false,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             },
             limina_ipc::PeerView {
                 peer_id: peer_hex(remote),
                 name: "remote".to_owned(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             },
         ];
         let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();

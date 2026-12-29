@@ -1,5 +1,7 @@
 //! Status projections shared by the runtime, control, and pairing services.
 
+use crate::input_telemetry::InputTelemetry;
+use crate::runtime::network_state::NetworkRuntimeState;
 use crate::status_feed::StatusFeed;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -10,32 +12,50 @@ use limina_node::hex;
 use limina_node::network::NetworkState;
 use limina_proto::{OutputAnnounce, PeerId};
 
-pub(crate) fn peer_views(store: &PeerStore, connected: &HashSet<PeerId>) -> Vec<PeerView> {
-    store
-        .iter()
-        .map(|record| PeerView {
-            peer_id: hex(&record.peer_id.0),
-            name: record.name.clone(),
-            address: record.address.clone(),
-            connected: connected.contains(&record.peer_id),
-        })
-        .collect()
+fn live_peer_fields(
+    peer: PeerId,
+    versions: Option<&HashMap<PeerId, String>>,
+    rtt: Option<&HashMap<PeerId, (u32, u32)>>,
+) -> (Option<String>, Option<u32>, Option<u32>) {
+    let app_version = versions.and_then(|map| map.get(&peer).cloned());
+    let (rtt_ms, rttvar_ms) = rtt
+        .and_then(|map| map.get(&peer).copied())
+        .map_or((None, None), |(srtt, rttvar)| (Some(srtt), Some(rttvar)));
+    (app_version, rtt_ms, rttvar_ms)
 }
 
-pub(crate) fn peer_view(record: &PeerRecord, connected: &HashSet<PeerId>) -> PeerView {
+fn peer_view_live(
+    record: &PeerRecord,
+    connected: bool,
+    versions: Option<&HashMap<PeerId, String>>,
+    rtt: Option<&HashMap<PeerId, (u32, u32)>>,
+) -> PeerView {
+    let (app_version, rtt_ms, rttvar_ms) = live_peer_fields(record.peer_id, versions, rtt);
     PeerView {
         peer_id: hex(&record.peer_id.0),
         name: record.name.clone(),
         address: record.address.clone(),
-        connected: connected.contains(&record.peer_id),
+        connected,
+        app_version,
+        rtt_ms,
+        rttvar_ms,
     }
 }
 
-pub(crate) fn network_views(
+pub(crate) fn peer_views(store: &PeerStore, connected: &HashSet<PeerId>) -> Vec<PeerView> {
+    store
+        .iter()
+        .map(|record| peer_view_live(record, connected.contains(&record.peer_id), None, None))
+        .collect()
+}
+
+fn network_views_live(
     networks: &NetworkStore,
     store: &Arc<Mutex<PeerStore>>,
     connected: &HashSet<PeerId>,
     active: Option<&str>,
+    versions: Option<&HashMap<PeerId, String>>,
+    rtt: Option<&HashMap<PeerId, (u32, u32)>>,
 ) -> Vec<NetworkView> {
     let store = store
         .lock()
@@ -53,12 +73,7 @@ pub(crate) fn network_views(
                 .map(|record| {
                     let connected =
                         active == Some(network.id.as_str()) && connected.contains(&record.peer_id);
-                    PeerView {
-                        peer_id: hex(&record.peer_id.0),
-                        name: record.name.clone(),
-                        address: record.address.clone(),
-                        connected,
-                    }
+                    peer_view_live(record, connected, versions, rtt)
                 })
                 .collect(),
             topology: network.topology.clone(),
@@ -66,11 +81,79 @@ pub(crate) fn network_views(
         .collect()
 }
 
+pub(crate) fn network_views(
+    networks: &NetworkStore,
+    store: &Arc<Mutex<PeerStore>>,
+    connected: &HashSet<PeerId>,
+    active: Option<&str>,
+) -> Vec<NetworkView> {
+    network_views_live(networks, store, connected, active, None, None)
+}
+
+fn overlay_peer_live(
+    peer: &mut PeerView,
+    versions: &HashMap<PeerId, String>,
+    rtt: &HashMap<PeerId, (u32, u32)>,
+) {
+    let Some(peer_id) = limina_proto::parse_peer_id_hex(&peer.peer_id) else {
+        return;
+    };
+    peer.app_version = versions.get(&peer_id).cloned();
+    if let Some((srtt, rttvar)) = rtt.get(&peer_id).copied() {
+        peer.rtt_ms = Some(srtt);
+        peer.rttvar_ms = Some(rttvar);
+    } else {
+        peer.rtt_ms = None;
+        peer.rttvar_ms = None;
+    }
+}
+
+pub(crate) fn project_peer_live(
+    status: &mut limina_ipc::Status,
+    versions: &HashMap<PeerId, String>,
+    rtt: &HashMap<PeerId, (u32, u32)>,
+) {
+    for peer in &mut status.peers {
+        overlay_peer_live(peer, versions, rtt);
+    }
+    for network in &mut status.networks {
+        for member in &mut network.members {
+            overlay_peer_live(member, versions, rtt);
+        }
+    }
+}
+
+pub(crate) fn refresh_runtime_network_status(
+    status: &Arc<StatusFeed>,
+    network: &NetworkRuntimeState,
+    telemetry: &InputTelemetry,
+) {
+    refresh_network_status_live(
+        status,
+        &network.network_state,
+        &network.peer_store,
+        &network.connected,
+        Some(&network.peer_app_versions),
+        Some(&telemetry.mesh_rtt),
+    );
+}
+
 pub(crate) fn refresh_network_status(
     status: &Arc<StatusFeed>,
     networks: &Arc<Mutex<NetworkState>>,
     store: &Arc<Mutex<PeerStore>>,
     connected: &HashSet<PeerId>,
+) {
+    refresh_network_status_live(status, networks, store, connected, None, None);
+}
+
+fn refresh_network_status_live(
+    status: &Arc<StatusFeed>,
+    networks: &Arc<Mutex<NetworkState>>,
+    store: &Arc<Mutex<PeerStore>>,
+    connected: &HashSet<PeerId>,
+    versions: Option<&HashMap<PeerId, String>>,
+    rtt: Option<&HashMap<PeerId, (u32, u32)>>,
 ) {
     let state = networks
         .lock()
@@ -95,7 +178,14 @@ pub(crate) fn refresh_network_status(
         .filter(|peer| active_members.contains(peer))
         .copied()
         .collect();
-    let views = network_views(state.store(), store, &active_connected, active.as_deref());
+    let views = network_views_live(
+        state.store(),
+        store,
+        &active_connected,
+        active.as_deref(),
+        versions,
+        rtt,
+    );
     let active_peers = active
         .as_deref()
         .map(|id| {
@@ -103,7 +193,14 @@ pub(crate) fn refresh_network_status(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter_network(id)
-                .map(|record| peer_view(record, &active_connected))
+                .map(|record| {
+                    peer_view_live(
+                        record,
+                        active_connected.contains(&record.peer_id),
+                        versions,
+                        rtt,
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -141,6 +238,44 @@ mod tests {
     use super::*;
     use limina_config::{NetworkStore, PeerStore};
     use limina_ipc::Status;
+
+    #[test]
+    fn live_peer_projection_uses_each_peers_version_and_rtt() {
+        let first = PeerId([0x21; 16]);
+        let second = PeerId([0x22; 16]);
+        let mut status = Status {
+            peers: vec![
+                PeerView {
+                    peer_id: hex(&first.0),
+                    name: "first".to_owned(),
+                    address: None,
+                    connected: true,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
+                },
+                PeerView {
+                    peer_id: hex(&second.0),
+                    name: "second".to_owned(),
+                    address: None,
+                    connected: true,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
+                },
+            ],
+            ..Status::default()
+        };
+        let versions = HashMap::from([(first, "0.4.0".to_owned()), (second, "0.5.0".to_owned())]);
+        let rtt = HashMap::from([(first, (12, 3)), (second, (48, 9))]);
+        project_peer_live(&mut status, &versions, &rtt);
+        assert_eq!(status.peers[0].app_version.as_deref(), Some("0.4.0"));
+        assert_eq!(status.peers[0].rtt_ms, Some(12));
+        assert_eq!(status.peers[0].rttvar_ms, Some(3));
+        assert_eq!(status.peers[1].app_version.as_deref(), Some("0.5.0"));
+        assert_eq!(status.peers[1].rtt_ms, Some(48));
+        assert_eq!(status.peers[1].rttvar_ms, Some(9));
+    }
 
     #[test]
     fn connected_status_is_scoped_to_the_active_network() {
