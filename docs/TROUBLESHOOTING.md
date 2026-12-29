@@ -15,9 +15,10 @@ target, so enable the expected layout and input method on the target itself.
   target computer's active layout and input method, then compare the target's
   own `CapsLock` indicator or on-screen keyboard with the expected state. Lock
   state lives on each computer; if the two sides differ, match the target's
-  state before crossing the edge. A short `CapsLock` press toggles once, and
-  holding the key auto-repeats the same physical key without creating a second
-  modifier.
+  state before crossing the edge. A short `CapsLock` press toggles once;
+  capture preserves auto-repeat frames as repeats, but verify on the target
+  that its input method and lock-key handling do not turn repeats into extra
+  toggles.
 - **AltGr produces the wrong character or nothing.** `AltGr` is the physical
   right `Alt` key. Confirm the target layout defines the requested third-level
   character (for example `AltGr+Q` for `@` on a German layout), and check that
@@ -55,9 +56,8 @@ internet.
 ## Manual verification checklist
 
 - [ ] Linux to Windows with Microsoft Pinyin active: pressing physical
-      `CapsLock` toggles Chinese/English exactly once; holding it or sending
-      auto-repeat frames does not double-toggle or leave the IME stuck, and
-      release returns cleanly.
+      `CapsLock` toggles Chinese/English once; repeat frames stay
+      distinguishable from fresh presses, and release returns cleanly.
 - [ ] Windows to Linux with Fcitx5 active: pressing physical `CapsLock`
       toggles Chinese/English exactly once and leaves the target input method
       responsive after release.
