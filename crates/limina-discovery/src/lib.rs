@@ -14,6 +14,7 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 pub mod firewall;
+pub mod mdns;
 
 pub const DISCOVERY_PORT: u16 = 29383;
 /// Default pairing TCP port advertised in discovery announcements.
@@ -133,7 +134,7 @@ impl Announcement {
         self
     }
 
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         fn valid_optional(value: Option<&str>, max_len: usize) -> bool {
             value.is_none_or(|text| {
                 !text.trim().is_empty()
@@ -300,7 +301,7 @@ pub struct InterfaceAddress {
 }
 
 impl InterfaceAddress {
-    fn names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str))
     }
 }
@@ -525,7 +526,7 @@ async fn bind_udp(address: SocketAddr) -> std::io::Result<UdpSocket> {
 /// socket. Windows surfaces an ICMP port-unreachable for an earlier datagram
 /// as `WSAECONNRESET` (10054) on the next receive; that must never end a
 /// long-lived listener.
-fn is_transient_recv_error(error: &std::io::Error) -> bool {
+pub(crate) fn is_transient_recv_error(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted
@@ -667,7 +668,7 @@ pub async fn discover_stream_with(
     Ok(peers)
 }
 
-fn push_discovered(
+pub(crate) fn push_discovered(
     peers: &mut Vec<Discovered>,
     announcement: Announcement,
     source: SocketAddr,

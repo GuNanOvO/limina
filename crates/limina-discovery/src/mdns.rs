@@ -1,0 +1,1765 @@
+//! Minimal RFC 6762 / RFC 6763 multicast DNS advertisement and discovery for
+//! `_limina._udp.local.`.
+//!
+//! Discovery results are untrusted candidate hints. They never grant trust or
+//! bypass pairing authentication.
+
+#![deny(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::wildcard_enum_match_arm,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason
+)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use limina_proto::{PeerId, parse_peer_id_hex};
+use tokio::net::UdpSocket;
+use tokio::time::Instant;
+
+use crate::{
+    Announcement, DEFAULT_PAIR_PORT, Discovered, InterfaceFilter, PROTOCOL_VERSION, push_discovered,
+};
+
+/// Standard multicast DNS port.
+pub const MDNS_PORT: u16 = 5353;
+/// IPv4 multicast group for multicast DNS.
+pub const MDNS_IPV4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+/// IPv6 multicast group for multicast DNS.
+pub const MDNS_IPV6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
+/// IPv4 multicast DNS socket address.
+pub const MDNS_ADDR_V4: SocketAddr = SocketAddr::new(IpAddr::V4(MDNS_IPV4), MDNS_PORT);
+/// IPv6 multicast DNS socket address without a scope id.
+pub const MDNS_ADDR_V6: SocketAddr = SocketAddr::new(IpAddr::V6(MDNS_IPV6), MDNS_PORT);
+/// Service type advertised on the LAN.
+pub const SERVICE_TYPE: &str = "_limina._udp.local.";
+/// Maximum accepted or emitted mDNS datagram, in bytes.
+pub const MAX_PACKET_BYTES: usize = 1500;
+/// Hard upper bound on followed DNS compression pointer hops.
+pub const MAX_COMPRESSION_HOPS: usize = 16;
+/// Minimum randomized response delay.
+pub const RESPONSE_JITTER_MIN_MS: u64 = 20;
+/// Maximum randomized response delay.
+pub const RESPONSE_JITTER_MAX_MS: u64 = 120;
+
+const DNS_CLASS_IN: u16 = 1;
+const DNS_CLASS_UNICAST_RESPONSE: u16 = 0x8000;
+const DNS_FLAG_RESPONSE: u16 = 0x8000;
+const DNS_FLAG_AUTHORITATIVE: u16 = 0x0400;
+const MDNS_TTL_SECS: u32 = 120;
+const MAX_NAME_LEN: usize = 255;
+const MAX_LABEL_LEN: usize = 63;
+const MAX_TXT_ENTRY: usize = 255;
+const MAX_DEVICE_NAME_BYTES: usize = 128;
+const MAX_QUESTIONS: usize = 32;
+const MAX_RECORDS: usize = 128;
+const QUERY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Structured codec or validation error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MdnsError {
+    MalformedPacket,
+    PacketTooLarge,
+    InvalidName,
+    UnsupportedLabel,
+    CompressionLoop,
+    InvalidRecord,
+    TxtEntryTooLong,
+    InvalidAnnouncement,
+}
+
+impl fmt::Display for MdnsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::MalformedPacket => "malformed mDNS packet",
+            Self::PacketTooLarge => "mDNS packet exceeds 1500 bytes",
+            Self::InvalidName => "invalid DNS name",
+            Self::UnsupportedLabel => "unsupported DNS label type",
+            Self::CompressionLoop => "DNS name compression pointer loop or depth limit",
+            Self::InvalidRecord => "invalid DNS resource record",
+            Self::TxtEntryTooLong => "TXT entry exceeds 255 bytes",
+            Self::InvalidAnnouncement => "invalid mDNS announcement",
+        })
+    }
+}
+
+impl std::error::Error for MdnsError {}
+
+/// DNS record or question type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordType {
+    A,
+    Ptr,
+    Txt,
+    Aaaa,
+    Srv,
+    Any,
+    Other(u16),
+}
+
+impl RecordType {
+    pub const fn from_code(code: u16) -> Self {
+        match code {
+            1 => Self::A,
+            12 => Self::Ptr,
+            16 => Self::Txt,
+            28 => Self::Aaaa,
+            33 => Self::Srv,
+            255 => Self::Any,
+            other => Self::Other(other),
+        }
+    }
+
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::A => 1,
+            Self::Ptr => 12,
+            Self::Txt => 16,
+            Self::Aaaa => 28,
+            Self::Srv => 33,
+            Self::Any => 255,
+            Self::Other(code) => code,
+        }
+    }
+}
+
+/// One DNS question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsQuestion {
+    pub name: String,
+    pub qtype: RecordType,
+    pub qclass: u16,
+}
+
+/// Typed resource record payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordData {
+    A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
+    Ptr(String),
+    Srv {
+        priority: u16,
+        weight: u16,
+        port: u16,
+        target: String,
+    },
+    Txt(Vec<String>),
+    Other {
+        rtype: u16,
+        rdata: Vec<u8>,
+    },
+}
+
+/// One DNS resource record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsRecord {
+    pub name: String,
+    pub class: u16,
+    pub ttl: u32,
+    pub data: RecordData,
+}
+
+/// DNS message with a single question and answer section.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DnsMessage {
+    pub id: u16,
+    pub flags: u16,
+    pub questions: Vec<DnsQuestion>,
+    pub answers: Vec<DnsRecord>,
+    pub authorities: Vec<DnsRecord>,
+    pub additionals: Vec<DnsRecord>,
+}
+
+/// One advertised `_limina._udp.local.` service instance decoded from a packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceInstance {
+    pub instance_name: String,
+    pub target: String,
+    pub announcement: Announcement,
+    pub addresses: Vec<IpAddr>,
+    /// Short network hash from the TXT record. It is not a full network id.
+    pub network_hash: Option<String>,
+}
+
+impl ServiceInstance {
+    /// Convert to the untrusted discovery candidate shape used by the UDP
+    /// broadcast discovery loop. The source address is preserved.
+    pub fn into_discovered(self, source: SocketAddr) -> Discovered {
+        Discovered {
+            announcement: self.announcement,
+            address: source,
+        }
+    }
+}
+
+/// Encode one DNS name without compression. The result includes the root label.
+pub fn encode_name(name: &str) -> Result<Vec<u8>, MdnsError> {
+    let labels = parse_labels(name)?;
+    let mut output = Vec::new();
+    for label in &labels {
+        let len = u8::try_from(label.len()).map_err(|_| MdnsError::InvalidName)?;
+        output.push(len);
+        output.extend_from_slice(label.as_bytes());
+    }
+    output.push(0);
+    Ok(output)
+}
+
+/// Decode one DNS name starting at `offset`.
+///
+/// Returns the canonical name with a trailing dot and the offset immediately
+/// after the encoded name in the original byte stream. Follows at most
+/// [`MAX_COMPRESSION_HOPS`] compression pointers; deeper chains and loops fail
+/// with [`MdnsError::CompressionLoop`].
+pub fn decode_name(packet: &[u8], offset: usize) -> Result<(String, usize), MdnsError> {
+    let mut cursor = offset;
+    let mut end = None;
+    let mut hops = 0usize;
+    let mut encoded_len = 1usize;
+    let mut labels: Vec<&str> = Vec::new();
+    loop {
+        let byte = *packet.get(cursor).ok_or(MdnsError::InvalidName)?;
+        match byte & 0xC0 {
+            0x00 => {
+                let len = usize::from(byte & 0x3F);
+                cursor = cursor.checked_add(1).ok_or(MdnsError::InvalidName)?;
+                if len == 0 {
+                    end.get_or_insert(cursor);
+                    break;
+                }
+                let label_end = cursor.checked_add(len).ok_or(MdnsError::InvalidName)?;
+                let label_bytes = packet
+                    .get(cursor..label_end)
+                    .ok_or(MdnsError::InvalidName)?;
+                let label = std::str::from_utf8(label_bytes).map_err(|_| MdnsError::InvalidName)?;
+                if label.contains('.') || label.chars().any(char::is_control) {
+                    return Err(MdnsError::InvalidName);
+                }
+                encoded_len = encoded_len
+                    .checked_add(len + 1)
+                    .ok_or(MdnsError::InvalidName)?;
+                if encoded_len > MAX_NAME_LEN {
+                    return Err(MdnsError::InvalidName);
+                }
+                labels.push(label);
+                cursor = label_end;
+            }
+            0xC0 => {
+                let second = *packet.get(cursor + 1).ok_or(MdnsError::InvalidName)?;
+                let target = (usize::from(byte & 0x3F) << 8) | usize::from(second);
+                end.get_or_insert(cursor + 2);
+                hops += 1;
+                if hops > MAX_COMPRESSION_HOPS {
+                    return Err(MdnsError::CompressionLoop);
+                }
+                if target >= packet.len() {
+                    return Err(MdnsError::InvalidName);
+                }
+                cursor = target;
+            }
+            _ => return Err(MdnsError::UnsupportedLabel),
+        }
+    }
+    let end = end.ok_or(MdnsError::InvalidName)?;
+    let name = if labels.is_empty() {
+        ".".to_owned()
+    } else {
+        format!("{}.", labels.join("."))
+    };
+    Ok((name, end))
+}
+
+/// Encode a DNS message with RFC 1035 name compression.
+pub fn encode_message(message: &DnsMessage) -> Result<Vec<u8>, MdnsError> {
+    encode_message_with(message, true)
+}
+
+/// Encode a DNS message without name compression.
+pub fn encode_message_uncompressed(message: &DnsMessage) -> Result<Vec<u8>, MdnsError> {
+    encode_message_with(message, false)
+}
+
+/// Decode a DNS message, rejecting packets larger than [`MAX_PACKET_BYTES`],
+/// malformed lengths, unsupported label types, and compression pointer abuse.
+pub fn decode_message(packet: &[u8]) -> Result<DnsMessage, MdnsError> {
+    if packet.len() > MAX_PACKET_BYTES {
+        return Err(MdnsError::PacketTooLarge);
+    }
+    if packet.len() < 12 {
+        return Err(MdnsError::MalformedPacket);
+    }
+    let mut offset = 0usize;
+    let id = read_u16(packet, &mut offset)?;
+    let flags = read_u16(packet, &mut offset)?;
+    let question_count = usize::from(read_u16(packet, &mut offset)?);
+    let answer_count = usize::from(read_u16(packet, &mut offset)?);
+    let authority_count = usize::from(read_u16(packet, &mut offset)?);
+    let additional_count = usize::from(read_u16(packet, &mut offset)?);
+    if question_count > MAX_QUESTIONS
+        || answer_count > MAX_RECORDS
+        || authority_count > MAX_RECORDS
+        || additional_count > MAX_RECORDS
+        || answer_count + authority_count + additional_count > MAX_RECORDS
+    {
+        return Err(MdnsError::MalformedPacket);
+    }
+    let mut questions = Vec::with_capacity(question_count);
+    for _ in 0..question_count {
+        let (name, next) = decode_name(packet, offset)?;
+        offset = next;
+        let qtype = RecordType::from_code(read_u16(packet, &mut offset)?);
+        let qclass = read_u16(packet, &mut offset)?;
+        questions.push(DnsQuestion {
+            name,
+            qtype,
+            qclass,
+        });
+    }
+    let mut answers = Vec::with_capacity(answer_count);
+    for _ in 0..answer_count {
+        answers.push(decode_record(packet, &mut offset)?);
+    }
+    let mut authorities = Vec::with_capacity(authority_count);
+    for _ in 0..authority_count {
+        authorities.push(decode_record(packet, &mut offset)?);
+    }
+    let mut additionals = Vec::with_capacity(additional_count);
+    for _ in 0..additional_count {
+        additionals.push(decode_record(packet, &mut offset)?);
+    }
+    if offset != packet.len() {
+        return Err(MdnsError::MalformedPacket);
+    }
+    Ok(DnsMessage {
+        id,
+        flags,
+        questions,
+        answers,
+        authorities,
+        additionals,
+    })
+}
+
+/// Build a standard multicast DNS PTR query for `_limina._udp.local.`.
+pub fn build_query() -> Result<Vec<u8>, MdnsError> {
+    encode_message_uncompressed(&DnsMessage {
+        id: 0,
+        flags: 0,
+        questions: vec![DnsQuestion {
+            name: SERVICE_TYPE.to_owned(),
+            qtype: RecordType::Ptr,
+            qclass: DNS_CLASS_IN,
+        }],
+        answers: Vec::new(),
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+    })
+}
+
+/// Build an authoritative mDNS response advertising `announcement`.
+///
+/// `addresses` should contain local addresses selected by the active
+/// [`InterfaceFilter`]. The encoded packet is always at most
+/// [`MAX_PACKET_BYTES`]; optional address records are dropped from the end if
+/// they do not fit, and TXT values are bounded before encoding.
+pub fn build_advertisement(
+    announcement: &Announcement,
+    addresses: &[IpAddr],
+) -> Result<Vec<u8>, MdnsError> {
+    if announcement.protocol != PROTOCOL_VERSION || announcement.port == 0 {
+        return Err(MdnsError::InvalidAnnouncement);
+    }
+    if announcement.pairing_active && announcement.pair_port == 0 {
+        return Err(MdnsError::InvalidAnnouncement);
+    }
+    let full_peer = encode_hex(&announcement.peer_id.0);
+    let short_peer: String = full_peer.chars().take(8).collect();
+    let instance = format!("{short_peer}.{SERVICE_TYPE}");
+    let target = format!("{short_peer}.local.");
+    let cleaned_name = sanitize_text(&announcement.name, MAX_DEVICE_NAME_BYTES);
+    let name = if cleaned_name.is_empty() {
+        short_peer.clone()
+    } else {
+        cleaned_name
+    };
+    let mut entries = vec![
+        txt_entry("v", "1"),
+        txt_entry("id", &full_peer),
+        txt_entry("name", &name),
+        txt_entry("pair_port", &announcement.pair_port.to_string()),
+        txt_entry(
+            "pairing",
+            if announcement.pairing_active {
+                "1"
+            } else {
+                "0"
+            },
+        ),
+    ];
+    if let Some(network_hash) = announcement
+        .network_id
+        .as_deref()
+        .and_then(network_short_hash)
+    {
+        entries.push(txt_entry("net", &network_hash));
+    }
+    if announcement.pairing_active
+        && let Some(session) = announcement
+            .pairing_session_id
+            .as_deref()
+            .filter(|session| is_valid_psid(session))
+    {
+        entries.push(txt_entry("psid", session));
+    }
+    let mut records = vec![
+        DnsRecord {
+            name: SERVICE_TYPE.to_owned(),
+            class: DNS_CLASS_IN,
+            ttl: MDNS_TTL_SECS,
+            data: RecordData::Ptr(instance.clone()),
+        },
+        DnsRecord {
+            name: instance.clone(),
+            class: DNS_CLASS_IN,
+            ttl: MDNS_TTL_SECS,
+            data: RecordData::Srv {
+                priority: 0,
+                weight: 0,
+                port: announcement.port,
+                target: target.clone(),
+            },
+        },
+        DnsRecord {
+            name: instance,
+            class: DNS_CLASS_IN,
+            ttl: MDNS_TTL_SECS,
+            data: RecordData::Txt(entries),
+        },
+    ];
+    let mut seen_addresses = Vec::new();
+    for address in addresses {
+        if address.is_unspecified() || address.is_multicast() || seen_addresses.contains(address) {
+            continue;
+        }
+        seen_addresses.push(*address);
+        let data = match address {
+            IpAddr::V4(address) => RecordData::A(*address),
+            IpAddr::V6(address) => RecordData::Aaaa(*address),
+        };
+        records.push(DnsRecord {
+            name: target.clone(),
+            class: DNS_CLASS_IN,
+            ttl: MDNS_TTL_SECS,
+            data,
+        });
+    }
+    loop {
+        let message = DnsMessage {
+            id: 0,
+            flags: DNS_FLAG_RESPONSE | DNS_FLAG_AUTHORITATIVE,
+            questions: Vec::new(),
+            answers: records.clone(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        };
+        match encode_message(&message) {
+            Ok(packet) => return Ok(packet),
+            Err(MdnsError::PacketTooLarge)
+                if records.last().is_some_and(|record| {
+                    matches!(&record.data, RecordData::A(_) | RecordData::Aaaa(_))
+                }) =>
+            {
+                let _ = records.pop();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Parse all `_limina._udp.local.` instances advertised by `packet`.
+pub fn parse_instances(packet: &[u8]) -> Result<Vec<ServiceInstance>, MdnsError> {
+    let message = decode_message(packet)?;
+    let mut services: BTreeMap<String, ServiceTarget> = BTreeMap::new();
+    let mut texts: BTreeMap<String, ParsedTxt> = BTreeMap::new();
+    let mut hosts: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+    let mut advertised = BTreeSet::new();
+    for record in message.answers.iter().chain(message.additionals.iter()) {
+        match &record.data {
+            RecordData::Ptr(target) => {
+                if same_name(&record.name, SERVICE_TYPE) {
+                    advertised.insert(name_key(target));
+                }
+            }
+            RecordData::Srv {
+                priority: _,
+                weight: _,
+                port,
+                target,
+            } => {
+                if *port != 0 {
+                    services.insert(
+                        name_key(&record.name),
+                        ServiceTarget {
+                            port: *port,
+                            target: target.clone(),
+                        },
+                    );
+                }
+            }
+            RecordData::Txt(entries) => {
+                if let Some(parsed) = parse_txt_entries(entries) {
+                    texts.insert(name_key(&record.name), parsed);
+                }
+            }
+            RecordData::A(address) => {
+                push_unique_ip(&mut hosts, &record.name, IpAddr::V4(*address));
+            }
+            RecordData::Aaaa(address) => {
+                push_unique_ip(&mut hosts, &record.name, IpAddr::V6(*address));
+            }
+            RecordData::Other { rtype: _, rdata: _ } => {}
+        }
+    }
+    let keys: BTreeSet<String> = services.keys().cloned().chain(advertised).collect();
+    let mut instances = Vec::new();
+    for key in keys {
+        let Some(service) = services.get(&key) else {
+            continue;
+        };
+        let Some(text) = texts.get(&key) else {
+            continue;
+        };
+        let addresses = hosts
+            .get(&name_key(&service.target))
+            .cloned()
+            .unwrap_or_default();
+        let announcement = Announcement {
+            protocol: PROTOCOL_VERSION,
+            peer_id: text.peer_id,
+            name: text.name.clone(),
+            port: service.port,
+            pair_port: text.pair_port,
+            pairing_active: text.pairing_active,
+            pairing_session_id: text.pairing_session_id.clone(),
+            pairing_expires_in_secs: None,
+            network_id: None,
+            network_name: None,
+        };
+        if !announcement.valid() {
+            continue;
+        }
+        instances.push(ServiceInstance {
+            instance_name: format!("{key}."),
+            target: service.target.clone(),
+            announcement,
+            addresses,
+            network_hash: text.network_hash.clone(),
+        });
+    }
+    Ok(instances)
+}
+
+/// Parse an mDNS packet into untrusted discovery candidates.
+pub fn parse_candidates(packet: &[u8], source: SocketAddr) -> Result<Vec<Discovered>, MdnsError> {
+    Ok(parse_instances(packet)?
+        .into_iter()
+        .map(|instance| instance.into_discovered(source))
+        .collect())
+}
+
+/// Merge candidates into `peers` using the same `(peer_id, source ip,
+/// pair_port)` deduplication as broadcast discovery. Returns the number added.
+pub fn merge_discovered(
+    peers: &mut Vec<Discovered>,
+    incoming: impl IntoIterator<Item = Discovered>,
+) -> usize {
+    let before = peers.len();
+    for candidate in incoming {
+        let _ = push_discovered(peers, candidate.announcement, candidate.address);
+    }
+    peers.len().saturating_sub(before)
+}
+
+/// Random response delay in `20..=120` milliseconds.
+pub fn response_jitter() -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let span = RESPONSE_JITTER_MAX_MS - RESPONSE_JITTER_MIN_MS + 1;
+    Duration::from_millis(RESPONSE_JITTER_MIN_MS + random % span)
+}
+
+/// Local IPv4 addresses allowed by `filter`.
+pub fn local_addresses(filter: &InterfaceFilter) -> Vec<IpAddr> {
+    let mut addresses: Vec<IpAddr> = crate::interface_addresses()
+        .into_iter()
+        .filter(|interface| filter.allows_any(interface.names()))
+        .map(|interface| IpAddr::V4(interface.address))
+        .collect();
+    addresses.sort();
+    addresses.dedup();
+    addresses
+}
+
+/// Bind the IPv4 multicast DNS socket with shared-bind semantics and join
+/// `224.0.0.251` on interfaces allowed by `filter`.
+pub async fn bind_v4(filter: &InterfaceFilter) -> std::io::Result<UdpSocket> {
+    let socket = bind_shared(
+        socket2::Domain::IPV4,
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, MDNS_PORT)),
+        false,
+    )
+    .await?;
+    let interfaces = crate::interface_addresses();
+    let mut joined = 0usize;
+    let mut last_error = None;
+    for interface in &interfaces {
+        if !filter.allows_any(interface.names()) {
+            continue;
+        }
+        match socket.join_multicast_v4(MDNS_IPV4, interface.address) {
+            Ok(()) => joined += 1,
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if joined == 0 && !filter.is_explicit() {
+        match socket.join_multicast_v4(MDNS_IPV4, Ipv4Addr::UNSPECIFIED) {
+            Ok(()) => joined += 1,
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if joined == 0
+        && let Some(error) = last_error
+    {
+        return Err(error);
+    }
+    Ok(socket)
+}
+
+/// Bind the optional IPv6 multicast DNS socket with shared-bind semantics.
+pub async fn bind_v6(filter: &InterfaceFilter) -> std::io::Result<UdpSocket> {
+    let socket = bind_shared(
+        socket2::Domain::IPV6,
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, MDNS_PORT)),
+        true,
+    )
+    .await?;
+    let mut joined = 0usize;
+    let mut last_error = None;
+    #[cfg(unix)]
+    {
+        if let Ok(interfaces) = nix::net::if_::if_nameindex() {
+            for interface in &interfaces {
+                let name = interface.name().to_string_lossy();
+                if !filter.allows(name.as_ref()) {
+                    continue;
+                }
+                match socket.join_multicast_v6(&MDNS_IPV6, interface.index()) {
+                    Ok(()) => joined += 1,
+                    Err(error) => last_error = Some(error),
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = filter;
+        match socket.join_multicast_v6(&MDNS_IPV6, 0) {
+            Ok(()) => joined += 1,
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if joined == 0 && !filter.is_explicit() {
+        match socket.join_multicast_v6(&MDNS_IPV6, 0) {
+            Ok(()) => joined += 1,
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if joined == 0
+        && let Some(error) = last_error
+    {
+        return Err(error);
+    }
+    Ok(socket)
+}
+
+async fn bind_shared(
+    domain: socket2::Domain,
+    address: SocketAddr,
+    ipv6: bool,
+) -> std::io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    if ipv6 {
+        socket.set_only_v6(true)?;
+        socket.set_multicast_loop_v6(true)?;
+    } else {
+        socket.set_multicast_loop_v4(true)?;
+    }
+    socket.bind(&address.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// Send one PTR query to the IPv4 multicast group.
+pub async fn send_query(socket: &UdpSocket) -> std::io::Result<()> {
+    let packet = build_query().map_err(invalid_data)?;
+    socket.send_to(&packet, MDNS_ADDR_V4).await.map(|_| ())
+}
+
+/// Send one advertisement to the IPv4 multicast group.
+pub async fn send_advertisement(
+    socket: &UdpSocket,
+    announcement: &Announcement,
+    addresses: &[IpAddr],
+) -> std::io::Result<()> {
+    let packet = build_advertisement(announcement, addresses).map_err(invalid_data)?;
+    socket.send_to(&packet, MDNS_ADDR_V4).await.map(|_| ())
+}
+
+/// Send one advertisement using addresses allowed by `filter`.
+pub async fn announce(
+    socket: &UdpSocket,
+    announcement: &Announcement,
+    filter: &InterfaceFilter,
+) -> std::io::Result<()> {
+    let addresses = local_addresses(filter);
+    send_advertisement(socket, announcement, &addresses).await
+}
+
+/// Reply to matching multicast DNS queries using the latest announcement
+/// snapshot, with randomized `20..=120ms` response jitter.
+pub async fn serve_dynamic(
+    socket: UdpSocket,
+    announcement: Arc<Mutex<Announcement>>,
+    filter: InterfaceFilter,
+) -> std::io::Result<()> {
+    let mut buffer = vec![0u8; MAX_PACKET_BYTES];
+    loop {
+        let (len, source) = match socket.recv_from(&mut buffer).await {
+            Ok(received) => received,
+            Err(error) if crate::is_transient_recv_error(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        let Ok(message) = decode_message(buffer.get(..len).unwrap_or(&[])) else {
+            continue;
+        };
+        if message.flags & DNS_FLAG_RESPONSE != 0 || message.questions.is_empty() {
+            continue;
+        }
+        let current = announcement
+            .lock()
+            .ok()
+            .and_then(|current| current.valid().then(|| current.clone()));
+        let Some(current) = current else {
+            continue;
+        };
+        if !query_wants_service(&message, &current) {
+            continue;
+        }
+        let addresses = local_addresses(&filter);
+        let Ok(packet) = build_advertisement(&current, &addresses) else {
+            continue;
+        };
+        let target = if query_requests_unicast(&message, source) {
+            source
+        } else {
+            MDNS_ADDR_V4
+        };
+        tokio::time::sleep(response_jitter()).await;
+        let _ = socket.send_to(&packet, target).await;
+    }
+}
+
+/// Query the LAN and collect untrusted candidates until `timeout` elapses.
+pub async fn discover(
+    timeout: Duration,
+    filter: &InterfaceFilter,
+) -> std::io::Result<Vec<Discovered>> {
+    let socket = bind_v4(filter).await?;
+    let query = build_query().map_err(invalid_data)?;
+    let _ = socket.send_to(&query, MDNS_ADDR_V4).await;
+    let deadline = Instant::now() + timeout;
+    let mut next_query = Instant::now() + QUERY_INTERVAL;
+    let mut peers = Vec::new();
+    let mut buffer = vec![0u8; MAX_PACKET_BYTES];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let next = next_query.min(deadline);
+        let wait = next.saturating_duration_since(now);
+        tokio::select! {
+            received = socket.recv_from(&mut buffer) => {
+                let (len, source) = match received {
+                    Ok(received) => received,
+                    Err(error) if crate::is_transient_recv_error(&error) => continue,
+                    Err(_) => break,
+                };
+                let packet = buffer.get(..len).unwrap_or(&[]);
+                if let Ok(candidates) = parse_candidates(packet, source) {
+                    let _ = merge_discovered(&mut peers, candidates);
+                }
+            }
+            _ = tokio::time::sleep(wait) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let _ = socket.send_to(&query, MDNS_ADDR_V4).await;
+                next_query = Instant::now() + QUERY_INTERVAL;
+            }
+        }
+    }
+    Ok(peers)
+}
+
+fn invalid_data(error: MdnsError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+}
+
+fn query_wants_service(message: &DnsMessage, announcement: &Announcement) -> bool {
+    let full_peer = encode_hex(&announcement.peer_id.0);
+    let short_peer: String = full_peer.chars().take(8).collect();
+    let instance = format!("{short_peer}.{SERVICE_TYPE}");
+    let target = format!("{short_peer}.local.");
+    message.questions.iter().any(|question| {
+        let name_matches = same_name(&question.name, SERVICE_TYPE)
+            || same_name(&question.name, &instance)
+            || same_name(&question.name, &target);
+        if !name_matches {
+            return false;
+        }
+        match question.qtype {
+            RecordType::A
+            | RecordType::Ptr
+            | RecordType::Txt
+            | RecordType::Aaaa
+            | RecordType::Srv
+            | RecordType::Any => true,
+            RecordType::Other(_) => false,
+        }
+    })
+}
+
+fn query_requests_unicast(message: &DnsMessage, source: SocketAddr) -> bool {
+    source.port() != MDNS_PORT
+        || message
+            .questions
+            .iter()
+            .any(|question| question.qclass & DNS_CLASS_UNICAST_RESPONSE != 0)
+}
+
+fn parse_labels(name: &str) -> Result<Vec<&str>, MdnsError> {
+    if name.is_empty() {
+        return Err(MdnsError::InvalidName);
+    }
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    if trimmed.is_empty() {
+        return if name == "." {
+            Ok(Vec::new())
+        } else {
+            Err(MdnsError::InvalidName)
+        };
+    }
+    if trimmed.starts_with('.') || trimmed.ends_with('.') {
+        return Err(MdnsError::InvalidName);
+    }
+    let mut labels = Vec::new();
+    let mut encoded_len = 1usize;
+    for label in trimmed.split('.') {
+        let len = label.len();
+        if len == 0 || len > MAX_LABEL_LEN {
+            return Err(MdnsError::InvalidName);
+        }
+        if label
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '.')
+        {
+            return Err(MdnsError::InvalidName);
+        }
+        encoded_len = encoded_len
+            .checked_add(len + 1)
+            .ok_or(MdnsError::InvalidName)?;
+        if encoded_len > MAX_NAME_LEN {
+            return Err(MdnsError::InvalidName);
+        }
+        labels.push(label);
+    }
+    Ok(labels)
+}
+
+fn name_key(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn same_name(left: &str, right: &str) -> bool {
+    left.trim_end_matches('.')
+        .eq_ignore_ascii_case(right.trim_end_matches('.'))
+}
+
+fn encode_message_with(message: &DnsMessage, compress: bool) -> Result<Vec<u8>, MdnsError> {
+    let question_count =
+        u16::try_from(message.questions.len()).map_err(|_| MdnsError::InvalidRecord)?;
+    let answer_count =
+        u16::try_from(message.answers.len()).map_err(|_| MdnsError::InvalidRecord)?;
+    let authority_count =
+        u16::try_from(message.authorities.len()).map_err(|_| MdnsError::InvalidRecord)?;
+    let additional_count =
+        u16::try_from(message.additionals.len()).map_err(|_| MdnsError::InvalidRecord)?;
+    let mut writer = Writer::new(compress);
+    writer.push_u16(message.id)?;
+    writer.push_u16(message.flags)?;
+    writer.push_u16(question_count)?;
+    writer.push_u16(answer_count)?;
+    writer.push_u16(authority_count)?;
+    writer.push_u16(additional_count)?;
+    for question in &message.questions {
+        writer.write_name(&question.name, true)?;
+        writer.push_u16(question.qtype.code())?;
+        writer.push_u16(question.qclass)?;
+    }
+    for record in &message.answers {
+        writer.write_record(record)?;
+    }
+    for record in &message.authorities {
+        writer.write_record(record)?;
+    }
+    for record in &message.additionals {
+        writer.write_record(record)?;
+    }
+    if writer.buf.len() > MAX_PACKET_BYTES {
+        return Err(MdnsError::PacketTooLarge);
+    }
+    Ok(writer.buf)
+}
+
+struct Writer {
+    buf: Vec<u8>,
+    names: HashMap<String, u16>,
+    compress: bool,
+}
+
+impl Writer {
+    fn new(compress: bool) -> Self {
+        Self {
+            buf: Vec::new(),
+            names: HashMap::new(),
+            compress,
+        }
+    }
+
+    fn push_u8(&mut self, value: u8) -> Result<(), MdnsError> {
+        self.buf.push(value);
+        Ok(())
+    }
+
+    fn push_u16(&mut self, value: u16) -> Result<(), MdnsError> {
+        self.buf.extend_from_slice(&value.to_be_bytes());
+        Ok(())
+    }
+
+    fn push_u32(&mut self, value: u32) -> Result<(), MdnsError> {
+        self.buf.extend_from_slice(&value.to_be_bytes());
+        Ok(())
+    }
+
+    fn write_name(&mut self, name: &str, allow_pointer: bool) -> Result<(), MdnsError> {
+        let labels = parse_labels(name)?;
+        for (index, label) in labels.iter().enumerate() {
+            let Some(remaining) = labels.get(index..) else {
+                return Err(MdnsError::InvalidName);
+            };
+            let suffix = remaining.join(".").to_ascii_lowercase();
+            if allow_pointer
+                && self.compress
+                && let Some(offset) = self.names.get(&suffix)
+            {
+                self.push_u16(0xC000 | *offset)?;
+                return Ok(());
+            }
+            let offset = self.buf.len();
+            if let Ok(pointer) = u16::try_from(offset)
+                && pointer <= 0x3FFF
+            {
+                self.names.entry(suffix).or_insert(pointer);
+            }
+            let len = u8::try_from(label.len()).map_err(|_| MdnsError::InvalidName)?;
+            self.push_u8(len)?;
+            self.buf.extend_from_slice(label.as_bytes());
+        }
+        self.push_u8(0)
+    }
+
+    fn write_record(&mut self, record: &DnsRecord) -> Result<(), MdnsError> {
+        self.write_name(&record.name, true)?;
+        self.push_u16(record_type_code(&record.data))?;
+        self.push_u16(record.class)?;
+        self.push_u32(record.ttl)?;
+        self.push_u16(0)?;
+        let length_offset = self
+            .buf
+            .len()
+            .checked_sub(2)
+            .ok_or(MdnsError::InvalidRecord)?;
+        match &record.data {
+            RecordData::A(address) => self.buf.extend_from_slice(&address.octets()),
+            RecordData::Aaaa(address) => self.buf.extend_from_slice(&address.octets()),
+            RecordData::Ptr(target) => self.write_name(target, true)?,
+            RecordData::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            } => {
+                self.push_u16(*priority)?;
+                self.push_u16(*weight)?;
+                self.push_u16(*port)?;
+                self.write_name(target, false)?;
+            }
+            RecordData::Txt(entries) => {
+                for entry in entries {
+                    let bytes = entry.as_bytes();
+                    if bytes.len() > MAX_TXT_ENTRY {
+                        return Err(MdnsError::TxtEntryTooLong);
+                    }
+                    let len = u8::try_from(bytes.len()).map_err(|_| MdnsError::TxtEntryTooLong)?;
+                    self.push_u8(len)?;
+                    self.buf.extend_from_slice(bytes);
+                }
+            }
+            RecordData::Other { rtype: _, rdata } => self.buf.extend_from_slice(rdata),
+        }
+        let rdata_len = self
+            .buf
+            .len()
+            .checked_sub(length_offset + 2)
+            .ok_or(MdnsError::InvalidRecord)?;
+        let rdata_len = u16::try_from(rdata_len).map_err(|_| MdnsError::PacketTooLarge)?;
+        let slot = self
+            .buf
+            .get_mut(length_offset..length_offset + 2)
+            .ok_or(MdnsError::InvalidRecord)?;
+        slot.copy_from_slice(&rdata_len.to_be_bytes());
+        Ok(())
+    }
+}
+
+fn record_type_code(data: &RecordData) -> u16 {
+    match data {
+        RecordData::A(_) => 1,
+        RecordData::Ptr(_) => 12,
+        RecordData::Txt(_) => 16,
+        RecordData::Aaaa(_) => 28,
+        RecordData::Srv { .. } => 33,
+        RecordData::Other { rtype, rdata: _ } => *rtype,
+    }
+}
+
+fn read_u8(packet: &[u8], offset: &mut usize) -> Result<u8, MdnsError> {
+    let value = *packet.get(*offset).ok_or(MdnsError::MalformedPacket)?;
+    *offset = (*offset).checked_add(1).ok_or(MdnsError::MalformedPacket)?;
+    Ok(value)
+}
+
+fn read_u16(packet: &[u8], offset: &mut usize) -> Result<u16, MdnsError> {
+    let high = u16::from(read_u8(packet, offset)?);
+    let low = u16::from(read_u8(packet, offset)?);
+    Ok((high << 8) | low)
+}
+
+fn read_u32(packet: &[u8], offset: &mut usize) -> Result<u32, MdnsError> {
+    let a = u32::from(read_u8(packet, offset)?);
+    let b = u32::from(read_u8(packet, offset)?);
+    let c = u32::from(read_u8(packet, offset)?);
+    let d = u32::from(read_u8(packet, offset)?);
+    Ok((a << 24) | (b << 16) | (c << 8) | d)
+}
+
+fn decode_record(packet: &[u8], offset: &mut usize) -> Result<DnsRecord, MdnsError> {
+    let (name, next) = decode_name(packet, *offset)?;
+    *offset = next;
+    let rtype_code = read_u16(packet, offset)?;
+    let class = read_u16(packet, offset)?;
+    let ttl = read_u32(packet, offset)?;
+    let rdlength = usize::from(read_u16(packet, offset)?);
+    let rdata_start = *offset;
+    let rdata_end = rdata_start
+        .checked_add(rdlength)
+        .ok_or(MdnsError::MalformedPacket)?;
+    if rdata_end > packet.len() {
+        return Err(MdnsError::MalformedPacket);
+    }
+    let data = match RecordType::from_code(rtype_code) {
+        RecordType::A => {
+            if rdlength != 4 {
+                return Err(MdnsError::MalformedPacket);
+            }
+            let octets: [u8; 4] = packet
+                .get(rdata_start..rdata_end)
+                .ok_or(MdnsError::MalformedPacket)?
+                .try_into()
+                .map_err(|_| MdnsError::MalformedPacket)?;
+            RecordData::A(Ipv4Addr::from(octets))
+        }
+        RecordType::Aaaa => {
+            if rdlength != 16 {
+                return Err(MdnsError::MalformedPacket);
+            }
+            let octets: [u8; 16] = packet
+                .get(rdata_start..rdata_end)
+                .ok_or(MdnsError::MalformedPacket)?
+                .try_into()
+                .map_err(|_| MdnsError::MalformedPacket)?;
+            RecordData::Aaaa(Ipv6Addr::from(octets))
+        }
+        RecordType::Ptr => {
+            let (target, end) = decode_name(packet, rdata_start)?;
+            if end != rdata_end {
+                return Err(MdnsError::InvalidRecord);
+            }
+            RecordData::Ptr(target)
+        }
+        RecordType::Txt => {
+            let mut entries = Vec::new();
+            let mut cursor = rdata_start;
+            while cursor < rdata_end {
+                let len = usize::from(read_u8(packet, &mut cursor)?);
+                let entry_end = cursor.checked_add(len).ok_or(MdnsError::MalformedPacket)?;
+                if entry_end > rdata_end {
+                    return Err(MdnsError::InvalidRecord);
+                }
+                let entry = packet
+                    .get(cursor..entry_end)
+                    .ok_or(MdnsError::MalformedPacket)?;
+                let text = std::str::from_utf8(entry).map_err(|_| MdnsError::MalformedPacket)?;
+                entries.push(text.to_owned());
+                cursor = entry_end;
+            }
+            RecordData::Txt(entries)
+        }
+        RecordType::Srv => {
+            let mut cursor = rdata_start;
+            if cursor.checked_add(6).ok_or(MdnsError::MalformedPacket)? > rdata_end {
+                return Err(MdnsError::InvalidRecord);
+            }
+            let priority = read_u16(packet, &mut cursor)?;
+            let weight = read_u16(packet, &mut cursor)?;
+            let port = read_u16(packet, &mut cursor)?;
+            let (target, end) = decode_name(packet, cursor)?;
+            if end != rdata_end {
+                return Err(MdnsError::InvalidRecord);
+            }
+            RecordData::Srv {
+                priority,
+                weight,
+                port,
+                target,
+            }
+        }
+        RecordType::Any | RecordType::Other(_) => RecordData::Other {
+            rtype: rtype_code,
+            rdata: packet
+                .get(rdata_start..rdata_end)
+                .ok_or(MdnsError::MalformedPacket)?
+                .to_vec(),
+        },
+    };
+    *offset = rdata_end;
+    Ok(DnsRecord {
+        name,
+        class,
+        ttl,
+        data,
+    })
+}
+
+fn sanitize_text(value: &str, max_bytes: usize) -> String {
+    let cleaned: String = value.chars().filter(|ch| !ch.is_control()).collect();
+    truncate_utf8(cleaned.trim(), max_bytes).to_owned()
+}
+
+fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.get(..end).unwrap_or("")
+}
+
+fn txt_entry(key: &str, value: &str) -> String {
+    let max_value = MAX_TXT_ENTRY.saturating_sub(key.len().saturating_add(1));
+    let value = truncate_utf8(value, max_value);
+    format!("{key}={value}")
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+fn network_short_hash(network_id: &str) -> Option<String> {
+    let cleaned: String = network_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .take(8)
+        .collect();
+    (!cleaned.is_empty()).then(|| cleaned.to_ascii_lowercase())
+}
+
+fn is_valid_psid(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn parse_port(value: &str) -> Option<u16> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u16>().ok()
+}
+
+fn push_unique_ip(hosts: &mut BTreeMap<String, Vec<IpAddr>>, host: &str, address: IpAddr) {
+    let addresses = hosts.entry(name_key(host)).or_default();
+    if !addresses.contains(&address) {
+        addresses.push(address);
+    }
+}
+
+struct ServiceTarget {
+    port: u16,
+    target: String,
+}
+
+#[derive(Clone)]
+struct ParsedTxt {
+    peer_id: PeerId,
+    name: String,
+    pair_port: u16,
+    pairing_active: bool,
+    pairing_session_id: Option<String>,
+    network_hash: Option<String>,
+}
+
+fn parse_txt_entries(entries: &[String]) -> Option<ParsedTxt> {
+    let mut version: Option<&str> = None;
+    let mut peer_id: Option<PeerId> = None;
+    let mut name: Option<String> = None;
+    let mut pair_port: Option<u16> = None;
+    let mut pairing: Option<bool> = None;
+    let mut pairing_session_id: Option<String> = None;
+    let mut network_hash: Option<String> = None;
+    for entry in entries {
+        let Some((key, value)) = entry.split_once('=') else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        match key.to_ascii_lowercase().as_str() {
+            "v" => {
+                if version.replace(value).is_some() {
+                    return None;
+                }
+            }
+            "id" => {
+                if peer_id.is_some() {
+                    return None;
+                }
+                peer_id = Some(parse_peer_id_hex(value)?);
+            }
+            "name" => {
+                if name.is_some() {
+                    return None;
+                }
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > MAX_DEVICE_NAME_BYTES
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return None;
+                }
+                name = Some(trimmed.to_owned());
+            }
+            "pair_port" => {
+                if pair_port.is_some() {
+                    return None;
+                }
+                pair_port = Some(parse_port(value)?);
+            }
+            "pairing" => {
+                if pairing.is_some() {
+                    return None;
+                }
+                pairing = Some(match value {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                });
+            }
+            "psid" => {
+                if pairing_session_id.is_some() {
+                    return None;
+                }
+                if !is_valid_psid(value) {
+                    return None;
+                }
+                pairing_session_id = Some(value.to_owned());
+            }
+            "net" => {
+                if network_hash.is_some() {
+                    return None;
+                }
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 32
+                    || !trimmed
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                {
+                    return None;
+                }
+                network_hash = Some(trimmed.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+    if version != Some("1") {
+        return None;
+    }
+    let peer_id = peer_id?;
+    let name = name?;
+    let pairing_active = pairing.unwrap_or(false);
+    let pair_port = pair_port.unwrap_or(DEFAULT_PAIR_PORT);
+    if pairing_active && pair_port == 0 {
+        return None;
+    }
+    let pairing_session_id = if pairing_active {
+        pairing_session_id
+    } else {
+        None
+    };
+    Some(ParsedTxt {
+        peer_id,
+        name,
+        pair_port,
+        pairing_active,
+        pairing_session_id,
+        network_hash,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::indexing_slicing,
+        reason = "unit tests inspect fixed fixture positions"
+    )]
+
+    use super::*;
+
+    const PEER: PeerId = PeerId([0xab; 16]);
+    const PEER_HEX: &str = "abababababababababababababababab";
+    const SHORT_PEER: &str = "abababab";
+    const NETWORK_ID: &str = "0123456789abcdef0123456789abcdef";
+
+    fn docs_v4() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))
+    }
+
+    fn docs_v6() -> IpAddr {
+        IpAddr::V6("2001:db8::10".parse().expect("documentation IPv6"))
+    }
+
+    fn active_announcement() -> Announcement {
+        let mut announcement = Announcement::node(PEER, "Desk", 29381)
+            .with_pair_port(29382)
+            .with_network(Some(NETWORK_ID), Some("home"));
+        announcement.pairing_active = true;
+        announcement.pairing_session_id = Some("0123456789abcdef0123456789abcdef".to_owned());
+        announcement
+    }
+
+    fn decode_advertisement(packet: &[u8]) -> DnsMessage {
+        decode_message(packet).expect("advertisement decodes")
+    }
+
+    #[test]
+    fn names_roundtrip_uncompressed_and_compressed() {
+        let name = format!("{SHORT_PEER}.{SERVICE_TYPE}");
+        let encoded = encode_name(&name).expect("encode");
+        assert_eq!(decode_name(&encoded, 0).expect("decode").0, name);
+        assert_eq!(decode_name(&encoded, 0).expect("decode").1, encoded.len());
+
+        let message = DnsMessage {
+            id: 0,
+            flags: 0,
+            questions: vec![DnsQuestion {
+                name: SERVICE_TYPE.to_owned(),
+                qtype: RecordType::Ptr,
+                qclass: DNS_CLASS_IN,
+            }],
+            answers: vec![DnsRecord {
+                name: SERVICE_TYPE.to_owned(),
+                class: DNS_CLASS_IN,
+                ttl: 120,
+                data: RecordData::Ptr(name.clone()),
+            }],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        };
+        let compressed = encode_message(&message).expect("compressed encode");
+        let decoded = decode_message(&compressed).expect("compressed decode");
+        assert_eq!(decoded.answers[0].name, SERVICE_TYPE);
+        assert_eq!(decoded.answers[0].data, RecordData::Ptr(name.clone()));
+        assert!(compressed.len() < encode_message_uncompressed(&message).expect("raw").len());
+
+        assert_eq!(decode_name(b"\x00", 0).expect("root"), (".".to_owned(), 1));
+        assert!(matches!(encode_name("a..b"), Err(MdnsError::InvalidName)));
+        assert!(matches!(
+            encode_name("bad label"),
+            Err(MdnsError::InvalidName)
+        ));
+        let long_label = "a".repeat(64);
+        assert!(matches!(
+            encode_name(&long_label),
+            Err(MdnsError::InvalidName)
+        ));
+    }
+
+    #[test]
+    fn compression_pointer_loops_and_depth_are_rejected() {
+        let mut self_loop = Vec::new();
+        self_loop.extend_from_slice(&[0u8; 12]);
+        self_loop.extend_from_slice(&[0xC0, 0x0C]);
+        assert_eq!(decode_name(&self_loop, 12), Err(MdnsError::CompressionLoop));
+
+        let mut exactly_sixteen = vec![0u8; 12];
+        for index in 0..MAX_COMPRESSION_HOPS {
+            let target = 12 + 2 * (index + 1);
+            exactly_sixteen.push(0xC0 | u8::try_from(target >> 8).expect("high byte"));
+            exactly_sixteen.push(u8::try_from(target & 0xFF).expect("low byte"));
+        }
+        exactly_sixteen.push(0);
+        assert_eq!(
+            decode_name(&exactly_sixteen, 12)
+                .expect("16 hops allowed")
+                .0,
+            "."
+        );
+
+        let mut seventeen = vec![0u8; 12];
+        for index in 0..=MAX_COMPRESSION_HOPS {
+            let target = 12 + 2 * (index + 1);
+            seventeen.push(0xC0 | u8::try_from(target >> 8).expect("high byte"));
+            seventeen.push(u8::try_from(target & 0xFF).expect("low byte"));
+        }
+        seventeen.push(0);
+        assert_eq!(decode_name(&seventeen, 12), Err(MdnsError::CompressionLoop));
+
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        packet.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x0C, 0x00, 0x01]);
+        assert_eq!(decode_message(&packet), Err(MdnsError::CompressionLoop));
+    }
+
+    #[test]
+    fn invalid_labels_are_rejected() {
+        assert_eq!(
+            decode_name(&[0x40, 0x00], 0),
+            Err(MdnsError::UnsupportedLabel)
+        );
+        assert_eq!(
+            decode_name(&[0xC0, 0x05, 0x00], 0),
+            Err(MdnsError::InvalidName)
+        );
+    }
+
+    #[test]
+    fn advertisement_roundtrips_ptr_srv_txt_a_and_aaaa() {
+        let announcement = active_announcement();
+        let packet = build_advertisement(&announcement, &[docs_v4(), docs_v6()]).expect("build");
+        assert!(packet.len() <= MAX_PACKET_BYTES);
+        let message = decode_advertisement(&packet);
+        let instance = format!("{SHORT_PEER}.{SERVICE_TYPE}");
+        let target = format!("{SHORT_PEER}.local.");
+        assert!(message.answers.iter().any(|record| {
+            record.name == SERVICE_TYPE && record.data == RecordData::Ptr(instance.clone())
+        }));
+        assert!(message.answers.iter().any(|record| {
+            record.name == instance
+                && record.data
+                    == RecordData::Srv {
+                        priority: 0,
+                        weight: 0,
+                        port: 29381,
+                        target: target.clone(),
+                    }
+        }));
+        let txt = message
+            .answers
+            .iter()
+            .find_map(|record| match &record.data {
+                RecordData::Txt(entries) if record.name == instance => Some(entries),
+                RecordData::A(_)
+                | RecordData::Aaaa(_)
+                | RecordData::Ptr(_)
+                | RecordData::Srv { .. }
+                | RecordData::Txt(_)
+                | RecordData::Other { .. } => None,
+            })
+            .expect("TXT record");
+        assert!(txt.iter().any(|entry| entry == "v=1"));
+        assert!(txt.iter().any(|entry| entry == &format!("id={PEER_HEX}")));
+        assert!(txt.iter().any(|entry| entry == "name=Desk"));
+        assert!(txt.iter().any(|entry| entry == "pair_port=29382"));
+        assert!(txt.iter().any(|entry| entry == "pairing=1"));
+        assert!(txt.iter().any(|entry| entry == "net=01234567"));
+        assert!(
+            txt.iter()
+                .any(|entry| entry == "psid=0123456789abcdef0123456789abcdef")
+        );
+        assert!(message.answers.iter().any(|record| {
+            record.name == target && record.data == RecordData::A(Ipv4Addr::new(192, 0, 2, 10))
+        }));
+        assert!(message.answers.iter().any(|record| {
+            record.name == target
+                && record.data == RecordData::Aaaa("2001:db8::10".parse().expect("v6"))
+        }));
+
+        let instances = parse_instances(&packet).expect("parse");
+        assert_eq!(instances.len(), 1);
+        let parsed = &instances[0];
+        assert_eq!(parsed.announcement.peer_id, PEER);
+        assert_eq!(parsed.announcement.name, "Desk");
+        assert_eq!(parsed.announcement.port, 29381);
+        assert_eq!(parsed.announcement.pair_port, 29382);
+        assert!(parsed.announcement.pairing_active);
+        assert_eq!(
+            parsed.announcement.pairing_session_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(parsed.announcement.network_id, None);
+        assert_eq!(parsed.announcement.network_name, None);
+        assert_eq!(parsed.network_hash.as_deref(), Some("01234567"));
+        assert_eq!(parsed.addresses, vec![docs_v4(), docs_v6()]);
+        assert!(parsed.announcement.valid());
+    }
+
+    #[test]
+    fn inactive_pairing_omits_psid_and_drops_malicious_psid() {
+        let mut announcement = active_announcement();
+        announcement.pairing_active = false;
+        let packet = build_advertisement(&announcement, &[docs_v4()]).expect("build");
+        let message = decode_advertisement(&packet);
+        let txt_bodies: Vec<String> = message
+            .answers
+            .iter()
+            .filter_map(|record| match &record.data {
+                RecordData::Txt(entries) => Some(entries.join("\n")),
+                RecordData::A(_)
+                | RecordData::Aaaa(_)
+                | RecordData::Ptr(_)
+                | RecordData::Srv { .. }
+                | RecordData::Other { .. } => None,
+            })
+            .collect();
+        assert_eq!(txt_bodies.len(), 1);
+        assert!(!txt_bodies[0].contains("psid="));
+        assert!(txt_bodies[0].contains("pairing=0"));
+        let parsed = parse_instances(&packet).expect("parse");
+        assert_eq!(parsed[0].announcement.pairing_session_id, None);
+
+        let mut message = message;
+        for record in &mut message.answers {
+            if let RecordData::Txt(entries) = &mut record.data {
+                entries.push("psid=0123456789abcdef0123456789abcdef".to_owned());
+            }
+        }
+        let forged = encode_message(&message).expect("encode forged");
+        let parsed = parse_instances(&forged).expect("parse forged");
+        assert_eq!(parsed[0].announcement.pairing_session_id, None);
+    }
+
+    #[test]
+    fn oversized_txt_and_name_are_truncated_safely() {
+        let mut announcement = active_announcement();
+        announcement.name = format!("{}tail", "设备".repeat(1000));
+        let addresses: Vec<IpAddr> = (0..80)
+            .map(|index| IpAddr::V4(Ipv4Addr::new(192, 0, 2, index)))
+            .collect();
+        let packet = build_advertisement(&announcement, &addresses).expect("build");
+        assert!(packet.len() <= MAX_PACKET_BYTES);
+
+        let message = decode_advertisement(&packet);
+        for record in &message.answers {
+            if let RecordData::Txt(entries) = &record.data {
+                for entry in entries {
+                    assert!(entry.len() <= MAX_TXT_ENTRY);
+                }
+                let name_entry = entries
+                    .iter()
+                    .find(|entry| entry.starts_with("name="))
+                    .expect("name entry");
+                let value = name_entry.strip_prefix("name=").expect("name value");
+                assert!(value.len() <= MAX_DEVICE_NAME_BYTES);
+                assert!(value.is_char_boundary(value.len()));
+            }
+        }
+        let parsed = parse_instances(&packet).expect("parse truncated");
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].announcement.name.len() <= MAX_DEVICE_NAME_BYTES);
+        assert!(parsed[0].announcement.valid());
+
+        let too_long = "x".repeat(MAX_TXT_ENTRY + 1);
+        let message = DnsMessage {
+            id: 0,
+            flags: 0,
+            questions: Vec::new(),
+            answers: vec![DnsRecord {
+                name: SERVICE_TYPE.to_owned(),
+                class: DNS_CLASS_IN,
+                ttl: 120,
+                data: RecordData::Txt(vec![too_long]),
+            }],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        };
+        assert_eq!(encode_message(&message), Err(MdnsError::TxtEntryTooLong));
+    }
+
+    #[test]
+    fn candidate_validation_rejects_malformed_txt_fields() {
+        let base = active_announcement();
+        let packet = build_advertisement(&base, &[docs_v4()]).expect("build");
+        let message = decode_advertisement(&packet);
+        let mutate = |change: &dyn Fn(&mut Vec<String>)| {
+            let mut changed = message.clone();
+            for record in &mut changed.answers {
+                if let RecordData::Txt(entries) = &mut record.data {
+                    change(entries);
+                }
+            }
+            encode_message(&changed).expect("encode")
+        };
+        let candidates = |change: &dyn Fn(&mut Vec<String>)| {
+            let forged = mutate(change);
+            parse_instances(&forged).expect("parse")
+        };
+        assert!(
+            candidates(&|entries| {
+                entries.retain(|entry| !entry.starts_with("v="));
+            })
+            .is_empty()
+        );
+        assert!(
+            candidates(&|entries| {
+                entries.retain(|entry| !entry.starts_with("id="));
+            })
+            .is_empty()
+        );
+        assert!(
+            candidates(&|entries| {
+                entries.retain(|entry| !entry.starts_with("name="));
+            })
+            .is_empty()
+        );
+        assert!(
+            candidates(&|entries| {
+                for entry in entries {
+                    if entry.starts_with("id=") {
+                        *entry = "id=not-hex".to_owned();
+                    }
+                }
+            })
+            .is_empty()
+        );
+        assert!(
+            candidates(&|entries| {
+                for entry in entries {
+                    if entry.starts_with("pairing=") {
+                        *entry = "pairing=1".to_owned();
+                    }
+                    if entry.starts_with("pair_port=") {
+                        *entry = "pair_port=0".to_owned();
+                    }
+                }
+            })
+            .is_empty()
+        );
+        assert!(
+            candidates(&|entries| {
+                for entry in entries {
+                    if entry.starts_with("name=") {
+                        *entry = "name=bad\u{7}name".to_owned();
+                    }
+                }
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn dedup_merge_uses_peer_source_ip_and_pair_port() {
+        let mut announcement = active_announcement();
+        announcement.network_id = None;
+        let packet = build_advertisement(&announcement, &[docs_v4()]).expect("build");
+        let source = SocketAddr::from(([192, 0, 2, 10], MDNS_PORT));
+        let mdns_candidates = parse_candidates(&packet, source).expect("candidates");
+        assert_eq!(mdns_candidates.len(), 1);
+
+        let broadcast_source = SocketAddr::from(([192, 0, 2, 10], 40000));
+        let mut peers = vec![Discovered {
+            announcement: announcement.clone(),
+            address: broadcast_source,
+        }];
+        assert_eq!(merge_discovered(&mut peers, mdns_candidates.clone()), 0);
+        assert_eq!(peers.len(), 1);
+
+        let other_source = SocketAddr::from(([192, 0, 2, 11], MDNS_PORT));
+        let other_candidates = parse_candidates(&packet, other_source).expect("candidates");
+        assert_eq!(merge_discovered(&mut peers, other_candidates), 1);
+        assert_eq!(peers.len(), 2);
+
+        let mut other_pair_port = announcement.clone();
+        other_pair_port.pair_port = 29384;
+        let packet = build_advertisement(&other_pair_port, &[docs_v4()]).expect("build");
+        let candidates = parse_candidates(&packet, source).expect("candidates");
+        assert_eq!(merge_discovered(&mut peers, candidates), 1);
+        assert_eq!(peers.len(), 3);
+    }
+
+    #[test]
+    fn query_roundtrips_and_jitter_stays_in_range() {
+        let query = build_query().expect("query");
+        let message = decode_message(&query).expect("decode query");
+        assert_eq!(message.questions.len(), 1);
+        assert_eq!(message.questions[0].name, SERVICE_TYPE);
+        assert_eq!(message.questions[0].qtype, RecordType::Ptr);
+        assert_eq!(message.questions[0].qclass, DNS_CLASS_IN);
+        assert_eq!(message.flags, 0);
+
+        let jitter = response_jitter();
+        assert!(jitter >= Duration::from_millis(RESPONSE_JITTER_MIN_MS));
+        assert!(jitter <= Duration::from_millis(RESPONSE_JITTER_MAX_MS));
+    }
+}
