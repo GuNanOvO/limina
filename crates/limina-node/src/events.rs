@@ -77,6 +77,10 @@ pub(crate) enum Event {
     /// A helper process finished its handshake. Block generations restart at
     /// 1, so the runtime drops the previous connection's high-water mark.
     HelperConnected,
+    TouchpadPrefsReported {
+        tap_to_click: bool,
+        natural_scroll: bool,
+    },
     /// The helper connection ended. The next connection starts generations
     /// at 1 and a residual integrity block is no longer authoritative.
     HelperDisconnected,

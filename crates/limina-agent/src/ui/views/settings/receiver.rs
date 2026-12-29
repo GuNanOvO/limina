@@ -515,6 +515,22 @@ pub(super) fn advanced_boundary_section(
                     ..Default::default()
                 }));
             }
+            if cfg!(target_os = "linux") {
+                let mut capture_touchpad = model.draft.receiver.capture_linux_touchpad;
+                if AgentApp::checkbox(
+                    ui,
+                    &mut capture_touchpad,
+                    t(Key::SettingsCaptureLinuxTouchpad),
+                )
+                .changed()
+                {
+                    model.draft.receiver.capture_linux_touchpad = capture_touchpad;
+                    let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                        capture_linux_touchpad: Some(capture_touchpad),
+                        ..Default::default()
+                    }));
+                }
+            }
             if cfg!(windows) {
                 let mut ignore_injected = model.draft.receiver.ignore_third_party_injected_input;
                 if AgentApp::checkbox(

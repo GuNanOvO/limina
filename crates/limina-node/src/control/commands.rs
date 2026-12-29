@@ -116,6 +116,23 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
         Command::ReportOutputs { outputs } => {
             Outcome::Reply(report_outputs(context, outputs).await)
         }
+        Command::ReportTouchpadPrefs {
+            tap_to_click,
+            natural_scroll,
+        } => {
+            if context
+                .events
+                .send(Event::TouchpadPrefsReported {
+                    tap_to_click,
+                    natural_scroll,
+                })
+                .await
+                .is_err()
+            {
+                return Outcome::Close(Reply::error("daemon event loop stopped"));
+            }
+            Outcome::Reply(Reply::ok("touchpad preferences reported", None))
+        }
 
         // Pairing.
         Command::PairStart { listen, intent } => Outcome::Reply(

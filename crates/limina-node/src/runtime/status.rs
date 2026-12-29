@@ -122,6 +122,7 @@ impl Runtime {
             status.pause_edge_while_modifier_held = self.settings.pause_edge_while_modifier_held;
             status.ignore_third_party_injected_input =
                 self.settings.ignore_third_party_injected_input;
+            status.capture_linux_touchpad = self.settings.capture_linux_touchpad;
             status.capture = if self.session_state.session.capture_intent == CaptureIntent::On {
                 "on"
             } else {

@@ -31,6 +31,7 @@ mod runtime;
 mod runtime_support;
 mod status_feed;
 mod status_view;
+mod touchpad_prefs;
 #[cfg(target_os = "windows")]
 mod windows_service;
 

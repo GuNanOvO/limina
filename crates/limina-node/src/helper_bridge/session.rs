@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::events::{Event, HelperEdgeCandidate};
 use crate::runtime::valid_outputs;
+use crate::touchpad_prefs::TouchpadPrefs;
 
 use super::{
     CAPTURE_RELEASE_GRACE, HelperCommand, capture_update_applies, coalesce_pointer_events,
@@ -142,6 +143,7 @@ impl HelperSession {
     pub(crate) async fn start(
         &mut self,
         node_events: &mpsc::Sender<Event>,
+        touchpad: TouchpadPrefs,
     ) -> Result<(), StartFailure> {
         let expected_version = limina_helper::wire_version();
         match self.client.version().await {
@@ -160,6 +162,18 @@ impl HelperSession {
             }
         }
         self.control_events = self.client.take_control_events();
+        if let Err(err) = self
+            .client
+            .configure_touchpad(
+                touchpad.enabled,
+                touchpad.tap_to_click,
+                touchpad.natural_scroll,
+            )
+            .await
+        {
+            tracing::warn!(%err, "helper touchpad configuration failed; retrying");
+            return Err(StartFailure::Retry);
+        }
         if let Err(err) = self.client.warmup().await {
             tracing::warn!(%err, "helper warmup failed; retrying");
             return Err(StartFailure::Retry);
@@ -426,6 +440,29 @@ impl HelperSession {
                     HelperCommand::SetInjectionPolicy(ignore) => {
                         if let Err(err) = self.client.set_injection_policy(ignore).await {
                             tracing::debug!(%err, ignore, "helper injection policy update failed");
+                            if self.client.is_poisoned() {
+                                return Flow::Reconnect;
+                            }
+                        }
+                        Flow::Continue
+                    }
+                    HelperCommand::ConfigureTouchpad {
+                        enabled,
+                        tap_to_click,
+                        natural_scroll,
+                    } => {
+                        if let Err(err) = self
+                            .client
+                            .configure_touchpad(enabled, tap_to_click, natural_scroll)
+                            .await
+                        {
+                            tracing::debug!(
+                                %err,
+                                enabled,
+                                tap_to_click,
+                                natural_scroll,
+                                "helper touchpad configuration update failed"
+                            );
                             if self.client.is_poisoned() {
                                 return Flow::Reconnect;
                             }
@@ -946,10 +983,73 @@ mod tests {
         )
         .await;
         let (node_tx, _node_rx) = mpsc::channel(8);
-        let result = session.start(&node_tx).await;
+        let result = session.start(&node_tx, TouchpadPrefs::default()).await;
         assert!(matches!(result, Err(StartFailure::Retry)));
         assert!(!session.captured);
         assert!(session.control_events.is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_configures_touchpad_before_warmup() {
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<Request>();
+        let (mut session, _fake) = connected_session(
+            spawn_fake_helper(move |request| {
+                let _ = observed_tx.send(request.clone());
+                match request {
+                    Request::Version => (true, wire_version()),
+                    _ => (true, String::new()),
+                }
+            })
+            .await,
+            false,
+        )
+        .await;
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        session
+            .start(
+                &node_tx,
+                TouchpadPrefs {
+                    enabled: false,
+                    tap_to_click: false,
+                    natural_scroll: true,
+                },
+            )
+            .await
+            .expect("start fake session");
+        let mut kinds = Vec::new();
+        for _ in 0..5 {
+            let request = tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+                .await
+                .expect("startup request timeout")
+                .expect("startup request channel closed");
+            match request {
+                Request::Version => kinds.push("version"),
+                Request::ConfigureTouchpad {
+                    enabled,
+                    tap_to_click,
+                    natural_scroll,
+                } => {
+                    assert!(!enabled);
+                    assert!(!tap_to_click);
+                    assert!(natural_scroll);
+                    kinds.push("configure_touchpad");
+                }
+                Request::Warmup => kinds.push("warmup"),
+                Request::MonitorLocal => kinds.push("monitor_local"),
+                Request::Release => kinds.push("release"),
+                other => panic!("unexpected startup request: {other:?}"),
+            }
+        }
+        assert_eq!(
+            kinds,
+            [
+                "version",
+                "configure_touchpad",
+                "warmup",
+                "monitor_local",
+                "release"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -965,7 +1065,7 @@ mod tests {
         )
         .await;
         let (node_tx, mut node_rx) = mpsc::channel(8);
-        let result = session.start(&node_tx).await;
+        let result = session.start(&node_tx, TouchpadPrefs::default()).await;
         assert!(matches!(result, Err(StartFailure::Retry)));
         assert!(session.capture_requested);
         assert!(!session.captured);
@@ -993,8 +1093,11 @@ mod tests {
         )
         .await;
         let (node_tx, _node_rx) = mpsc::channel(8);
-        session.start(&node_tx).await.expect("start fake session");
-        for _ in 0..4 {
+        session
+            .start(&node_tx, TouchpadPrefs::default())
+            .await
+            .expect("start fake session");
+        for _ in 0..5 {
             tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
                 .await
                 .expect("startup request timeout")
@@ -1070,8 +1173,11 @@ mod tests {
         )
         .await;
         let (node_tx, _node_rx) = mpsc::channel(8);
-        session.start(&node_tx).await.expect("start fake session");
-        for _ in 0..4 {
+        session
+            .start(&node_tx, TouchpadPrefs::default())
+            .await
+            .expect("start fake session");
+        for _ in 0..5 {
             tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
                 .await
                 .expect("startup request timeout")

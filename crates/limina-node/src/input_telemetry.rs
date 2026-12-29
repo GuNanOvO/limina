@@ -5,6 +5,9 @@ use std::time::Instant;
 
 use limina_input::HighResTimerGuard;
 use limina_input::coalesce::PointerCoalescer;
+use limina_input::scroll::ScrollScaler;
+use limina_input::windows_convert::{REL_HWHEEL, REL_WHEEL};
+use limina_input::{EV_REL, REL_HWHEEL_HI_RES, REL_WHEEL_HI_RES};
 use limina_ipc::Status;
 use limina_node::input_state::RttEstimator;
 use limina_proto::{InputEvent, PeerId};
@@ -18,9 +21,12 @@ pub(crate) struct InputTelemetry {
     pub(crate) mesh_loss: HashMap<PeerId, f64>,
     pub(crate) pointer: PointerCoalescer,
     pub(crate) pointer_owner: Option<(PeerId, u64)>,
+    pub(crate) scroll_scaler: ScrollScaler,
+    pub(crate) scroll_owner: Option<(PeerId, u64)>,
     pub(crate) lease_heartbeat_ms: u64,
     pub(crate) service_mode: bool,
     pub(crate) sas_armed: HashSet<PeerId>,
+    pub(crate) touchpad_prefs: crate::touchpad_prefs::SharedTouchpadPrefs,
     pub(crate) lock_armed: HashSet<PeerId>,
     /// Highest accepted session generation per peer; stale old-session events
     /// are dropped after deterministic replacement.
@@ -102,6 +108,33 @@ impl InputTelemetry {
         self.pointer_owner = Some((target, epoch));
     }
 
+    pub(crate) fn reset_scroll_scaler(&mut self) {
+        self.scroll_scaler.reset();
+        self.scroll_owner = None;
+    }
+
+    pub(crate) fn apply_outbound_scroll(
+        &mut self,
+        target: PeerId,
+        epoch: u64,
+        scale_milli: u16,
+        invert: bool,
+        events: &mut Vec<InputEvent>,
+    ) {
+        if self.scroll_owner != Some((target, epoch)) {
+            self.scroll_scaler.reset();
+            self.scroll_owner = Some((target, epoch));
+        }
+        if !contains_scroll_events(events) {
+            return;
+        }
+        let scale_milli = scale_milli.clamp(200, 5000);
+        let scaled = self
+            .scroll_scaler
+            .apply(events.as_slice(), scale_milli, invert);
+        *events = scaled;
+    }
+
     pub(crate) fn update_mesh_rtt(&mut self, peer: PeerId, srtt_ms: f64, rttvar_ms: f64) -> bool {
         let srtt = srtt_ms.round().clamp(0.0, f64::from(u32::MAX)) as u32;
         let rttvar = rttvar_ms.round().clamp(0.0, f64::from(u32::MAX)) as u32;
@@ -136,6 +169,16 @@ impl InputTelemetry {
         status.pointer_window_us = Some(window_us);
         status.pointer_rate_pps = Some(rate_pps);
     }
+}
+
+pub(crate) fn contains_scroll_events(events: &[InputEvent]) -> bool {
+    events.iter().any(|event| {
+        event.kind == EV_REL
+            && matches!(
+                event.code,
+                REL_WHEEL | REL_HWHEEL | REL_WHEEL_HI_RES | REL_HWHEEL_HI_RES
+            )
+    })
 }
 
 fn significant_rtt_change(previous: u32, current: u32) -> bool {
@@ -210,5 +253,128 @@ mod tests {
         telemetry.write_pointer_pacing(&mut status);
         assert_eq!(status.pointer_window_us, Some(1000));
         assert_eq!(status.pointer_rate_pps, Some(1000));
+    }
+
+    fn rel(code: u16, value: i32) -> InputEvent {
+        InputEvent {
+            kind: EV_REL,
+            code,
+            value,
+        }
+    }
+
+    fn event_values(events: &[InputEvent]) -> Vec<(u16, u16, i32)> {
+        events
+            .iter()
+            .map(|event| (event.kind, event.code, event.value))
+            .collect()
+    }
+
+    #[test]
+    fn contains_scroll_events_detects_only_wheel_axes() {
+        assert!(!contains_scroll_events(&[]));
+        for code in [REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES] {
+            assert!(contains_scroll_events(&[rel(code, 1)]));
+        }
+        assert!(!contains_scroll_events(&[rel(0, 1), rel(1, -1)]));
+        assert!(!contains_scroll_events(&[rel(7, 1)]));
+        assert!(!contains_scroll_events(&[InputEvent {
+            kind: 1,
+            code: REL_WHEEL,
+            value: 1,
+        }]));
+    }
+
+    #[test]
+    fn outbound_scroll_fast_path_keeps_events_and_tracks_owner() {
+        let target_a = PeerId([0xa1; 16]);
+        let target_b = PeerId([0xb2; 16]);
+        let mut telemetry = InputTelemetry::default();
+        let mut events = vec![rel(0, 5), rel(1, -2)];
+        let original = events.clone();
+        telemetry.apply_outbound_scroll(target_a, 1, 500, true, &mut events);
+        assert_eq!(events, original);
+        assert_eq!(telemetry.scroll_owner, Some((target_a, 1)));
+
+        telemetry.apply_outbound_scroll(target_b, 2, 500, true, &mut events);
+        assert_eq!(events, original);
+        assert_eq!(telemetry.scroll_owner, Some((target_b, 2)));
+    }
+
+    #[test]
+    fn outbound_scroll_scales_inverts_and_accumulates_residual() {
+        let target = PeerId([0xc3; 16]);
+        let mut telemetry = InputTelemetry::default();
+
+        let mut first = vec![rel(REL_WHEEL_HI_RES, 1)];
+        telemetry.apply_outbound_scroll(target, 7, 1500, false, &mut first);
+        assert_eq!(event_values(&first), vec![(EV_REL, REL_WHEEL_HI_RES, 1)]);
+        let mut second = vec![rel(REL_WHEEL_HI_RES, 1)];
+        telemetry.apply_outbound_scroll(target, 7, 1500, false, &mut second);
+        assert_eq!(event_values(&second), vec![(EV_REL, REL_WHEEL_HI_RES, 2)]);
+
+        let mut sub_notch = vec![rel(REL_WHEEL_HI_RES, 120)];
+        let mut half_telemetry = InputTelemetry::default();
+        half_telemetry.apply_outbound_scroll(target, 7, 500, false, &mut sub_notch);
+        assert_eq!(
+            event_values(&sub_notch),
+            vec![(EV_REL, REL_WHEEL_HI_RES, 60)]
+        );
+        let mut second_notch = vec![rel(REL_WHEEL_HI_RES, 120)];
+        half_telemetry.apply_outbound_scroll(target, 7, 500, false, &mut second_notch);
+        assert_eq!(
+            event_values(&second_notch),
+            vec![(EV_REL, REL_WHEEL_HI_RES, 60), (EV_REL, REL_WHEEL, 1),]
+        );
+
+        let mut inverted = vec![rel(REL_WHEEL_HI_RES, 120)];
+        let mut inverted_telemetry = InputTelemetry::default();
+        inverted_telemetry.apply_outbound_scroll(target, 7, 2000, true, &mut inverted);
+        assert_eq!(
+            event_values(&inverted),
+            vec![(EV_REL, REL_WHEEL_HI_RES, -240), (EV_REL, REL_WHEEL, -2),]
+        );
+    }
+
+    #[test]
+    fn outbound_scroll_resets_on_target_epoch_switch_and_manual_reset() {
+        let target_a = PeerId([0xd4; 16]);
+        let target_b = PeerId([0xe5; 16]);
+        let mut telemetry = InputTelemetry::default();
+
+        let mut first = vec![rel(REL_WHEEL_HI_RES, 1)];
+        telemetry.apply_outbound_scroll(target_a, 1, 1500, false, &mut first);
+        assert_eq!(event_values(&first), vec![(EV_REL, REL_WHEEL_HI_RES, 1)]);
+
+        let mut switched_target = vec![rel(REL_WHEEL_HI_RES, 1)];
+        telemetry.apply_outbound_scroll(target_b, 2, 1500, false, &mut switched_target);
+        assert_eq!(
+            event_values(&switched_target),
+            vec![(EV_REL, REL_WHEEL_HI_RES, 1)]
+        );
+        assert_eq!(telemetry.scroll_owner, Some((target_b, 2)));
+
+        let mut switched_epoch = vec![rel(REL_WHEEL_HI_RES, 1)];
+        telemetry.apply_outbound_scroll(target_b, 3, 1500, false, &mut switched_epoch);
+        assert_eq!(
+            event_values(&switched_epoch),
+            vec![(EV_REL, REL_WHEEL_HI_RES, 1)]
+        );
+
+        let mut accumulated = vec![rel(REL_WHEEL_HI_RES, 1)];
+        telemetry.apply_outbound_scroll(target_b, 3, 1500, false, &mut accumulated);
+        assert_eq!(
+            event_values(&accumulated),
+            vec![(EV_REL, REL_WHEEL_HI_RES, 2)]
+        );
+
+        telemetry.reset_scroll_scaler();
+        assert_eq!(telemetry.scroll_owner, None);
+        let mut after_reset = vec![rel(REL_WHEEL_HI_RES, 1)];
+        telemetry.apply_outbound_scroll(target_b, 3, 1500, false, &mut after_reset);
+        assert_eq!(
+            event_values(&after_reset),
+            vec![(EV_REL, REL_WHEEL_HI_RES, 1)]
+        );
     }
 }

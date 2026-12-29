@@ -1484,6 +1484,7 @@ mod tests {
             prevent_sleep_while_active: false,
             pause_edge_while_modifier_held: true,
             ignore_third_party_injected_input: true,
+            capture_linux_touchpad: false,
         };
         settings.save(&path).expect("save settings");
         assert_eq!(LocalSettings::load(&path).expect("load settings"), settings);

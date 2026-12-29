@@ -52,6 +52,9 @@ pub(super) fn apply_settings_patch_for(
     if let Some(enabled) = patch.ignore_third_party_injected_input {
         settings.ignore_third_party_injected_input = enabled;
     }
+    if let Some(enabled) = patch.capture_linux_touchpad {
+        settings.capture_linux_touchpad = enabled;
+    }
     if let Some(milli) = patch.pointer_scale_milli {
         if !(200..=5000).contains(&milli) {
             return Err("pointer scale must be between 0.2 and 5.0".to_owned());
@@ -329,12 +332,28 @@ impl Runtime {
         }
         let previous_push_px = self.settings.edge_push_px;
         let previous_injection_policy = self.settings.ignore_third_party_injected_input;
+        let touchpad_patch = patch.capture_linux_touchpad;
         self.settings = settings.clone();
         self.pointer_scaler = next_scaler;
         if self.settings.ignore_third_party_injected_input != previous_injection_policy {
             let _ = send_helper(
                 &self.helper,
                 HelperCommand::SetInjectionPolicy(self.settings.ignore_third_party_injected_input),
+            )
+            .await;
+        }
+        let touchpad_prefs = self
+            .input_telemetry
+            .touchpad_prefs
+            .set_enabled(self.settings.capture_linux_touchpad);
+        if touchpad_patch.is_some() {
+            let _ = send_helper(
+                &self.helper,
+                HelperCommand::ConfigureTouchpad {
+                    enabled: touchpad_prefs.enabled,
+                    tap_to_click: touchpad_prefs.tap_to_click,
+                    natural_scroll: touchpad_prefs.natural_scroll,
+                },
             )
             .await;
         }
@@ -403,6 +422,7 @@ impl Runtime {
             status.edge_suppress_notice = self.edge_state.suppress.notice(Instant::now());
             status.pause_edge_while_modifier_held = settings.pause_edge_while_modifier_held;
             status.ignore_third_party_injected_input = settings.ignore_third_party_injected_input;
+            status.capture_linux_touchpad = settings.capture_linux_touchpad;
             status.emergency_shortcut = settings.emergency_shortcut.clone();
             status.emergency_single_key = settings.emergency_single_key;
             status.emergency_hold_ms = settings.emergency_hold_ms;

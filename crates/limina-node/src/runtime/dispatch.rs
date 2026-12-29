@@ -93,6 +93,18 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         Event::HelperEdge { candidates } => {
             runtime.on_helper_edge(candidates).await;
         }
+        Event::TouchpadPrefsReported {
+            tap_to_click,
+            natural_scroll,
+        } => {
+            crate::touchpad_prefs::report_desktop_prefs(
+                &runtime.input_telemetry.touchpad_prefs,
+                &runtime.helper,
+                tap_to_click,
+                natural_scroll,
+            )
+            .await;
+        }
         Event::HelperConnected => {
             suppress::clear(runtime);
             // A new helper restarts block generations at 1; never treat

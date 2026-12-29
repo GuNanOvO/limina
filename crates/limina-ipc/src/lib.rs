@@ -279,6 +279,11 @@ pub enum Command {
     ReportOutputs {
         outputs: Vec<OutputAnnounce>,
     },
+    /// Desktop touchpad preferences read by the session bridge.
+    ReportTouchpadPrefs {
+        tap_to_click: bool,
+        natural_scroll: bool,
+    },
     /// Cursor is within the approach zone of an outer edge. The daemon may
     /// open local device handles, but must not grab or forward input yet.
     EdgePrepare,
@@ -527,6 +532,9 @@ pub struct SettingsPatch {
     pub pause_edge_while_modifier_held: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore_third_party_injected_input: Option<bool>,
+    /// Enable Linux touchpad capture translation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_linux_touchpad: Option<bool>,
 }
 
 impl Command {
@@ -985,6 +993,9 @@ pub struct Status {
     pub inhibit_idle_active: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub ignore_third_party_injected_input: bool,
+    /// Whether Linux touchpad capture translation is enabled.
+    #[serde(default = "default_true")]
+    pub capture_linux_touchpad: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub rdp_session_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1101,6 +1112,7 @@ impl Default for Status {
             pause_edge_while_modifier_held: false,
             inhibit_idle_active: false,
             ignore_third_party_injected_input: false,
+            capture_linux_touchpad: true,
             rdp_session_active: false,
             input_conflict_warning: None,
             presence: String::new(),
@@ -1403,6 +1415,10 @@ mod tests {
                     seat: "seat0".to_owned(),
                 }],
             },
+            Command::ReportTouchpadPrefs {
+                tap_to_click: true,
+                natural_scroll: false,
+            },
             Command::TakeFocus,
             Command::Reconnect,
             Command::Capture { enabled: false },
@@ -1558,6 +1574,7 @@ mod tests {
                 pause_edge_while_modifier_held: true,
                 inhibit_idle_active: true,
                 ignore_third_party_injected_input: true,
+                capture_linux_touchpad: true,
                 rdp_session_active: true,
                 input_conflict_warning: Some("conflict detected".to_owned()),
                 local_name: None,
@@ -1828,7 +1845,7 @@ mod tests {
                 r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","#,
                 r#""peers":[],"networks":[],"peer_outputs":[],"pairing_active":false,"#,
                 r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"edge_push_px":0,"#,
-                r#""pointer_scale_milli":1000,"edge_suppress_shortcut":"","presence":"","#,
+                r#""pointer_scale_milli":1000,"edge_suppress_shortcut":"","capture_linux_touchpad":true,"presence":"","#,
                 r#""capture":"","capture_effective":false,"session":"","outbound":null,"#,
                 r#""inbounds":[],"reject":null,"remote_lock_allowed":false,"#,
                 r#""conflict_cooldown_ms":0,"conflict_pointer_preempts":false,"#,
@@ -1876,11 +1893,12 @@ mod tests {
                 prevent_sleep_while_active: None,
                 pause_edge_while_modifier_held: None,
                 ignore_third_party_injected_input: None,
+                capture_linux_touchpad: Some(false),
             },
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"edge_push_px":120,"pointer_scale_milli":1250,"edge_suppress_shortcut":"Ctrl+Alt+Shift+F11","remote_unlock":true,"allow_admin_windows":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"edge_push_px":120,"pointer_scale_milli":1250,"edge_suppress_shortcut":"Ctrl+Alt+Shift+F11","remote_unlock":true,"allow_admin_windows":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend","capture_linux_touchpad":false}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");
@@ -1935,6 +1953,25 @@ mod tests {
     #[test]
     fn edge_cancel_round_trips() {
         round_trip_json(&Command::EdgeCancel, r#"{"cmd":"edge_cancel"}"#);
+    }
+
+    #[test]
+    fn report_touchpad_prefs_round_trips_exact_json() {
+        round_trip_json(
+            &Command::ReportTouchpadPrefs {
+                tap_to_click: true,
+                natural_scroll: false,
+            },
+            r#"{"cmd":"report_touchpad_prefs","tap_to_click":true,"natural_scroll":false}"#,
+        );
+        let status = Status {
+            capture_linux_touchpad: false,
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&status).expect("encode status");
+        assert!(json.contains(r#""capture_linux_touchpad":false"#), "{json}");
+        let decoded: Status = serde_json::from_str(&json).expect("decode status");
+        assert!(!decoded.capture_linux_touchpad);
     }
 
     #[test]

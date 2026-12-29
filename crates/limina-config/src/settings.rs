@@ -145,6 +145,10 @@ pub struct LocalSettings {
     /// capturing. Off by default so remapping tools remain usable.
     #[serde(default)]
     pub ignore_third_party_injected_input: bool,
+    /// Capture and translate non-DIRECT Linux laptop touchpads. Advanced
+    /// fallback switch; enabled by default.
+    #[serde(default = "default_capture_linux_touchpad")]
+    pub capture_linux_touchpad: bool,
     /// Clipboard synchronization mode.
     #[serde(default)]
     pub clipboard_mode: ClipboardMode,
@@ -321,6 +325,10 @@ fn default_prevent_sleep_while_active() -> bool {
     true
 }
 
+fn default_capture_linux_touchpad() -> bool {
+    true
+}
+
 fn default_clipboard_max_file_mib() -> u32 {
     CLIPBOARD_MAX_FILE_MIB_DEFAULT
 }
@@ -356,6 +364,7 @@ impl Default for LocalSettings {
             prevent_sleep_while_active: true,
             pause_edge_while_modifier_held: false,
             ignore_third_party_injected_input: false,
+            capture_linux_touchpad: true,
             conflict_mode: ConflictMode::LocalExclusive,
             clipboard_mode: ClipboardMode::All,
             clipboard_auto_file_mib: default_clipboard_auto_file_mib(),
@@ -732,6 +741,28 @@ mod tests {
             LocalSettings::load(&path).expect("load action hotkeys"),
             persisted
         );
+    }
+
+    #[test]
+    fn capture_linux_touchpad_defaults_true_and_false_persists() {
+        assert!(LocalSettings::default().capture_linux_touchpad);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "schema_version = 2\n").expect("write old settings");
+        let migrated = LocalSettings::load(&path).expect("load old settings");
+        assert!(
+            migrated.capture_linux_touchpad,
+            "missing field migrates to enabled and enabled is the default"
+        );
+        let disabled = LocalSettings {
+            capture_linux_touchpad: false,
+            ..LocalSettings::default()
+        };
+        disabled.save(&path).expect("save disabled");
+        let loaded = LocalSettings::load(&path).expect("load disabled");
+        assert!(!loaded.capture_linux_touchpad);
+        let saved = std::fs::read_to_string(&path).expect("saved text");
+        assert!(saved.contains("capture_linux_touchpad = false"));
     }
 
     #[test]

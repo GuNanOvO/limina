@@ -278,6 +278,7 @@ pub(crate) fn command_kind(command: &Command) -> Option<&'static str> {
         Command::ReleaseTarget => Some("release_target"),
         Command::Capture { .. } => Some("capture"),
         Command::UpdateSettings { .. } => Some("update_settings"),
+        Command::ReportTouchpadPrefs { .. } => Some("report_touchpad_prefs"),
         Command::Reconnect => Some("reconnect"),
         Command::PrepareQuit => Some("prepare_quit"),
         Command::Shutdown => Some("shutdown"),
@@ -421,6 +422,13 @@ mod tests {
                 patch: limina_ipc::SettingsPatch::default()
             }),
             Some("update_settings")
+        );
+        assert_eq!(
+            command_kind(&Command::ReportTouchpadPrefs {
+                tap_to_click: true,
+                natural_scroll: false,
+            }),
+            Some("report_touchpad_prefs")
         );
     }
 

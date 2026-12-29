@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime_support::peer_scale_key;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EdgePosition {
@@ -427,15 +428,6 @@ fn absolute_warp_for(
         .outputs()
         .to_vec();
     crate::helper_bridge::physical_absolute_warp_position(side, along, output_id, &outputs, entry)
-}
-
-fn peer_scale_key<'a>(peer: &[u8; 16], buffer: &'a mut [u8; 32]) -> &'a str {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for (index, byte) in peer.iter().enumerate() {
-        buffer[index * 2] = HEX[usize::from(byte >> 4)];
-        buffer[index * 2 + 1] = HEX[usize::from(byte & 0x0f)];
-    }
-    std::str::from_utf8(&buffer[..]).unwrap_or("")
 }
 
 fn peer_is_online(runtime: &Runtime, target: PeerId) -> bool {

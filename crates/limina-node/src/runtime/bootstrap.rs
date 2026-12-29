@@ -354,6 +354,7 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         edge_push_px: settings.edge_push_px,
         pause_edge_while_modifier_held: settings.pause_edge_while_modifier_held,
         ignore_third_party_injected_input: settings.ignore_third_party_injected_input,
+        capture_linux_touchpad: settings.capture_linux_touchpad,
         pointer_scale_milli: (settings.pointer_scale * 1000.0).round() as u16,
         peer_pointer_scales: settings.peer_pointer_scales.clone(),
         edge_suppressed: false,
@@ -600,6 +601,9 @@ pub(super) async fn run_inner(
     let (helper_critical_tx, helper_critical_rx) =
         mpsc::channel::<HelperCommand>(crate::helper_bridge::CRITICAL_QUEUE);
     let (helper_warp_tx, helper_warp_rx) = mpsc::channel::<HelperCommand>(4);
+    let touchpad_prefs = Arc::new(crate::touchpad_prefs::TouchpadPrefsHandle::new(
+        crate::touchpad_prefs::TouchpadPrefs::from_settings(&settings),
+    ));
     #[cfg(windows)]
     let mut portable_helper_guard: Option<Arc<Mutex<PortableHelper>>> = None;
     let helper = if args.dry_run_input {
@@ -628,6 +632,7 @@ pub(super) async fn run_inner(
                 session_source: HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Arc::clone(&critical_retry),
+                touchpad_prefs: Arc::clone(&touchpad_prefs),
             },
             HelperLoopChannels {
                 input_tx,
@@ -684,6 +689,7 @@ pub(super) async fn run_inner(
                         session_source: HelperSessionSource::Current,
                         portable_helper: Some(portable),
                         critical_retry: Arc::clone(&critical_retry),
+                        touchpad_prefs: Arc::clone(&touchpad_prefs),
                     },
                     HelperLoopChannels {
                         input_tx,
@@ -807,6 +813,7 @@ pub(super) async fn run_inner(
             service_mode: args.service,
             #[cfg(not(windows))]
             service_mode: false,
+            touchpad_prefs,
             ..InputTelemetry::default()
         },
         pending_input_ack: None,

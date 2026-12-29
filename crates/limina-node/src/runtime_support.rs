@@ -34,6 +34,16 @@ pub(crate) fn pointer_only_events(events: &[InputEvent]) -> bool {
         })
 }
 
+/// Lowercase hexadecimal lookup key for a peer id without allocating.
+pub(crate) fn peer_scale_key<'a>(peer: &[u8; 16], buffer: &'a mut [u8; 32]) -> &'a str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (index, byte) in peer.iter().enumerate() {
+        buffer[index * 2] = HEX[usize::from(byte >> 4)];
+        buffer[index * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+    }
+    std::str::from_utf8(&buffer[..]).unwrap_or("")
+}
+
 pub(crate) fn local_outputs(layout: &Arc<Mutex<Layout>>) -> (u64, Vec<OutputAnnounce>) {
     let graph = crate::pairing::lock_recover(layout);
     (graph.revision(), graph.outputs().to_vec())

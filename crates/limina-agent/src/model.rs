@@ -791,6 +791,7 @@ pub struct ReceiverSettings {
     pub edge_push_px: u16,
     pub pause_edge_while_modifier_held: bool,
     pub ignore_third_party_injected_input: bool,
+    pub capture_linux_touchpad: bool,
     pub pointer_scale_milli: u16,
     pub peer_pointer_scales: std::collections::BTreeMap<String, u16>,
     pub allow_admin_windows: bool,
@@ -868,6 +869,7 @@ impl Default for ReceiverSettings {
             edge_push_px: limina_config::DEFAULT_EDGE_PUSH_PX,
             pause_edge_while_modifier_held: false,
             ignore_third_party_injected_input: false,
+            capture_linux_touchpad: true,
             pointer_scale_milli: 1000,
             peer_pointer_scales: std::collections::BTreeMap::new(),
             allow_admin_windows: false,
@@ -917,6 +919,7 @@ impl ReceiverSettings {
             edge_push_px: status.edge_push_px,
             pause_edge_while_modifier_held: status.pause_edge_while_modifier_held,
             ignore_third_party_injected_input: status.ignore_third_party_injected_input,
+            capture_linux_touchpad: status.capture_linux_touchpad,
             pointer_scale_milli: status.pointer_scale_milli,
             peer_pointer_scales: status.peer_pointer_scales.clone(),
             allow_admin_windows: status.allow_admin_windows,
@@ -1281,6 +1284,12 @@ impl ReceiverSettings {
             self.ignore_third_party_injected_input = fresh.ignore_third_party_injected_input;
         }
         if patch
+            .capture_linux_touchpad
+            .is_some_and(|value| self.capture_linux_touchpad == value)
+        {
+            self.capture_linux_touchpad = fresh.capture_linux_touchpad;
+        }
+        if patch
             .pointer_scale_milli
             .is_some_and(|value| self.pointer_scale_milli == value)
         {
@@ -1394,6 +1403,7 @@ impl ReceiverSettings {
         sync!(edge_push_px);
         sync!(pause_edge_while_modifier_held);
         sync!(ignore_third_party_injected_input);
+        sync!(capture_linux_touchpad);
         sync!(pointer_scale_milli);
         sync!(peer_pointer_scales);
         sync!(allow_admin_windows);
@@ -5043,6 +5053,44 @@ mod tests {
         newer.allow_admin_windows = false;
         newer.sync_after_patch(&updated, &patch);
         assert!(!newer.allow_admin_windows, "newer local edit is preserved");
+    }
+
+    #[test]
+    fn touchpad_capture_defaults_true_and_syncs_from_status_and_patch() {
+        set_lang(Lang::En);
+        assert!(ReceiverSettings::default().capture_linux_touchpad);
+        let status = Status {
+            capture_linux_touchpad: false,
+            ..Status::default()
+        };
+        assert!(
+            !ReceiverSettings::from_status(&status).capture_linux_touchpad,
+            "status false must reach the receiver buffer"
+        );
+
+        let mut receiver = ReceiverSettings::from_status(&Status::default());
+        let patch = SettingsPatch {
+            capture_linux_touchpad: Some(false),
+            ..SettingsPatch::default()
+        };
+        let updated = Status {
+            capture_linux_touchpad: false,
+            ..Status::default()
+        };
+        receiver.capture_linux_touchpad = false;
+        receiver.sync_after_patch(&updated, &patch);
+        assert!(
+            !receiver.capture_linux_touchpad,
+            "submitted field syncs from daemon status"
+        );
+
+        let mut newer = ReceiverSettings::from_status(&Status::default());
+        newer.capture_linux_touchpad = true;
+        newer.sync_after_patch(&updated, &patch);
+        assert!(
+            newer.capture_linux_touchpad,
+            "newer local edit is preserved"
+        );
     }
 
     #[test]

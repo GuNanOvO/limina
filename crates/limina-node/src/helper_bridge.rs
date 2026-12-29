@@ -14,6 +14,7 @@ use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::Event;
+use crate::touchpad_prefs::SharedTouchpadPrefs;
 
 mod session;
 
@@ -87,6 +88,11 @@ pub(crate) enum HelperCommand {
     PushTrack(bool),
     SetIdleInhibit(bool),
     SetInjectionPolicy(bool),
+    ConfigureTouchpad {
+        enabled: bool,
+        tap_to_click: bool,
+        natural_scroll: bool,
+    },
     Shutdown,
     Warp {
         side: String,
@@ -575,6 +581,7 @@ pub(crate) struct HelperLoopConfig {
     pub(crate) session_source: HelperSessionSource,
     pub(crate) portable_helper: Option<PortableHelperHandle>,
     pub(crate) critical_retry: Arc<CriticalRetry>,
+    pub(crate) touchpad_prefs: SharedTouchpadPrefs,
 }
 
 pub(crate) struct HelperLoopChannels {
@@ -612,7 +619,13 @@ impl HelperLoopState {
                 continue;
             };
             let mut session = HelperSession::new(helper, false);
-            match session.start(&self.channels.node_events).await {
+            match session
+                .start(
+                    &self.channels.node_events,
+                    self.config.touchpad_prefs.snapshot(),
+                )
+                .await
+            {
                 Ok(()) => {}
                 Err(StartFailure::Retry) => {
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2268,7 +2281,13 @@ mod helper_loop_ordering_tests {
         lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
         write: &mut tokio::net::unix::OwnedWriteHalf,
     ) {
-        for expected in ["version", "warmup", "monitor_local", "release"] {
+        for expected in [
+            "version",
+            "configure_touchpad",
+            "warmup",
+            "monitor_local",
+            "release",
+        ] {
             let line = lines
                 .next_line()
                 .await
@@ -2277,6 +2296,7 @@ mod helper_loop_ordering_tests {
             let request: Request = serde_json::from_str(&line).expect("parse startup request");
             let kind = match &request {
                 Request::Version => "version",
+                Request::ConfigureTouchpad { .. } => "configure_touchpad",
                 Request::Warmup => "warmup",
                 Request::MonitorLocal => "monitor_local",
                 Request::Release => "release",
@@ -2350,6 +2370,7 @@ mod helper_loop_ordering_tests {
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Default::default(),
+                touchpad_prefs: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -2372,7 +2393,13 @@ mod helper_loop_ordering_tests {
             _input_rx: input_rx,
             _dir: dir,
         };
-        for expected in ["version", "warmup", "monitor_local", "release"] {
+        for expected in [
+            "version",
+            "configure_touchpad",
+            "warmup",
+            "monitor_local",
+            "release",
+        ] {
             let item = next_observed(&mut fixture.observed).await;
             assert_eq!(item.kind, expected, "unexpected startup sequence");
         }
@@ -3300,6 +3327,7 @@ mod helper_loop_ordering_tests {
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Default::default(),
+                touchpad_prefs: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -3438,6 +3466,7 @@ mod helper_loop_ordering_tests {
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Default::default(),
+                touchpad_prefs: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -3534,6 +3563,7 @@ mod helper_loop_ordering_tests {
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Default::default(),
+                touchpad_prefs: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -3638,7 +3668,7 @@ mod helper_loop_ordering_tests {
                     continue;
                 }
                 reply(&mut write, &wire_version()).await;
-                for expected in ["warmup", "monitor_local", "release"] {
+                for expected in ["configure_touchpad", "warmup", "monitor_local", "release"] {
                     let line = lines
                         .next_line()
                         .await
@@ -3646,6 +3676,7 @@ mod helper_loop_ordering_tests {
                         .expect("startup request line");
                     let request: Request = serde_json::from_str(&line).expect("parse startup");
                     let kind = match request {
+                        Request::ConfigureTouchpad { .. } => "configure_touchpad",
                         Request::Warmup => "warmup",
                         Request::MonitorLocal => "monitor_local",
                         Request::Release => "release",
@@ -3679,6 +3710,7 @@ mod helper_loop_ordering_tests {
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Default::default(),
+                touchpad_prefs: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,

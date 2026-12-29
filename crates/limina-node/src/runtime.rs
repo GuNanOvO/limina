@@ -1549,6 +1549,7 @@ mod local_settings_tests {
             prevent_sleep_while_active: Some(false),
             pause_edge_while_modifier_held: Some(true),
             ignore_third_party_injected_input: Some(true),
+            capture_linux_touchpad: None,
         };
         let (settings, rules) =
             apply_settings_patch(LocalSettings::default(), &patch).expect("valid settings patch");
@@ -13070,6 +13071,116 @@ mod runtime_event_tests {
                 .pointer_scale,
             4.5
         );
+    }
+
+    #[tokio::test]
+    async fn touchpad_prefs_report_and_settings_patch_configure_helper_and_status() {
+        let mut fake = fake_helper();
+        let helper = fake.handle;
+        let mut node = test_node(Some(helper)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        assert_eq!(
+            runtime.input_telemetry.touchpad_prefs.snapshot(),
+            crate::touchpad_prefs::TouchpadPrefs::default()
+        );
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_update_settings(
+                SettingsPatch {
+                    capture_linux_touchpad: Some(false),
+                    ..SettingsPatch::default()
+                },
+                reply_tx,
+            )
+            .await;
+        assert!(reply_rx.await.expect("settings reply").ok);
+        assert!(!runtime.settings.capture_linux_touchpad);
+        assert!(
+            !runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .capture_linux_touchpad
+        );
+        assert_eq!(
+            runtime.input_telemetry.touchpad_prefs.snapshot(),
+            crate::touchpad_prefs::TouchpadPrefs {
+                enabled: false,
+                tap_to_click: true,
+                natural_scroll: false,
+            }
+        );
+        assert!(matches!(
+            fake.critical.try_recv(),
+            Ok(HelperCommand::ConfigureTouchpad {
+                enabled: false,
+                tap_to_click: true,
+                natural_scroll: false,
+            })
+        ));
+
+        dispatch::on_control_event(
+            runtime,
+            Event::TouchpadPrefsReported {
+                tap_to_click: false,
+                natural_scroll: true,
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime.input_telemetry.touchpad_prefs.snapshot(),
+            crate::touchpad_prefs::TouchpadPrefs {
+                enabled: false,
+                tap_to_click: false,
+                natural_scroll: true,
+            }
+        );
+        assert!(matches!(
+            fake.critical.try_recv(),
+            Ok(HelperCommand::ConfigureTouchpad {
+                enabled: false,
+                tap_to_click: false,
+                natural_scroll: true,
+            })
+        ));
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_update_settings(
+                SettingsPatch {
+                    capture_linux_touchpad: Some(true),
+                    ..SettingsPatch::default()
+                },
+                reply_tx,
+            )
+            .await;
+        assert!(reply_rx.await.expect("settings reply").ok);
+        assert!(runtime.settings.capture_linux_touchpad);
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .capture_linux_touchpad
+        );
+        assert_eq!(
+            runtime.input_telemetry.touchpad_prefs.snapshot(),
+            crate::touchpad_prefs::TouchpadPrefs {
+                enabled: true,
+                tap_to_click: false,
+                natural_scroll: true,
+            }
+        );
+        assert!(matches!(
+            fake.critical.try_recv(),
+            Ok(HelperCommand::ConfigureTouchpad {
+                enabled: true,
+                tap_to_click: false,
+                natural_scroll: true,
+            })
+        ));
     }
 
     #[tokio::test]

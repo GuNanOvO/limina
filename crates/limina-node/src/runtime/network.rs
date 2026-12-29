@@ -3516,7 +3516,8 @@ impl Runtime {
             | MeshMessage::Hello { .. }
             | MeshMessage::Reject { .. }
             | MeshMessage::DirectFileOffer { .. }
-            | MeshMessage::DirectFileDecision { .. } => {}
+            | MeshMessage::DirectFileDecision { .. }
+            | MeshMessage::LocateCursor => {}
         }
         crate::clipboard_runtime::enforce_clipboard_gate(self).await;
     }
