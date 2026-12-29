@@ -545,7 +545,8 @@ fn push_band(frame: &mut CueFrame, output: VisualRect, side: Side) -> Option<()>
 }
 
 /// Compute the root-coordinate shapes for one animation frame of a cue.
-/// Enter cues draw both the edge band on the entry side and the expanding ring.
+/// Enter cues draw both the edge band on the entry side and the expanding ring;
+/// locate cues draw only the expanding ring.
 pub fn cue_frame(cue: &VisualCue, output: VisualRect, elapsed_ms: u32) -> Option<CueFrame> {
     if !cue.valid() || !output.is_valid() || elapsed_ms >= cue.duration_ms {
         return None;
@@ -584,6 +585,17 @@ pub fn cue_frame(cue: &VisualCue, output: VisualRect, elapsed_ms: u32) -> Option
             frame.ring = Some(RingShape {
                 cx: output.x + x,
                 cy: output.y + y,
+                radius: ring_radius(phase),
+                stroke: VISUAL_RING_STROKE,
+            });
+        }
+        VisualCueKind::LocateCursor => {
+            let x = cue.x?;
+            let y = cue.y?;
+            let phase = elapsed_ms as f32 / cue.duration_ms as f32;
+            frame.ring = Some(RingShape {
+                cx: output.x.checked_add(x)?,
+                cy: output.y.checked_add(y)?,
                 radius: ring_radius(phase),
                 stroke: VISUAL_RING_STROKE,
             });
@@ -1724,6 +1736,23 @@ mod tests {
         assert_eq!(early_ring.stroke, VISUAL_RING_STROKE);
         assert_eq!(early_ring.radius, ring_radius(50.0 / 300.0));
         assert!(late_ring.radius > early_ring.radius);
+    }
+
+    #[test]
+    fn locate_cue_frame_draws_only_an_expanding_ring() {
+        let rect = visual_rect(1920, 0, 2560, 1440);
+        let cue = VisualCue::locate_cursor(9, 1, 640, 360);
+        let early = cue_frame(&cue, rect, 150).expect("early locate frame");
+        let late = cue_frame(&cue, rect, 600).expect("late locate frame");
+        assert_eq!(early.band_count, 0);
+        assert_eq!(late.band_count, 0);
+        let early_ring = early.ring.expect("early locate ring");
+        let late_ring = late.ring.expect("late locate ring");
+        assert_eq!((early_ring.cx, early_ring.cy), (2560, 360));
+        assert_eq!(early_ring.stroke, VISUAL_RING_STROKE);
+        assert_eq!(early_ring.radius, ring_radius(150.0 / 700.0));
+        assert!(late_ring.radius > early_ring.radius);
+        assert!(cue_frame(&cue, rect, cue.duration_ms).is_none());
     }
 
     #[test]

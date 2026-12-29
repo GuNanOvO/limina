@@ -723,6 +723,28 @@ fn draw_visual_ring(
     }
 }
 
+fn draw_cue_ring(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    cue: &VisualCue,
+    elapsed_ms: u32,
+    alpha: u8,
+) {
+    if let (Some(x), Some(y)) = (cue.x, cue.y) {
+        let phase = (elapsed_ms as f32 / cue.duration_ms as f32).clamp(0.0, 1.0);
+        draw_visual_ring(
+            pixels,
+            width,
+            height,
+            (x, y),
+            ring_radius(phase),
+            VISUAL_RING_STROKE,
+            alpha,
+        );
+    }
+}
+
 /// Draw one cue frame into a bounded output-local ARGB8888 buffer.
 fn render_visual_cue(pixels: &mut [u8], width: i32, height: i32, cue: &VisualCue, elapsed_ms: u32) {
     let Some((_, bytes)) = visual_buffer_layout(width, height) else {
@@ -754,23 +776,15 @@ fn render_visual_cue(pixels: &mut [u8], width: i32, height: i32, cue: &VisualCue
             if let Some(side) = cue.side {
                 draw_edge_band(pixels, width, height, side, base_alpha);
             }
-            if let (Some(x), Some(y)) = (cue.x, cue.y) {
-                let phase = (elapsed_ms as f32 / cue.duration_ms as f32).clamp(0.0, 1.0);
-                draw_visual_ring(
-                    pixels,
-                    width,
-                    height,
-                    (x, y),
-                    ring_radius(phase),
-                    VISUAL_RING_STROKE,
-                    base_alpha,
-                );
-            }
+            draw_cue_ring(pixels, width, height, cue, elapsed_ms, base_alpha);
         }
         VisualCueKind::IdentifyScreen => {
             for side in VISUAL_SIDES {
                 draw_edge_band(pixels, width, height, side, base_alpha);
             }
+        }
+        VisualCueKind::LocateCursor => {
+            draw_cue_ring(pixels, width, height, cue, elapsed_ms, base_alpha);
         }
     }
 }
@@ -2619,6 +2633,15 @@ mod tests {
                 height: 720,
             }]
         );
+        let locate = VisualCue::locate_cursor(5, 0, 120, 80);
+        assert_eq!(
+            plan_visual_surfaces(&locate, &outputs),
+            [VisualSurfacePlan {
+                output: 0,
+                width: 1920,
+                height: 1080,
+            }]
+        );
         let missing = VisualCue::edge_flash(4, 7, CueSide::Left);
         assert!(plan_visual_surfaces(&missing, &outputs).is_empty());
         let mut invalid = edge;
@@ -2716,6 +2739,35 @@ mod tests {
             .filter(|&(x, y)| premultiplied_cue(pixel(&pixels, width, x, y)))
             .count();
         assert!(ring_pixels > 0);
+    }
+
+    #[test]
+    fn locate_cursor_draws_only_the_soft_expanding_ring() {
+        let width = 120;
+        let height = 90;
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        let cue = VisualCue::locate_cursor(4, 0, 60, 45);
+
+        render_visual_cue(&mut pixels, width, height, &cue, 150);
+        assert_eq!(pixel(&pixels, width, 60, 45), 0);
+        assert_eq!(pixel(&pixels, width, 0, 45), 0);
+        assert_eq!(pixel(&pixels, width, 119, 45), 0);
+        assert_eq!(pixel(&pixels, width, 60, 0), 0);
+        assert_eq!(pixel(&pixels, width, 60, 89), 0);
+        let ring_pixels = (0..width)
+            .flat_map(|x| (0..height).map(move |y| (x, y)))
+            .filter(|&(x, y)| premultiplied_cue(pixel(&pixels, width, x, y)))
+            .count();
+        assert!(ring_pixels > 0);
+        let early = ring_pixels;
+        render_visual_cue(&mut pixels, width, height, &cue, 600);
+        let late = (0..width)
+            .flat_map(|x| (0..height).map(move |y| (x, y)))
+            .filter(|&(x, y)| premultiplied_cue(pixel(&pixels, width, x, y)))
+            .count();
+        assert!(late > 0 && late != early);
+        render_visual_cue(&mut pixels, width, height, &cue, cue.duration_ms);
+        assert!(pixels.iter().all(|byte| *byte == 0));
     }
 
     #[test]

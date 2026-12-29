@@ -658,6 +658,14 @@ fn ring_center(rect: VisualRect, cue: &VisualCue) -> Option<(i32, i32)> {
     Some((rect.x.checked_add(x)?, rect.y.checked_add(y)?))
 }
 
+fn cue_ring_phase(elapsed_ms: u32, duration_ms: u32) -> f32 {
+    if duration_ms == 0 {
+        1.0
+    } else {
+        (elapsed_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
+    }
+}
+
 fn draw_edge(canvas: &mut Canvas<'_>, rect: VisualRect, side: Side, alpha: u8) {
     if let Some(band) = edge_flash_rect(rect, side, VISUAL_EDGE_THICKNESS) {
         canvas.fill_rect(band, CUE_RGB, alpha);
@@ -694,11 +702,13 @@ fn draw_cue(
                 draw_edge(canvas, rect, side, edge_alpha);
             }
             if let Some(center) = ring_center(rect, cue) {
-                let phase = if duration_ms == 0 {
-                    1.0
-                } else {
-                    (elapsed_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
-                };
+                let phase = cue_ring_phase(elapsed_ms, duration_ms);
+                canvas.draw_ring(center, ring_radius(phase), ring_alpha);
+            }
+        }
+        VisualCueKind::LocateCursor => {
+            if let Some(center) = ring_center(rect, cue) {
+                let phase = cue_ring_phase(elapsed_ms, duration_ms);
                 canvas.draw_ring(center, ring_radius(phase), ring_alpha);
             }
         }
@@ -818,6 +828,18 @@ mod tests {
         assert_eq!(center, [0, 0, 0, 0]);
         let left_edge = pixel(&data, rect, rect.x, rect.y + 45);
         assert_eq!(left_edge, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn locate_cursor_draws_only_the_expanding_ring() {
+        let cue = VisualCue::locate_cursor(6, 0, 60, 45);
+        let (rect, data) = render(&cue, 200);
+        let phase = 200.0 / f32::from(u16::try_from(cue.duration_ms).unwrap());
+        let radius = ring_radius(phase);
+        assert!(pixel(&data, rect, rect.x + 60 + radius, rect.y + 45)[3] > 0);
+        assert_eq!(pixel(&data, rect, rect.x + 60, rect.y + 45), [0, 0, 0, 0]);
+        assert_eq!(pixel(&data, rect, rect.x, rect.y + 45), [0, 0, 0, 0]);
+        assert_eq!(pixel(&data, rect, rect.x + 60, rect.y), [0, 0, 0, 0]);
     }
 
     #[test]

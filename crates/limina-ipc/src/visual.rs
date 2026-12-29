@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub const VISUAL_EDGE_FLASH_MS: u32 = 350;
 pub const VISUAL_RING_MS: u32 = 300;
+pub const VISUAL_LOCATE_MS: u32 = 700;
 pub const VISUAL_EDGE_THICKNESS: i32 = 6;
 pub const VISUAL_RING_RADIUS: i32 = 28;
 pub const VISUAL_RING_STROKE: i32 = 4;
@@ -25,6 +26,7 @@ pub enum VisualCueKind {
     EdgeFlash,
     Enter,
     IdentifyScreen,
+    LocateCursor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +96,18 @@ impl VisualCue {
         }
     }
 
+    pub fn locate_cursor(sequence: u64, output: u16, x: i32, y: i32) -> Self {
+        Self {
+            sequence,
+            kind: VisualCueKind::LocateCursor,
+            output,
+            side: None,
+            x: Some(x),
+            y: Some(y),
+            duration_ms: VISUAL_LOCATE_MS,
+        }
+    }
+
     pub fn valid(&self) -> bool {
         (100..=1_000).contains(&self.duration_ms)
             && match self.kind {
@@ -103,6 +117,9 @@ impl VisualCue {
                 VisualCueKind::Enter => self.side.is_some() && self.x.is_some() && self.y.is_some(),
                 VisualCueKind::IdentifyScreen => {
                     self.side.is_none() && self.x.is_none() && self.y.is_none()
+                }
+                VisualCueKind::LocateCursor => {
+                    self.side.is_none() && self.x.is_some() && self.y.is_some()
                 }
             }
     }
@@ -206,6 +223,34 @@ mod tests {
         assert!(identify.valid());
         assert_eq!(identify.kind, VisualCueKind::IdentifyScreen);
         assert!(VisualCue::edge_flash(4, 0, Side::Left).valid());
+    }
+
+    #[test]
+    fn locate_cursor_cue_is_a_coordinate_ring_without_an_edge() {
+        let cue = VisualCue::locate_cursor(9, 2, 640, 360);
+        assert_eq!(cue.kind, VisualCueKind::LocateCursor);
+        assert_eq!(cue.output, 2);
+        assert_eq!(cue.side, None);
+        assert_eq!((cue.x, cue.y), (Some(640), Some(360)));
+        assert_eq!(cue.duration_ms, 700);
+        assert_eq!(cue.duration_ms, VISUAL_LOCATE_MS);
+        assert!(cue.valid());
+        let json = serde_json::to_string(&cue).expect("encode locate cue");
+        assert!(json.contains("\"kind\":\"locate_cursor\""), "{json}");
+        assert_eq!(
+            serde_json::from_str::<VisualCue>(&json).expect("decode locate cue"),
+            cue
+        );
+
+        let mut with_edge = cue.clone();
+        with_edge.side = Some(Side::Top);
+        assert!(!with_edge.valid());
+        let mut missing_x = cue.clone();
+        missing_x.x = None;
+        assert!(!missing_x.valid());
+        let mut missing_y = cue;
+        missing_y.y = None;
+        assert!(!missing_y.valid());
     }
 
     #[test]
