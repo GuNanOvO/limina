@@ -98,6 +98,12 @@ pub(crate) enum Event {
     },
     /// Latest helper descriptor/handle sample for diagnostics.
     HelperMetrics(limina_ipc::HelperMetrics),
+    HelperSessionInfo {
+        rdp_session_active: bool,
+    },
+    HelperInputConflict {
+        active: bool,
+    },
     /// Open a network-wide calibration session for all online outputs.
     CalibrationOpen {
         session: u64,

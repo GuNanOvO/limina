@@ -42,13 +42,13 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 }
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
-/// value rather than interpreting an incompatible request stream. Version 14
-/// widens `InputBatch.epoch` to `u64`; version 13 adds `PushTrack`, batched
-/// helper event frames, and local pointer samples; version 12 widens
-/// `InputBatch.seq` to `u64`; version 11 added the remote `LockWorkstation`
-/// request; older builds fail exact version negotiation and must be upgraded
-/// with the daemon.
-pub const PROTOCOL_VERSION: &str = "14";
+/// value rather than interpreting an incompatible request stream. Version 15
+/// adds display-sleep inhibition, session-info reporting, injection-conflict
+/// reporting, and the third-party injection policy. Version 14 widened
+/// `InputBatch.epoch` to `u64`; version 13 added `PushTrack`, batched helper
+/// event frames, and local pointer samples; older builds fail exact version
+/// negotiation and must be upgraded with the daemon.
+pub const PROTOCOL_VERSION: &str = "15";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum JSON line accepted from either side of the helper protocol.
 pub const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
@@ -114,6 +114,15 @@ pub enum Request {
     LockWorkstation,
     /// Sample process descriptor/handle usage for `limina diag`.
     Metrics,
+    /// Hold or release the interactive display/idle inhibitor for an active
+    /// remote input lease.
+    SetIdleInhibit {
+        enabled: bool,
+    },
+    /// Explicitly ignore third-party injected input while captured.
+    SetInjectionPolicy {
+        ignore_third_party_injected: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +228,14 @@ pub enum WireMessage {
     },
     /// The pointer left the outer edge before a dwell completed.
     EdgeCancel,
+    /// Current interactive session environment reported by the helper.
+    SessionInfo {
+        rdp_session_active: bool,
+    },
+    /// Third-party injected input loop detected and capture must fail local.
+    InputConflict {
+        active: bool,
+    },
 }
 
 /// Control events share one bounded channel so their wire order survives. The
@@ -282,6 +299,12 @@ pub enum HelperEvent {
         generation: u32,
     },
     EdgeCancel,
+    SessionInfo {
+        rdp_session_active: bool,
+    },
+    InputConflict {
+        active: bool,
+    },
 }
 
 /// Result of a grab that the helper completed after acknowledging it.
@@ -844,6 +867,26 @@ impl HelperClient {
                             break;
                         }
                     }
+                    Ok(WireMessage::SessionInfo { rdp_session_active }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::SessionInfo { rdp_session_active },
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::InputConflict { active }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::InputConflict { active },
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
                     Err(err) => {
                         eprintln!("limina-helper-client: bad line: {err}");
                         break;
@@ -977,6 +1020,23 @@ impl HelperClient {
         self.request(Request::Shutdown).await.map(|_| ())
     }
 
+    pub async fn set_idle_inhibit(&mut self, enabled: bool) -> io::Result<()> {
+        self.request(Request::SetIdleInhibit { enabled })
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn set_injection_policy(
+        &mut self,
+        ignore_third_party_injected: bool,
+    ) -> io::Result<()> {
+        self.request(Request::SetInjectionPolicy {
+            ignore_third_party_injected,
+        })
+        .await
+        .map(|_| ())
+    }
+
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -1016,7 +1076,9 @@ impl HelperClient {
                 | Ok(Some(WireMessage::EdgePosition { .. }))
                 | Ok(Some(WireMessage::CaptureBlocked { .. }))
                 | Ok(Some(WireMessage::CaptureReady { .. }))
-                | Ok(Some(WireMessage::EdgeCancel)) => continue,
+                | Ok(Some(WireMessage::EdgeCancel))
+                | Ok(Some(WireMessage::SessionInfo { .. }))
+                | Ok(Some(WireMessage::InputConflict { .. })) => continue,
                 Ok(None) => {
                     self.poisoned = true;
                     return Err(io::Error::other("helper closed the connection"));
@@ -1079,14 +1141,14 @@ mod protocol_version_tests {
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=14;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=15;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_is_rejected_by_exact_comparison() {
-        let old = format!("protocol=13;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "14");
+        let old = format!("protocol=14;package={PACKAGE_VERSION}");
+        assert_eq!(PROTOCOL_VERSION, "15");
         assert_ne!(wire_version(), old);
     }
 
@@ -1114,6 +1176,38 @@ mod protocol_version_tests {
         let state =
             serde_json::to_string(&WireMessage::PointerState { buttons: 2 }).expect("encode state");
         assert_eq!(state, r#"{"type":"pointer_state","buttons":2}"#);
+    }
+
+    #[test]
+    fn idle_inhibit_and_session_messages_round_trip() {
+        let request = serde_json::to_string(&Request::SetIdleInhibit { enabled: true })
+            .expect("encode idle inhibit");
+        assert_eq!(request, r#"{"cmd":"set_idle_inhibit","enabled":true}"#);
+        let policy = serde_json::to_string(&Request::SetInjectionPolicy {
+            ignore_third_party_injected: true,
+        })
+        .expect("encode injection policy");
+        assert_eq!(
+            policy,
+            r#"{"cmd":"set_injection_policy","ignore_third_party_injected":true}"#
+        );
+        for (message, expected) in [
+            (
+                WireMessage::SessionInfo {
+                    rdp_session_active: true,
+                },
+                r#"{"type":"session_info","rdp_session_active":true}"#,
+            ),
+            (
+                WireMessage::InputConflict { active: true },
+                r#"{"type":"input_conflict","active":true}"#,
+            ),
+        ] {
+            let text = serde_json::to_string(&message).expect("encode message");
+            assert_eq!(text, expected);
+            let decoded: WireMessage = serde_json::from_str(&text).expect("decode message");
+            assert_eq!(decoded, message);
+        }
     }
 
     #[test]

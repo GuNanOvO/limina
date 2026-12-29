@@ -456,8 +456,10 @@ pub(crate) enum PairIntentArg {
 }
 
 fn parse_expected_peer_id(value: &str) -> Result<PeerId, String> {
-    crate::support::parse_peer_id(value)
-        .ok_or_else(|| "expected peer id must be 32 hexadecimal characters".to_owned())
+    limina_proto::pairing_input::normalize_peer_id_input(value).ok_or_else(|| {
+        "expected peer id must be 32 hexadecimal characters (spaces, '-' and ':' are ignored)"
+            .to_owned()
+    })
 }
 
 #[derive(Debug, Subcommand)]

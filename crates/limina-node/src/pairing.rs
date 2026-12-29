@@ -2143,6 +2143,9 @@ mod lifecycle_tests {
                 name: "member".to_owned(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }];
         }
         let started = service.start(Some("127.0.0.1:0")).await;

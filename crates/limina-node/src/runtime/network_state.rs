@@ -70,11 +70,11 @@ pub(super) fn sync_layout_from_topology(network: &NetworkRuntimeState, status: &
 }
 
 pub(crate) struct NetworkRuntimeState {
-    pub(super) peer_store: Arc<Mutex<PeerStore>>,
+    pub(crate) peer_store: Arc<Mutex<PeerStore>>,
     pub(super) layout: Arc<Mutex<Layout>>,
     pub(super) local: PeerId,
     pub(super) name: String,
-    pub(super) network_state: Arc<Mutex<NetworkState>>,
+    pub(crate) network_state: Arc<Mutex<NetworkState>>,
     pub(super) identity: Arc<Identity>,
     pub(super) pairing: Arc<PairingService>,
     pub(super) peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)>,
@@ -84,11 +84,16 @@ pub(crate) struct NetworkRuntimeState {
     /// paths do not take the network-state mutex.
     pub(super) active_network: Option<String>,
     pub(crate) network_presence: NetworkPresence,
-    pub(super) connected: HashSet<PeerId>,
+    pub(crate) connected: HashSet<PeerId>,
     pub(super) outputs_revision: u64,
+    pub(crate) peer_app_versions: HashMap<PeerId, String>,
 }
 
 impl NetworkRuntimeState {
+    pub(crate) fn clear_connected(&mut self) {
+        self.connected.clear();
+        self.peer_app_versions.clear();
+    }
     /// Refresh the cached active network from the shared network state.
     /// Call after any mutation that activates, joins, leaves, or closes a
     /// network when not already followed by `refresh_discovery_announcement`.

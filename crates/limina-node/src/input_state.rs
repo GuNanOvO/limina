@@ -158,6 +158,7 @@ pub struct PointerLeasePolicy {
     pub edge_dwell_ms: Option<u64>,
     pub corner_deadzone_px: Option<u16>,
     pub pointer_scale_milli: Option<u16>,
+    pub pause_edge_while_modifier_held: bool,
 }
 
 impl PointerLeasePolicy {
@@ -187,6 +188,10 @@ impl PointerLeasePolicy {
 
     pub fn pointer_scale_milli(self) -> u16 {
         self.pointer_scale_milli.unwrap_or(1000).clamp(200, 5000)
+    }
+
+    pub fn pause_edge_while_modifier_held(self) -> bool {
+        self.pause_edge_while_modifier_held
     }
 }
 

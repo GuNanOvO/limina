@@ -50,9 +50,10 @@ use super::hook_state::{HookLiveness, ResumeGate};
 use super::inject::Injector;
 
 use crate::windows_convert::{
-    MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, NULL_HANDLE_SOURCE_BIT, RawAbsoluteTracker,
-    is_synthetic_modifier, key_event, mouse_button_event, raw_relative_delta,
-    wheel_events_accumulated,
+    InjectionLoopGuard, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, NULL_HANDLE_SOURCE_BIT,
+    RawAbsoluteTracker, is_external_injection, is_synthetic_modifier, key_event,
+    mouse_button_event, raw_relative_delta, third_party_injection_ignored,
+    third_party_pointer_ignored, wheel_events_accumulated,
 };
 use crate::{DeviceClass, DeviceInfo, EV_REL, EV_SYN, InputBackend, update_pointer_buttons};
 
@@ -112,6 +113,10 @@ impl EventQueue {
 
     fn pop(&mut self) -> Option<WireEvent> {
         self.events.pop_front()
+    }
+
+    fn clear(&mut self) {
+        self.events.clear();
     }
 
     fn push_front(&mut self, event: WireEvent) {
@@ -198,6 +203,11 @@ pub enum WindowsMonitorEvent {
     PointerCapability {
         available: bool,
     },
+    /// A third-party injection feedback loop was detected and capture has
+    /// failed back to local input until capture resumes.
+    InputConflict {
+        active: bool,
+    },
 }
 
 /// Covers every Linux `KEY_*` code used by the wire protocol.
@@ -256,6 +266,13 @@ pub(super) struct Shared {
     raw_keyboard_events: AtomicU64,
     keyboard_hook_events: AtomicU64,
     pub(super) hook_lost: AtomicBool,
+    /// Set when the injection loop guard trips so callbacks pass input
+    /// through locally and Raw Input stops forwarding until capture resumes.
+    pub(super) conflict_active: AtomicBool,
+    /// Optional strict policy: third-party injected input passes through even
+    /// during active capture. Limina's own tagged injection stays unaffected.
+    pub(super) ignore_third_party_injected: AtomicBool,
+    injection_guard: Mutex<InjectionLoopGuard>,
     liveness: Mutex<HookLiveness>,
 }
 
@@ -294,6 +311,9 @@ impl Shared {
             raw_keyboard_events: AtomicU64::new(0),
             keyboard_hook_events: AtomicU64::new(0),
             hook_lost: AtomicBool::new(false),
+            conflict_active: AtomicBool::new(false),
+            ignore_third_party_injected: AtomicBool::new(false),
+            injection_guard: Mutex::new(InjectionLoopGuard::new()),
             liveness: Mutex::new(HookLiveness::default()),
         }
     }
@@ -655,9 +675,11 @@ pub(super) fn clear_preheld(shared: &Shared) {
     }
 }
 
-/// Only Limina's own injected events carry `INJECT_TAG`. Third-party injected
-/// or remapped input (PowerToys, AutoHotkey, and similar tools) must be
-/// handled like local physical input so an active capture can own it.
+/// Only Limina's own injected events carry `INJECT_TAG`; they are always
+/// exempt from injection policy and loop counting. Third-party injected or
+/// remapped input (PowerToys, AutoHotkey, and similar tools) defaults to
+/// capture while active, and is passed through by the strict isolation policy
+/// or a tripped loop guard.
 fn is_limina_injected(extra_info: usize) -> bool {
     extra_info == INJECT_TAG
 }
@@ -750,6 +772,83 @@ fn enqueue_local(shared: &Shared, event: WindowsMonitorEvent) {
     signal_drain(shared);
 }
 
+/// Chain the low-level hook without processing the event.
+fn passthrough(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: every low-level hook invocation must be chained.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// Drop queued wire events so capture failing back to local input does not
+/// deliver anything captured before the conflict.
+fn clear_queue(shared: &Shared) {
+    queue_lock(shared).clear();
+}
+
+/// Count one active external injected event toward the loop guard and report
+/// whether the guard has tripped capture back to local input.
+fn note_external_injection(shared: &Shared) -> bool {
+    let tripped = {
+        let mut guard = shared
+            .injection_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.record(Instant::now())
+    };
+    if tripped {
+        trip_input_conflict(shared);
+    }
+    shared.conflict_active.load(Ordering::Acquire)
+}
+
+fn trip_input_conflict(shared: &Shared) {
+    if shared.conflict_active.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    clear_queue(shared);
+    for slot in &shared.pressed {
+        slot.store(0, Ordering::Relaxed);
+    }
+    enqueue_local(shared, WindowsMonitorEvent::InputConflict { active: true });
+}
+
+pub(super) fn reset_conflict_state(shared: &Shared) {
+    shared.conflict_active.store(false, Ordering::Release);
+    shared
+        .injection_guard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reset();
+}
+
+/// Decide whether an external injected event must pass through locally
+/// instead of entering capture. While paused, third-party injection is
+/// ignored; while active it is recorded toward the loop guard and passed
+/// through only after the guard trips or strict isolation is enabled.
+fn external_injection_passthrough(
+    shared: &Shared,
+    limina_injected: bool,
+    synthetic: bool,
+    paused: bool,
+    pointer: bool,
+) -> bool {
+    if !is_external_injection(limina_injected, synthetic) {
+        return false;
+    }
+    if paused {
+        return true;
+    }
+    let ignore = shared.ignore_third_party_injected.load(Ordering::Relaxed);
+    let ignored = if pointer {
+        third_party_pointer_ignored(limina_injected, synthetic, false, ignore)
+    } else {
+        third_party_injection_ignored(limina_injected, synthetic, false, ignore)
+    };
+    if ignored {
+        return true;
+    }
+    note_external_injection(shared)
+}
+
 /// Where one physical key event must be delivered. A captured key travels
 /// only on the input queue, where the node's input path observes it once for
 /// the emergency gesture; a paused key travels only on the local activity
@@ -783,11 +882,11 @@ fn key_destination(limina_injected: bool, paused: bool, mapped: bool) -> KeyDest
     }
 }
 
-/// Delivery decision for one physical key event. While capture is paused the
-/// monitor only reports local physical activity; any injected event (Limina's
-/// own tag or a third-party tool/IME/TSF flag) must be ignored so software
-/// synthesis cannot masquerade as a local preemption. While capture is active
-/// only Limina's `INJECT_TAG` is special; third-party remappers stay captured.
+/// Delivery decision for one key event reaching the normal path. Paused and
+/// strict-mode injected events, loop-guard conflicts, and Limina's own tagged
+/// injection already take the pass-through path before this helper. Default
+/// active capture keeps third-party remappers (PowerToys, AutoHotkey, and
+/// similar tools) captured.
 fn physical_key_destination(
     limina_injected: bool,
     injected_flag: bool,
@@ -802,9 +901,9 @@ fn physical_key_destination(
 }
 
 /// Whether a low-level mouse event is local physical activity for the paused
-/// monitor. Injected events carrying `LLMHF_INJECTED` are ignored while paused
-/// even without Limina's tag; active capture keeps the INJECT_TAG-only
-/// compatibility policy so third-party remappers are still captured.
+/// monitor. Paused and strict-mode third-party injection, loop-guard
+/// conflicts, and Limina's own tagged injection already pass through before
+/// this helper; default active capture keeps third-party remappers captured.
 fn observes_mouse_monitor(limina_injected: bool, injected_flag: bool, paused: bool) -> bool {
     !(limina_injected || (paused && injected_flag))
 }
@@ -823,10 +922,16 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if down || up {
             let extended = info.flags & LLKHF_EXTENDED != 0;
             let event = key_event(info.scanCode as u8, extended, info.vkCode as u16, down);
-            let paused = shared.paused.load(Ordering::Relaxed);
-            let paused_injected = paused && injected_flag && !limina_injected;
+            // A tripped loop guard acts as forced local ownership until the
+            // next resume: physical input passes through and is only observed.
+            let paused = shared.paused.load(Ordering::Relaxed)
+                || shared.conflict_active.load(Ordering::Acquire);
             if !paused && !limina_injected {
                 shared.keyboard_hook_events.fetch_add(1, Ordering::Relaxed);
+            }
+            if external_injection_passthrough(shared, limina_injected, injected_flag, paused, false)
+            {
+                return passthrough(code, wparam, lparam);
             }
             // Windows handles Win+L in the shell and cannot be suppressed
             // by WH_KEYBOARD_LL. Restore the system cursors in the hook
@@ -847,7 +952,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             {
                 request_cursor_restore(shared);
             }
-            if !limina_injected && !paused_injected && paused {
+            if !limina_injected && paused {
                 if let Some(event) = event.as_ref() {
                     track_paused_event(shared, event.code, down);
                 } else {
@@ -861,9 +966,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 if !down && let Some(event) = event.as_ref() {
                     clear_preheld_bit(&shared.preheld, event.code);
                 }
-            } else if paused_injected {
-                // Software-injected input (IME/TSF/third-party tools) must
-                // never trigger LocalOnly/LocalActivity while paused.
             } else if event.as_ref().is_some_and(|event| {
                 preheld_event_passthrough(false, paused, down, &shared.preheld, event.code)
             }) {
@@ -910,8 +1012,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             }
         }
     }
-    // SAFETY: every low-level hook invocation must be chained.
-    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+    passthrough(code, wparam, lparam)
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -929,9 +1030,15 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         } else {
             mouse_button_event(message, xbutton)
         };
-        let paused = shared.paused.load(Ordering::Relaxed);
+        // A tripped loop guard acts as forced local ownership until the next
+        // resume: physical input passes through and is only observed.
+        let paused =
+            shared.paused.load(Ordering::Relaxed) || shared.conflict_active.load(Ordering::Acquire);
         if !paused && !limina_injected {
             shared.mouse_hook_events.fetch_add(1, Ordering::Relaxed);
+        }
+        if external_injection_passthrough(shared, limina_injected, injected_flag, paused, true) {
+            return passthrough(code, wparam, lparam);
         }
         let observes = observes_mouse_monitor(limina_injected, injected_flag, paused);
         if observes
@@ -1006,8 +1113,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             }
         }
     }
-    // SAFETY: every low-level hook invocation must be chained.
-    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+    passthrough(code, wparam, lparam)
 }
 
 unsafe extern "system" fn raw_window_proc(
@@ -1067,6 +1173,7 @@ unsafe extern "system" fn raw_window_proc(
                     snapshot_preheld(shared);
                     merge_paused_preheld(shared);
                     if shared.resume_gate.try_commit(generation) {
+                        reset_conflict_state(shared);
                         shared.paused.store(false, Ordering::Release);
                         shared.resume_ack.store(generation, Ordering::Release);
                     } else {
@@ -1092,7 +1199,9 @@ unsafe extern "system" fn raw_window_proc(
 
 /// Limina tags every synthetic `SendInput` frame with `INJECT_TAG`. Raw
 /// Input may report a null device handle for virtual/RDP/tablet devices and
-/// for third-party injected input, so only Limina's own tag is rejected.
+/// for third-party injected input; only Limina's own tag is rejected here.
+/// Null-handle pointer reports are handled by the strict injection policy
+/// and the loop guard before forwarding.
 fn raw_input_is_physical(extra_information: usize) -> bool {
     extra_information != INJECT_TAG
 }
@@ -1139,6 +1248,9 @@ fn handle_raw_input(lparam: LPARAM) {
             if !raw_input_is_physical(mouse.ulExtraInformation as usize) {
                 return;
             }
+            if shared.conflict_active.load(Ordering::Acquire) {
+                return;
+            }
             if shared.paused.load(Ordering::Relaxed) {
                 let relative =
                     raw_relative_delta(mouse.usFlags, mouse.lLastX, mouse.lLastY).is_some();
@@ -1165,6 +1277,11 @@ fn handle_raw_input(lparam: LPARAM) {
                 return;
             }
             shared.raw_input_events.fetch_add(1, Ordering::Relaxed);
+            let synthetic_pointer =
+                raw.header.hDevice.is_null() && !super::display::is_remote_desktop_session();
+            if external_injection_passthrough(shared, false, synthetic_pointer, false, true) {
+                return;
+            }
             let source = raw_mouse_source(raw.header.hDevice);
             let flags = mouse.usFlags;
             let desktop = if flags & MOUSE_MOVE_ABSOLUTE != 0 {
@@ -1192,7 +1309,9 @@ fn handle_raw_input(lparam: LPARAM) {
             if !raw_input_is_physical(keyboard.ExtraInformation as usize) {
                 return;
             }
-            if shared.paused.load(Ordering::Relaxed) {
+            if shared.paused.load(Ordering::Relaxed)
+                || shared.conflict_active.load(Ordering::Acquire)
+            {
                 return;
             }
             // Raw keyboard is counted only so a silently removed keyboard hook
@@ -1437,7 +1556,7 @@ fn drain_queue(shared: &Shared, sender: &tokio::sync::mpsc::Sender<WireEvent>) -
 
     let mut queue = queue_lock(shared);
     while let Some(event) = queue.pop() {
-        if shared.paused.load(Ordering::Relaxed) {
+        if shared.paused.load(Ordering::Relaxed) || shared.conflict_active.load(Ordering::Acquire) {
             continue;
         }
         match sender.try_send(event) {
@@ -1582,13 +1701,16 @@ mod tests {
     use super::{
         EV_REL, EV_SYN, EventQueue, INJECT_TAG, KeyDestination, PRESSED_WORDS, Shared,
         cancel_resume, claim_resume, clear_preheld, clear_preheld_bit, enqueue_local,
-        is_limina_injected, key_destination, merge_paused_preheld, note_pressed,
-        observes_mouse_monitor, physical_key_destination, preheld_event_passthrough,
-        raw_input_is_physical, raw_mouse_source, snapshot_preheld_from, track_paused_event,
-        track_paused_unmapped, unmapped_preheld_passthrough, vk_to_evdev,
+        is_limina_injected, key_destination, merge_paused_preheld, note_external_injection,
+        note_pressed, observes_mouse_monitor, physical_key_destination, preheld_event_passthrough,
+        raw_input_is_physical, raw_mouse_source, reset_conflict_state, snapshot_preheld_from,
+        track_paused_event, track_paused_unmapped, trip_input_conflict,
+        unmapped_preheld_passthrough, vk_to_evdev,
     };
     use crate::EV_KEY;
-    use crate::windows_convert::{BTN_LEFT, NULL_HANDLE_SOURCE_BIT, REL_X, REL_Y};
+    use crate::windows_convert::{
+        BTN_LEFT, INJECTION_LOOP_THRESHOLD, NULL_HANDLE_SOURCE_BIT, REL_X, REL_Y,
+    };
     use limina_proto::InputEvent as WireEvent;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1605,7 +1727,32 @@ mod tests {
 
     #[test]
     fn shared_starts_paused() {
-        assert!(Shared::new().paused.load(Ordering::Acquire));
+        let shared = Shared::new();
+        assert!(shared.paused.load(Ordering::Acquire));
+        assert!(!shared.conflict_active.load(Ordering::Acquire));
+        assert!(!shared.ignore_third_party_injected.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn loop_guard_trips_once_and_resume_resets_it() {
+        let shared = Shared::new();
+        shared.paused.store(false, Ordering::Release);
+        let mut tripped = false;
+        for _ in 0..=INJECTION_LOOP_THRESHOLD {
+            tripped |= note_external_injection(&shared);
+        }
+        assert!(tripped);
+        assert!(shared.conflict_active.load(Ordering::Acquire));
+        assert_eq!(
+            shared.local.pop(),
+            Some(super::WindowsMonitorEvent::InputConflict { active: true })
+        );
+        assert!(shared.local.pop().is_none());
+        trip_input_conflict(&shared);
+        assert!(shared.local.pop().is_none());
+        reset_conflict_state(&shared);
+        assert!(!shared.conflict_active.load(Ordering::Acquire));
+        assert!(!note_external_injection(&shared));
     }
 
     #[test]
@@ -1768,6 +1915,24 @@ mod tests {
     }
 
     #[test]
+    fn capslock_repeat_is_not_a_fresh_press_until_release() {
+        let pressed: [AtomicU64; PRESSED_WORDS] = std::array::from_fn(|_| AtomicU64::new(0));
+        assert!(
+            !note_pressed(&pressed, 58, true),
+            "Caps Lock press is value 1"
+        );
+        for _ in 0..3 {
+            assert!(note_pressed(&pressed, 58, true), "held repeat is value 2");
+        }
+        assert!(!note_pressed(&pressed, 58, false), "release clears the bit");
+        assert!(
+            !note_pressed(&pressed, 58, true),
+            "the next physical press is value 1 again"
+        );
+        assert_eq!(pressed[0].load(Ordering::Relaxed), 1 << 58);
+    }
+
+    #[test]
     fn a_key_is_delivered_to_exactly_one_stream() {
         assert_eq!(key_destination(false, false, true), KeyDestination::Capture);
         assert_eq!(
@@ -1802,7 +1967,8 @@ mod tests {
         assert!(!is_limina_injected(0));
         assert!(!is_limina_injected(0x1234));
         // A third-party injected/remapped key (flags are not carried into
-        // this helper) is captured like a physical key while active.
+        // this helper) is captured like a physical key under the default
+        // active-capture policy; strict isolation is decided before this.
         let third_party = is_limina_injected(0x1234);
         assert_eq!(
             key_destination(third_party, false, true),

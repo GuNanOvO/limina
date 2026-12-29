@@ -91,6 +91,16 @@ pub trait HelperBackend {
     async fn lock_workstation(&mut self) -> Reply {
         Reply::error("lock workstation is unsupported on this helper")
     }
+
+    async fn set_idle_inhibit(&mut self, enabled: bool) -> Reply {
+        let _ = enabled;
+        Reply::ok("idle inhibit unchanged")
+    }
+
+    async fn set_injection_policy(&mut self, ignore_third_party_injected: bool) -> Reply {
+        let _ = ignore_third_party_injected;
+        Reply::ok("injection policy unchanged")
+    }
     async fn monitor_local(&mut self) -> Reply;
     async fn monitor_stop(&mut self) -> Reply;
     /// Arm or disarm post-edge relative displacement reporting.
@@ -122,6 +132,14 @@ pub async fn handle<B: HelperBackend>(request: Request, backend: &mut B) -> Opti
         Request::ReleaseKeepKeys => Some(backend.release_keep_keys().await),
         Request::ReleaseAll => Some(backend.release_all().await),
         Request::LockWorkstation => Some(backend.lock_workstation().await),
+        Request::SetIdleInhibit { enabled } => Some(backend.set_idle_inhibit(enabled).await),
+        Request::SetInjectionPolicy {
+            ignore_third_party_injected,
+        } => Some(
+            backend
+                .set_injection_policy(ignore_third_party_injected)
+                .await,
+        ),
         Request::Metrics => Some(Reply::ok(
             serde_json::to_string(&crate::process_metrics()).unwrap_or_default(),
         )),

@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod edge_policy;
 pub mod edge_push;
 pub mod emergency;
 pub mod focus;

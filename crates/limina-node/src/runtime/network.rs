@@ -174,12 +174,7 @@ fn apply_remote_network_name(
         }
     }
     runtime.network.refresh_discovery_announcement();
-    refresh_network_status(
-        &runtime.shared_status,
-        &runtime.network.network_state,
-        &runtime.network.peer_store,
-        &runtime.network.connected,
-    );
+    refresh_network_status_for(runtime);
     true
 }
 
@@ -202,7 +197,7 @@ fn peer_is_active_control(runtime: &Runtime, peer: PeerId) -> bool {
 
 pub(super) async fn prepare_mesh_reconnect(runtime: &mut Runtime) {
     runtime.release_all_leases(RejectReason::Unreachable).await;
-    runtime.network.connected.clear();
+    runtime.network.clear_connected();
     runtime.last_input.clear();
     runtime.network.peer_outputs.clear();
     publish_peer_outputs(&runtime.shared_status, &runtime.network.peer_outputs);
@@ -254,6 +249,8 @@ pub(super) async fn forget_local_member(runtime: &mut Runtime, peer: PeerId) {
         runtime.focus_state.sync_projection(&runtime.leases);
     }
     runtime.network.connected.remove(&peer);
+    runtime.network.peer_app_versions.remove(&peer);
+    runtime.input_telemetry.mesh_rtt.remove(&peer);
     runtime.last_input.remove(&peer);
     runtime.network.peer_outputs.remove(&peer);
     publish_peer_outputs(&runtime.shared_status, &runtime.network.peer_outputs);
@@ -409,12 +406,7 @@ pub(super) async fn remove_member(
     // Reload refreshes the dynamic trust table and gracefully drains/closes
     // the removed member with CLOSE_UNTRUSTED_OR_REMOVED (0x02), flushing the
     // snapshot above first. The explicit disconnect is a fallback.
-    refresh_network_status(
-        &runtime.shared_status,
-        &runtime.network.network_state,
-        &runtime.network.peer_store,
-        &runtime.network.connected,
-    );
+    refresh_network_status_for(runtime);
     sync_layout_from_topology(&runtime.network, &runtime.shared_status);
     super::calibration::refresh_after_connectivity(runtime).await;
     runtime.mesh.reload();
@@ -486,19 +478,14 @@ async fn on_removed_from_network(runtime: &mut Runtime, by: PeerId, network: Str
         runtime.local,
         &runtime.focus_state.focus_generation_path,
     );
-    runtime.network.connected.clear();
+    runtime.network.clear_connected();
     runtime.last_input.clear();
     runtime.network.peer_outputs.clear();
     publish_peer_outputs(&runtime.shared_status, &runtime.network.peer_outputs);
     runtime.mesh.set_network("__inactive__");
     runtime.mesh.reconnect();
     runtime.network.refresh_discovery_announcement();
-    refresh_network_status(
-        &runtime.shared_status,
-        &runtime.network.network_state,
-        &runtime.network.peer_store,
-        &runtime.network.connected,
-    );
+    refresh_network_status_for(runtime);
     runtime.refresh_runtime_status();
 }
 
@@ -551,12 +538,7 @@ impl Runtime {
                     self.mesh.broadcast(snapshot).await;
                 }
                 self.network.refresh_discovery_announcement();
-                refresh_network_status(
-                    &self.shared_status,
-                    &self.network.network_state,
-                    &self.network.peer_store,
-                    &self.network.connected,
-                );
+                refresh_network_status_for(self);
                 let _ = reply.send(Reply::ok(format!("network {id} renamed to {name}"), None));
             }
             Err(err) => {
@@ -607,12 +589,7 @@ impl Runtime {
                     self.mesh.reconnect();
                 }
                 self.network.refresh_discovery_announcement();
-                refresh_network_status(
-                    &self.shared_status,
-                    &self.network.network_state,
-                    &self.network.peer_store,
-                    &self.network.connected,
-                );
+                refresh_network_status_for(self);
                 sync_layout_from_topology(&self.network, &self.shared_status);
                 let _ = reply.send(Reply::ok(
                     if active {
@@ -715,12 +692,7 @@ impl Runtime {
                 })
                 .await;
             self.network.refresh_discovery_announcement();
-            refresh_network_status(
-                &self.shared_status,
-                &self.network.network_state,
-                &self.network.peer_store,
-                &self.network.connected,
-            );
+            refresh_network_status_for(self);
             return;
         }
         let tombstone_epoch = epoch.max(current_epoch.saturating_add(1));
@@ -784,17 +756,12 @@ impl Runtime {
                 by: hex(&self.local.0),
             })
             .await;
-        self.network.connected.clear();
+        self.network.clear_connected();
         self.last_input.clear();
         self.mesh.set_network("__inactive__");
         self.mesh.reconnect();
         self.network.refresh_discovery_announcement();
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         self.refresh_runtime_status();
     }
 
@@ -881,12 +848,7 @@ impl Runtime {
         };
         if applied {
             self.note_topology_revision(topology_revision);
-            refresh_network_status(
-                &self.shared_status,
-                &self.network.network_state,
-                &self.network.peer_store,
-                &self.network.connected,
-            );
+            refresh_network_status_for(self);
             sync_layout_from_topology(&self.network, &self.shared_status);
             super::calibration::refresh_after_connectivity(self).await;
         }
@@ -940,12 +902,7 @@ impl Runtime {
                 self.network.away_network = None;
             }
             self.network.refresh_discovery_announcement();
-            refresh_network_status(
-                &self.shared_status,
-                &self.network.network_state,
-                &self.network.peer_store,
-                &self.network.connected,
-            );
+            refresh_network_status_for(self);
             let _ = reply.send(Reply::ok(format!("left network {network}"), None));
             return;
         }
@@ -1016,17 +973,12 @@ impl Runtime {
             self.local,
             &self.focus_state.focus_generation_path,
         );
-        self.network.connected.clear();
+        self.network.clear_connected();
         self.last_input.clear();
         self.mesh.set_network("__inactive__");
         self.mesh.reconnect();
         self.network.refresh_discovery_announcement();
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         self.refresh_runtime_status();
         let _ = reply.send(Reply::ok(format!("left network {network}"), None));
     }
@@ -1035,17 +987,12 @@ impl Runtime {
         suppress::clear(self);
         self.release_all_leases(RejectReason::Unreachable).await;
         self.clear_rejection();
-        self.network.connected.clear();
+        self.network.clear_connected();
         self.last_input.clear();
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         self.mesh.reconnect();
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         sync_layout_from_topology(&self.network, &self.shared_status);
         super::calibration::refresh_after_connectivity(self).await;
         let _ = reply.send(Reply::ok("mesh reconnect requested", None));
@@ -1117,6 +1064,8 @@ impl Runtime {
                 .reject("handoff candidate disconnected");
         }
         self.network.connected.remove(&peer);
+        self.network.peer_app_versions.remove(&peer);
+        self.input_telemetry.mesh_rtt.remove(&peer);
         if self.network.peer_outputs.remove(&peer).is_some() {
             publish_peer_outputs(&self.shared_status, &self.network.peer_outputs);
         }
@@ -1209,17 +1158,13 @@ impl Runtime {
         self.edge_state
             .early_pointer
             .retain(|(_, source, _, _)| *source != peer);
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         let desired = self
             .session_state
             .session
             .capture_desired(self.focus_state.focus, self.local);
         self.apply_capture(desired).await;
+        self.refresh_runtime_status();
     }
 
     /// Make `id` the active network without touching the stored membership of
@@ -1320,18 +1265,13 @@ impl Runtime {
             &self.focus_state.focus_generation_path,
         );
         self.refresh_runtime_status();
-        self.network.connected.clear();
+        self.network.clear_connected();
         self.last_input.clear();
         self.network.peer_outputs.clear();
         publish_peer_outputs(&self.shared_status, &self.network.peer_outputs);
         self.mesh.set_network(id.to_owned());
         self.mesh.reconnect();
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         sync_layout_from_topology(&self.network, &self.shared_status);
         Ok(())
     }
@@ -1418,8 +1358,14 @@ impl Runtime {
                 address,
                 session_port,
                 incoming,
+                app_version,
                 generation: _,
             } => {
+                if let Some(version) = app_version.filter(|version| !version.is_empty()) {
+                    self.network.peer_app_versions.insert(peer, version);
+                } else {
+                    self.network.peer_app_versions.remove(&peer);
+                }
                 self.on_connected(peer, peer_name, network, address, session_port, incoming)
                     .await
             }
@@ -1534,13 +1480,12 @@ impl Runtime {
                 loss_hint,
                 ..
             } => {
-                self.input_telemetry.mesh_rtt.insert(
-                    peer,
-                    (
-                        srtt_ms.round().clamp(0.0, u32::MAX as f64) as u32,
-                        rttvar_ms.round().clamp(0.0, u32::MAX as f64) as u32,
-                    ),
-                );
+                if self
+                    .input_telemetry
+                    .update_mesh_rtt(peer, srtt_ms, rttvar_ms)
+                {
+                    self.shared_status.mark_dirty();
+                }
                 self.input_telemetry
                     .rtt
                     .entry(peer)
@@ -1670,12 +1615,7 @@ impl Runtime {
                 .broadcast(MeshMessage::Topology { network, topology })
                 .await;
             sync_layout_from_topology(&self.network, &self.shared_status);
-            refresh_network_status(
-                &self.shared_status,
-                &self.network.network_state,
-                &self.network.peer_store,
-                &self.network.connected,
-            );
+            refresh_network_status_for(self);
             super::calibration::refresh_after_connectivity(self).await;
         }
     }
@@ -1728,12 +1668,7 @@ impl Runtime {
         prepare_mesh_reconnect(self).await;
         self.mesh.reconnect();
         self.network.refresh_discovery_announcement();
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         sync_layout_from_topology(&self.network, &self.shared_status);
         self.refresh_runtime_status();
         let _ = reply.send(Reply::ok(
@@ -1817,12 +1752,7 @@ impl Runtime {
                 self.network.away_network = None;
             }
             self.network.refresh_discovery_announcement();
-            refresh_network_status(
-                &self.shared_status,
-                &self.network.network_state,
-                &self.network.peer_store,
-                &self.network.connected,
-            );
+            refresh_network_status_for(self);
             let _ = reply.send(Reply::ok(format!("network {network} closed"), None));
             return;
         }
@@ -1891,17 +1821,12 @@ impl Runtime {
             self.local,
             &self.focus_state.focus_generation_path,
         );
-        self.network.connected.clear();
+        self.network.clear_connected();
         self.last_input.clear();
         self.mesh.set_network("__inactive__");
         self.mesh.reconnect();
         self.network.refresh_discovery_announcement();
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         self.refresh_runtime_status();
         let _ = reply.send(Reply::ok(format!("network {network} closed"), None));
     }
@@ -2086,12 +2011,7 @@ impl Runtime {
                 topology,
             })
             .await;
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         sync_layout_from_topology(&self.network, &self.shared_status);
         super::calibration::refresh_after_connectivity(self).await;
         let _ = reply.send(Reply::ok("topology updated", None));
@@ -2520,12 +2440,7 @@ async fn apply_same_epoch_snapshot(
         }
         forget_local_member(runtime, removed).await;
     }
-    refresh_network_status(
-        &runtime.shared_status,
-        &runtime.network.network_state,
-        &runtime.network.peer_store,
-        &runtime.network.connected,
-    );
+    refresh_network_status_for(runtime);
     sync_layout_from_topology(&runtime.network, &runtime.shared_status);
     super::calibration::refresh_after_connectivity(runtime).await;
     runtime.mesh.reload();
@@ -2773,12 +2688,7 @@ async fn apply_snapshot_merge(
     for removed in removed_list.iter().copied() {
         forget_local_member(runtime, removed).await;
     }
-    refresh_network_status(
-        &runtime.shared_status,
-        &runtime.network.network_state,
-        &runtime.network.peer_store,
-        &runtime.network.connected,
-    );
+    refresh_network_status_for(runtime);
     sync_layout_from_topology(&runtime.network, &runtime.shared_status);
     super::calibration::refresh_after_connectivity(runtime).await;
     runtime.mesh.reload();
@@ -3227,12 +3137,7 @@ impl Runtime {
                 .await;
         }
         sync_layout_from_topology(&self.network, &self.shared_status);
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         super::calibration::refresh_after_connectivity(self).await;
         if let Some(snapshot) = build_snapshot(
             &self.network.network_state,
@@ -3350,6 +3255,7 @@ impl Runtime {
                 edge_dwell_ms,
                 corner_deadzone_px,
                 pointer_scale_milli,
+                pause_edge_while_modifier_held,
             } => {
                 self.on_lease_claim_with_policy(
                     peer,
@@ -3367,6 +3273,8 @@ impl Runtime {
                         edge_dwell_ms,
                         corner_deadzone_px,
                         pointer_scale_milli,
+                        pause_edge_while_modifier_held: pause_edge_while_modifier_held
+                            .unwrap_or(false),
                     },
                 )
                 .await
@@ -3379,6 +3287,7 @@ impl Runtime {
                 edge_dwell_ms,
                 corner_deadzone_px,
                 pointer_scale_milli,
+                pause_edge_while_modifier_held,
             } => {
                 self.on_lease_policy(
                     peer,
@@ -3390,6 +3299,8 @@ impl Runtime {
                         edge_dwell_ms,
                         corner_deadzone_px,
                         pointer_scale_milli,
+                        pause_edge_while_modifier_held: pause_edge_while_modifier_held
+                            .unwrap_or(false),
                     },
                 );
             }
@@ -3649,12 +3560,7 @@ impl Runtime {
         }
         self.mesh.reload();
         self.network.refresh_discovery_announcement();
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         sync_layout_from_topology(&self.network, &self.shared_status);
     }
 
@@ -3753,17 +3659,12 @@ impl Runtime {
         }
         self.mesh.set_network(network.clone());
         self.mesh.reconnect();
-        self.network.connected.clear();
+        self.network.clear_connected();
         self.last_input.clear();
         sync_layout_from_topology(&self.network, &self.shared_status);
         super::calibration::refresh_after_connectivity(self).await;
         self.network.refresh_discovery_announcement();
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         let _ = reply.send(Reply::ok("network active", None));
     }
 
@@ -3836,12 +3737,7 @@ impl Runtime {
                 .await;
         }
         sync_layout_from_topology(&self.network, &self.shared_status);
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         super::calibration::refresh_after_connectivity(self).await;
         self.refresh_runtime_status();
         let _ = reply.send(Reply::ok("network away", None));
@@ -3966,12 +3862,7 @@ impl Runtime {
         ) {
             self.mesh.broadcast(snapshot).await;
         }
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         sync_layout_from_topology(&self.network, &self.shared_status);
         super::calibration::refresh_after_connectivity(self).await;
         self.mesh.reload();
@@ -4220,6 +4111,7 @@ mod tests {
                 network_presence: NetworkPresence::Left,
                 connected: HashSet::new(),
                 outputs_revision: 0,
+                peer_app_versions: HashMap::new(),
             },
             local,
             shared_status: status.clone(),

@@ -514,6 +514,12 @@ pub struct SettingsPatch {
     pub clipboard_auto_file_mib: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clipboard_max_file_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prevent_sleep_while_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_edge_while_modifier_held: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_third_party_injected_input: Option<bool>,
 }
 
 impl Command {
@@ -960,6 +966,16 @@ pub struct Status {
     /// Short-lived notice for UI overlays after an explicit toggle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_suppress_notice: Option<EdgeSuppressNotice>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pause_edge_while_modifier_held: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inhibit_idle_active: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignore_third_party_injected_input: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rdp_session_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_conflict_warning: Option<String>,
     pub presence: String,
     pub capture: String,
     pub capture_effective: bool,
@@ -1067,6 +1083,11 @@ impl Default for Status {
             edge_suppressed: false,
             edge_suppress_shortcut: String::new(),
             edge_suppress_notice: None,
+            pause_edge_while_modifier_held: false,
+            inhibit_idle_active: false,
+            ignore_third_party_injected_input: false,
+            rdp_session_active: false,
+            input_conflict_warning: None,
             presence: String::new(),
             capture: String::new(),
             capture_effective: false,
@@ -1111,6 +1132,12 @@ pub struct PeerView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rttvar_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1133,6 +1160,20 @@ impl NetworkView {
         self.topology
             .as_ref()
             .map_or(self.members.len(), |topology| topology.nodes.len())
+    }
+}
+
+/// Whether two application version strings differ in major or minor release.
+pub fn significant_version_difference(local: &str, peer: &str) -> bool {
+    fn parts(version: &str) -> Option<(u64, u64)> {
+        let mut fields = version.trim().trim_start_matches(['v', 'V']).split('.');
+        let major = fields.next()?.parse().ok()?;
+        let minor = fields.next().unwrap_or("0").parse().ok()?;
+        Some((major, minor))
+    }
+    match (parts(local), parts(peer)) {
+        (Some(local), Some(peer)) => local != peer,
+        _ => !peer.trim().is_empty() && peer.trim() != local.trim(),
     }
 }
 
@@ -1383,6 +1424,39 @@ mod tests {
     }
 
     #[test]
+    fn significant_version_difference_compares_major_and_minor() {
+        assert!(significant_version_difference("0.4.0", "0.5.0"));
+        assert!(significant_version_difference("0.4.0", "v1.4.0"));
+        assert!(!significant_version_difference("0.4.0", "0.4.9"));
+        assert!(significant_version_difference("0.4.0", "custom"));
+        assert!(!significant_version_difference("0.4.0", ""));
+    }
+
+    #[test]
+    fn peer_view_json_matches_golden() {
+        let peer = PeerView {
+            peer_id: "01010101010101010101010101010101".to_owned(),
+            name: "desk".to_owned(),
+            address: Some("192.0.2.20:29381".to_owned()),
+            connected: true,
+            app_version: Some("0.4.0".to_owned()),
+            rtt_ms: Some(12),
+            rttvar_ms: Some(4),
+        };
+        round_trip_json(
+            &peer,
+            r#"{"peer_id":"01010101010101010101010101010101","name":"desk","address":"192.0.2.20:29381","connected":true,"app_version":"0.4.0","rtt_ms":12,"rttvar_ms":4}"#,
+        );
+        let legacy: PeerView = serde_json::from_str(
+            r#"{"peer_id":"01010101010101010101010101010101","name":"desk","connected":false}"#,
+        )
+        .expect("legacy peer view");
+        assert_eq!(legacy.app_version, None);
+        assert_eq!(legacy.rtt_ms, None);
+        assert_eq!(legacy.rttvar_ms, None);
+    }
+
+    #[test]
     fn status_round_trips() {
         let reply = Reply::ok(
             "running",
@@ -1417,6 +1491,9 @@ mod tests {
                     name: "desk".to_owned(),
                     address: Some("192.0.2.20:29381".to_owned()),
                     connected: true,
+                    app_version: Some("0.4.0".to_owned()),
+                    rtt_ms: Some(12),
+                    rttvar_ms: Some(4),
                 }],
                 last_peer_error: None,
                 network_sync_error: None,
@@ -1460,6 +1537,11 @@ mod tests {
                     remaining_ms: 1200,
                     remote: false,
                 }),
+                pause_edge_while_modifier_held: true,
+                inhibit_idle_active: true,
+                ignore_third_party_injected_input: true,
+                rdp_session_active: true,
+                input_conflict_warning: Some("conflict detected".to_owned()),
                 local_name: None,
                 pairing_peer_name: None,
                 pairing_peer_fingerprint: None,
@@ -1768,6 +1850,9 @@ mod tests {
                 clipboard_mode: None,
                 clipboard_auto_file_mib: None,
                 clipboard_max_file_mib: None,
+                prevent_sleep_while_active: None,
+                pause_edge_while_modifier_held: None,
+                ignore_third_party_injected_input: None,
             },
         };
         round_trip_json(
@@ -1864,6 +1949,9 @@ mod tests {
                 name: "laptop".to_owned(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             topology: Some(topology),
         };

@@ -463,6 +463,75 @@ pub(super) fn advanced_boundary_section(
         );
         ui.add_space(SPACE_2);
         ui.add_enabled_ui(online, |ui| {
+            let current_preset = limina_config::edge_feel_preset(
+                model.draft.receiver.edge_push_px,
+                model.draft.receiver.edge_dwell_ms,
+                model.draft.receiver.corner_deadzone_px,
+            );
+            AgentApp::setting_row(ui, t(Key::SettingsEdgePreset), |ui| {
+                ui.horizontal(|ui| {
+                    for (preset, label) in [
+                        (
+                            limina_config::EdgeFeelPreset::Responsive,
+                            t(Key::SettingsEdgePresetResponsive),
+                        ),
+                        (
+                            limina_config::EdgeFeelPreset::Standard,
+                            t(Key::SettingsEdgePresetStandard),
+                        ),
+                        (
+                            limina_config::EdgeFeelPreset::AntiMisclick,
+                            t(Key::SettingsEdgePresetAntiMisclick),
+                        ),
+                    ] {
+                        if AgentApp::choice(ui, current_preset == preset, label).clicked()
+                            && let Some((push, dwell, deadzone)) =
+                                limina_config::edge_feel_preset_values(preset)
+                        {
+                            model.draft.receiver.edge_push_px = push;
+                            model.draft.receiver.edge_dwell_ms = dwell;
+                            model.draft.receiver.corner_deadzone_px = deadzone;
+                            let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                                edge_push_px: Some(push),
+                                edge_dwell_ms: Some(dwell),
+                                corner_deadzone_px: Some(deadzone),
+                                ..Default::default()
+                            }));
+                        }
+                    }
+                    if current_preset == limina_config::EdgeFeelPreset::Custom {
+                        ui.label(muted(t(Key::SettingsEdgePresetCustom), SECONDARY_SIZE));
+                    }
+                });
+            });
+            ui.add_space(SPACE_2);
+            let mut pause_modifier = model.draft.receiver.pause_edge_while_modifier_held;
+            if AgentApp::checkbox(ui, &mut pause_modifier, t(Key::SettingsPauseEdgeModifier))
+                .changed()
+            {
+                model.draft.receiver.pause_edge_while_modifier_held = pause_modifier;
+                let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                    pause_edge_while_modifier_held: Some(pause_modifier),
+                    ..Default::default()
+                }));
+            }
+            if cfg!(windows) {
+                let mut ignore_injected = model.draft.receiver.ignore_third_party_injected_input;
+                if AgentApp::checkbox(
+                    ui,
+                    &mut ignore_injected,
+                    t(Key::SettingsIgnoreThirdPartyInjected),
+                )
+                .changed()
+                {
+                    model.draft.receiver.ignore_third_party_injected_input = ignore_injected;
+                    let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                        ignore_third_party_injected_input: Some(ignore_injected),
+                        ..Default::default()
+                    }));
+                }
+            }
+            ui.add_space(SPACE_2);
             let mut milli = model.draft.receiver.pointer_scale_milli;
             let mut speed_committed = None;
             AgentApp::setting_row(ui, t(Key::SettingsPointerScale), |ui| {
@@ -865,12 +934,18 @@ mod tests {
                 name: "Workstation".to_owned(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             },
             limina_ipc::PeerView {
                 peer_id: peer_b.clone(),
                 name: "Laptop".to_owned(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             },
         ];
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1400.0));

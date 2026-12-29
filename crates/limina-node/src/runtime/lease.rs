@@ -109,6 +109,7 @@ impl Runtime {
             super::input::invalidate_input_reorder(self, lease.source);
         }
         self.leases.clear_leases();
+        self.input_telemetry.clear_lease_activity();
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
         self.input_telemetry.lock_armed.clear();
@@ -143,6 +144,7 @@ impl Runtime {
             #[cfg(test)]
             self.released_outbounds.push((lease.target, lease.epoch));
         }
+        self.input_telemetry.clear_lease_activity();
         self.pending_input_ack = None;
         self.edge_state.entry_edge_armed = false;
         self.edge_state.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
@@ -168,6 +170,7 @@ impl Runtime {
             super::input::invalidate_input_reorder(self, lease.source);
         }
         let had_inbound = !inbounds.is_empty();
+        self.input_telemetry.clear_lease_activity();
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
         self.input_telemetry.lock_armed.clear();
@@ -619,6 +622,7 @@ impl Runtime {
                     edge_dwell_ms: policy.edge_dwell_ms,
                     corner_deadzone_px: policy.corner_deadzone_px,
                     pointer_scale_milli: policy.pointer_scale_milli,
+                    pause_edge_while_modifier_held: Some(policy.pause_edge_while_modifier_held),
                 },
             )
             .await;

@@ -1112,12 +1112,7 @@ impl Runtime {
     }
 
     fn refresh_after_topology(&self) {
-        refresh_network_status(
-            &self.shared_status,
-            &self.network.network_state,
-            &self.network.peer_store,
-            &self.network.connected,
-        );
+        refresh_network_status_for(self);
         sync_layout_from_topology(&self.network, &self.shared_status);
     }
 

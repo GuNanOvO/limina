@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::display::{CursorPark, SystemCursor};
 use super::hook::{
     EVENT_CHANNEL_CAPACITY, Shared, WindowsMonitorEvent, await_resume, clear_preheld,
-    clear_raw_absolute_state, request_resume, run_hook_thread,
+    clear_raw_absolute_state, request_resume, reset_conflict_state, run_hook_thread,
 };
 use crate::InputCapture;
 use limina_proto::InputEvent as WireEvent;
@@ -115,6 +115,14 @@ impl Capture {
         self.shared.buttons.load(Ordering::Acquire)
     }
 
+    /// Enable or disable strict isolation of third-party injected input while
+    /// capture is active. Disabled by default so remappers keep working.
+    pub fn set_ignore_third_party_injected(&self, enabled: bool) {
+        self.shared
+            .ignore_third_party_injected
+            .store(enabled, Ordering::Release);
+    }
+
     /// Left/right/middle buttons currently held by physical mouse events.
     pub fn buttons(&self) -> u8 {
         self.shared.buttons.load(Ordering::Acquire)
@@ -147,7 +155,17 @@ impl Capture {
     }
 
     pub async fn resume(&mut self) -> io::Result<()> {
+        let conflict_active = self.shared.conflict_active.load(Ordering::Acquire);
+        if !self.paused && !conflict_active {
+            return Ok(());
+        }
+        // Resuming clears any tripped loop guard so capture starts clean.
+        reset_conflict_state(&self.shared);
         if !self.paused {
+            // Conflict acted as forced local ownership without a pause
+            // handshake, so drop local tracking gathered during it.
+            clear_preheld(&self.shared);
+            clear_raw_absolute_state(&self.shared);
             return Ok(());
         }
         // Park while hooks are still paused so synthetic parking motion cannot

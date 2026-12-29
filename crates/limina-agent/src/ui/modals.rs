@@ -301,8 +301,16 @@ pub(crate) fn diagnostics_dialog(
         return;
     }
     let width = modal_content_width(ctx, 440.0);
+    if model.ensure_firewall_status() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    let firewall_cmd = model.firewall_hint_command();
+    let firewall_summary = model.firewall_status.as_ref().map(ToString::to_string);
     let status = &model.server.status;
-    let fields = diagnostics_fields(status, model.link_error.as_deref(), log_path);
+    let mut fields = diagnostics_fields(status, model.link_error.as_deref(), log_path);
+    if let Some(summary) = firewall_summary {
+        fields.push((t(Key::DiagnosticsFirewall).to_owned(), summary));
+    }
     let summary = diagnostics_summary(&fields);
     let tail = if model.local_log_loading {
         t(Key::DiagnosticsLogLoading).to_owned()
@@ -418,6 +426,16 @@ pub(crate) fn diagnostics_dialog(
                             ));
                             model.notice = Some(t(Key::DiagnosticsCopied).to_owned());
                         }
+                        if let Some(command) = firewall_cmd
+                            && AgentApp::compact_button(
+                                ui,
+                                icons::with_text(Glyph::Copy, t(Key::DiagnosticsFirewallCopy)),
+                            )
+                            .clicked()
+                        {
+                            ctx.copy_text(command);
+                            model.notice = Some(t(Key::DiagnosticsCopied).to_owned());
+                        }
                         if AgentApp::compact_button(
                             ui,
                             icons::with_text(Glyph::Refresh, t(Key::DiagnosticsRefresh)),
@@ -429,6 +447,8 @@ pub(crate) fn diagnostics_dialog(
                             model.local_log_tail = None;
                             model.node_log_loading = true;
                             model.node_log_tail = None;
+                            model.firewall_status = None;
+                            model.firewall_probe = None;
                             let _ = actions.send(Action::LoadLocalLog(log_path.to_path_buf()));
                             let _ = actions.send(Action::LoadNodeLog);
                         }
@@ -832,12 +852,18 @@ mod tests {
                     name: "Laptop".to_owned(),
                     address: None,
                     connected: true,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
                 },
                 limina_ipc::PeerView {
                     peer_id: tablet.clone(),
                     name: "Tablet".to_owned(),
                     address: None,
                     connected: true,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
                 },
             ],
             outbound: Some(lease),

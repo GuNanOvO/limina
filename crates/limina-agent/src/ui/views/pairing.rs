@@ -1,5 +1,6 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use limina_proto::pairing_input::normalize_pairing_code;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
@@ -26,16 +27,31 @@ pub(crate) fn pairing_requirement(
 ) -> Option<PairingRequirement> {
     if address.trim().is_empty() {
         Some(PairingRequirement::Address)
+    } else if normalize_pairing_code(code).is_none() {
+        Some(PairingRequirement::Code)
+    } else if busy {
+        Some(PairingRequirement::Busy)
     } else {
-        let code = code.trim();
-        if code.len() != 8 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-            Some(PairingRequirement::Code)
-        } else if busy {
-            Some(PairingRequirement::Busy)
-        } else {
-            None
+        None
+    }
+}
+
+fn clean_pairing_code_draft(raw: &str) -> String {
+    let mut digits = String::with_capacity(8);
+    for ch in raw.chars() {
+        if digits.len() == 8 {
+            break;
+        }
+        let digit = match ch {
+            '\u{FF10}'..='\u{FF19}' => char::from_digit(ch as u32 - 0xFF10, 10),
+            '0'..='9' => Some(ch),
+            _ => None,
+        };
+        if let Some(digit) = digit {
+            digits.push(digit);
         }
     }
+    digits
 }
 
 fn pairing_requirement_key(requirement: PairingRequirement) -> Key {
@@ -109,10 +125,9 @@ fn network_name_for_id(model: &Model, id: &str, announced: Option<&str>) -> Stri
 }
 
 fn selected_discovered(model: &Model) -> Option<&limina_discovery::Discovered> {
-    let address = normalize_pairing_address(&model.address);
-    if address.is_empty() {
+    let Ok(address) = normalize_pairing_address(&model.address) else {
         return None;
-    }
+    };
     model
         .discovered
         .iter()
@@ -441,7 +456,7 @@ impl AgentApp {
             }
         } else {
             let names = DeviceDirectory::from_discovered(&model.discovered);
-            let selected_address = normalize_pairing_address(&model.address);
+            let selected_address = normalize_pairing_address(&model.address).unwrap_or_default();
             let mut chosen = None;
             for peer in &model.discovered {
                 let device = names.label(&peer_hex(peer.announcement.peer_id));
@@ -489,22 +504,23 @@ impl AgentApp {
         ui.label(label(t(Key::PairingCode)));
         ui.add_space(SPACE_1);
         let code_width = ui.available_width();
+        let mut code_draft = grouped_code(&model.code);
         let response = AgentApp::styled_input(
             ui,
             egui::Id::new("pairing-code-input"),
-            &mut model.code,
+            &mut code_draft,
             code_width,
             Some("1234 5678"),
             Some(TypeRole::Mono.font_id()),
-            12,
+            32,
         );
         if response.changed() {
-            model.code.retain(|ch| ch.is_ascii_digit());
-            model.code.truncate(8);
+            model.code = clean_pairing_code_draft(&code_draft);
         }
         ui.add_space(SPACE_3);
-        let normalized_address = normalize_pairing_address(&model.address);
-        let requirement = pairing_requirement(&normalized_address, &model.code, model.busy);
+        let address_result = normalize_pairing_address(&model.address);
+        let normalized_address = address_result.as_deref().unwrap_or_default();
+        let requirement = pairing_requirement(normalized_address, &model.code, model.busy);
         let ready = requirement.is_none();
         let stage_key = match model.pairing_stage {
             PairingStage::Verifying => Some(Key::PairingStageVerifying),
@@ -520,12 +536,15 @@ impl AgentApp {
                 ready,
             )
             .clicked()
+                && let Ok(address) = &address_result
+                && let Some(code) = normalize_pairing_code(&model.code)
             {
-                model.address = normalized_address.clone();
+                model.address = address.clone();
                 model.pairing_auto_address = None;
+                model.code = code.clone();
                 let _ = actions.send(Action::Submit {
-                    address: normalized_address.clone(),
-                    code: model.code.clone(),
+                    address: address.clone(),
+                    code,
                 });
             }
             if model.busy {
@@ -548,7 +567,18 @@ impl AgentApp {
         }
         if let Some(requirement) = requirement {
             ui.add_space(SPACE_1);
-            ui.label(secondary(t(pairing_requirement_key(requirement))));
+            let message = if requirement == PairingRequirement::Address
+                && address_result.is_err()
+                && !model.address.trim().is_empty()
+            {
+                i18n::format(
+                    Key::ErrorCodePairingInvalidAddress,
+                    &[("address", model.address.trim())],
+                )
+            } else {
+                t(pairing_requirement_key(requirement)).to_owned()
+            };
+            ui.label(secondary(message));
         }
 
         ui.add_space(SPACE_4);
@@ -672,6 +702,44 @@ mod tests {
         }
     }
 
+    fn click_text(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        needle: &str,
+    ) {
+        let output = pairing_frame_to(ctx, screen, model, actions, Vec::new());
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_centers(&clipped.shape, &mut centers);
+        }
+        let pos = centers
+            .iter()
+            .filter(|(text, _)| text == needle)
+            .map(|(_, pos)| *pos)
+            .next()
+            .unwrap_or_else(|| panic!("missing control {needle:?}"));
+        let modifiers = egui::Modifiers::default();
+        for event in [
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            },
+        ] {
+            let _ = pairing_frame_to(ctx, screen, model, actions, vec![event]);
+        }
+    }
+
     fn render_pairing(model: &mut Model) -> Vec<String> {
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
@@ -752,6 +820,11 @@ mod tests {
             Some(PairingRequirement::Busy)
         );
         assert_eq!(pairing_requirement("host:29382", "12345678", false), None);
+        assert_eq!(pairing_requirement("host:29382", "1234 5678", false), None);
+        assert_eq!(
+            pairing_requirement("host:29382", "１２３４　５６７８", false),
+            None
+        );
         assert_eq!(
             pairing_requirement_key(PairingRequirement::Address),
             Key::PairingNeedAddress
@@ -1046,8 +1119,8 @@ mod tests {
             collect_texts(&clipped.shape, &mut texts);
         }
         assert!(
-            texts.iter().any(|text| text == "02218588"),
-            "code input did not receive text: {texts:?}"
+            texts.iter().any(|text| text == "0221 8588"),
+            "code input did not receive grouped text: {texts:?}"
         );
 
         let mut centers = Vec::new();
@@ -1103,6 +1176,77 @@ mod tests {
             Action::Submit { ref address, ref code }
                 if address == "192.0.2.10:29382" && code == "02218588"
         ));
+    }
+
+    #[test]
+    fn join_page_accepts_long_delimited_and_fullwidth_code_paste() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1100.0));
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = Model {
+            pairing_mode: PairingMode::JoinDevice,
+            address: "limina://192.0.2.10:29382/".to_owned(),
+            ..Default::default()
+        };
+        let _ = pairing_frame_to(&ctx, screen, &mut model, &actions, Vec::new());
+        click_text(&ctx, screen, &mut model, &actions, "1234 5678");
+        let pasted = "１ ２ ３ ４ - ５ ６ ７ ８";
+        assert!(pasted.chars().count() > 12);
+        let _ = pairing_frame_to(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::Text(pasted.to_owned())],
+        );
+        assert_eq!(model.code, "12345678");
+        let output = pairing_frame_to(&ctx, screen, &mut model, &actions, Vec::new());
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|text| text == "1234 5678"),
+            "code field should display grouped digits: {texts:?}"
+        );
+        click_text(&ctx, screen, &mut model, &actions, t(Key::PairingConnect));
+        let action = received.try_recv().expect("Connect should dispatch Submit");
+        assert!(matches!(
+            action,
+            Action::Submit { ref address, ref code }
+                if address == "192.0.2.10:29382" && code == "12345678"
+        ));
+        assert_eq!(model.address, "192.0.2.10:29382");
+    }
+
+    #[test]
+    fn join_page_rejects_invalid_address_before_submit() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1100.0));
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = Model {
+            pairing_mode: PairingMode::JoinDevice,
+            address: "192.0.2.10:70000".to_owned(),
+            code: "1234-5678".to_owned(),
+            ..Default::default()
+        };
+        let _ = pairing_frame_to(&ctx, screen, &mut model, &actions, Vec::new());
+        click_text(&ctx, screen, &mut model, &actions, t(Key::PairingConnect));
+        assert!(received.try_recv().is_err());
+        assert_eq!(model.address, "192.0.2.10:70000");
+        let expected = i18n::format(
+            Key::ErrorCodePairingInvalidAddress,
+            &[("address", "192.0.2.10:70000")],
+        );
+        let texts = render_pairing(&mut model);
+        assert!(
+            texts.iter().any(|text| text == &expected),
+            "invalid address message missing: {texts:?}"
+        );
     }
 
     #[test]

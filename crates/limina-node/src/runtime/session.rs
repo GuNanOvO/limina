@@ -110,6 +110,7 @@ pub(super) async fn on_logind_state(runtime: &mut Runtime, state: LogindState) {
 /// without waiting for a Suspend command.
 async fn release_for_stop(runtime: &mut Runtime, reason: RejectReason) {
     suppress::clear(runtime);
+    runtime.input_telemetry.clear_lease_activity();
     runtime.cancel_pending_edge();
     runtime.session_state.local_capture = false;
     runtime.release_all_leases(reason).await;
@@ -299,15 +300,10 @@ pub(super) async fn on_windows_power_resume_with(
     };
     // Refresh the mesh and local output projection before deciding whether
     // capture may come back. Displays may have changed while suspended.
-    runtime.network.connected.clear();
+    runtime.network.clear_connected();
     runtime.last_input.clear();
     runtime.mesh.reconnect();
-    refresh_network_status(
-        &runtime.shared_status,
-        &runtime.network.network_state,
-        &runtime.network.peer_store,
-        &runtime.network.connected,
-    );
+    refresh_network_status_for(runtime);
     dispatch::on_outputs_tick(runtime).await;
     if let Some(state) = fresh {
         // The sleep latch was consumed above, so this state is now a

@@ -312,6 +312,8 @@ returns input locally. The `limina-agent` window and tray use `egui` through a
 
 - [`docs/PLATFORMS.md`](docs/PLATFORMS.md) — public platform/capability matrix
   and hardware-verification boundaries
+- [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) — keyboard/Caps Lock/AltGr
+  and IME behavior, connection/firewall checks, and manual verification checklist
 - [`docs/NETWORKS.md`](docs/NETWORKS.md) — networks, pairing flow, leases,
   topology algorithm, persistence, and transport/protocol limits
 - [`docs/RELEASE-VERIFICATION.md`](docs/RELEASE-VERIFICATION.md) — checksum and

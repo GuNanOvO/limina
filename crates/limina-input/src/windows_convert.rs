@@ -4,12 +4,96 @@
 //! be unit tested on Linux CI. The Win32 backend in [`crate::windows`] only
 //! feeds raw callback fields into these functions.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 use limina_proto::InputEvent as WireEvent;
 use limina_proto::keymap::{ScanCode, scan_to_evdev, vk_to_evdev};
 
 use crate::{EV_KEY, EV_REL, REL_HWHEEL_HI_RES, REL_WHEEL_HI_RES};
+
+/// Window used to detect a third-party injection feedback loop.
+pub const INJECTION_LOOP_WINDOW: Duration = Duration::from_millis(500);
+/// External injected events allowed inside one window before capture fails
+/// back to local input. One more trips the guard.
+pub const INJECTION_LOOP_THRESHOLD: u32 = 400;
+
+/// Sliding-window rate limiter for external injected input during active
+/// capture. Low-rate remappers (PowerToys, AutoHotkey, on-screen keyboards)
+/// stay well below the threshold; an injection ping-pong loop trips it and
+/// fails capture back to local input.
+#[derive(Debug, Clone)]
+pub struct InjectionLoopGuard {
+    events: VecDeque<Instant>,
+}
+
+impl Default for InjectionLoopGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InjectionLoopGuard {
+    pub const fn new() -> Self {
+        Self {
+            events: VecDeque::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.events.clear();
+    }
+
+    /// Record one external injected event and return true once more than
+    /// [`INJECTION_LOOP_THRESHOLD`] events occurred inside the sliding
+    /// [`INJECTION_LOOP_WINDOW`].
+    pub fn record(&mut self, now: Instant) -> bool {
+        while let Some(oldest) = self.events.front() {
+            if now.saturating_duration_since(*oldest) >= INJECTION_LOOP_WINDOW {
+                self.events.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.events.push_back(now);
+        self.events.len() as u32 > INJECTION_LOOP_THRESHOLD
+    }
+}
+
+/// Whether a low-level hook record was injected by something other than
+/// Limina. Limina tags every `SendInput` frame with `INJECT_TAG` and those
+/// events are always exempt from injection policy and loop counting.
+pub const fn is_external_injection(limina_injected: bool, injected_flag: bool) -> bool {
+    injected_flag && !limina_injected
+}
+
+/// Whether an injected hook event must pass through to the local desktop
+/// instead of entering capture. Limina's own tagged injection is never
+/// ignored; third-party injection is ignored while paused (software synthesis
+/// must not masquerade as local activity) and, with the optional strict
+/// policy enabled, during active capture as well.
+pub const fn third_party_injection_ignored(
+    limina_injected: bool,
+    injected_flag: bool,
+    paused: bool,
+    ignore_third_party_injected: bool,
+) -> bool {
+    !limina_injected && injected_flag && (paused || ignore_third_party_injected)
+}
+
+/// Pointer counterpart of [`third_party_injection_ignored`], shared by the
+/// low-level mouse hook (`LLMHF_INJECTED`) and Raw Input (a null device
+/// handle). Both call sites must agree so a pointer event left local is never
+/// also forwarded to the remote target.
+pub const fn third_party_pointer_ignored(
+    limina_injected: bool,
+    synthetic_pointer: bool,
+    paused: bool,
+    ignore_third_party_injected: bool,
+) -> bool {
+    !limina_injected && synthetic_pointer && (paused || ignore_third_party_injected)
+}
 
 /// `evdev` relative pointer axes.
 pub const REL_X: u16 = 0;
@@ -547,6 +631,111 @@ mod tests {
     }
 
     #[test]
+    fn injection_loop_guard_ignores_low_rate_remapping() {
+        let start = Instant::now();
+        let mut guard = InjectionLoopGuard::new();
+        for i in 0..50u64 {
+            assert!(
+                !guard.record(start + Duration::from_millis(i * 100)),
+                "one injected event every 100ms must not trip the guard"
+            );
+        }
+        // A sparse event stream across window boundaries also stays quiet.
+        let mut sparse = InjectionLoopGuard::new();
+        for i in 0..200u64 {
+            assert!(!sparse.record(start + Duration::from_millis(i * 600)));
+        }
+    }
+
+    #[test]
+    fn injection_loop_guard_trips_on_oscillation_but_not_at_threshold() {
+        let start = Instant::now();
+        let mut guard = InjectionLoopGuard::new();
+        for i in 0..INJECTION_LOOP_THRESHOLD {
+            assert!(
+                !guard.record(start + Duration::from_millis(u64::from(i))),
+                "threshold events inside one window are allowed"
+            );
+        }
+        assert!(
+            guard.record(start + Duration::from_millis(u64::from(INJECTION_LOOP_THRESHOLD))),
+            "the event above the threshold trips the guard"
+        );
+
+        // A window that expires drops the previous count.
+        let mut guard = InjectionLoopGuard::new();
+        for i in 0..INJECTION_LOOP_THRESHOLD {
+            assert!(!guard.record(start + Duration::from_millis(u64::from(i))));
+        }
+        assert!(
+            !guard.record(start + INJECTION_LOOP_WINDOW),
+            "a fresh window starts after 500ms"
+        );
+
+        // The window slides: events from the previous fixed window still
+        // count until they are individually older than 500ms.
+        let mut sliding = InjectionLoopGuard::new();
+        for _ in 0..200 {
+            assert!(!sliding.record(start));
+        }
+        for _ in 0..200 {
+            assert!(!sliding.record(start + Duration::from_millis(400)));
+        }
+        assert!(sliding.record(start + Duration::from_millis(450)));
+
+        // Resume resets the guard for the next capture period.
+        let mut guard = InjectionLoopGuard::new();
+        for i in 0..=INJECTION_LOOP_THRESHOLD {
+            guard.record(start + Duration::from_millis(u64::from(i)));
+        }
+        guard.reset();
+        assert!(!guard.record(start + INJECTION_LOOP_WINDOW));
+    }
+
+    #[test]
+    fn third_party_injection_is_ignored_only_when_paused_or_strict() {
+        assert!(!third_party_injection_ignored(false, true, false, false));
+        assert!(third_party_injection_ignored(false, true, false, true));
+        assert!(third_party_injection_ignored(false, true, true, false));
+        assert!(third_party_injection_ignored(false, true, true, true));
+        assert!(!third_party_injection_ignored(false, false, false, true));
+        assert!(!third_party_injection_ignored(false, false, true, true));
+    }
+
+    #[test]
+    fn limina_injection_tag_is_always_exempt() {
+        for paused in [false, true] {
+            for strict in [false, true] {
+                assert!(!is_external_injection(true, true));
+                assert!(!third_party_injection_ignored(true, true, paused, strict));
+                assert!(!third_party_pointer_ignored(true, true, paused, strict));
+            }
+        }
+        assert!(is_external_injection(false, true));
+        assert!(!is_external_injection(false, false));
+    }
+
+    #[test]
+    fn mouse_hook_and_raw_pointer_passthrough_agree() {
+        for limina in [false, true] {
+            for marker in [false, true] {
+                for paused in [false, true] {
+                    for strict in [false, true] {
+                        assert_eq!(
+                            third_party_injection_ignored(limina, marker, paused, strict),
+                            third_party_pointer_ignored(limina, marker, paused, strict),
+                            "mouse and Raw Input must agree for limina={limina} \
+                             marker={marker} paused={paused} strict={strict}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(third_party_pointer_ignored(false, true, false, true));
+        assert!(!third_party_pointer_ignored(false, true, false, false));
+    }
+
+    #[test]
     fn key_events_carry_press_and_release_values() {
         assert_eq!(key_event(0x2A, false, 0xA0, true), Some(key(42, 1)));
         assert_eq!(key_event(0x2A, false, 0xA0, false), Some(key(42, 0)));
@@ -571,6 +760,46 @@ mod tests {
         assert_eq!(key_event(0x38, true, 0xA5, true), Some(key(100, 1)));
         assert_eq!(key_event(0x38, true, 0xA5, false), Some(key(100, 0)));
         assert_eq!(key_event(0x5D, true, 0x5D, true), Some(key(127, 1)));
+    }
+
+    #[test]
+    fn altgr_synthetic_modifiers_are_filtered_and_right_alt_maps_physically() {
+        for (scan, vk) in [
+            (0x021D, 0xA2), // AltGr synthetic left Ctrl
+            (0x022A, 0xA0), // keypad synthetic left Shift
+            (0x022A, 0xA1),
+            (0x0236, 0xA0),
+            (0x0236, 0xA1),
+        ] {
+            assert!(is_synthetic_modifier(scan, vk), "{scan:#06x}/{vk:#04x}");
+        }
+        assert!(!is_synthetic_modifier(0x001D, 0xA2), "physical left Ctrl");
+        assert!(!is_synthetic_modifier(0x002A, 0xA0), "physical left Shift");
+        assert!(!is_synthetic_modifier(0x0036, 0xA1), "physical right Shift");
+        assert!(!is_synthetic_modifier(0x0038, 0xA5), "physical right Alt");
+        assert_eq!(key_code(0x38, true, 0xA5), Some(100));
+        assert_eq!(key_event(0x38, true, 0xA5, true), Some(key(100, 1)));
+        assert_eq!(key_event(0x38, true, 0xA5, false), Some(key(100, 0)));
+    }
+
+    #[test]
+    fn chinese_ime_capslock_and_altgr_keep_physical_boundaries() {
+        // Microsoft Pinyin/Rime toggle on Caps Lock. Conversion must deliver
+        // the physical key on press and release without inventing modifiers or
+        // extra key events. Auto-repeat tagging stays in the capture hook.
+        assert_eq!(key_code(0x3A, false, 0x14), Some(58));
+        assert_eq!(key_event(0x3A, false, 0x14, true), Some(key(58, 1)));
+        assert_eq!(key_event(0x3A, false, 0x14, true), Some(key(58, 1)));
+        assert_eq!(key_event(0x3A, false, 0x14, false), Some(key(58, 0)));
+
+        // AltGr on a European layout is physical right Alt plus a key. The
+        // synthetic left Ctrl Windows adds is filtered before mapping, so the
+        // target IME sees only the physical right Alt and the letter.
+        assert!(is_synthetic_modifier(0x021D, 0xA2));
+        assert_eq!(key_event(0x38, true, 0xA5, true), Some(key(100, 1)));
+        assert_eq!(key_event(0x10, false, 0x51, true), Some(key(16, 1)));
+        assert_eq!(key_event(0x10, false, 0x51, false), Some(key(16, 0)));
+        assert_eq!(key_event(0x38, true, 0xA5, false), Some(key(100, 0)));
     }
 
     #[test]

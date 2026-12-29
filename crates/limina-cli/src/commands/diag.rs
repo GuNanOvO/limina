@@ -1,6 +1,9 @@
 use std::path::Path;
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 
+#[cfg(not(windows))]
+use limina_discovery::firewall;
+use limina_discovery::firewall::FirewallStatus;
 use limina_ipc::{Status, Support, capability_matrix};
 
 use crate::support::{fail, fetch_status};
@@ -16,17 +19,22 @@ pub(crate) fn diag_command(socket: Option<&Path>, json: bool) -> ExitCode {
         let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_owned());
         let backend = bridge_backend_label(&desktop, &session);
         let status = socket.and_then(|socket| fetch_status(socket).ok());
+        let firewall = firewall::probe(status.as_ref().map_or(0, |status| status.listen_port));
         let agent_state = unit_state(&["--user", "is-active", "limina-agent.service"]);
         let bridge_state = unit_state(&["--user", "is-active", "limina-bridge.service"]);
         let node_state = unit_state(&["is-active", "limina-system.service"]);
+        let units = DiagUnits {
+            agent: &agent_state,
+            bridge: &bridge_state,
+            node: &node_state,
+        };
         let report = diag_report(
             &desktop,
             &session,
             backend,
             status.as_ref(),
-            &agent_state,
-            &bridge_state,
-            &node_state,
+            &units,
+            &firewall,
         );
         let exit = diag_exit_code(status.as_ref());
         if json {
@@ -54,6 +62,7 @@ pub(crate) fn diag_command(socket: Option<&Path>, json: bool) -> ExitCode {
             println!("limina-agent.service: {agent_state}");
             println!("limina-bridge.service: {bridge_state}");
             println!("limina-system.service: {node_state}");
+            println!("firewall:           {firewall}");
             print_capabilities();
             print_daemon_status(status.as_ref());
             exit
@@ -70,7 +79,15 @@ fn diag_command_windows(socket: Option<&Path>, json: bool) -> ExitCode {
         .map(|session| session.to_string())
         .unwrap_or_else(|| "unknown".to_owned());
     let control_pipe = windows_control_pipe_kind(socket);
-    let report = diag_report_windows(status.as_ref(), control_pipe, &service, &helpers, &session);
+    let firewall = FirewallStatus::Unknown;
+    let report = diag_report_windows(
+        status.as_ref(),
+        control_pipe,
+        &service,
+        &helpers,
+        &session,
+        &firewall,
+    );
     let exit = diag_exit_code(status.as_ref());
     if json {
         match serde_json::to_string_pretty(&report) {
@@ -96,6 +113,7 @@ fn diag_command_windows(socket: Option<&Path>, json: bool) -> ExitCode {
         println!("Windows session:    {session}");
         println!("service pipe:       {}", limina_ipc::WINDOWS_PIPE_PATH);
         println!("portable pipe:      {}", limina_ipc::WINDOWS_USER_PIPE_PATH);
+        println!("firewall:           {firewall}");
         print_capabilities();
         print_daemon_status(status.as_ref());
         exit
@@ -303,6 +321,7 @@ fn diag_report_windows(
     service_state: &str,
     helper_state: &str,
     session: &str,
+    firewall: &FirewallStatus,
 ) -> serde_json::Value {
     serde_json::json!({
         "version": env!("LIMINA_VERSION_DISPLAY"),
@@ -317,6 +336,7 @@ fn diag_report_windows(
             "service_pipe": limina_ipc::WINDOWS_PIPE_PATH,
             "portable_pipe": limina_ipc::WINDOWS_USER_PIPE_PATH,
         },
+        "firewall": firewall_json(firewall),
         "daemon": daemon_json(status),
         "capabilities": capability_json(),
         "redaction": "addresses, peer ids, names, pairing codes, keys, and paths are omitted",
@@ -475,15 +495,43 @@ fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
     })
 }
 
+fn firewall_json(status: &FirewallStatus) -> serde_json::Value {
+    let mut report = serde_json::json!({
+        "status": status.label(),
+        "summary": status.to_string(),
+    });
+    if let Some(backend) = status.backend() {
+        report["backend"] = serde_json::Value::String(backend.to_owned());
+    }
+    if let Some(hint_cmd) = status.hint_cmd() {
+        report["hint_cmd"] = serde_json::Value::String(hint_cmd.to_owned());
+    }
+    if let Some(ports) = status.missing_ports() {
+        report["missing_ports"] = serde_json::Value::Array(
+            ports
+                .iter()
+                .map(|port| serde_json::Value::String(port.to_string()))
+                .collect(),
+        );
+    }
+    report
+}
+
+#[cfg(any(not(windows), test))]
+struct DiagUnits<'a> {
+    agent: &'a str,
+    bridge: &'a str,
+    node: &'a str,
+}
+
 #[cfg(any(not(windows), test))]
 fn diag_report(
     desktop: &str,
     session: &str,
     backend: &str,
     status: Option<&Status>,
-    agent_state: &str,
-    bridge_state: &str,
-    node_state: &str,
+    units: &DiagUnits<'_>,
+    firewall: &FirewallStatus,
 ) -> serde_json::Value {
     serde_json::json!({
         "version": env!("LIMINA_VERSION_DISPLAY"),
@@ -492,10 +540,11 @@ fn diag_report(
         "bridge_backend": backend,
         "control_socket": if status.is_some() { "reachable" } else { "unavailable" },
         "units": {
-            "limina-agent": agent_state,
-            "limina-bridge": bridge_state,
-            "limina-system": node_state,
+            "limina-agent": units.agent,
+            "limina-bridge": units.bridge,
+            "limina-system": units.node,
         },
+        "firewall": firewall_json(firewall),
         "daemon": daemon_json(status),
         "capabilities": capability_json(),
         "redaction": "addresses, peer ids, names, pairing codes, keys, and paths are omitted",
@@ -571,6 +620,9 @@ mod tests {
                 name: "secret-laptop".to_owned(),
                 address: Some("198.51.100.7:29381".to_owned()),
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             last_peer_error: Some(limina_proto::LastPeerError {
                 code: limina_proto::PeerErrorCode::NetworkMismatch,
@@ -611,14 +663,24 @@ mod tests {
             aligned: false,
             alignments: Vec::new(),
         });
+        let firewall = FirewallStatus::ActiveUnverified {
+            backend: "ufw".to_owned(),
+            hint_cmd:
+                "sudo ufw allow 29381/udp && sudo ufw allow 29382/tcp && sudo ufw allow 29383/udp"
+                    .to_owned(),
+        };
+        let units = DiagUnits {
+            agent: "active",
+            bridge: "active",
+            node: "active",
+        };
         let report = diag_report(
             "GNOME",
             "wayland",
             "gnome",
             Some(&status),
-            "active",
-            "active",
-            "active",
+            &units,
+            &firewall,
         );
         let text = serde_json::to_string(&report).expect("diag json");
         assert!(!text.contains("192.0.2.44"));
@@ -639,6 +701,13 @@ mod tests {
         );
         assert!(text.contains("0.4.0"));
         assert!(text.contains("redaction"));
+        assert!(text.contains("\"firewall\""));
+        assert!(text.contains("\"active_unverified\""));
+        assert!(text.contains("29381/udp"));
+        assert!(text.contains("29382/tcp"));
+        assert!(text.contains("29383/udp"));
+        assert!(!text.contains("/etc/"));
+        assert!(!text.contains("ufw.conf"));
     }
 
     #[test]
@@ -726,12 +795,21 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_report_exposes_native_service_helper_and_pipe_diagnostics() {
-        let report = diag_report_windows(None, "unavailable", "not installed", "none", "unknown");
+        let report = diag_report_windows(
+            None,
+            "unavailable",
+            "not installed",
+            "none",
+            "unknown",
+            &FirewallStatus::Unknown,
+        );
         let text = serde_json::to_string(&report).expect("diag json");
         assert!(text.contains("\"service\":\"not installed\""));
         assert!(text.contains("\"helpers\":\"none\""));
         assert!(text.contains("limina-control-user"));
         assert!(!text.contains("limina-agent.service"));
         assert!(!text.contains("systemctl"));
+        assert!(text.contains("\"firewall\""));
+        assert!(text.contains("\"unknown\""));
     }
 }

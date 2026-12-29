@@ -130,6 +130,17 @@ pub struct LocalSettings {
     /// Local/remote coexistence policy for an inbound remote lease.
     #[serde(default)]
     pub conflict_mode: ConflictMode,
+    /// Automatically inhibit idle/display sleep while a remote input lease is
+    /// active and real input activity was seen within the last two minutes.
+    #[serde(default = "default_prevent_sleep_while_active")]
+    pub prevent_sleep_while_active: bool,
+    /// Do not cross an edge while a local or inbound modifier key is held.
+    #[serde(default)]
+    pub pause_edge_while_modifier_held: bool,
+    /// Explicit opt-in to ignore third-party injected Windows input while
+    /// capturing. Off by default so remapping tools remain usable.
+    #[serde(default)]
+    pub ignore_third_party_injected_input: bool,
     /// Clipboard synchronization mode.
     #[serde(default)]
     pub clipboard_mode: ClipboardMode,
@@ -187,6 +198,60 @@ pub const EDGE_PUSH_MEDIUM_PX: u16 = 60;
 pub const EDGE_PUSH_STRONG_PX: u16 = 120;
 pub const DEFAULT_EDGE_PUSH_PX: u16 = EDGE_PUSH_MEDIUM_PX;
 pub const EDGE_PUSH_LEVELS: [u16; 3] = [EDGE_PUSH_OFF_PX, EDGE_PUSH_MEDIUM_PX, EDGE_PUSH_STRONG_PX];
+
+/// Named combinations of the three edge-feel controls. These are computed
+/// from the existing fields so old settings files need no schema change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeFeelPreset {
+    Responsive,
+    Standard,
+    AntiMisclick,
+    Custom,
+}
+
+pub const EDGE_FEEL_RESPONSIVE: (u16, u64, u16) = (0, 0, 16);
+pub const EDGE_FEEL_STANDARD: (u16, u64, u16) = (60, 0, 28);
+pub const EDGE_FEEL_ANTI_MISCLICK: (u16, u64, u16) = (120, 120, 48);
+
+pub fn edge_feel_preset(
+    edge_push_px: u16,
+    edge_dwell_ms: u64,
+    corner_deadzone_px: u16,
+) -> EdgeFeelPreset {
+    match (edge_push_px, edge_dwell_ms, corner_deadzone_px) {
+        EDGE_FEEL_RESPONSIVE => EdgeFeelPreset::Responsive,
+        EDGE_FEEL_STANDARD => EdgeFeelPreset::Standard,
+        EDGE_FEEL_ANTI_MISCLICK => EdgeFeelPreset::AntiMisclick,
+        _ => EdgeFeelPreset::Custom,
+    }
+}
+
+pub const fn edge_feel_preset_values(preset: EdgeFeelPreset) -> Option<(u16, u64, u16)> {
+    match preset {
+        EdgeFeelPreset::Responsive => Some(EDGE_FEEL_RESPONSIVE),
+        EdgeFeelPreset::Standard => Some(EDGE_FEEL_STANDARD),
+        EdgeFeelPreset::AntiMisclick => Some(EDGE_FEEL_ANTI_MISCLICK),
+        EdgeFeelPreset::Custom => None,
+    }
+}
+
+pub const fn edge_feel_preset_name(preset: EdgeFeelPreset) -> &'static str {
+    match preset {
+        EdgeFeelPreset::Responsive => "responsive",
+        EdgeFeelPreset::Standard => "standard",
+        EdgeFeelPreset::AntiMisclick => "anti_misclick",
+        EdgeFeelPreset::Custom => "custom",
+    }
+}
+
+pub fn parse_edge_feel_preset(name: &str) -> Option<EdgeFeelPreset> {
+    match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "responsive" => Some(EdgeFeelPreset::Responsive),
+        "standard" => Some(EdgeFeelPreset::Standard),
+        "anti_misclick" => Some(EdgeFeelPreset::AntiMisclick),
+        _ => None,
+    }
+}
 
 /// Stable machine name for one barrier level.
 pub const fn edge_push_level_name(px: u16) -> Option<&'static str> {
@@ -248,6 +313,10 @@ fn default_clipboard_auto_file_mib() -> u32 {
     CLIPBOARD_AUTO_FILE_MIB_DEFAULT
 }
 
+fn default_prevent_sleep_while_active() -> bool {
+    true
+}
+
 fn default_clipboard_max_file_mib() -> u32 {
     CLIPBOARD_MAX_FILE_MIB_DEFAULT
 }
@@ -279,6 +348,9 @@ impl Default for LocalSettings {
             watchdog_threshold: default_watchdog_threshold(),
             conflict_cooldown_ms: 1500,
             conflict_pointer_preempts: false,
+            prevent_sleep_while_active: true,
+            pause_edge_while_modifier_held: false,
+            ignore_third_party_injected_input: false,
             conflict_mode: ConflictMode::LocalExclusive,
             clipboard_mode: ClipboardMode::All,
             clipboard_auto_file_mib: default_clipboard_auto_file_mib(),
@@ -500,6 +572,37 @@ mod tests {
         std::fs::write(&path, "schema_version = 2\nedge_push_px = 61\n")
             .expect("write invalid push level");
         assert!(LocalSettings::load(&path).is_err());
+    }
+
+    #[test]
+    fn edge_feel_presets_map_and_recognize_custom_values() {
+        assert_eq!(
+            edge_feel_preset_values(EdgeFeelPreset::Responsive),
+            Some(EDGE_FEEL_RESPONSIVE)
+        );
+        assert_eq!(
+            edge_feel_preset_values(EdgeFeelPreset::Standard),
+            Some(EDGE_FEEL_STANDARD)
+        );
+        assert_eq!(
+            edge_feel_preset_values(EdgeFeelPreset::AntiMisclick),
+            Some(EDGE_FEEL_ANTI_MISCLICK)
+        );
+        assert_eq!(edge_feel_preset_values(EdgeFeelPreset::Custom), None);
+        assert_eq!(edge_feel_preset(60, 0, 28), EdgeFeelPreset::Standard);
+        assert_eq!(edge_feel_preset(61, 0, 28), EdgeFeelPreset::Custom);
+        for preset in [
+            EdgeFeelPreset::Responsive,
+            EdgeFeelPreset::Standard,
+            EdgeFeelPreset::AntiMisclick,
+        ] {
+            let name = edge_feel_preset_name(preset);
+            assert_eq!(parse_edge_feel_preset(name), Some(preset));
+        }
+        assert_eq!(parse_edge_feel_preset("custom"), None);
+        let defaults = LocalSettings::default();
+        assert!(defaults.prevent_sleep_while_active);
+        assert!(!defaults.pause_edge_while_modifier_held);
     }
 
     #[test]

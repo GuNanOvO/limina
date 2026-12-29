@@ -14,14 +14,20 @@ mod hook;
 #[cfg(target_os = "windows")]
 mod inject;
 #[cfg(target_os = "windows")]
+mod power;
+#[cfg(target_os = "windows")]
 mod presence;
 
 #[cfg(target_os = "windows")]
 pub use capture::Capture;
 #[cfg(target_os = "windows")]
+pub use display::is_remote_desktop_session;
+#[cfg(target_os = "windows")]
 pub use hook::{Backend, WindowsMonitorEvent};
 #[cfg(target_os = "windows")]
 pub use inject::Injector;
+#[cfg(target_os = "windows")]
+pub use power::set_idle_inhibit;
 #[cfg(target_os = "windows")]
 pub use presence::local_input_present;
 

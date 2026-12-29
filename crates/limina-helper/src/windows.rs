@@ -282,7 +282,9 @@ impl Drop for Outbox {
 
 #[derive(Default)]
 struct MouseKeysActivation {
-    temporary: bool,
+    /// Original `MOUSEKEYS.dw_flags` while Limina temporarily enables Mouse
+    /// Keys; `None` means Limina does not own the setting.
+    saved_flags: Option<u32>,
 }
 
 impl MouseKeysActivation {
@@ -292,14 +294,42 @@ impl MouseKeysActivation {
     /// would otherwise flap the setting on every batch. `None` leaves a
     /// user's existing preference untouched.
     fn desired(&self, mouse_present: bool, already_enabled: bool) -> Option<bool> {
-        if self.temporary {
+        if self.saved_flags.is_some() {
             return None;
         }
         (display::needs_mouse_keys(mouse_present) && !already_enabled).then_some(true)
     }
 
-    fn set_temporary(&mut self, temporary: bool) {
-        self.temporary = temporary;
+    fn enable(
+        &mut self,
+        enable: impl FnOnce() -> std::io::Result<Option<u32>>,
+        cleanup_marker: impl FnOnce(),
+    ) -> std::io::Result<Option<u32>> {
+        if self.saved_flags.is_some() {
+            return Ok(None);
+        }
+        match enable() {
+            Ok(saved_flags) => {
+                self.saved_flags = saved_flags;
+                Ok(saved_flags)
+            }
+            Err(err) => {
+                cleanup_marker();
+                Err(err)
+            }
+        }
+    }
+
+    fn restore(
+        &mut self,
+        restore: impl FnOnce(u32) -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        let Some(saved_flags) = self.saved_flags else {
+            return Ok(false);
+        };
+        restore(saved_flags)?;
+        self.saved_flags = None;
+        Ok(true)
     }
 }
 
@@ -397,7 +427,7 @@ fn recover_startup_state(session: Option<u32>) {
         &state_dir,
         session,
         display::restore_cursor_visibility,
-        || display::set_mouse_keys(false),
+        display::recover_mouse_keys,
     );
     if !cursor_pending {
         if !display::restore_cursor_visibility() {
@@ -410,32 +440,6 @@ fn recover_startup_state(session: Option<u32>) {
         tracing::warn!("crash recovery of temporary MouseKeys failed; marker retained");
     } else if recovered.mouse_keys {
         tracing::info!("recovered temporary MouseKeys state left by a previous helper");
-    }
-}
-
-fn mark_mouse_keys_temporary() -> bool {
-    let Some(session) = limina_ipc::current_session_id() else {
-        tracing::warn!("temporary MouseKeys marker skipped: current session unavailable");
-        return false;
-    };
-    let state_dir = display::recovery_state_dir();
-    match display::write_recovery_marker(&state_dir, session, display::MOUSEKEYS_TEMP_PREFIX) {
-        Ok(()) => true,
-        Err(err) => {
-            tracing::warn!(%err, "temporary MouseKeys marker write failed; refusing to enable MouseKeys");
-            false
-        }
-    }
-}
-
-fn clear_mouse_keys_marker() {
-    if let Some(session) = limina_ipc::current_session_id() {
-        let state_dir = display::recovery_state_dir();
-        if let Err(err) =
-            display::clear_recovery_marker(&state_dir, session, display::MOUSEKEYS_TEMP_PREFIX)
-        {
-            tracing::warn!(%err, "temporary MouseKeys marker delete failed");
-        }
     }
 }
 
@@ -712,33 +716,6 @@ async fn accept_clients(args: Args, embedded: bool) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-/// Apply one temporary MouseKeys transition. Enabling requires a durable
-/// crash sentinel first: if the marker cannot be written, do not touch the
-/// user's setting at all.
-fn apply_mouse_keys_setting(
-    enabled: bool,
-    mark_temporary: impl FnOnce() -> bool,
-    set_enabled: impl FnOnce(bool) -> bool,
-    clear_marker: impl FnOnce(),
-) -> bool {
-    if enabled {
-        if !mark_temporary() {
-            return false;
-        }
-        if set_enabled(true) {
-            true
-        } else {
-            clear_marker();
-            false
-        }
-    } else if set_enabled(false) {
-        clear_marker();
-        true
-    } else {
-        false
-    }
-}
-
 struct WindowsState {
     capture: Option<Capture>,
     local_events: mpsc::Receiver<WindowsMonitorEvent>,
@@ -765,6 +742,9 @@ struct WindowsState {
     pending_input: VecDeque<InputEvent>,
     pending_frames: PendingFrames,
     input_presence: Option<bool>,
+    idle_inhibited: bool,
+    ignore_third_party_injected: bool,
+    last_rdp_session_active: Option<bool>,
     security_retry: security::TransientConfirmation,
     shutdown: Arc<ShutdownSignal>,
 }
@@ -837,30 +817,28 @@ impl WindowsState {
     }
 
     fn sync_mouse_keys_for_inbound(&mut self) {
-        if self.mouse_keys.temporary {
+        let mouse_present = display::mouse_present();
+        let already_enabled = !mouse_present
+            && display::mouse_keys_flags()
+                .is_some_and(|flags| flags & display::MKF_MOUSEKEYSON != 0);
+        if self.mouse_keys.desired(mouse_present, already_enabled) != Some(true) {
             return;
         }
-        let mouse_present = display::mouse_present();
-        let already_enabled = !mouse_present && display::mouse_keys_enabled();
-        if let Some(enabled) = self.mouse_keys.desired(mouse_present, already_enabled) {
-            let applied = apply_mouse_keys_setting(
-                enabled,
-                mark_mouse_keys_temporary,
-                display::set_mouse_keys,
-                clear_mouse_keys_marker,
-            );
-            if applied {
-                self.mouse_keys.set_temporary(enabled);
-            } else {
-                tracing::warn!(enabled, "Windows MouseKeys update failed");
-            }
+        if let Err(err) = self
+            .mouse_keys
+            .enable(display::enable_temporary_mouse_keys, || {
+                if let Err(err) = display::clear_mouse_keys_marker() {
+                    tracing::warn!(%err, "temporary MouseKeys marker cleanup failed");
+                }
+            })
+        {
+            tracing::warn!(%err, "Windows MouseKeys update failed");
         }
     }
 
     fn restore_mouse_keys(&mut self) {
-        if self.mouse_keys.temporary && display::set_mouse_keys(false) {
-            self.mouse_keys.set_temporary(false);
-            clear_mouse_keys_marker();
+        if let Err(err) = self.mouse_keys.restore(display::restore_mouse_keys) {
+            tracing::warn!(%err, "restoring temporary MouseKeys failed; marker retained");
         }
     }
 
@@ -1163,7 +1141,7 @@ impl HelperBackend for WindowsState {
             Ok(()) => {
                 self.reset_edge_latch();
                 self.sync_high_res_timer();
-                Reply::ok("grabbed")
+                Reply::ok("grabbed").with_follow_up(WireMessage::InputConflict { active: false })
             }
             Err(err) => Reply::error(err.to_string()),
         }
@@ -1251,10 +1229,30 @@ impl HelperBackend for WindowsState {
         }
     }
 
+    async fn set_idle_inhibit(&mut self, enabled: bool) -> Reply {
+        let ok = limina_input::windows::set_idle_inhibit(enabled);
+        if ok {
+            self.idle_inhibited = enabled;
+            Reply::ok("idle inhibit updated")
+        } else {
+            Reply::error("idle inhibit update failed")
+        }
+    }
+
+    async fn set_injection_policy(&mut self, ignore_third_party_injected: bool) -> Reply {
+        self.ignore_third_party_injected = ignore_third_party_injected;
+        if let Some(capture) = self.capture.as_ref() {
+            capture.set_ignore_third_party_injected(ignore_third_party_injected);
+        }
+        Reply::ok("injection policy updated")
+    }
+
     async fn monitor_local(&mut self) -> Reply {
         match local_input_present() {
             Ok(present) => {
                 self.input_presence = Some(present);
+                let rdp_session_active = limina_input::windows::is_remote_desktop_session();
+                self.last_rdp_session_active = Some(rdp_session_active);
                 Reply::ok("monitoring local input")
                     .with_follow_up(WireMessage::MonitorReady)
                     .with_follow_up(WireMessage::InputPresence { present })
@@ -1264,6 +1262,7 @@ impl HelperBackend for WindowsState {
                     .with_follow_up(WireMessage::PointerState {
                         buttons: self.capture.as_ref().map_or(0, Capture::buttons),
                     })
+                    .with_follow_up(WireMessage::SessionInfo { rdp_session_active })
             }
             Err(err) => Reply::error(format!("monitor failed: {err}")),
         }
@@ -1412,6 +1411,7 @@ impl HelperBackend for WindowsState {
 
 impl Drop for WindowsState {
     fn drop(&mut self) {
+        let _ = limina_input::windows::set_idle_inhibit(false);
         if let Some(capture) = self.capture.as_mut() {
             capture.restore_cursor();
         }
@@ -1496,6 +1496,15 @@ impl Session for WindowsState {
                     self.pending_frames
                         .push_back(WireMessage::InputPresence { present });
                 }
+                let rdp_session_active =
+                    limina_input::windows::is_remote_desktop_session();
+                if self.last_rdp_session_active != Some(rdp_session_active) {
+                    self.last_rdp_session_active = Some(rdp_session_active);
+                    self.pending_frames
+                        .push_back(WireMessage::SessionInfo {
+                            rdp_session_active,
+                        });
+                }
                 if self
                     .capture
                     .as_ref()
@@ -1570,6 +1579,17 @@ impl Session for WindowsState {
                         self.pending_frames
                             .push_back(WireMessage::PointerCapability { available });
                     }
+                    Some(WindowsMonitorEvent::InputConflict { active }) => {
+                        if active {
+                            if let Some(capture) = self.capture.as_mut() {
+                                let _ = capture.pause().await;
+                            }
+                            self.release_injected();
+                            self.sync_high_res_timer();
+                        }
+                        self.pending_frames
+                            .push_back(WireMessage::InputConflict { active });
+                    }
                     None => return Ok(Step::Stop),
                 }
                 self.flush_pending_frames().await?;
@@ -1619,6 +1639,8 @@ impl Session for WindowsState {
         {
             tracing::warn!(%err, "finish key release failed");
         }
+        let _ = limina_input::windows::set_idle_inhibit(false);
+        self.idle_inhibited = false;
         self.restore_mouse_keys();
         self.write.close().await;
     }
@@ -1713,6 +1735,9 @@ async fn handle_client(
         pending_input: VecDeque::new(),
         pending_frames: PendingFrames::new(),
         input_presence: None,
+        idle_inhibited: false,
+        ignore_third_party_injected: false,
+        last_rdp_session_active: None,
         security_retry: security::TransientConfirmation::default(),
         shutdown,
     };
@@ -1741,13 +1766,13 @@ async fn handle_client(
 mod tests {
     use super::{
         EdgeLatch, EdgeTransition, INPUT_BATCH_LIMIT, LOCAL_POINTER_ACTIVITY_INTERVAL,
-        MessageWriter, MouseKeysActivation, Outbox, apply_mouse_keys_setting,
-        batch_has_pointer_motion, batch_is_warp, batch_resets_edge_latch, fill_input_batch,
-        first_request_is_shutdown, local_pointer_activity_due, pipe_matches_session,
-        release_before_lock, restored_edge_key,
+        MessageWriter, MouseKeysActivation, Outbox, batch_has_pointer_motion, batch_is_warp,
+        batch_resets_edge_latch, fill_input_batch, first_request_is_shutdown,
+        local_pointer_activity_due, pipe_matches_session, release_before_lock, restored_edge_key,
     };
     use limina_helper::WireMessage;
     use limina_input::syn_report::SynReportCoalescer;
+    use limina_input::windows::display;
     use limina_input::{EV_ABS, EV_REL};
     use limina_proto::{InputBatch, InputEvent};
     use std::path::Path;
@@ -2052,51 +2077,76 @@ mod tests {
     }
 
     #[test]
-    fn mouse_keys_enable_fails_closed_when_sentinel_write_fails() {
-        let mut set_calls = 0usize;
-        let mut cleared = 0usize;
-        let applied = apply_mouse_keys_setting(
-            true,
-            || false,
-            |_| {
-                set_calls += 1;
-                true
-            },
-            || cleared += 1,
-        );
-        assert!(!applied);
+    fn mouse_keys_enable_stores_snapshot_and_cleans_up_on_failure() {
+        let mut activation = MouseKeysActivation::default();
+        let mut cleaned = 0usize;
+        let error = activation
+            .enable(
+                || Err(std::io::Error::other("SPI_SETMOUSEKEYS failed")),
+                || cleaned += 1,
+            )
+            .expect_err("failed enable propagates");
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(cleaned, 1, "failed enable clears the crash marker");
+        assert_eq!(activation.saved_flags, None);
+        assert_eq!(activation.desired(false, false), Some(true));
+
+        let original = display::MKF_REPLACENUMBERS | 0x3e;
+        let saved = activation
+            .enable(|| Ok(Some(original)), || cleaned += 1)
+            .expect("enable succeeds");
+        assert_eq!(saved, Some(original));
+        assert_eq!(activation.saved_flags, Some(original));
+        assert_eq!(cleaned, 1, "successful enable keeps the crash marker");
+        assert_eq!(activation.desired(false, false), None);
+    }
+
+    #[test]
+    fn mouse_keys_enable_is_noop_when_user_already_enabled() {
+        let mut activation = MouseKeysActivation::default();
+        let mut cleaned = 0usize;
+        let outcome = activation
+            .enable(|| Ok(None), || cleaned += 1)
+            .expect("already enabled is not an error");
+        assert_eq!(outcome, None);
+        assert_eq!(activation.saved_flags, None);
+        assert_eq!(cleaned, 0);
+    }
+
+    #[test]
+    fn mouse_keys_restore_uses_exact_snapshot_and_retains_it_on_failure() {
+        let original = display::MKF_REPLACENUMBERS | 0x3e;
+        let mut activation = MouseKeysActivation::default();
+        activation
+            .enable(|| Ok(Some(original)), || {})
+            .expect("enable succeeds");
+
+        let error = activation
+            .restore(|_| Err(std::io::Error::other("restore failed")))
+            .expect_err("failed restore propagates");
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
         assert_eq!(
-            set_calls, 0,
-            "MouseKeys must not be enabled without sentinel"
+            activation.saved_flags,
+            Some(original),
+            "failed restore keeps the snapshot for retry"
         );
-        assert_eq!(cleared, 0);
 
-        let applied = apply_mouse_keys_setting(
-            true,
-            || true,
-            |enabled| {
-                assert!(enabled);
-                set_calls += 1;
-                true
-            },
-            || cleared += 1,
+        let mut restored = None;
+        assert!(
+            activation
+                .restore(|flags| {
+                    restored = Some(flags);
+                    Ok(())
+                })
+                .expect("restore succeeds")
         );
-        assert!(applied);
-        assert_eq!(set_calls, 1);
-        assert_eq!(cleared, 0);
-
-        let applied = apply_mouse_keys_setting(
-            true,
-            || true,
-            |_| {
-                set_calls += 1;
-                false
-            },
-            || cleared += 1,
+        assert_eq!(restored, Some(original));
+        assert_eq!(activation.saved_flags, None);
+        assert!(
+            !activation
+                .restore(|_| Ok(()))
+                .expect("no snapshot is not an error")
         );
-        assert!(!applied);
-        assert_eq!(set_calls, 2);
-        assert_eq!(cleared, 1, "failed enable must remove the crash sentinel");
     }
 
     #[test]
@@ -2105,12 +2155,14 @@ mod tests {
         assert_eq!(activation.desired(true, false), None);
         assert_eq!(activation.desired(false, true), None);
         assert_eq!(activation.desired(false, false), Some(true));
-        activation.set_temporary(true);
+        activation
+            .enable(|| Ok(Some(display::MKF_REPLACENUMBERS | 0x3e)), || {})
+            .expect("enable succeeds");
         assert_eq!(activation.desired(false, false), None);
         // Enabling MouseKeys makes Windows report a simulated mouse. That
         // feedback must not toggle the temporary setting back off mid-lease.
         assert_eq!(activation.desired(true, false), None);
-        activation.set_temporary(false);
+        activation.restore(|_| Ok(())).expect("restore succeeds");
         assert_eq!(activation.desired(false, true), None);
     }
 

@@ -414,6 +414,24 @@ impl HelperSession {
                         }
                         Flow::Continue
                     }
+                    HelperCommand::SetIdleInhibit(enabled) => {
+                        if let Err(err) = self.client.set_idle_inhibit(enabled).await {
+                            tracing::debug!(%err, enabled, "helper idle inhibit update failed");
+                            if self.client.is_poisoned() {
+                                return Flow::Reconnect;
+                            }
+                        }
+                        Flow::Continue
+                    }
+                    HelperCommand::SetInjectionPolicy(ignore) => {
+                        if let Err(err) = self.client.set_injection_policy(ignore).await {
+                            tracing::debug!(%err, ignore, "helper injection policy update failed");
+                            if self.client.is_poisoned() {
+                                return Flow::Reconnect;
+                            }
+                        }
+                        Flow::Continue
+                    }
                     HelperCommand::Shutdown => {
                         let _ = self.client.shutdown().await;
                         // The normal queue ends the task; a shutdown routed
@@ -713,6 +731,16 @@ impl HelperSession {
             }
             HelperEvent::EdgeCancel => {
                 let _ = node_events.send(Event::EdgeCancel).await;
+            }
+            HelperEvent::SessionInfo { rdp_session_active } => {
+                let _ = node_events
+                    .send(Event::HelperSessionInfo { rdp_session_active })
+                    .await;
+            }
+            HelperEvent::InputConflict { active } => {
+                let _ = node_events
+                    .send(Event::HelperInputConflict { active })
+                    .await;
             }
         }
         Flow::Continue

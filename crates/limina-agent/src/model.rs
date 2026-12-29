@@ -271,6 +271,41 @@ impl CalibrationUi {
 }
 
 impl Model {
+    pub fn ensure_firewall_status(&mut self) -> bool {
+        if self.firewall_status.is_some() {
+            return false;
+        }
+        if self.firewall_probe.is_some() {
+            let ready = self
+                .firewall_probe
+                .as_ref()
+                .and_then(|probe| probe.lock().ok().and_then(|mut slot| slot.take()));
+            if let Some(status) = ready {
+                self.firewall_status = Some(status);
+                self.firewall_probe = None;
+                return false;
+            }
+            return true;
+        }
+        let slot = Arc::new(Mutex::new(None));
+        let result = Arc::clone(&slot);
+        let listen_port = self.server.status.listen_port;
+        std::thread::spawn(move || {
+            let status = limina_discovery::firewall::probe(listen_port);
+            if let Ok(mut slot) = result.lock() {
+                *slot = Some(status);
+            }
+        });
+        self.firewall_probe = Some(slot);
+        true
+    }
+
+    pub fn firewall_hint_command(&self) -> Option<String> {
+        self.firewall_status
+            .as_ref()
+            .and_then(limina_discovery::firewall::hint_command_for_status)
+    }
+
     pub(crate) fn calibration_active(&self) -> bool {
         self.server
             .status
@@ -425,6 +460,8 @@ pub struct Model {
     pub commute_discovered: Vec<limina_discovery::Discovered>,
     pub commute_scan_at: Option<std::time::Instant>,
     pub diagnostics_open: bool,
+    pub firewall_status: Option<limina_discovery::firewall::FirewallStatus>,
+    pub firewall_probe: Option<Arc<Mutex<Option<limina_discovery::firewall::FirewallStatus>>>>,
     pub node_log_tail: Option<String>,
     pub node_log_loading: bool,
     pub local_log_tail: Option<String>,
@@ -728,6 +765,8 @@ pub struct ReceiverSettings {
     pub corner_deadzone_px: u16,
     pub edge_dwell_ms: u64,
     pub edge_push_px: u16,
+    pub pause_edge_while_modifier_held: bool,
+    pub ignore_third_party_injected_input: bool,
     pub pointer_scale_milli: u16,
     pub peer_pointer_scales: std::collections::BTreeMap<String, u16>,
     pub allow_admin_windows: bool,
@@ -802,6 +841,8 @@ impl Default for ReceiverSettings {
             corner_deadzone_px: limina_config::DEFAULT_CORNER_DEADZONE_PX,
             edge_dwell_ms: 0,
             edge_push_px: limina_config::DEFAULT_EDGE_PUSH_PX,
+            pause_edge_while_modifier_held: false,
+            ignore_third_party_injected_input: false,
             pointer_scale_milli: 1000,
             peer_pointer_scales: std::collections::BTreeMap::new(),
             allow_admin_windows: false,
@@ -841,6 +882,8 @@ impl ReceiverSettings {
             corner_deadzone_px: status.corner_deadzone_px,
             edge_dwell_ms: status.edge_dwell_ms,
             edge_push_px: status.edge_push_px,
+            pause_edge_while_modifier_held: status.pause_edge_while_modifier_held,
+            ignore_third_party_injected_input: status.ignore_third_party_injected_input,
             pointer_scale_milli: status.pointer_scale_milli,
             peer_pointer_scales: status.peer_pointer_scales.clone(),
             allow_admin_windows: status.allow_admin_windows,
@@ -1103,6 +1146,18 @@ impl ReceiverSettings {
             self.edge_push_px = fresh.edge_push_px;
         }
         if patch
+            .pause_edge_while_modifier_held
+            .is_some_and(|value| self.pause_edge_while_modifier_held == value)
+        {
+            self.pause_edge_while_modifier_held = fresh.pause_edge_while_modifier_held;
+        }
+        if patch
+            .ignore_third_party_injected_input
+            .is_some_and(|value| self.ignore_third_party_injected_input == value)
+        {
+            self.ignore_third_party_injected_input = fresh.ignore_third_party_injected_input;
+        }
+        if patch
             .pointer_scale_milli
             .is_some_and(|value| self.pointer_scale_milli == value)
         {
@@ -1213,6 +1268,8 @@ impl ReceiverSettings {
         sync!(corner_deadzone_px);
         sync!(edge_dwell_ms);
         sync!(edge_push_px);
+        sync!(pause_edge_while_modifier_held);
+        sync!(ignore_third_party_injected_input);
         sync!(pointer_scale_milli);
         sync!(peer_pointer_scales);
         sync!(allow_admin_windows);
@@ -1366,6 +1423,8 @@ impl Default for Model {
             commute_discovered: Vec::new(),
             commute_scan_at: None,
             diagnostics_open: false,
+            firewall_status: None,
+            firewall_probe: None,
             node_log_tail: None,
             node_log_loading: false,
             local_log_tail: None,
@@ -1540,32 +1599,11 @@ pub fn pairing_peer_address(peer: &limina_discovery::Discovered) -> String {
     std::net::SocketAddr::new(peer.address.ip(), peer.announcement.pair_port).to_string()
 }
 
-/// Add the default pairing port when the user supplies only a host.
-pub fn normalize_pairing_address(raw: &str) -> String {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return String::new();
-    }
-    if raw.starts_with('[') {
-        if let Some(close) = raw.find(']') {
-            let rest = &raw[close + 1..];
-            if rest.is_empty() {
-                return format!("{raw}:{DEFAULT_PAIR_PORT}");
-            }
-            if rest.starts_with(':')
-                && rest.len() > 1
-                && rest[1..].bytes().all(|byte| byte.is_ascii_digit())
-            {
-                return raw.to_owned();
-            }
-        }
-        return raw.to_owned();
-    }
-    match raw.matches(':').count() {
-        0 => format!("{raw}:{DEFAULT_PAIR_PORT}"),
-        1 => raw.to_owned(),
-        _ => format!("[{raw}]:{DEFAULT_PAIR_PORT}"),
-    }
+/// Add the default pairing port and normalize forgiving pasted address forms.
+pub fn normalize_pairing_address(
+    raw: &str,
+) -> Result<String, limina_proto::pairing_input::AddressNormalizeError> {
+    limina_proto::pairing_input::normalize_pairing_address(raw, DEFAULT_PAIR_PORT)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1576,7 +1614,9 @@ pub struct PairingConnectPlan {
 }
 
 pub fn pairing_connect_plan(model: &Model, address: &str) -> PairingConnectPlan {
-    let normalized = normalize_pairing_address(address);
+    let Ok(normalized) = normalize_pairing_address(address) else {
+        return PairingConnectPlan::default();
+    };
     let selected = model
         .discovered
         .iter()
@@ -1688,11 +1728,19 @@ fn update_pairing_discovered_with(
 }
 
 pub fn grouped_code(code: &str) -> String {
-    if code.len() == 8 {
-        format!("{} {}", &code[..4], &code[4..])
-    } else {
-        code.to_owned()
+    if let Some(normalized) = limina_proto::pairing_input::normalize_pairing_code(code) {
+        if let Some((head, tail)) = normalized.split_at_checked(4) {
+            return format!("{head} {tail}");
+        }
+        return normalized;
     }
+    if (5..=7).contains(&code.len())
+        && code.bytes().all(|byte| byte.is_ascii_digit())
+        && let Some((head, tail)) = code.split_at_checked(4)
+    {
+        return format!("{head} {tail}");
+    }
+    code.to_owned()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -3321,6 +3369,9 @@ mod tests {
                 name: "Desk".to_owned(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             ..Status::default()
         };
@@ -3418,6 +3469,9 @@ mod tests {
                 name: "Desk".to_owned(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             ..Status::default()
         };
@@ -3642,7 +3696,11 @@ mod tests {
     #[test]
     fn code_is_grouped_for_display() {
         assert_eq!(grouped_code("12345678"), "1234 5678");
+        assert_eq!(grouped_code("1234-5678"), "1234 5678");
+        assert_eq!(grouped_code("１２３４　５６７８"), "1234 5678");
+        assert_eq!(grouped_code("12345"), "1234 5");
         assert_eq!(grouped_code("123"), "123");
+        assert_eq!(grouped_code("１２３"), "１２３");
     }
 
     #[test]
@@ -3668,18 +3726,27 @@ mod tests {
                     name: "Studio".to_owned(),
                     address: None,
                     connected: true,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
                 },
                 limina_ipc::PeerView {
                     peer_id: laptop.clone(),
                     name: "Laptop".to_owned(),
                     address: None,
                     connected: true,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
                 },
                 limina_ipc::PeerView {
                     peer_id: unnamed.clone(),
                     name: "Unnamed device".to_owned(),
                     address: None,
                     connected: false,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
                 },
             ],
             ..Default::default()
@@ -3724,6 +3791,9 @@ mod tests {
                 name: String::new(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             ..Default::default()
         };
@@ -4273,28 +4343,42 @@ mod tests {
 
     #[test]
     fn pairing_address_defaults_port_for_hosts_and_ipv6() {
-        assert_eq!(normalize_pairing_address(""), "");
-        assert_eq!(normalize_pairing_address("192.0.2.10"), "192.0.2.10:29382");
+        assert!(normalize_pairing_address("").is_err());
         assert_eq!(
-            normalize_pairing_address("desk.example"),
+            normalize_pairing_address("192.0.2.10").expect("host"),
+            "192.0.2.10:29382"
+        );
+        assert_eq!(
+            normalize_pairing_address("desk.example").expect("domain"),
             "desk.example:29382"
         );
         assert_eq!(
-            normalize_pairing_address("192.0.2.10:7420"),
+            normalize_pairing_address("192.0.2.10:7420").expect("ipv4 port"),
             "192.0.2.10:7420"
         );
         assert_eq!(
-            normalize_pairing_address("2001:db8::1"),
+            normalize_pairing_address(" limina://192.0.2.10:7420/ ").expect("prefixed"),
+            "192.0.2.10:7420"
+        );
+        assert_eq!(
+            normalize_pairing_address("192．0．2．10：7420").expect("fullwidth"),
+            "192.0.2.10:7420"
+        );
+        assert_eq!(
+            normalize_pairing_address("2001:db8::1").expect("bare ipv6"),
             "[2001:db8::1]:29382"
         );
         assert_eq!(
-            normalize_pairing_address("[2001:db8::1]"),
+            normalize_pairing_address("[2001:db8::1]").expect("bracketed ipv6"),
             "[2001:db8::1]:29382"
         );
         assert_eq!(
-            normalize_pairing_address("[2001:db8::1]:7420"),
+            normalize_pairing_address("[2001:db8::1]:7420").expect("ipv6 port"),
             "[2001:db8::1]:7420"
         );
+        assert!(normalize_pairing_address("192.0.2.10:0").is_err());
+        assert!(normalize_pairing_address("192.0.2.10:70000").is_err());
+        assert!(normalize_pairing_address("[::1").is_err());
     }
 
     #[test]
@@ -4547,6 +4631,9 @@ mod tests {
             name: "Laptop".to_owned(),
             address: None,
             connected: true,
+            app_version: None,
+            rtt_ms: None,
+            rttvar_ms: None,
         }];
         assert_eq!(paired_device_count(&with_peer), 1);
 
@@ -4556,6 +4643,9 @@ mod tests {
             name: "Studio".to_owned(),
             address: None,
             connected: true,
+            app_version: None,
+            rtt_ms: None,
+            rttvar_ms: None,
         });
         assert_eq!(paired_device_count(&with_local_in_peer_list), 1);
 
@@ -4606,6 +4696,9 @@ mod tests {
             name: "Laptop".to_owned(),
             address: None,
             connected: true,
+            app_version: None,
+            rtt_ms: None,
+            rttvar_ms: None,
         }];
         assert_eq!(status_home_state(&multi), StatusHomeState::MultiDevice);
 
@@ -5174,6 +5267,9 @@ mod tests {
                 name: "Desk".to_owned(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             ..active.clone()
         };
@@ -5401,6 +5497,9 @@ mod tests {
             name: id.to_owned(),
             address: None,
             connected,
+            app_version: None,
+            rtt_ms: None,
+            rttvar_ms: None,
         };
         let network = |id: &str, active: bool, connected: bool| limina_ipc::NetworkView {
             id: id.to_owned(),

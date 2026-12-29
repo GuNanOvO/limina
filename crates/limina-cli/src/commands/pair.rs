@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 use limina_discovery::{DiscoverOptions, Discovered, InterfaceFilter};
 use limina_ipc::{Command, PairingTarget, Reply};
 use limina_proto::PeerId;
+use limina_proto::pairing_input::{
+    AddressNormalizeError, normalize_pairing_address, normalize_pairing_code,
+};
 
 use crate::cli::{PairCommand, PairIntentArg};
 use crate::support::{
@@ -79,6 +82,7 @@ pub(crate) async fn pair_command(socket: &Path, action: Option<PairCommand>) -> 
 }
 
 const PAIR_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_PAIR_PORT: u16 = 29382;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PairingCandidate {
@@ -197,7 +201,7 @@ fn build_pair_connect_request(
 }
 
 fn is_pair_code(value: &str) -> bool {
-    value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_digit())
+    !value.contains(':') && normalize_pairing_code(value).is_some()
 }
 
 fn normalize_join_positional(
@@ -394,50 +398,26 @@ fn resolve_pair_join(
 }
 
 fn default_pair_address(address: &str) -> Result<String, String> {
-    let address = address.trim();
-    if address.is_empty() {
-        return Err("pairing address must not be empty".to_owned());
-    }
-    if address.starts_with('[') {
-        let Some(close) = address.find(']') else {
-            return Err(format!("invalid pairing address {address:?}: missing ']'"));
-        };
-        let rest = &address[close + 1..];
-        if rest.is_empty() {
-            return Ok(format!("{address}:29382"));
+    normalize_pairing_address(address, DEFAULT_PAIR_PORT).map_err(|err| match err {
+        AddressNormalizeError::Empty => "pairing address must not be empty".to_owned(),
+        AddressNormalizeError::MissingHost => {
+            format!("invalid pairing address {address:?}: missing host")
         }
-        if let Some(port) = rest.strip_prefix(':')
-            && !port.is_empty()
-            && port.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            return Ok(address.to_owned());
+        AddressNormalizeError::MissingClosingBracket => {
+            format!("invalid pairing address {address:?}: missing ']'")
         }
-        return Err(format!(
-            "invalid pairing address {address:?}: port must be numeric"
-        ));
-    }
-    let colon_count = address.matches(':').count();
-    if colon_count == 0 {
-        return Ok(format!("{address}:29382"));
-    }
-    if colon_count == 1 {
-        let (host, port) = address.rsplit_once(':').expect("single colon");
-        if host.is_empty() {
-            return Err(format!("invalid pairing address {address:?}: missing host"));
+        AddressNormalizeError::InvalidPort => format!(
+            "invalid pairing address {address:?}: port must be a number between 1 and 65535"
+        ),
+        AddressNormalizeError::InvalidAddress => {
+            format!("invalid pairing address {address:?}: invalid format")
         }
-        if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Ok(address.to_owned());
-        }
-        return Err(format!(
-            "invalid pairing address {address:?}: port must be numeric"
-        ));
-    }
-    Ok(format!("[{address}]:29382"))
+    })
 }
 
 fn resolve_pair_code(code: Option<String>, code_stdin: bool) -> Result<String, String> {
-    match (code, code_stdin) {
-        (Some(code), false) => Ok(code),
+    let raw = match (code, code_stdin) {
+        (Some(code), false) => code,
         (None, true) => {
             let mut line = String::new();
             std::io::stdin()
@@ -447,10 +427,12 @@ fn resolve_pair_code(code: Option<String>, code_stdin: bool) -> Result<String, S
             if code.is_empty() {
                 return Err("stdin contained no pairing code".to_owned());
             }
-            Ok(code.to_owned())
+            code.to_owned()
         }
-        _ => Err("provide exactly one of --code or --code-stdin".to_owned()),
-    }
+        _ => return Err("provide exactly one of --code or --code-stdin".to_owned()),
+    };
+    normalize_pairing_code(&raw)
+        .ok_or_else(|| "pairing code must contain exactly 8 digits".to_owned())
 }
 
 fn pair_status(socket: &Path, json: bool) -> ExitCode {
@@ -979,6 +961,77 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_forgiving_pairing_codes_and_addresses() {
+        assert_eq!(
+            resolve_pair_code(Some("1234 - - - 5678".to_owned()), false).expect("delimited code"),
+            "12345678"
+        );
+        assert_eq!(
+            resolve_pair_code(Some("１２３４　５６７８".to_owned()), false)
+                .expect("fullwidth code"),
+            "12345678"
+        );
+        assert_eq!(
+            resolve_pair_code(Some("1234·5678".to_owned()), false).expect("dot code"),
+            "12345678"
+        );
+        assert!(resolve_pair_code(Some("1234567".to_owned()), false).is_err());
+        assert!(resolve_pair_code(Some("1234 567a".to_owned()), false).is_err());
+        assert!(resolve_pair_code(Some("123456789".to_owned()), false).is_err());
+
+        for (raw, expected) in [
+            ("limina://192.0.2.20/", "192.0.2.20:29382"),
+            ("HTTP://192.0.2.20:7420/", "192.0.2.20:7420"),
+            ("192．0．2．20：7420", "192.0.2.20:7420"),
+            ("2001:db8::1", "[2001:db8::1]:29382"),
+            ("[::1]", "[::1]:29382"),
+        ] {
+            assert_eq!(
+                default_pair_address(raw).expect("normalized address"),
+                expected,
+                "raw: {raw:?}"
+            );
+        }
+        for raw in [
+            "",
+            "[::1",
+            "192.0.2.20:",
+            "192.0.2.20:0",
+            "192.0.2.20:70000",
+        ] {
+            assert!(default_pair_address(raw).is_err(), "raw: {raw:?}");
+        }
+
+        assert!(is_pair_code("1234 5678"));
+        assert!(is_pair_code("１２３４　５６７８"));
+        assert!(!is_pair_code("1234-567"));
+        assert!(!is_pair_code("192.0.2.20:29382"));
+        assert!(!is_pair_code("limina://192.0.2.20:29382"));
+        assert!(!is_pair_code("[::1]:29382"));
+        assert!(!is_pair_code("1234:5678"));
+        assert_eq!(
+            normalize_join_positional(Some("1234:5678".to_owned()), None),
+            (Some("1234:5678".to_owned()), None)
+        );
+        assert_eq!(
+            normalize_join_positional(Some("1234 - - - 5678".to_owned()), None),
+            (None, Some("1234 - - - 5678".to_owned()))
+        );
+        assert_eq!(
+            normalize_join_positional(Some("１２３４　５６７８".to_owned()), None),
+            (None, Some("１２３４　５６７８".to_owned()))
+        );
+        assert_eq!(
+            normalize_join_positional(Some("limina://192.0.2.20:29382/".to_owned()), None),
+            (Some("limina://192.0.2.20:29382/".to_owned()), None)
+        );
+        assert_eq!(
+            normalize_join_positional(Some("[::1]:29382".to_owned()), None),
+            (Some("[::1]:29382".to_owned()), None)
+        );
+    }
+
+    #[test]
     fn top_level_pair_flags_are_rejected() {
         use clap::Parser;
         for args in [
@@ -1433,6 +1486,25 @@ mod tests {
         assert_eq!(parsed_network_id.as_deref(), Some(network_id));
         assert_eq!(expected_peer_id, Some(peer(0xab)));
         assert_eq!(expected_session_id.as_deref(), Some(session_id));
+
+        let CommandLine::Pair {
+            action: Some(PairCommand::Join {
+                expected_peer_id, ..
+            }),
+            ..
+        } = parse_cli(&[
+            "limina",
+            "pair",
+            "join",
+            "192.0.2.20",
+            "1234 5678",
+            "--expected-peer-id",
+            "ABAB-ABAB:ABAB ABAB-ABAB:ABAB ABAB-ABAB",
+        ])
+        else {
+            panic!("normalized expected peer id");
+        };
+        assert_eq!(expected_peer_id, Some(peer(0xab)));
 
         let CommandLine::Pair {
             action:

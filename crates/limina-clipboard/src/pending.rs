@@ -122,6 +122,9 @@ mod tests {
             name: "Studio".to_owned(),
             address: None,
             connected: true,
+            app_version: None,
+            rtt_ms: None,
+            rttvar_ms: None,
         });
         let announce = ClipboardAnnounce {
             offer_id: [3u8; 16],
