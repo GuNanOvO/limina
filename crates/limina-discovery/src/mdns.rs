@@ -32,8 +32,9 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use crate::{
-    Announcement, DEFAULT_PAIR_PORT, Discovered, InterfaceFilter, PROTOCOL_VERSION, QUERY,
-    push_discovered,
+    Announcement, DEFAULT_PAIR_PORT, Discovered, DiscoveryIndex, InterfaceFilter,
+    MAX_DISCOVERED_RESULTS, PROTOCOL_VERSION, QUERY, ScanReceiveLimiter,
+    is_loopback_interface_name,
 };
 
 /// Standard multicast DNS port.
@@ -50,6 +51,8 @@ pub const MDNS_ADDR_V6: SocketAddr = SocketAddr::new(IpAddr::V6(MDNS_IPV6), MDNS
 pub const SERVICE_TYPE: &str = "_limina._udp.local.";
 /// Maximum accepted or emitted mDNS datagram, in bytes.
 pub const MAX_PACKET_BYTES: usize = 1500;
+/// Maximum service instances decoded from one response packet.
+pub const MAX_INSTANCES_PER_PACKET: usize = 8;
 /// Receive buffer size used to detect datagrams larger than the packet limit.
 pub const MAX_RECV_BYTES: usize = MAX_PACKET_BYTES + 1;
 /// Maximum queued delayed responses.
@@ -92,6 +95,7 @@ pub enum MdnsError {
     InvalidRecord,
     TxtEntryTooLong,
     InvalidAnnouncement,
+    NotAResponse,
 }
 
 impl fmt::Display for MdnsError {
@@ -105,6 +109,7 @@ impl fmt::Display for MdnsError {
             Self::InvalidRecord => "invalid DNS resource record",
             Self::TxtEntryTooLong => "TXT entry exceeds 255 bytes",
             Self::InvalidAnnouncement => "invalid mDNS announcement",
+            Self::NotAResponse => "mDNS packet is not a response",
         })
     }
 }
@@ -398,6 +403,9 @@ pub fn build_advertisement(
     if announcement.pairing_active && announcement.pair_port == 0 {
         return Err(MdnsError::InvalidAnnouncement);
     }
+    if !announcement.pairing_active && announcement.pairing_session_id.is_some() {
+        return Err(MdnsError::InvalidAnnouncement);
+    }
     let full_peer = encode_hex(&announcement.peer_id.0);
     let short_peer: String = full_peer.chars().take(8).collect();
     let instance = format!("{short_peer}.{SERVICE_TYPE}");
@@ -464,7 +472,11 @@ pub fn build_advertisement(
     ];
     let mut seen_addresses = Vec::new();
     for address in addresses {
-        if address.is_unspecified() || address.is_multicast() || seen_addresses.contains(address) {
+        if address.is_unspecified()
+            || address.is_multicast()
+            || address.is_loopback()
+            || seen_addresses.contains(address)
+        {
             continue;
         }
         seen_addresses.push(*address);
@@ -502,8 +514,26 @@ pub fn build_advertisement(
     }
 }
 
+/// Whether `packet` carries a DNS header with the response (`QR`) flag set.
+pub fn is_response_packet(packet: &[u8]) -> bool {
+    if packet.len() < 12 || packet.len() > MAX_PACKET_BYTES {
+        return false;
+    }
+    let mut offset = 2usize;
+    read_u16(packet, &mut offset).is_ok_and(|flags| flags & DNS_FLAG_RESPONSE != 0)
+}
+
 /// Parse all `_limina._udp.local.` instances advertised by `packet`.
 pub fn parse_instances(packet: &[u8]) -> Result<Vec<ServiceInstance>, MdnsError> {
+    if packet.len() > MAX_PACKET_BYTES {
+        return Err(MdnsError::PacketTooLarge);
+    }
+    if packet.len() < 12 {
+        return Err(MdnsError::MalformedPacket);
+    }
+    if !is_response_packet(packet) {
+        return Err(MdnsError::NotAResponse);
+    }
     let message = decode_message(packet)?;
     let mut services: BTreeMap<String, ServiceTarget> = BTreeMap::new();
     let mut texts: BTreeMap<String, ParsedTxt> = BTreeMap::new();
@@ -549,6 +579,9 @@ pub fn parse_instances(packet: &[u8]) -> Result<Vec<ServiceInstance>, MdnsError>
     let keys: BTreeSet<String> = services.keys().cloned().chain(advertised).collect();
     let mut instances = Vec::new();
     for key in keys {
+        if instances.len() >= MAX_INSTANCES_PER_PACKET {
+            break;
+        }
         let Some(service) = services.get(&key) else {
             continue;
         };
@@ -600,8 +633,9 @@ pub fn merge_discovered(
     incoming: impl IntoIterator<Item = Discovered>,
 ) -> usize {
     let before = peers.len();
+    let mut index = DiscoveryIndex::from_peers(peers);
     for candidate in incoming {
-        let _ = push_discovered(peers, candidate.announcement, candidate.address);
+        let _ = index.push(peers, candidate.announcement, candidate.address);
     }
     peers.len().saturating_sub(before)
 }
@@ -616,11 +650,22 @@ pub fn response_jitter() -> Duration {
     Duration::from_millis(RESPONSE_JITTER_MIN_MS + random % span)
 }
 
-/// Local IPv4 addresses allowed by `filter`.
+/// Local non-loopback IPv4 addresses allowed by `filter`.
 pub fn local_addresses(filter: &InterfaceFilter) -> Vec<IpAddr> {
-    let mut addresses: Vec<IpAddr> = crate::interface_addresses()
-        .into_iter()
-        .filter(|interface| filter.allows_any(interface.names()))
+    local_ip_addresses(&crate::interface_addresses(), filter)
+}
+
+fn local_ip_addresses(
+    interfaces: &[crate::InterfaceAddress],
+    filter: &InterfaceFilter,
+) -> Vec<IpAddr> {
+    let mut addresses: Vec<IpAddr> = interfaces
+        .iter()
+        .filter(|interface| {
+            !interface.address.is_unspecified()
+                && !interface.address.is_loopback()
+                && filter.allows_address(interface.names(), IpAddr::V4(interface.address))
+        })
         .map(|interface| IpAddr::V4(interface.address))
         .collect();
     addresses.sort();
@@ -636,7 +681,9 @@ pub fn select_ipv4_interfaces(
     let mut selected: Vec<Ipv4Addr> = interfaces
         .iter()
         .filter(|interface| {
-            !interface.address.is_unspecified() && filter.allows_any(interface.names())
+            !interface.address.is_unspecified()
+                && !interface.address.is_loopback()
+                && filter.allows_address(interface.names(), IpAddr::V4(interface.address))
         })
         .map(|interface| interface.address)
         .collect();
@@ -800,7 +847,7 @@ pub async fn bind_v6(filter: &InterfaceFilter) -> std::io::Result<UdpSocket> {
         if let Ok(interfaces) = nix::net::if_::if_nameindex() {
             for interface in &interfaces {
                 let name = interface.name().to_string_lossy();
-                if !filter.allows(name.as_ref()) {
+                if is_loopback_interface_name(name.as_ref()) || !filter.allows(name.as_ref()) {
                     continue;
                 }
                 match socket.join_multicast_v6(&MDNS_IPV6, interface.index()) {
@@ -901,10 +948,11 @@ pub async fn serve_dynamic(
                 if len > MAX_PACKET_BYTES {
                     continue;
                 }
-                let Ok(message) = decode_message(buffer.get(..len).unwrap_or(&[])) else {
+                let Some(query) = decode_query(buffer.get(..len).unwrap_or(&[]), source) else {
                     continue;
                 };
-                if !is_query_message(&message) {
+                let legacy = query.legacy;
+                if !limiter.allow(started.elapsed(), source.ip(), legacy) {
                     continue;
                 }
                 let current = announcement
@@ -914,11 +962,7 @@ pub async fn serve_dynamic(
                 let Some(current) = current else {
                     continue;
                 };
-                if !query_matches_service(&message, &current) {
-                    continue;
-                }
-                let legacy = query_requests_unicast(&message, source);
-                if !limiter.allow(started.elapsed(), source.ip(), legacy) {
+                if !query_matches_service(&query.message, &current) {
                     continue;
                 }
                 let addresses = local_addresses(&filter);
@@ -950,9 +994,12 @@ pub async fn discover(
     let sockets = bind_v4(filter).await?;
     let query = build_query().map_err(invalid_data)?;
     sockets.send_multicast(&query).await?;
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     let mut next_query = Instant::now() + QUERY_INTERVAL;
     let mut peers = Vec::new();
+    let mut index = DiscoveryIndex::default();
+    let mut receive_limiter = ScanReceiveLimiter::new();
     let mut buffer = vec![0u8; MAX_RECV_BYTES];
     loop {
         let now = Instant::now();
@@ -972,8 +1019,19 @@ pub async fn discover(
                     continue;
                 }
                 let packet = buffer.get(..len).unwrap_or(&[]);
+                if !is_response_packet(packet)
+                    || !receive_limiter.allow(started.elapsed(), source.ip())
+                {
+                    continue;
+                }
                 if let Ok(candidates) = parse_candidates(packet, source) {
-                    let _ = merge_discovered(&mut peers, candidates);
+                    for candidate in candidates {
+                        if index.push(&mut peers, candidate.announcement, candidate.address)
+                            && peers.len() >= MAX_DISCOVERED_RESULTS
+                        {
+                            return Ok(peers);
+                        }
+                    }
                 }
             }
             _ = tokio::time::sleep(wait) => {
@@ -1131,6 +1189,8 @@ pub async fn serve_broadcast_dynamic(
     announcement: Arc<Mutex<Announcement>>,
     shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
+    let started = Instant::now();
+    let mut limiter = ResponseLimiter::new();
     let mut buffer = vec![0u8; MAX_RECV_BYTES];
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -1148,6 +1208,9 @@ pub async fn serve_broadcast_dynamic(
                 }
                 let packet = buffer.get(..len).unwrap_or(&[]);
                 if packet != QUERY {
+                    continue;
+                }
+                if !limiter.allow(started.elapsed(), source.ip(), true) {
                     continue;
                 }
                 let current = announcement
@@ -1169,9 +1232,56 @@ fn invalid_data(error: MdnsError) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, error)
 }
 
+fn supported_question_type(qtype: RecordType) -> bool {
+    matches!(
+        qtype,
+        RecordType::A
+            | RecordType::Ptr
+            | RecordType::Txt
+            | RecordType::Aaaa
+            | RecordType::Srv
+            | RecordType::Any
+    )
+}
+
+struct DecodedQuery {
+    message: DnsMessage,
+    legacy: bool,
+}
+
+fn decode_query(packet: &[u8], source: SocketAddr) -> Option<DecodedQuery> {
+    if packet.len() > MAX_PACKET_BYTES {
+        return None;
+    }
+    let message = decode_message(packet).ok()?;
+    if !is_query_message(&message) || !query_may_match_service(&message) {
+        return None;
+    }
+    let legacy = query_requests_unicast(&message, source);
+    Some(DecodedQuery { message, legacy })
+}
+
 /// Whether a decoded message is an mDNS query with at least one question.
 pub fn is_query_message(message: &DnsMessage) -> bool {
     message.flags & DNS_FLAG_RESPONSE == 0 && !message.questions.is_empty()
+}
+
+/// Minimal prefilter for questions that could target a Limina service type,
+/// instance, or host target before consulting an announcement snapshot.
+pub fn query_may_match_service(message: &DnsMessage) -> bool {
+    let service = name_key(SERVICE_TYPE);
+    let service_suffix = format!(".{service}");
+    message.questions.iter().any(|question| {
+        if !supported_question_type(question.qtype) {
+            return false;
+        }
+        let name = name_key(&question.name);
+        name == service
+            || name.ends_with(&service_suffix)
+            || name
+                .strip_suffix(".local")
+                .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('.'))
+    })
 }
 
 /// Whether a query asks for the service type, advertised instance, or host
@@ -1182,21 +1292,12 @@ pub fn query_matches_service(message: &DnsMessage, announcement: &Announcement) 
     let instance = format!("{short_peer}.{SERVICE_TYPE}");
     let target = format!("{short_peer}.local.");
     message.questions.iter().any(|question| {
-        let name_matches = same_name(&question.name, SERVICE_TYPE)
-            || same_name(&question.name, &instance)
-            || same_name(&question.name, &target);
-        if !name_matches {
+        if !supported_question_type(question.qtype) {
             return false;
         }
-        match question.qtype {
-            RecordType::A
-            | RecordType::Ptr
-            | RecordType::Txt
-            | RecordType::Aaaa
-            | RecordType::Srv
-            | RecordType::Any => true,
-            RecordType::Other(_) => false,
-        }
+        same_name(&question.name, SERVICE_TYPE)
+            || same_name(&question.name, &instance)
+            || same_name(&question.name, &target)
     })
 }
 
@@ -1916,6 +2017,7 @@ mod tests {
     fn inactive_pairing_omits_psid_and_drops_malicious_psid() {
         let mut announcement = active_announcement();
         announcement.pairing_active = false;
+        announcement.pairing_session_id = None;
         let packet = build_advertisement(&announcement, &[docs_v4()]).expect("build");
         let message = decode_advertisement(&packet);
         let txt_bodies: Vec<String> = message
@@ -1945,6 +2047,13 @@ mod tests {
         let forged = encode_message(&message).expect("encode forged");
         let parsed = parse_instances(&forged).expect("parse forged");
         assert_eq!(parsed[0].announcement.pairing_session_id, None);
+
+        let mut stale = active_announcement();
+        stale.pairing_active = false;
+        assert_eq!(
+            build_advertisement(&stale, &[docs_v4()]),
+            Err(MdnsError::InvalidAnnouncement)
+        );
     }
 
     #[test]
@@ -2063,6 +2172,164 @@ mod tests {
             })
             .is_empty()
         );
+    }
+
+    fn multi_instance_packet(count: usize) -> Vec<u8> {
+        let mut answers = Vec::new();
+        for index in 0..count {
+            let byte = u8::try_from(index + 1).expect("instance byte");
+            let peer = PeerId([byte; 16]);
+            let full_peer = encode_hex(&peer.0);
+            let short_peer: String = full_peer.chars().take(8).collect();
+            let instance = format!("{short_peer}.{SERVICE_TYPE}");
+            let target = format!("{short_peer}.local.");
+            answers.push(DnsRecord {
+                name: SERVICE_TYPE.to_owned(),
+                class: DNS_CLASS_IN,
+                ttl: MDNS_TTL_SECS,
+                data: RecordData::Ptr(instance.clone()),
+            });
+            answers.push(DnsRecord {
+                name: instance.clone(),
+                class: DNS_CLASS_IN,
+                ttl: MDNS_TTL_SECS,
+                data: RecordData::Srv {
+                    priority: 0,
+                    weight: 0,
+                    port: 29381,
+                    target,
+                },
+            });
+            answers.push(DnsRecord {
+                name: instance,
+                class: DNS_CLASS_IN,
+                ttl: MDNS_TTL_SECS,
+                data: RecordData::Txt(vec![
+                    "v=1".to_owned(),
+                    format!("id={full_peer}"),
+                    "name=x".to_owned(),
+                ]),
+            });
+        }
+        encode_message(&DnsMessage {
+            id: 0,
+            flags: DNS_FLAG_RESPONSE | DNS_FLAG_AUTHORITATIVE,
+            questions: Vec::new(),
+            answers,
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        })
+        .expect("multi-instance packet")
+    }
+
+    #[test]
+    fn response_packets_require_qr_and_instance_cap_is_enforced() {
+        let announcement = active_announcement();
+        let packet = build_advertisement(&announcement, &[docs_v4()]).expect("build");
+        let mut message = decode_advertisement(&packet);
+        message.flags = 0;
+        let not_response = encode_message(&message).expect("encode query-like packet");
+        assert_eq!(parse_instances(&not_response), Err(MdnsError::NotAResponse));
+        assert!(!is_response_packet(&not_response));
+
+        assert_eq!(parse_instances(&[0; 11]), Err(MdnsError::MalformedPacket));
+        let oversized = vec![0u8; MAX_PACKET_BYTES + 1];
+        assert_eq!(parse_instances(&oversized), Err(MdnsError::PacketTooLarge));
+
+        let packet = multi_instance_packet(MAX_INSTANCES_PER_PACKET + 2);
+        assert!(packet.len() <= MAX_PACKET_BYTES);
+        assert!(is_response_packet(&packet));
+        let parsed = parse_instances(&packet).expect("parse multi-instance");
+        assert_eq!(parsed.len(), MAX_INSTANCES_PER_PACKET);
+    }
+
+    #[test]
+    fn merge_enforces_total_and_per_source_candidate_caps() {
+        let mut peers = Vec::new();
+        let candidates: Vec<Discovered> = (0..(MAX_DISCOVERED_RESULTS + 16))
+            .map(|number| {
+                let peer_byte = u8::try_from(number % 254).expect("peer byte");
+                let announcement = Announcement::node(
+                    PeerId([
+                        peer_byte, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 1, 2, 3, 4, 5, 6, 7, 8,
+                    ]),
+                    "candidate",
+                    29381,
+                );
+                let ip = Ipv4Addr::from(
+                    0x0a00_0000u32.saturating_add(u32::try_from(number).expect("number")),
+                );
+                Discovered {
+                    announcement,
+                    address: SocketAddr::from((ip, MDNS_PORT)),
+                }
+            })
+            .collect();
+        assert_eq!(
+            merge_discovered(&mut peers, candidates),
+            MAX_DISCOVERED_RESULTS
+        );
+        assert_eq!(peers.len(), MAX_DISCOVERED_RESULTS);
+        let extra = Discovered {
+            announcement: Announcement::node(PeerId([0xee; 16]), "extra", 29381),
+            address: SocketAddr::from(([192, 0, 2, 254], MDNS_PORT)),
+        };
+        assert_eq!(merge_discovered(&mut peers, [extra]), 0);
+
+        let mut peers = Vec::new();
+        let source = SocketAddr::from(([192, 0, 2, 10], MDNS_PORT));
+        let candidates: Vec<Discovered> = (0..(crate::MAX_DISCOVERED_PER_SOURCE + 6))
+            .map(|number| Discovered {
+                announcement: Announcement::node(PeerId([0x55; 16]), "candidate", 29381)
+                    .with_pair_port(29382 + u16::try_from(number).expect("pair port offset")),
+                address: source,
+            })
+            .collect();
+        assert_eq!(
+            merge_discovered(&mut peers, candidates),
+            crate::MAX_DISCOVERED_PER_SOURCE
+        );
+        assert_eq!(peers.len(), crate::MAX_DISCOVERED_PER_SOURCE);
+    }
+
+    #[test]
+    fn loopback_addresses_are_excluded_from_mdns_selection_and_advertisements() {
+        let interfaces = vec![
+            test_interface("lo", [127, 0, 0, 1]),
+            test_interface("lo0", [127, 0, 0, 2]),
+            test_interface("eth0", [192, 0, 2, 10]),
+        ];
+        assert_eq!(
+            select_ipv4_interfaces(&interfaces, &InterfaceFilter::default()),
+            vec![Ipv4Addr::new(192, 0, 2, 10)]
+        );
+        assert_eq!(
+            select_ipv4_interfaces(
+                &interfaces,
+                &InterfaceFilter {
+                    include: vec!["lo*".to_owned(), "eth0".to_owned()],
+                    exclude: Vec::new(),
+                }
+            ),
+            vec![Ipv4Addr::new(192, 0, 2, 10)]
+        );
+        assert_eq!(
+            local_ip_addresses(&interfaces, &InterfaceFilter::default()),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))]
+        );
+
+        let announcement = active_announcement();
+        let packet = build_advertisement(
+            &announcement,
+            &[
+                docs_v4(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ],
+        )
+        .expect("build without loopback");
+        let parsed = parse_instances(&packet).expect("parse");
+        assert_eq!(parsed[0].addresses, vec![docs_v4()]);
     }
 
     #[test]
@@ -2249,6 +2516,45 @@ mod tests {
             additionals: Vec::new(),
         };
         assert!(!query_matches_service(&unrelated, &announcement));
+    }
+
+    #[tokio::test]
+    async fn broadcast_responder_drops_over_limit_same_source_queries() {
+        let responder = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind responder");
+        let responder_addr = responder.local_addr().expect("responder address");
+        let shared = Arc::new(Mutex::new(active_announcement()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(serve_broadcast_dynamic(responder, shared, shutdown.clone()));
+        let client = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind client");
+        client
+            .send_to(QUERY, responder_addr)
+            .await
+            .expect("first query");
+        let mut buffer = [0u8; 1024];
+        let _ = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buffer))
+            .await
+            .expect("first reply timeout")
+            .expect("first reply");
+        client
+            .send_to(QUERY, responder_addr)
+            .await
+            .expect("second query");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), client.recv_from(&mut buffer))
+                .await
+                .is_err(),
+            "over-limit query from the same source must be dropped"
+        );
+        shutdown.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("shutdown timeout")
+            .expect("join responder")
+            .expect("responder result");
     }
 
     #[tokio::test]

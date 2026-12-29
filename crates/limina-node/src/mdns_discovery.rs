@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use limina_discovery::mdns::{
-    self, MAX_PACKET_BYTES, MAX_RECV_BYTES, MDNS_ADDR_V4, ResponseLimiter, ResponseQueue,
+    self, MAX_PACKET_BYTES, MAX_RECV_BYTES, MDNS_ADDR_V4, MdnsError, ResponseLimiter, ResponseQueue,
 };
 use limina_discovery::{Announcement, InterfaceFilter};
 
@@ -18,6 +18,25 @@ pub(crate) struct QueryResponse {
     pub(crate) packet: Vec<u8>,
     pub(crate) target: SocketAddr,
     pub(crate) legacy: bool,
+}
+
+#[derive(Debug, Default)]
+struct AddressCache {
+    announcement: Option<Announcement>,
+    addresses: Vec<IpAddr>,
+}
+
+impl AddressCache {
+    fn refresh(&mut self, current: &Announcement, resolve: &mut impl FnMut() -> Vec<IpAddr>) {
+        self.addresses = resolve();
+        self.announcement = Some(current.clone());
+    }
+
+    fn ensure(&mut self, current: &Announcement, resolve: &mut impl FnMut() -> Vec<IpAddr>) {
+        if self.announcement.as_ref() != Some(current) {
+            self.refresh(current, resolve);
+        }
+    }
 }
 
 pub(crate) async fn start_responders(shared: Arc<Mutex<Announcement>>, shutdown: Arc<AtomicBool>) {
@@ -76,9 +95,13 @@ async fn serve(
         }
     };
     let started = tokio::time::Instant::now();
-    let mut limiter = ResponseLimiter::new();
     let mut queue = ResponseQueue::new();
     let mut buffer = vec![0u8; MAX_RECV_BYTES];
+    let mut processor = QueryProcessor::new(
+        shared.clone(),
+        || mdns::local_addresses(&filter),
+        mdns::build_advertisement,
+    );
     let mut check = tokio::time::interval(CHECK_INTERVAL);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_announced: Option<Announcement> = None;
@@ -99,16 +122,9 @@ async fn serve(
                     continue;
                 }
                 let packet = buffer.get(..len).unwrap_or(&[]);
-                let Some(current) = snapshot(&shared) else {
+                let Some(response) = processor.handle(packet, source, started.elapsed()) else {
                     continue;
                 };
-                let addresses = mdns::local_addresses(&filter);
-                let Some(response) = response_for_query(packet, source, &current, &addresses) else {
-                    continue;
-                };
-                if !limiter.allow(started.elapsed(), source.ip(), response.legacy) {
-                    continue;
-                }
                 let due = tokio::time::Instant::now() + mdns::response_jitter();
                 let _ = queue.push(response.packet, response.target, interface, due);
             }
@@ -117,11 +133,11 @@ async fn serve(
                 let Some(current) = snapshot(&shared) else {
                     continue;
                 };
+                processor.refresh(&current);
                 if !should_announce(last_announced.as_ref(), &current, ticks_since_announce) {
                     continue;
                 }
-                let addresses = mdns::local_addresses(&filter);
-                let Ok(packet) = mdns::build_advertisement(&current, &addresses) else {
+                let Some(packet) = processor.build_packet(&current) else {
                     continue;
                 };
                 let _ = sockets.send_multicast(&packet).await;
@@ -144,6 +160,70 @@ pub(crate) fn snapshot(shared: &Arc<Mutex<Announcement>>) -> Option<Announcement
     shared.lock().ok().map(|announcement| announcement.clone())
 }
 
+struct QueryProcessor<R, B> {
+    limiter: ResponseLimiter,
+    cache: AddressCache,
+    shared: Arc<Mutex<Announcement>>,
+    resolve: R,
+    build: B,
+}
+
+impl<R, B> QueryProcessor<R, B>
+where
+    R: FnMut() -> Vec<IpAddr>,
+    B: FnMut(&Announcement, &[IpAddr]) -> Result<Vec<u8>, MdnsError>,
+{
+    fn new(shared: Arc<Mutex<Announcement>>, resolve: R, build: B) -> Self {
+        Self {
+            limiter: ResponseLimiter::new(),
+            cache: AddressCache::default(),
+            shared,
+            resolve,
+            build,
+        }
+    }
+
+    fn handle(
+        &mut self,
+        packet: &[u8],
+        source: SocketAddr,
+        started: Duration,
+    ) -> Option<QueryResponse> {
+        if packet.len() > MAX_PACKET_BYTES {
+            return None;
+        }
+        let message = mdns::decode_message(packet).ok()?;
+        if !mdns::is_query_message(&message) || !mdns::query_may_match_service(&message) {
+            return None;
+        }
+        let legacy = mdns::query_requests_unicast(&message, source);
+        if !self.limiter.allow(started, source.ip(), legacy) {
+            return None;
+        }
+        let current = snapshot(&self.shared)?;
+        if !mdns::query_matches_service(&message, &current) {
+            return None;
+        }
+        self.cache.ensure(&current, &mut self.resolve);
+        let payload = (self.build)(&current, &self.cache.addresses).ok()?;
+        let target = if legacy { source } else { MDNS_ADDR_V4 };
+        Some(QueryResponse {
+            packet: payload,
+            target,
+            legacy,
+        })
+    }
+
+    fn refresh(&mut self, current: &Announcement) {
+        self.cache.refresh(current, &mut self.resolve);
+    }
+
+    fn build_packet(&mut self, current: &Announcement) -> Option<Vec<u8>> {
+        (self.build)(current, &self.cache.addresses).ok()
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn response_for_query(
     packet: &[u8],
     source: SocketAddr,
@@ -154,7 +234,10 @@ pub(crate) fn response_for_query(
         return None;
     }
     let message = mdns::decode_message(packet).ok()?;
-    if !mdns::is_query_message(&message) || !mdns::query_matches_service(&message, announcement) {
+    if !mdns::is_query_message(&message)
+        || !mdns::query_may_match_service(&message)
+        || !mdns::query_matches_service(&message, announcement)
+    {
         return None;
     }
     let payload = mdns::build_advertisement(announcement, addresses).ok()?;
@@ -192,7 +275,9 @@ mod tests {
     use super::*;
     use limina_discovery::mdns::{DnsMessage, RecordData};
     use limina_proto::PeerId;
+    use std::cell::Cell;
     use std::net::Ipv4Addr;
+    use std::rc::Rc;
 
     const PEER: PeerId = PeerId([0xab; 16]);
     const NETWORK_ID: &str = "0123456789abcdef0123456789abcdef";
@@ -279,23 +364,22 @@ mod tests {
         let shared = shared_announcement();
         let query = mdns::build_query().expect("query");
         let source = SocketAddr::from(([192, 0, 2, 10], mdns::MDNS_PORT));
-        {
-            let mut guard = shared.lock().expect("announcement mutex");
-            guard.pairing_session_id = Some(SESSION_ID.to_owned());
-        }
         let current = snapshot(&shared).expect("inactive snapshot");
         let response = response_for_query(&query, source, &current, &test_addresses())
             .expect("inactive response");
         let entries = txt_entries(&response.packet);
         assert!(entries.iter().any(|entry| entry == "pairing=0"));
-        assert!(
-            !entries
-                .iter()
-                .any(|entry| entry == &format!("psid={SESSION_ID}"))
-        );
+        assert!(!entries.iter().any(|entry| entry.starts_with("psid=")));
         let parsed = mdns::parse_instances(&response.packet).expect("parse inactive");
         assert!(!parsed[0].announcement.pairing_active);
         assert_eq!(parsed[0].announcement.pairing_session_id, None);
+
+        {
+            let mut guard = shared.lock().expect("announcement mutex");
+            guard.pairing_session_id = Some(SESSION_ID.to_owned());
+        }
+        let stale = snapshot(&shared).expect("stale snapshot");
+        assert!(response_for_query(&query, source, &stale, &test_addresses()).is_none());
 
         {
             let mut guard = shared.lock().expect("announcement mutex");
@@ -319,6 +403,7 @@ mod tests {
         {
             let mut guard = shared.lock().expect("announcement mutex");
             guard.pairing_active = false;
+            guard.pairing_session_id = None;
         }
         let current = snapshot(&shared).expect("cleared snapshot");
         let response = response_for_query(&query, source, &current, &test_addresses())
@@ -328,6 +413,114 @@ mod tests {
         assert!(!entries.iter().any(|entry| entry.starts_with("psid=")));
         let parsed = mdns::parse_instances(&response.packet).expect("parse cleared");
         assert_eq!(parsed[0].announcement.pairing_session_id, None);
+    }
+
+    #[test]
+    fn query_processing_rate_limits_before_resolution_and_build() {
+        let shared = shared_announcement();
+        let query = mdns::build_query().expect("query");
+        let source = SocketAddr::from(([192, 0, 2, 10], mdns::MDNS_PORT));
+        let unrelated = mdns::encode_message_uncompressed(&DnsMessage {
+            id: 0,
+            flags: 0,
+            questions: vec![mdns::DnsQuestion {
+                name: "_other._tcp.local.".to_owned(),
+                qtype: mdns::RecordType::Ptr,
+                qclass: 1,
+            }],
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        })
+        .expect("unrelated query");
+        let current = snapshot(&shared).expect("snapshot");
+        let response_packet = response_for_query(&query, source, &current, &test_addresses())
+            .expect("response packet")
+            .packet;
+
+        let blocked_resolve = Rc::new(Cell::new(0usize));
+        let blocked_resolve_counter = Rc::clone(&blocked_resolve);
+        let blocked_build = Rc::new(Cell::new(0usize));
+        let blocked_build_counter = Rc::clone(&blocked_build);
+        let oversized = vec![0u8; MAX_PACKET_BYTES + 1];
+        let mut blocked = QueryProcessor::new(
+            shared.clone(),
+            move || {
+                blocked_resolve_counter.set(blocked_resolve_counter.get() + 1);
+                test_addresses()
+            },
+            move |announcement, addresses| {
+                blocked_build_counter.set(blocked_build_counter.get() + 1);
+                mdns::build_advertisement(announcement, addresses)
+            },
+        );
+        for packet in [
+            &[0u8, 1, 2][..],
+            &oversized[..],
+            &unrelated[..],
+            &response_packet[..],
+        ] {
+            assert!(blocked.handle(packet, source, Duration::ZERO).is_none());
+        }
+        assert_eq!(blocked_resolve.get(), 0);
+        assert_eq!(blocked_build.get(), 0);
+
+        let limited_resolve = Rc::new(Cell::new(0usize));
+        let limited_resolve_counter = Rc::clone(&limited_resolve);
+        let limited_build = Rc::new(Cell::new(0usize));
+        let limited_build_counter = Rc::clone(&limited_build);
+        let mut limited = QueryProcessor::new(
+            shared.clone(),
+            move || {
+                limited_resolve_counter.set(limited_resolve_counter.get() + 1);
+                test_addresses()
+            },
+            move |announcement, addresses| {
+                limited_build_counter.set(limited_build_counter.get() + 1);
+                mdns::build_advertisement(announcement, addresses)
+            },
+        );
+        for _ in 0..4 {
+            assert!(limited.limiter.allow(Duration::ZERO, source.ip(), false));
+        }
+        assert!(limited.handle(&query, source, Duration::ZERO).is_none());
+        assert_eq!(limited_resolve.get(), 0);
+        assert_eq!(limited_build.get(), 0);
+
+        let resolve_calls = Rc::new(Cell::new(0usize));
+        let resolve_counter = Rc::clone(&resolve_calls);
+        let build_calls = Rc::new(Cell::new(0usize));
+        let build_counter = Rc::clone(&build_calls);
+        let mut allowed = QueryProcessor::new(
+            shared.clone(),
+            move || {
+                resolve_counter.set(resolve_counter.get() + 1);
+                test_addresses()
+            },
+            move |announcement, addresses| {
+                build_counter.set(build_counter.get() + 1);
+                mdns::build_advertisement(announcement, addresses)
+            },
+        );
+        assert!(allowed.handle(&query, source, Duration::ZERO).is_some());
+        assert_eq!(resolve_calls.get(), 1);
+        assert_eq!(build_calls.get(), 1);
+        assert!(allowed.handle(&query, source, Duration::ZERO).is_some());
+        assert_eq!(resolve_calls.get(), 1);
+        assert_eq!(build_calls.get(), 2);
+        {
+            let mut guard = shared.lock().expect("announcement mutex");
+            guard.name = "Renamed".to_owned();
+        }
+        assert!(allowed.handle(&query, source, Duration::ZERO).is_some());
+        assert_eq!(resolve_calls.get(), 2);
+        assert_eq!(build_calls.get(), 3);
+        assert!(allowed.handle(&query, source, Duration::ZERO).is_some());
+        assert_eq!(resolve_calls.get(), 2);
+        assert_eq!(build_calls.get(), 4);
+        assert!(allowed.handle(&query, source, Duration::ZERO).is_none());
+        assert_eq!(resolve_calls.get(), 2);
+        assert_eq!(build_calls.get(), 4);
     }
 
     #[test]
