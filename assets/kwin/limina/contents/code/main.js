@@ -20,7 +20,10 @@ const EDGE_RETRY_MAX_MS = 2000;
 // latched longer than that round trip; only a truly lost callback may reset.
 const EDGE_PENDING_MS = 1500;
 const SCREENS_RETRY_MS = 1000;
+const BRIDGE_RETRY_MS = 1000;
 
+let bridgeReady = false;
+let lastBridgeAttemptAt = 0;
 let lastEdgeAt = 0;
 let lastEdgeSide = "";
 let edgeArmed = true;
@@ -145,7 +148,32 @@ function screenList() {
     return list;
 }
 
+function ensureBridge(now) {
+    if (bridgeReady || now - lastBridgeAttemptAt < BRIDGE_RETRY_MS) {
+        return;
+    }
+    lastBridgeAttemptAt = now;
+    try {
+        callDBus(SERVICE, PATH, INTERFACE, "Hello", function (reply) {
+            if (!reply) {
+                return;
+            }
+            bridgeReady = true;
+            lastScreen = null;
+            lastScreensJson = "";
+            lastScreensAttemptAt = 0;
+            reportScreens();
+        });
+    } catch (err) {
+        // Keep retrying from the next pointer or screen event after the
+        // throttle window; never poll while the bridge is unavailable.
+    }
+}
+
 function reportScreens() {
+    if (!bridgeReady) {
+        return;
+    }
     const json = JSON.stringify(screenList());
     if (json === lastScreensJson) {
         return;
@@ -154,12 +182,17 @@ function reportScreens() {
     callDBus(SERVICE, PATH, INTERFACE, "Screens", json, function (ok) {
         if (ok) {
             lastScreensJson = json;
+            onCursorChanged();
         }
     });
 }
 
-function retryScreensIfNeeded() {
-    if (lastScreensJson === "" && Date.now() - lastScreensAttemptAt >= SCREENS_RETRY_MS) {
+function retryScreensIfNeeded(now) {
+    if (!bridgeReady) {
+        ensureBridge(now);
+        return;
+    }
+    if (lastScreensJson === "" && now - lastScreensAttemptAt >= SCREENS_RETRY_MS) {
         reportScreens();
     }
 }
@@ -178,8 +211,14 @@ function screenIdFor(screen) {
 }
 
 function onCursorChanged() {
+    const now = Date.now();
+    if (!bridgeReady) {
+        ensureBridge(now);
+        return;
+    }
     if (lastScreensJson === "") {
-        retryScreensIfNeeded();
+        retryScreensIfNeeded(now);
+        return;
     }
     const point = workspace.cursorPos;
     const screen = screenFor(point);
@@ -233,7 +272,6 @@ function onCursorChanged() {
         edgeRejectStreak = 0;
         return;
     }
-    const now = Date.now();
     if (edgePending && now - edgePendingAt > EDGE_PENDING_MS) {
         // A lost/never-called D-Bus callback must not latch the edge forever.
         edgePending = false;
@@ -308,12 +346,13 @@ function refreshScreens() {
     lastScreen = null;
     lastScreensJson = "";
     lastScreensAttemptAt = 0;
-    reportScreens();
+    if (bridgeReady) {
+        reportScreens();
+    } else {
+        ensureBridge(Date.now());
+    }
 }
 
 workspace.cursorPosChanged.connect(onCursorChanged);
 workspace.screensChanged.connect(refreshScreens);
 workspace.virtualScreenSizeChanged.connect(refreshScreens);
-callDBus(SERVICE, PATH, INTERFACE, "Hello");
-reportScreens();
-onCursorChanged();

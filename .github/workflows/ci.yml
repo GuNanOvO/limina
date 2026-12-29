@@ -112,6 +112,7 @@ jobs:
             assets/kwin/limina/contents/code/main.js; do
             node --check "$script"
           done
+          node tools/test_kwin_edge_script.mjs
       - name: Test
         run: cargo nextest run --locked --workspace --all-targets
       - name: Doc tests
