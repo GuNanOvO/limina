@@ -37,9 +37,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::i18n::{Key, t};
 use crate::model::{
-    Action, Model, TrayAction, TrayIconState, TrayNetwork, service_online, tray_attention,
-    tray_can_toggle_presence, tray_icon_state, tray_inactive_networks, tray_presence_away,
-    tray_status_text, tray_tooltip_text,
+    Action, Model, TrayAction, TrayIconState, TrayNetwork, clipboard_transfer_label,
+    service_online, tray_attention, tray_can_toggle_presence, tray_icon_state,
+    tray_inactive_networks, tray_presence_away, tray_status_text, tray_tooltip_text,
 };
 use crate::tray::icons;
 
@@ -924,10 +924,7 @@ fn show_menu(window: HWND) {
             append_item_state(menu, PENDING_DECLINE_ID, t(Key::TrayClipboardDecline), true);
         }
         if let Some(transfer) = transfer.as_ref() {
-            let label = crate::i18n::format(
-                Key::TrayClipboardTransfer,
-                &[("percent", &transfer.percent.to_string())],
-            );
+            let label = clipboard_transfer_label(transfer);
             append_item_state(menu, 0, &label, false);
             if transfer.cancellable {
                 append_item_state(menu, TRANSFER_CANCEL_ID, t(Key::TrayClipboardCancel), true);

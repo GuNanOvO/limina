@@ -44,6 +44,7 @@ status_controlling = "{device} · 正在使用 {peer}"
 clipboard_offer = "接收来自 {peer} 的文件（{size}）"
 clipboard_decline = "忽略此文件"
 clipboard_transfer = "正在接收文件 {percent}%"
+clipboard_transfer_rate = "正在接收文件 {percent}% · {rate}"
 clipboard_cancel = "取消传输"
 
 [card]

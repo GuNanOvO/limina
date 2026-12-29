@@ -2268,6 +2268,20 @@ pub fn clipboard_rate_label(bytes_per_second: u64) -> String {
     format!("{}/s", clipboard_size_label(bytes_per_second))
 }
 
+pub fn clipboard_transfer_label(transfer: &limina_ipc::ClipboardTransferView) -> String {
+    let percent = transfer.percent.to_string();
+    match transfer.bytes_per_second.filter(|rate| *rate > 0) {
+        Some(rate) => {
+            let rate = clipboard_rate_label(rate);
+            i18n::format(
+                Key::TrayClipboardTransferRate,
+                &[("percent", &percent), ("rate", &rate)],
+            )
+        }
+        None => i18n::format(Key::TrayClipboardTransfer, &[("percent", &percent)]),
+    }
+}
+
 pub fn clipboard_size_label(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
@@ -2314,13 +2328,7 @@ pub fn tray_tooltip_text(model: &Model) -> String {
         .as_ref()
         .filter(|transfer| transfer.error.is_none() && !transfer.completed)
     {
-        return format!(
-            "{base}\n{}",
-            i18n::format(
-                Key::TrayClipboardTransfer,
-                &[("percent", &transfer.percent.to_string())],
-            )
-        );
+        return format!("{base}\n{}", clipboard_transfer_label(transfer));
     }
     base
 }

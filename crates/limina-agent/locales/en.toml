@@ -44,6 +44,7 @@ status_controlling = "{device} · Using {peer}"
 clipboard_offer = "Receive files from {peer} ({size})"
 clipboard_decline = "Ignore this file"
 clipboard_transfer = "Receiving files {percent}%"
+clipboard_transfer_rate = "Receiving files {percent}% · {rate}"
 clipboard_cancel = "Cancel transfer"
 
 [card]

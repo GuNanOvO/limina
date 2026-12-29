@@ -43,7 +43,10 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 enum NoticeCommand {
     Stop,
-    Percent(u8),
+    Progress {
+        percent: u8,
+        bytes_per_second: Option<u64>,
+    },
 }
 
 struct NoticeState {
@@ -53,10 +56,21 @@ struct NoticeState {
     body: String,
     commands: Receiver<NoticeCommand>,
     percent: Option<u8>,
+    bytes_per_second: Option<u64>,
     last_update: Instant,
     on_click: Option<Box<dyn FnOnce() + Send>>,
     on_timeout: Option<Box<dyn FnOnce() + Send>>,
     deadline: Option<Instant>,
+}
+
+fn progress_body(base: &str, percent: u8, bytes_per_second: Option<u64>) -> String {
+    match bytes_per_second.filter(|rate| *rate > 0) {
+        Some(rate) => format!(
+            "{base} {percent}% · {}",
+            crate::model::clipboard_rate_label(rate)
+        ),
+        None => format!("{base} {percent}%"),
+    }
 }
 
 thread_local! {
@@ -69,9 +83,12 @@ pub(super) struct ProgressNotice {
 }
 
 impl ProgressNotice {
-    pub(super) fn update(&self, percent: u8) {
+    pub(super) fn update(&self, percent: u8, bytes_per_second: Option<u64>) {
         if let Some(commands) = self.commands.as_ref() {
-            let _ = commands.send(NoticeCommand::Percent(percent.min(100)));
+            let _ = commands.send(NoticeCommand::Progress {
+                percent: percent.min(100),
+                bytes_per_second,
+            });
         }
     }
 }
@@ -370,15 +387,21 @@ unsafe extern "system" fn notice_window_proc(
                             quit = true;
                             break;
                         }
-                        Ok(NoticeCommand::Percent(percent)) => {
+                        Ok(NoticeCommand::Progress {
+                            percent,
+                            bytes_per_second,
+                        }) => {
                             let now = Instant::now();
-                            let changed = state.percent != Some(percent);
+                            let rate = bytes_per_second.filter(|rate| *rate > 0);
+                            let changed =
+                                state.percent != Some(percent) || state.bytes_per_second != rate;
                             let due =
                                 state.last_update.elapsed() >= PROGRESS_INTERVAL || percent == 100;
                             if changed && due {
                                 state.percent = Some(percent);
+                                state.bytes_per_second = rate;
                                 state.last_update = now;
-                                let body = format!("{} {}%", state.body, percent);
+                                let body = progress_body(&state.body, percent, rate);
                                 modified =
                                     Some((state.hwnd, state.icon, state.title.clone(), body));
                             }
@@ -467,6 +490,7 @@ fn run_notice(
             body: body.to_owned(),
             commands,
             percent: progress.then_some(0),
+            bytes_per_second: None,
             last_update: Instant::now() - PROGRESS_INTERVAL,
             on_click,
             on_timeout,

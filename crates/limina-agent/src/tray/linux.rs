@@ -7,9 +7,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
 use crate::model::{
-    Action, Model, TrayAction, service_online, tray_attention, tray_can_toggle_presence,
-    tray_icon_state, tray_inactive_networks, tray_presence_away, tray_status_text,
-    tray_tooltip_text,
+    Action, Model, TrayAction, clipboard_transfer_label, service_online, tray_attention,
+    tray_can_toggle_presence, tray_icon_state, tray_inactive_networks, tray_presence_away,
+    tray_status_text, tray_tooltip_text,
 };
 use crate::tray::icons;
 
@@ -168,10 +168,7 @@ impl Tray for AgentTray {
         if let Some(transfer) = transfer {
             items.push(
                 StandardItem {
-                    label: crate::i18n::format(
-                        Key::TrayClipboardTransfer,
-                        &[("percent", &transfer.percent.to_string())],
-                    ),
+                    label: clipboard_transfer_label(&transfer),
                     enabled: false,
                     icon_name: "document-save".to_owned(),
                     ..Default::default()
