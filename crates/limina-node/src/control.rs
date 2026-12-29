@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use limina_ipc::{
-    BoundedLine, ClipboardEvent, Command, ControlConnection, MAX_CONTROL_LINE_BYTES, PeerIdentity,
-    Reply, ReplyCode, bind, version_mismatch_reply,
+    BoundedLine, ClipboardEvent, Command, ControlConnection, DirectFileEvent,
+    DirectFileReceiveEvent, MAX_CONTROL_LINE_BYTES, PeerIdentity, Reply, ReplyCode, bind,
+    version_mismatch_reply,
 };
 use limina_layout::Layout;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -73,13 +74,17 @@ pub(crate) fn test_control_path(dir: &Path) -> PathBuf {
 
 pub(crate) use auth::*;
 use commands::{CommandContext, Outcome};
-use subscription::{clipboard_subscription, status_subscription};
+use subscription::{
+    clipboard_subscription, direct_file_receive_subscription, direct_file_subscription,
+    status_subscription,
+};
 
 /// Shared bulk-stream rendezvous state and clipboard gate for control I/O.
 #[derive(Clone)]
 pub(crate) struct ControlDeps {
     pub(crate) clipboard_gate: watch::Receiver<ClipboardGateState>,
     pub(crate) clipboard_events: tokio::sync::broadcast::Sender<ClipboardEvent>,
+    pub(crate) direct: crate::direct_send::DirectSendCoordinator,
     pub(crate) bulk: Arc<BulkCoordinator>,
     pub(crate) shutdown: Arc<AtomicBool>,
 }
@@ -334,6 +339,7 @@ pub(crate) async fn handle_control(
         bulk: deps.bulk.clone(),
         clipboard_gate: deps.clipboard_gate.clone(),
         clipboard_events: deps.clipboard_events.clone(),
+        direct: deps.direct.clone(),
     };
     // Keep the control connection alive. The desktop bridge deliberately uses
     // one long-lived socket for Approach/Edge; closing after one request made
@@ -424,9 +430,36 @@ pub(crate) async fn handle_control(
                 )
                 .await;
             }
+            Outcome::DirectFileSubscription {
+                reply,
+                events,
+                guard,
+            } => {
+                return direct_file_subscription(
+                    connection,
+                    reply,
+                    events,
+                    guard,
+                    deps.shutdown.clone(),
+                )
+                .await;
+            }
+            Outcome::DirectFileReceiveSubscription { reply, events } => {
+                return direct_file_receive_subscription(
+                    connection,
+                    reply,
+                    events,
+                    deps.shutdown.clone(),
+                )
+                .await;
+            }
             Outcome::BulkUpgrade(upgrade) => {
                 context.status.mark_dirty();
                 let transfer_id = upgrade.transfer_id;
+                let gate = match upgrade.route {
+                    crate::bulk::BulkRoute::Direct => deps.direct.gate_receiver(),
+                    crate::bulk::BulkRoute::Clipboard => deps.clipboard_gate.clone(),
+                };
                 if let Err(err) = connection.write_json_line(&upgrade.reply).await {
                     deps.bulk.remove_active(transfer_id);
                     upgrade
@@ -436,14 +469,8 @@ pub(crate) async fn handle_control(
                     return Err(err);
                 }
                 let (read, write) = connection.into_split();
-                return crate::bulk::run_upgrade(
-                    read,
-                    write,
-                    *upgrade,
-                    deps.clipboard_gate.clone(),
-                    deps.bulk.clone(),
-                )
-                .await;
+                return crate::bulk::run_upgrade(read, write, *upgrade, gate, deps.bulk.clone())
+                    .await;
             }
             Outcome::StatusSubscription => {
                 let status = context.status.clone();

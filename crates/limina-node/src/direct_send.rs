@@ -1,0 +1,1712 @@
+//! Explicit direct file/folder offer routing, separate from clipboard state.
+//!
+//! All direct-send state lives here so the Runtime struct and method budget
+//! stay fixed. Incoming offers are projected into status and streamed to
+//! receiver workers, while sender subscriptions receive decisions and
+//! per-transfer serve requests routed by offer id.
+
+#![deny(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::wildcard_enum_match_arm,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason
+)]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use limina_ipc::{
+    BulkStreamRole, DirectFileEvent, DirectFileReceiveEvent, PendingDirectOffer, Reply,
+};
+use limina_mesh::{
+    BulkStream, CLOSE_GATE_CLOSED, CLOSE_POLICY_DENIED, CLOSE_USER_CANCELLED, MeshHandle,
+    MeshMessage,
+};
+use limina_node::hex;
+use limina_node::input_state::NetworkPresence;
+use limina_proto::wire as lw;
+use limina_proto::{DirectFileDecision, DirectFileOffer, FileOfferSummary, PeerId};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+use crate::bulk::{
+    BulkCoordinator, BulkRoute, BulkUpgrade, ClipboardGateState, RejectKind, reject_incoming,
+};
+use crate::runtime::Runtime;
+use crate::status_feed::StatusFeed;
+
+pub(crate) const PENDING_DIRECT_OFFER_LIMIT: usize = 32;
+pub(crate) const OUTGOING_DIRECT_OFFER_LIMIT: usize = 16;
+pub(crate) const DIRECT_OFFER_TTL: Duration = Duration::from_secs(60);
+pub(crate) const DIRECT_ACCEPTED_TTL: Duration = Duration::from_secs(300);
+pub(crate) const DIRECT_EVENT_CHANNEL_CAPACITY: usize = 64;
+const DIRECT_RECEIVE_CHANNEL_CAPACITY: usize = 64;
+
+const TIMEOUT_REASON: &str = "direct file offer timed out";
+const GATE_CLOSED_REASON: &str = "direct file gate is closed";
+const TOO_MANY_PENDING_REASON: &str = "too many pending direct offers";
+const CONFLICT_REASON: &str = "direct offer id conflict";
+const PEER_DISCONNECTED_REASON: &str = "peer disconnected";
+
+struct PendingIncoming {
+    view: PendingDirectOffer,
+    origin: PeerId,
+    summary: FileOfferSummary,
+    expires_at: Instant,
+}
+
+struct AcceptedIncoming {
+    origin: PeerId,
+    summary: FileOfferSummary,
+    max_bytes: u64,
+    expires_at: Instant,
+}
+
+struct OutgoingOffer {
+    target: PeerId,
+    summary: FileOfferSummary,
+    events: mpsc::Sender<DirectFileEvent>,
+    expires_at: Instant,
+    accepted: bool,
+}
+
+struct DirectState {
+    gate_open: bool,
+    pending_incoming: HashMap<[u8; 16], PendingIncoming>,
+    accepted_incoming: HashMap<[u8; 16], AcceptedIncoming>,
+    outgoing: HashMap<[u8; 16], OutgoingOffer>,
+}
+
+struct DirectSendInner {
+    local: PeerId,
+    mesh: Option<MeshHandle>,
+    status: Arc<StatusFeed>,
+    bulk: Arc<BulkCoordinator>,
+    state: Mutex<DirectState>,
+    receive_events: broadcast::Sender<DirectFileReceiveEvent>,
+    gate: watch::Sender<ClipboardGateState>,
+    pending_ttl: Duration,
+    accepted_ttl: Duration,
+    #[cfg(test)]
+    sent: Mutex<Vec<(PeerId, MeshMessage)>>,
+}
+
+impl DirectSendInner {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, DirectState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn send(&self, target: PeerId, message: MeshMessage) {
+        #[cfg(test)]
+        self.sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((target, message.clone()));
+        if let Some(mesh) = &self.mesh {
+            mesh.send(target, message).await;
+        }
+    }
+
+    fn emit_receive(&self, event: DirectFileReceiveEvent) {
+        let _ = self.receive_events.send(event);
+    }
+
+    fn pending_views_for(state: &DirectState) -> Vec<PendingDirectOffer> {
+        let mut views: Vec<PendingDirectOffer> = state
+            .pending_incoming
+            .values()
+            .map(|pending| pending.view.clone())
+            .collect();
+        views.sort_by_key(|left| left.offer_id);
+        views
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DirectSendCoordinator {
+    inner: Arc<DirectSendInner>,
+}
+
+pub(crate) enum DirectFetchAuth {
+    Unknown,
+    Rejected,
+    Accepted { max_bytes: u64 },
+}
+
+pub(crate) struct SenderSubscriptionGuard {
+    direct: DirectSendCoordinator,
+    offer_id: [u8; 16],
+}
+
+impl Drop for SenderSubscriptionGuard {
+    fn drop(&mut self) {
+        self.direct.unregister_sender(self.offer_id);
+    }
+}
+
+fn accepted_max_bytes(summary: &FileOfferSummary) -> u64 {
+    summary
+        .total_bytes
+        .saturating_add(u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES))
+}
+
+fn deliver_sender_event(events: &mpsc::Sender<DirectFileEvent>, event: DirectFileEvent) -> bool {
+    match events.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            tracing::warn!("direct file sender event queue full");
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+fn pending_views_from_coordinator(direct: &DirectSendCoordinator) -> Vec<PendingDirectOffer> {
+    let state = direct.inner.lock_state();
+    DirectSendInner::pending_views_for(&state)
+}
+
+impl DirectSendCoordinator {
+    pub(crate) fn new(
+        local: PeerId,
+        mesh: Option<MeshHandle>,
+        status: Arc<StatusFeed>,
+        bulk: Arc<BulkCoordinator>,
+    ) -> Self {
+        Self::with_timings(
+            local,
+            mesh,
+            status,
+            bulk,
+            DIRECT_OFFER_TTL,
+            DIRECT_ACCEPTED_TTL,
+        )
+    }
+
+    fn with_timings(
+        local: PeerId,
+        mesh: Option<MeshHandle>,
+        status: Arc<StatusFeed>,
+        bulk: Arc<BulkCoordinator>,
+        pending_ttl: Duration,
+        accepted_ttl: Duration,
+    ) -> Self {
+        let (receive_events, _) = broadcast::channel(DIRECT_RECEIVE_CHANNEL_CAPACITY);
+        let (gate, _) = watch::channel(ClipboardGateState::closed());
+        Self {
+            inner: Arc::new(DirectSendInner {
+                local,
+                mesh,
+                status,
+                bulk,
+                state: Mutex::new(DirectState {
+                    gate_open: false,
+                    pending_incoming: HashMap::new(),
+                    accepted_incoming: HashMap::new(),
+                    outgoing: HashMap::new(),
+                }),
+                receive_events,
+                gate,
+                pending_ttl,
+                accepted_ttl,
+                #[cfg(test)]
+                sent: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_timings(
+        local: PeerId,
+        mesh: Option<MeshHandle>,
+        status: Arc<StatusFeed>,
+        bulk: Arc<BulkCoordinator>,
+        pending_ttl: Duration,
+        accepted_ttl: Duration,
+    ) -> Self {
+        Self::with_timings(local, mesh, status, bulk, pending_ttl, accepted_ttl)
+    }
+
+    pub(crate) fn local(&self) -> PeerId {
+        self.inner.local
+    }
+
+    pub(crate) fn mesh_handle(&self) -> Option<MeshHandle> {
+        self.inner.mesh.clone()
+    }
+
+    pub(crate) fn gate_receiver(&self) -> watch::Receiver<ClipboardGateState> {
+        self.inner.gate.subscribe()
+    }
+
+    pub(crate) fn subscribe_receive(&self) -> broadcast::Receiver<DirectFileReceiveEvent> {
+        self.inner.receive_events.subscribe()
+    }
+
+    pub(crate) fn pending_views(&self) -> Vec<PendingDirectOffer> {
+        pending_views_from_coordinator(self)
+    }
+
+    pub(crate) fn sender_guard(&self, offer_id: [u8; 16]) -> SenderSubscriptionGuard {
+        SenderSubscriptionGuard {
+            direct: self.clone(),
+            offer_id,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_sent(&self) -> Vec<(PeerId, MeshMessage)> {
+        std::mem::take(
+            &mut *self
+                .inner
+                .sent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn project_status(&self) {
+        let views = self.pending_views();
+        if let Ok(mut status) = self.inner.status.lock() {
+            status.pending_direct_offers = views;
+        }
+        self.inner.status.mark_dirty();
+    }
+
+    pub(crate) fn unregister_sender(&self, offer_id: [u8; 16]) {
+        let removed = {
+            let mut state = self.inner.lock_state();
+            state.outgoing.remove(&offer_id).is_some()
+        };
+        if removed {
+            let _ = self
+                .inner
+                .bulk
+                .abort_direct_offer(offer_id, CLOSE_USER_CANCELLED);
+        }
+    }
+
+    fn spawn_pending_expiry(&self, offer_id: [u8; 16]) {
+        let inner = Arc::clone(&self.inner);
+        let delay = inner.pending_ttl;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(delay).await;
+                expire_pending(inner, offer_id).await;
+            });
+        }
+    }
+
+    fn spawn_outgoing_expiry(&self, offer_id: [u8; 16], delay: Duration) {
+        let inner = Arc::clone(&self.inner);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(delay).await;
+                expire_outgoing(inner, offer_id).await;
+            });
+        }
+    }
+
+    fn spawn_accepted_expiry(&self, offer_id: [u8; 16], delay: Duration) {
+        let inner = Arc::clone(&self.inner);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                tokio::time::sleep(delay).await;
+                expire_accepted(inner, offer_id).await;
+            });
+        }
+    }
+
+    pub(crate) async fn start_sender(
+        &self,
+        target: PeerId,
+        offer_id: [u8; 16],
+        summary: FileOfferSummary,
+        events: mpsc::Sender<DirectFileEvent>,
+    ) -> Result<(), &'static str> {
+        if offer_id == [0u8; 16] || !summary.validate() {
+            return Err("invalid direct file offer");
+        }
+        if target == self.inner.local {
+            return Err("cannot send a direct file offer to this device");
+        }
+        let now = Instant::now();
+        {
+            let mut state = self.inner.lock_state();
+            if state.outgoing.len() >= OUTGOING_DIRECT_OFFER_LIMIT {
+                return Err("too many outgoing direct offers");
+            }
+            if state.outgoing.contains_key(&offer_id)
+                || state.pending_incoming.contains_key(&offer_id)
+                || state.accepted_incoming.contains_key(&offer_id)
+            {
+                return Err("direct file offer id is already in use");
+            }
+            state.outgoing.insert(
+                offer_id,
+                OutgoingOffer {
+                    target,
+                    summary: summary.clone(),
+                    events,
+                    expires_at: now + self.inner.pending_ttl,
+                    accepted: false,
+                },
+            );
+        }
+        self.inner
+            .send(
+                target,
+                MeshMessage::DirectFileOffer {
+                    offer: DirectFileOffer {
+                        offer_id,
+                        origin: self.inner.local,
+                        file_summary: summary,
+                    },
+                },
+            )
+            .await;
+        self.spawn_outgoing_expiry(offer_id, self.inner.pending_ttl);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_decision(&self, peer: PeerId, decision: DirectFileDecision) {
+        if !decision.validate() {
+            tracing::debug!("ignoring invalid direct file decision");
+            return;
+        }
+        let now = Instant::now();
+        enum Action {
+            Accepted(mpsc::Sender<DirectFileEvent>),
+            Declined(mpsc::Sender<DirectFileEvent>),
+            Expired(mpsc::Sender<DirectFileEvent>),
+        }
+        let action = {
+            let mut state = self.inner.lock_state();
+            let Some(entry) = state.outgoing.get(&decision.offer_id) else {
+                return;
+            };
+            if entry.target != peer || !entry.summary.validate() {
+                tracing::debug!(
+                    peer = %hex(&peer.0),
+                    "dropping direct file decision from unexpected peer"
+                );
+                return;
+            }
+            if now >= entry.expires_at {
+                state
+                    .outgoing
+                    .remove(&decision.offer_id)
+                    .map(|entry| Action::Expired(entry.events))
+            } else if decision.accepted {
+                let Some(entry) = state.outgoing.get_mut(&decision.offer_id) else {
+                    return;
+                };
+                entry.accepted = true;
+                entry.expires_at = now + self.inner.accepted_ttl;
+                Some(Action::Accepted(entry.events.clone()))
+            } else {
+                state
+                    .outgoing
+                    .remove(&decision.offer_id)
+                    .map(|entry| Action::Declined(entry.events))
+            }
+        };
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            Action::Accepted(events) => {
+                let delivered = deliver_sender_event(
+                    &events,
+                    DirectFileEvent::Decision {
+                        offer_id: decision.offer_id,
+                        accepted: true,
+                        reason: decision.reason,
+                    },
+                );
+                if delivered {
+                    self.spawn_accepted_expiry(decision.offer_id, self.inner.accepted_ttl);
+                } else {
+                    self.unregister_sender(decision.offer_id);
+                }
+            }
+            Action::Declined(events) => {
+                let _ = deliver_sender_event(
+                    &events,
+                    DirectFileEvent::Decision {
+                        offer_id: decision.offer_id,
+                        accepted: false,
+                        reason: decision.reason,
+                    },
+                );
+                let _ = self
+                    .inner
+                    .bulk
+                    .abort_direct_offer(decision.offer_id, CLOSE_POLICY_DENIED);
+            }
+            Action::Expired(events) => {
+                let _ = deliver_sender_event(
+                    &events,
+                    DirectFileEvent::Decision {
+                        offer_id: decision.offer_id,
+                        accepted: false,
+                        reason: Some(TIMEOUT_REASON.to_owned()),
+                    },
+                );
+                let _ = self
+                    .inner
+                    .bulk
+                    .abort_direct_offer(decision.offer_id, CLOSE_POLICY_DENIED);
+            }
+        }
+    }
+
+    async fn reject_offer(&self, peer: PeerId, offer_id: [u8; 16], reason: &str) {
+        let decision = DirectFileDecision {
+            offer_id,
+            accepted: false,
+            reason: Some(reason.to_owned()),
+        };
+        if decision.validate() {
+            self.inner
+                .send(peer, MeshMessage::DirectFileDecision { decision })
+                .await;
+        }
+    }
+
+    pub(crate) async fn handle_offer(
+        &self,
+        peer: PeerId,
+        offer: DirectFileOffer,
+        peer_name: String,
+        gate_allowed: bool,
+        clipboard_conflict: bool,
+    ) {
+        if !offer.validate_from(peer) {
+            tracing::debug!(
+                peer = %hex(&peer.0),
+                "dropping invalid or mismatched direct file offer"
+            );
+            return;
+        }
+        if !gate_allowed {
+            self.reject_offer(peer, offer.offer_id, GATE_CLOSED_REASON)
+                .await;
+            return;
+        }
+        if clipboard_conflict {
+            self.reject_offer(peer, offer.offer_id, CONFLICT_REASON)
+                .await;
+            return;
+        }
+        let now = Instant::now();
+        enum OfferAction {
+            Duplicate,
+            Reject(&'static str),
+            Insert(PendingDirectOffer),
+        }
+        let action = {
+            let mut state = self.inner.lock_state();
+            let duplicate = state
+                .pending_incoming
+                .get(&offer.offer_id)
+                .is_some_and(|existing| existing.origin == peer);
+            if duplicate {
+                OfferAction::Duplicate
+            } else if state.pending_incoming.contains_key(&offer.offer_id)
+                || state.accepted_incoming.contains_key(&offer.offer_id)
+                || state.outgoing.contains_key(&offer.offer_id)
+            {
+                OfferAction::Reject(CONFLICT_REASON)
+            } else if state.pending_incoming.len() >= PENDING_DIRECT_OFFER_LIMIT {
+                OfferAction::Reject(TOO_MANY_PENDING_REASON)
+            } else {
+                let view = PendingDirectOffer {
+                    offer_id: offer.offer_id,
+                    peer_id: peer,
+                    peer_name,
+                    entries: offer.file_summary.entries,
+                    total_bytes: offer.file_summary.total_bytes,
+                    skipped_symlinks: offer.file_summary.skipped_symlinks,
+                    names: offer.file_summary.preview_names.clone(),
+                };
+                state.pending_incoming.insert(
+                    offer.offer_id,
+                    PendingIncoming {
+                        view: view.clone(),
+                        origin: peer,
+                        summary: offer.file_summary,
+                        expires_at: now + self.inner.pending_ttl,
+                    },
+                );
+                OfferAction::Insert(view)
+            }
+        };
+        match action {
+            OfferAction::Duplicate => {}
+            OfferAction::Reject(reason) => {
+                self.reject_offer(peer, offer.offer_id, reason).await;
+            }
+            OfferAction::Insert(view) => {
+                self.inner
+                    .emit_receive(DirectFileReceiveEvent::Offer { offer: view });
+                self.project_status();
+                self.spawn_pending_expiry(offer.offer_id);
+            }
+        }
+    }
+
+    pub(crate) async fn respond_offer(
+        &self,
+        offer_id: [u8; 16],
+        accepted: bool,
+        reason: Option<String>,
+        gate_allowed: bool,
+    ) -> Result<(), &'static str> {
+        let decision = DirectFileDecision {
+            offer_id,
+            accepted,
+            reason: reason.clone(),
+        };
+        if !decision.validate() {
+            return Err("invalid direct file decision");
+        }
+        if !gate_allowed {
+            return Err(GATE_CLOSED_REASON);
+        }
+        let now = Instant::now();
+        let removed = {
+            let mut state = self.inner.lock_state();
+            let Some(pending) = state.pending_incoming.get(&offer_id) else {
+                return Err("unknown or expired direct file offer");
+            };
+            if now >= pending.expires_at {
+                let expired = state.pending_incoming.remove(&offer_id);
+                Some((expired, true))
+            } else {
+                let pending = state.pending_incoming.remove(&offer_id);
+                if accepted && let Some(pending) = pending.as_ref() {
+                    state.accepted_incoming.insert(
+                        offer_id,
+                        AcceptedIncoming {
+                            origin: pending.origin,
+                            summary: pending.summary.clone(),
+                            max_bytes: accepted_max_bytes(&pending.summary),
+                            expires_at: now + self.inner.accepted_ttl,
+                        },
+                    );
+                }
+                Some((pending, false))
+            }
+        };
+        let Some((pending, expired)) = removed else {
+            return Err("unknown or expired direct file offer");
+        };
+        let Some(pending) = pending else {
+            return Err("unknown or expired direct file offer");
+        };
+        if expired {
+            self.project_status();
+            self.inner
+                .emit_receive(DirectFileReceiveEvent::Revoke { offer_id });
+            let timeout = DirectFileDecision {
+                offer_id,
+                accepted: false,
+                reason: Some(TIMEOUT_REASON.to_owned()),
+            };
+            if timeout.validate() {
+                self.inner
+                    .send(
+                        pending.origin,
+                        MeshMessage::DirectFileDecision { decision: timeout },
+                    )
+                    .await;
+            }
+            return Err("direct file offer expired");
+        }
+        self.inner
+            .send(pending.origin, MeshMessage::DirectFileDecision { decision })
+            .await;
+        self.project_status();
+        if accepted {
+            self.inner
+                .emit_receive(DirectFileReceiveEvent::DownloadGranted {
+                    offer: pending.view.clone(),
+                });
+            self.spawn_accepted_expiry(offer_id, self.inner.accepted_ttl);
+        } else {
+            self.inner
+                .emit_receive(DirectFileReceiveEvent::Revoke { offer_id });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fetch_auth(&self, peer_id: PeerId, offer_id: [u8; 16]) -> DirectFetchAuth {
+        let state = self.inner.lock_state();
+        let now = Instant::now();
+        if let Some(accepted) = state.accepted_incoming.get(&offer_id) {
+            if now >= accepted.expires_at
+                || accepted.origin != peer_id
+                || !accepted.summary.validate()
+            {
+                return DirectFetchAuth::Rejected;
+            }
+            return DirectFetchAuth::Accepted {
+                max_bytes: accepted.max_bytes,
+            };
+        }
+        if state.pending_incoming.contains_key(&offer_id) {
+            return DirectFetchAuth::Rejected;
+        }
+        DirectFetchAuth::Unknown
+    }
+
+    pub(crate) fn is_outgoing_target(&self, peer: PeerId, offer_id: [u8; 16]) -> bool {
+        let state = self.inner.lock_state();
+        state
+            .outgoing
+            .get(&offer_id)
+            .is_some_and(|entry| entry.target == peer)
+    }
+
+    pub(crate) async fn open_bulk(
+        &self,
+        transfer_id: [u8; 16],
+        role: BulkStreamRole,
+        max_bytes: u64,
+    ) -> Result<Option<BulkUpgrade>, &'static str> {
+        match role.clone() {
+            BulkStreamRole::ServeOffer { .. } => {
+                let Some((route, _, _)) = self.inner.bulk.transfer_info(transfer_id) else {
+                    return Ok(None);
+                };
+                if route != BulkRoute::Direct {
+                    return Ok(None);
+                }
+                let upgrade = self
+                    .inner
+                    .bulk
+                    .prepare_open_direct(transfer_id, role, max_bytes, self.gate_receiver())
+                    .await?;
+                Ok(Some(upgrade))
+            }
+            BulkStreamRole::FetchFromPeer {
+                peer_id,
+                offer_id,
+                lane,
+                ..
+            } => {
+                if lane != 4 {
+                    return Ok(None);
+                }
+                match self.fetch_auth(peer_id, offer_id) {
+                    DirectFetchAuth::Unknown => Ok(None),
+                    DirectFetchAuth::Rejected => Err("direct file offer is not accepted"),
+                    DirectFetchAuth::Accepted { max_bytes: allowed } => {
+                        if max_bytes != 0 && max_bytes > allowed {
+                            return Err("bulk stream exceeds accepted direct offer size");
+                        }
+                        let effective = if max_bytes == 0 { allowed } else { max_bytes };
+                        let upgrade = self
+                            .inner
+                            .bulk
+                            .prepare_open_direct(transfer_id, role, effective, self.gate_receiver())
+                            .await?;
+                        Ok(Some(upgrade))
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn notify_transfer_cancelled(&self, offer_id: [u8; 16], transfer_id: [u8; 16]) {
+        let events = {
+            let state = self.inner.lock_state();
+            state
+                .outgoing
+                .get(&offer_id)
+                .map(|entry| entry.events.clone())
+        };
+        if let Some(events) = events {
+            let _ =
+                deliver_sender_event(&events, DirectFileEvent::TransferCancelled { transfer_id });
+        }
+    }
+
+    pub(crate) async fn handle_incoming_stream(
+        &self,
+        peer: PeerId,
+        lane: u8,
+        offer_id: [u8; 16],
+        meta: Vec<u8>,
+        stream: BulkStream,
+    ) {
+        if lane != 4 {
+            reject_incoming(
+                stream,
+                lane,
+                &meta,
+                RejectKind::PolicyDenied,
+                "direct file streams use lane 4",
+            )
+            .await;
+            return;
+        }
+        let header = match lw::BulkFetchHeader::decode_meta(&meta) {
+            Ok(header) => header,
+            Err(_) => {
+                reject_incoming(
+                    stream,
+                    lane,
+                    &meta,
+                    RejectKind::PolicyDenied,
+                    "invalid direct file request",
+                )
+                .await;
+                return;
+            }
+        };
+        if header.offer_id != offer_id {
+            reject_incoming(
+                stream,
+                lane,
+                &meta,
+                RejectKind::PolicyDenied,
+                "direct file offer mismatch",
+            )
+            .await;
+            return;
+        }
+        let now = Instant::now();
+        let events = {
+            let mut state = self.inner.lock_state();
+            match state.outgoing.get(&offer_id) {
+                None => Err((RejectKind::OfferExpired, "direct file offer expired")),
+                Some(entry) if entry.target != peer => {
+                    Err((RejectKind::PolicyDenied, "direct file offer peer mismatch"))
+                }
+                Some(entry) if !entry.summary.validate() => {
+                    Err((RejectKind::PolicyDenied, "invalid direct file offer"))
+                }
+                Some(entry) if !entry.accepted => Err((
+                    RejectKind::PolicyDenied,
+                    "direct file offer was not accepted",
+                )),
+                Some(entry) if now >= entry.expires_at => {
+                    let _ = state.outgoing.remove(&offer_id);
+                    Err((RejectKind::OfferExpired, "direct file offer expired"))
+                }
+                Some(entry) => Ok(entry.events.clone()),
+            }
+        };
+        let events = match events {
+            Ok(events) => events,
+            Err((kind, detail)) => {
+                reject_incoming(stream, lane, &meta, kind, detail).await;
+                return;
+            }
+        };
+        let passthrough = stream.clone();
+        let gate = self.gate_receiver();
+        match self.inner.bulk.register_pending_direct(
+            peer,
+            offer_id,
+            lane,
+            meta.clone(),
+            passthrough,
+            &gate,
+        ) {
+            Ok(notice) => {
+                let event = DirectFileEvent::ServeStream {
+                    transfer_id: notice.transfer_id,
+                    offer_id: notice.offer_id,
+                    lane: notice.lane,
+                    meta_cbor: notice.meta_cbor,
+                    lz4_allowed: notice.lz4_allowed,
+                };
+                if !deliver_sender_event(&events, event) {
+                    self.inner
+                        .bulk
+                        .cancel_transfer(notice.transfer_id, CLOSE_USER_CANCELLED)
+                        .await;
+                    self.unregister_sender(offer_id);
+                }
+            }
+            Err((kind, detail)) => {
+                reject_incoming(stream, lane, &meta, kind, detail).await;
+            }
+        }
+    }
+
+    pub(crate) async fn enforce_gate(&self, allowed: bool) {
+        if allowed {
+            let changed = {
+                let mut state = self.inner.lock_state();
+                if state.gate_open {
+                    false
+                } else {
+                    state.gate_open = true;
+                    true
+                }
+            };
+            if changed {
+                self.inner.gate.send_modify(ClipboardGateState::open);
+            }
+            return;
+        }
+        let (was_open, pending, accepted, outgoing) = {
+            let mut state = self.inner.lock_state();
+            let was_open = state.gate_open;
+            state.gate_open = false;
+            if !was_open
+                && state.pending_incoming.is_empty()
+                && state.accepted_incoming.is_empty()
+                && state.outgoing.is_empty()
+            {
+                return;
+            }
+            (
+                was_open,
+                std::mem::take(&mut state.pending_incoming),
+                std::mem::take(&mut state.accepted_incoming),
+                std::mem::take(&mut state.outgoing),
+            )
+        };
+        if was_open {
+            self.inner.gate.send_modify(ClipboardGateState::close);
+        }
+        let aborted = self.inner.bulk.abort_all_direct(CLOSE_GATE_CLOSED);
+        let outgoing_txs: HashMap<[u8; 16], mpsc::Sender<DirectFileEvent>> = outgoing
+            .iter()
+            .map(|(offer_id, entry)| (*offer_id, entry.events.clone()))
+            .collect();
+        for (transfer_id, offer_id, _) in aborted {
+            if let Some(events) = outgoing_txs.get(&offer_id) {
+                let _ = deliver_sender_event(
+                    events,
+                    DirectFileEvent::TransferCancelled { transfer_id },
+                );
+            }
+        }
+        for (offer_id, entry) in outgoing {
+            let _ = deliver_sender_event(
+                &entry.events,
+                DirectFileEvent::Decision {
+                    offer_id,
+                    accepted: false,
+                    reason: Some(GATE_CLOSED_REASON.to_owned()),
+                },
+            );
+        }
+        for (offer_id, pending) in pending {
+            self.inner
+                .emit_receive(DirectFileReceiveEvent::Revoke { offer_id });
+            let decision = DirectFileDecision {
+                offer_id,
+                accepted: false,
+                reason: Some(GATE_CLOSED_REASON.to_owned()),
+            };
+            if decision.validate() {
+                self.inner
+                    .send(pending.origin, MeshMessage::DirectFileDecision { decision })
+                    .await;
+            }
+        }
+        for (offer_id, _) in accepted {
+            self.inner
+                .emit_receive(DirectFileReceiveEvent::Revoke { offer_id });
+        }
+        self.project_status();
+    }
+
+    pub(crate) async fn on_peer_disconnected(&self, peer: PeerId) {
+        let (pending, accepted, outgoing) = {
+            let mut state = self.inner.lock_state();
+            let pending: Vec<([u8; 16], PendingIncoming)> = state
+                .pending_incoming
+                .iter()
+                .filter(|(_, entry)| entry.origin == peer)
+                .map(|(offer_id, _)| *offer_id)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .filter_map(|offer_id| {
+                    state
+                        .pending_incoming
+                        .remove(&offer_id)
+                        .map(|entry| (offer_id, entry))
+                })
+                .collect();
+            let accepted: Vec<[u8; 16]> = state
+                .accepted_incoming
+                .iter()
+                .filter(|(_, entry)| entry.origin == peer)
+                .map(|(offer_id, _)| *offer_id)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .filter(|offer_id| state.accepted_incoming.remove(offer_id).is_some())
+                .collect();
+            let outgoing: Vec<([u8; 16], OutgoingOffer)> = state
+                .outgoing
+                .iter()
+                .filter(|(_, entry)| entry.target == peer)
+                .map(|(offer_id, _)| *offer_id)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .filter_map(|offer_id| {
+                    state
+                        .outgoing
+                        .remove(&offer_id)
+                        .map(|entry| (offer_id, entry))
+                })
+                .collect();
+            (pending, accepted, outgoing)
+        };
+        let aborted = self
+            .inner
+            .bulk
+            .abort_direct_peer(peer, CLOSE_USER_CANCELLED);
+        let outgoing_txs: HashMap<[u8; 16], mpsc::Sender<DirectFileEvent>> = outgoing
+            .iter()
+            .map(|(offer_id, entry)| (*offer_id, entry.events.clone()))
+            .collect();
+        for (transfer_id, offer_id, _) in aborted {
+            if let Some(events) = outgoing_txs.get(&offer_id) {
+                let _ = deliver_sender_event(
+                    events,
+                    DirectFileEvent::TransferCancelled { transfer_id },
+                );
+            }
+        }
+        for (offer_id, _) in pending {
+            self.inner
+                .emit_receive(DirectFileReceiveEvent::Revoke { offer_id });
+        }
+        for offer_id in accepted {
+            self.inner
+                .emit_receive(DirectFileReceiveEvent::Revoke { offer_id });
+        }
+        for (offer_id, entry) in outgoing {
+            let _ = deliver_sender_event(
+                &entry.events,
+                DirectFileEvent::Decision {
+                    offer_id,
+                    accepted: false,
+                    reason: Some(PEER_DISCONNECTED_REASON.to_owned()),
+                },
+            );
+        }
+        self.project_status();
+    }
+}
+
+async fn expire_pending(inner: Arc<DirectSendInner>, offer_id: [u8; 16]) {
+    let now = Instant::now();
+    let pending = {
+        let mut state = inner.lock_state();
+        match state.pending_incoming.get(&offer_id) {
+            Some(pending) if now >= pending.expires_at => state.pending_incoming.remove(&offer_id),
+            _ => None,
+        }
+    };
+    let Some(pending) = pending else {
+        return;
+    };
+    inner.emit_receive(DirectFileReceiveEvent::Revoke { offer_id });
+    let views = {
+        let state = inner.lock_state();
+        DirectSendInner::pending_views_for(&state)
+    };
+    if let Ok(mut status) = inner.status.lock() {
+        status.pending_direct_offers = views;
+    }
+    inner.status.mark_dirty();
+    let decision = DirectFileDecision {
+        offer_id,
+        accepted: false,
+        reason: Some(TIMEOUT_REASON.to_owned()),
+    };
+    if decision.validate() {
+        inner
+            .send(pending.origin, MeshMessage::DirectFileDecision { decision })
+            .await;
+    }
+}
+
+async fn expire_accepted(inner: Arc<DirectSendInner>, offer_id: [u8; 16]) {
+    let now = Instant::now();
+    let removed = {
+        let mut state = inner.lock_state();
+        match state.accepted_incoming.get(&offer_id) {
+            Some(entry) if now >= entry.expires_at => state.accepted_incoming.remove(&offer_id),
+            _ => None,
+        }
+    };
+    if removed.is_some() {
+        inner.emit_receive(DirectFileReceiveEvent::Revoke { offer_id });
+        let _ = inner.bulk.abort_direct_offer(offer_id, CLOSE_POLICY_DENIED);
+    }
+}
+
+async fn expire_outgoing(inner: Arc<DirectSendInner>, offer_id: [u8; 16]) {
+    let now = Instant::now();
+    let removed = {
+        let mut state = inner.lock_state();
+        match state.outgoing.get(&offer_id) {
+            Some(entry) if now >= entry.expires_at => state.outgoing.remove(&offer_id),
+            _ => None,
+        }
+    };
+    let Some(entry) = removed else {
+        return;
+    };
+    if !entry.accepted {
+        let _ = deliver_sender_event(
+            &entry.events,
+            DirectFileEvent::Decision {
+                offer_id,
+                accepted: false,
+                reason: Some(TIMEOUT_REASON.to_owned()),
+            },
+        );
+    }
+    let aborted = inner.bulk.abort_direct_offer(offer_id, CLOSE_POLICY_DENIED);
+    for (transfer_id, _, _) in aborted {
+        let _ = deliver_sender_event(
+            &entry.events,
+            DirectFileEvent::TransferCancelled { transfer_id },
+        );
+    }
+}
+
+/// Hard safety gate for explicit direct sends, independent of clipboard mode.
+pub(crate) fn gate_allowed(runtime: &Runtime) -> bool {
+    crate::clipboard_runtime::clipboard_allowed(runtime)
+}
+
+pub(crate) async fn enforce_gate(runtime: &Runtime) {
+    runtime
+        .clipboard
+        .direct
+        .enforce_gate(gate_allowed(runtime))
+        .await;
+}
+
+fn peer_name(runtime: &Runtime, peer: PeerId) -> String {
+    let active = runtime
+        .network
+        .network_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active()
+        .map(ToOwned::to_owned);
+    if let Some(active) = active
+        && let Ok(store) = runtime.network.peer_store.lock()
+        && let Some(record) = store.get_in(&active, peer)
+    {
+        return record.name.clone();
+    }
+    hex(&peer.0)
+}
+
+pub(crate) async fn on_offer(runtime: &Runtime, peer: PeerId, offer: DirectFileOffer) {
+    if !offer.validate_from(peer) {
+        tracing::debug!(peer = %hex(&peer.0), "dropping invalid direct file offer");
+        return;
+    }
+    let allowed = gate_allowed(runtime);
+    let conflict = runtime.clipboard.offer_id_in_use(&offer.offer_id);
+    let name = peer_name(runtime, peer);
+    runtime
+        .clipboard
+        .direct
+        .handle_offer(peer, offer, name, allowed, conflict)
+        .await;
+}
+
+pub(crate) async fn on_decision(runtime: &Runtime, peer: PeerId, decision: DirectFileDecision) {
+    runtime
+        .clipboard
+        .direct
+        .handle_decision(peer, decision)
+        .await;
+}
+
+pub(crate) async fn on_subscribe(
+    runtime: &Runtime,
+    target_peer: String,
+    offer_id: [u8; 16],
+    file_summary: FileOfferSummary,
+    events: mpsc::Sender<DirectFileEvent>,
+    reply: oneshot::Sender<Reply>,
+) {
+    let Some(target) = parse_target(&target_peer) else {
+        let _ = reply.send(Reply::error("invalid target peer id"));
+        return;
+    };
+    if let Err(err) = subscribe_reply(runtime, target, offer_id, &file_summary, &events).await {
+        let _ = reply.send(Reply::error(err));
+        return;
+    }
+    let response = match runtime
+        .clipboard
+        .direct
+        .start_sender(target, offer_id, file_summary, events)
+        .await
+    {
+        Ok(()) => {
+            Reply::ok("direct file offer subscribed", None).with_param("offer_id", hex(&offer_id))
+        }
+        Err(err) => Reply::error(err),
+    };
+    let _ = reply.send(response);
+}
+
+fn parse_target(target: &str) -> Option<PeerId> {
+    limina_proto::parse_peer_id_hex(target)
+}
+
+async fn subscribe_reply(
+    runtime: &Runtime,
+    target: PeerId,
+    offer_id: [u8; 16],
+    file_summary: &FileOfferSummary,
+    events: &mpsc::Sender<DirectFileEvent>,
+) -> Result<(), &'static str> {
+    if target == runtime.clipboard.direct.local() {
+        return Err("cannot send a direct file offer to this device");
+    }
+    if offer_id == [0u8; 16] || !file_summary.validate() {
+        return Err("invalid direct file offer");
+    }
+    let active = runtime
+        .network
+        .network_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active()
+        .is_some();
+    if !active || runtime.network.network_presence != NetworkPresence::Active {
+        return Err("no active network");
+    }
+    if !runtime.network.connected.contains(&target) {
+        return Err("target peer is not connected");
+    }
+    if !gate_allowed(runtime) {
+        return Err(GATE_CLOSED_REASON);
+    }
+    if events.is_closed() {
+        return Err("direct file sender subscription is closed");
+    }
+    if runtime.clipboard.offer_id_in_use(&offer_id) {
+        return Err("direct file offer conflicts with an active clipboard offer");
+    }
+    let mesh = runtime
+        .clipboard
+        .direct
+        .mesh_handle()
+        .ok_or("mesh is unavailable")?;
+    if !mesh
+        .peer_supports_capability(target, lw::CAP_DIRECT_SEND_V1)
+        .await
+        || !mesh
+            .peer_supports_capability(target, lw::CAP_FILES_BULK_V1)
+            .await
+    {
+        return Err("peer does not support direct file sending");
+    }
+    Ok(())
+}
+
+pub(crate) async fn on_respond(
+    runtime: &Runtime,
+    offer_id: [u8; 16],
+    accepted: bool,
+    reason: Option<String>,
+    reply: oneshot::Sender<Reply>,
+) {
+    let response = match runtime
+        .clipboard
+        .direct
+        .respond_offer(offer_id, accepted, reason, gate_allowed(runtime))
+        .await
+    {
+        Ok(()) => Reply::ok(
+            if accepted {
+                "direct file offer accepted"
+            } else {
+                "direct file offer declined"
+            },
+            None,
+        )
+        .with_param("offer_id", hex(&offer_id)),
+        Err(err) => Reply::error(err),
+    };
+    let _ = reply.send(response);
+}
+
+pub(crate) async fn on_peer_disconnected(runtime: &Runtime, peer: PeerId) {
+    runtime.clipboard.direct.on_peer_disconnected(peer).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limina_ipc::Status;
+
+    fn summary() -> FileOfferSummary {
+        FileOfferSummary {
+            entries: 1,
+            total_bytes: 5,
+            skipped_symlinks: 0,
+            preview_names: vec!["a.bin".to_owned()],
+        }
+    }
+
+    fn offer(peer: PeerId, offer_id: [u8; 16]) -> DirectFileOffer {
+        DirectFileOffer {
+            offer_id,
+            origin: peer,
+            file_summary: summary(),
+        }
+    }
+
+    fn coordinator(
+        pending_ttl: Duration,
+        accepted_ttl: Duration,
+    ) -> (
+        DirectSendCoordinator,
+        Arc<StatusFeed>,
+        Arc<BulkCoordinator>,
+        broadcast::Receiver<DirectFileReceiveEvent>,
+    ) {
+        let local = PeerId([0x11; 16]);
+        let status = Arc::new(StatusFeed::new(Status::default()));
+        let bulk = Arc::new(BulkCoordinator::new(None));
+        let direct = DirectSendCoordinator::new_with_timings(
+            local,
+            None,
+            status.clone(),
+            bulk.clone(),
+            pending_ttl,
+            accepted_ttl,
+        );
+        let rx = direct.subscribe_receive();
+        (direct, status, bulk, rx)
+    }
+
+    #[tokio::test]
+    async fn receiver_accept_grants_download_and_binds_fetch_peer() {
+        let (direct, status, _bulk, mut rx) = coordinator(DIRECT_OFFER_TTL, DIRECT_ACCEPTED_TTL);
+        let peer = PeerId([0x22; 16]);
+        let other = PeerId([0x23; 16]);
+        let offer_id = [0x31; 16];
+        direct.enforce_gate(true).await;
+        direct
+            .handle_offer(peer, offer(peer, offer_id), "desk".to_owned(), true, false)
+            .await;
+        let event = rx.try_recv().expect("offer event");
+        let DirectFileReceiveEvent::Offer { offer: view } = event else {
+            panic!("expected direct offer event");
+        };
+        assert_eq!(view.offer_id, offer_id);
+        assert_eq!(view.peer_id, peer);
+        assert_eq!(view.peer_name, "desk");
+        assert_eq!(status.snapshot().pending_direct_offers, vec![view.clone()]);
+        direct.take_sent();
+
+        direct
+            .respond_offer(offer_id, true, None, true)
+            .await
+            .expect("accept offer");
+        assert!(matches!(
+            rx.try_recv().expect("grant event"),
+            DirectFileReceiveEvent::DownloadGranted { offer } if offer.offer_id == offer_id
+        ));
+        assert!(status.snapshot().pending_direct_offers.is_empty());
+        assert!(direct.take_sent().iter().any(|(target, message)| {
+            *target == peer
+                && matches!(
+                    message,
+                    MeshMessage::DirectFileDecision { decision }
+                        if decision.offer_id == offer_id && decision.accepted
+                )
+        }));
+        assert!(matches!(
+            direct.fetch_auth(peer, offer_id),
+            DirectFetchAuth::Accepted { max_bytes }
+                if max_bytes >= summary().total_bytes
+        ));
+        assert!(matches!(
+            direct.fetch_auth(other, offer_id),
+            DirectFetchAuth::Rejected
+        ));
+        assert!(matches!(
+            direct.respond_offer(offer_id, true, None, true).await,
+            Err("unknown or expired direct file offer")
+        ));
+    }
+
+    #[tokio::test]
+    async fn receiver_decline_duplicate_conflict_and_table_bound() {
+        let (direct, status, _bulk, mut rx) = coordinator(DIRECT_OFFER_TTL, DIRECT_ACCEPTED_TTL);
+        let peer = PeerId([0x24; 16]);
+        let other = PeerId([0x25; 16]);
+        let offer_id = [0x32; 16];
+        direct
+            .handle_offer(peer, offer(peer, offer_id), "desk".to_owned(), true, false)
+            .await;
+        let _ = rx.try_recv();
+        direct
+            .handle_offer(peer, offer(peer, offer_id), "desk".to_owned(), true, false)
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate offer must be deduplicated"
+        );
+        direct.take_sent();
+        direct
+            .handle_offer(
+                other,
+                offer(other, offer_id),
+                "other".to_owned(),
+                true,
+                false,
+            )
+            .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(direct.take_sent().iter().any(|(target, message)| {
+            *target == other
+                && matches!(
+                    message,
+                    MeshMessage::DirectFileDecision { decision } if !decision.accepted
+                )
+        }));
+        assert_eq!(status.snapshot().pending_direct_offers.len(), 1);
+
+        direct
+            .respond_offer(offer_id, false, Some("declined".to_owned()), true)
+            .await
+            .expect("decline");
+        assert!(matches!(
+            rx.try_recv().expect("revoke event"),
+            DirectFileReceiveEvent::Revoke { offer_id: got } if got == offer_id
+        ));
+        assert!(status.snapshot().pending_direct_offers.is_empty());
+
+        for index in 0..PENDING_DIRECT_OFFER_LIMIT {
+            let mut id = [0u8; 16];
+            id[0] = u8::try_from(index + 1).unwrap_or(0xff);
+            direct
+                .handle_offer(peer, offer(peer, id), "desk".to_owned(), true, false)
+                .await;
+            let _ = rx.try_recv();
+        }
+        assert_eq!(
+            status.snapshot().pending_direct_offers.len(),
+            PENDING_DIRECT_OFFER_LIMIT
+        );
+        direct.take_sent();
+        direct
+            .handle_offer(
+                peer,
+                offer(peer, [0x7f; 16]),
+                "desk".to_owned(),
+                true,
+                false,
+            )
+            .await;
+        assert!(rx.try_recv().is_err());
+        assert!(direct.take_sent().iter().any(|(_, message)| matches!(
+            message,
+            MeshMessage::DirectFileDecision { decision }
+                if !decision.accepted
+                    && decision.reason.as_deref() == Some(TOO_MANY_PENDING_REASON)
+        )));
+    }
+
+    #[tokio::test]
+    async fn gate_closed_rejects_offer_and_blocks_accept() {
+        let (direct, status, _bulk, mut rx) = coordinator(DIRECT_OFFER_TTL, DIRECT_ACCEPTED_TTL);
+        let peer = PeerId([0x26; 16]);
+        let offer_id = [0x33; 16];
+        direct
+            .handle_offer(peer, offer(peer, offer_id), "desk".to_owned(), false, false)
+            .await;
+        assert!(rx.try_recv().is_err());
+        assert!(status.snapshot().pending_direct_offers.is_empty());
+        assert!(direct.take_sent().iter().any(|(target, message)| {
+            *target == peer
+                && matches!(
+                    message,
+                    MeshMessage::DirectFileDecision { decision }
+                        if !decision.accepted
+                            && decision.reason.as_deref() == Some(GATE_CLOSED_REASON)
+                )
+        }));
+
+        direct
+            .handle_offer(
+                peer,
+                offer(peer, [0x34; 16]),
+                "desk".to_owned(),
+                true,
+                false,
+            )
+            .await;
+        let _ = rx.try_recv();
+        assert_eq!(
+            direct.respond_offer([0x34; 16], true, None, false).await,
+            Err(GATE_CLOSED_REASON)
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_offer_expiry_revokes_and_rejects() {
+        let (direct, status, _bulk, mut rx) =
+            coordinator(Duration::from_millis(30), Duration::from_secs(1));
+        let peer = PeerId([0x27; 16]);
+        let offer_id = [0x35; 16];
+        direct
+            .handle_offer(peer, offer(peer, offer_id), "desk".to_owned(), true, false)
+            .await;
+        assert!(matches!(
+            rx.recv().await.expect("offer"),
+            DirectFileReceiveEvent::Offer { .. }
+        ));
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("expiry timeout")
+            .expect("expiry event");
+        assert!(matches!(
+            event,
+            DirectFileReceiveEvent::Revoke { offer_id: got } if got == offer_id
+        ));
+        assert!(status.snapshot().pending_direct_offers.is_empty());
+        assert!(direct.take_sent().iter().any(|(target, message)| {
+            *target == peer
+                && matches!(
+                    message,
+                    MeshMessage::DirectFileDecision { decision }
+                        if !decision.accepted
+                            && decision.reason.as_deref() == Some(TIMEOUT_REASON)
+                )
+        }));
+    }
+
+    #[tokio::test]
+    async fn sender_decision_routing_ignores_wrong_peer_and_times_out() {
+        let (direct, _status, _bulk, _rx) =
+            coordinator(Duration::from_millis(30), Duration::from_secs(1));
+        let peer = PeerId([0x28; 16]);
+        let other = PeerId([0x29; 16]);
+        let offer_id = [0x36; 16];
+        let (tx, mut events) = mpsc::channel(8);
+        direct
+            .start_sender(peer, offer_id, summary(), tx)
+            .await
+            .expect("start sender");
+        assert!(direct.take_sent().iter().any(|(target, message)| {
+            *target == peer
+                && matches!(
+                    message,
+                    MeshMessage::DirectFileOffer { offer }
+                        if offer.offer_id == offer_id && offer.origin == PeerId([0x11; 16])
+                )
+        }));
+        direct
+            .handle_decision(
+                other,
+                DirectFileDecision {
+                    offer_id,
+                    accepted: false,
+                    reason: None,
+                },
+            )
+            .await;
+        assert!(events.try_recv().is_err(), "wrong peer decision dropped");
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("timeout event timeout")
+            .expect("timeout event");
+        assert!(matches!(
+            event,
+            DirectFileEvent::Decision {
+                offer_id: got,
+                accepted: false,
+                reason: Some(reason),
+            } if got == offer_id && reason == TIMEOUT_REASON
+        ));
+    }
+
+    #[tokio::test]
+    async fn sender_accept_keeps_offer_and_decline_cleans_up() {
+        let (direct, _status, _bulk, _rx) = coordinator(DIRECT_OFFER_TTL, Duration::from_secs(1));
+        let peer = PeerId([0x2a; 16]);
+        let offer_id = [0x37; 16];
+        let (tx, mut events) = mpsc::channel(8);
+        direct
+            .start_sender(peer, offer_id, summary(), tx)
+            .await
+            .expect("start sender");
+        direct.take_sent();
+        direct
+            .handle_decision(
+                peer,
+                DirectFileDecision {
+                    offer_id,
+                    accepted: true,
+                    reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            events.try_recv().expect("accepted decision"),
+            DirectFileEvent::Decision { accepted: true, .. }
+        ));
+        assert!(direct.is_outgoing_target(peer, offer_id));
+        assert!(!direct.is_outgoing_target(PeerId([0x2b; 16]), offer_id));
+
+        let declined_id = [0x38; 16];
+        let (tx, mut events) = mpsc::channel(8);
+        direct
+            .start_sender(peer, declined_id, summary(), tx)
+            .await
+            .expect("start sender");
+        direct
+            .handle_decision(
+                peer,
+                DirectFileDecision {
+                    offer_id: declined_id,
+                    accepted: false,
+                    reason: Some("no".to_owned()),
+                },
+            )
+            .await;
+        assert!(matches!(
+            events.try_recv().expect("declined decision"),
+            DirectFileEvent::Decision { accepted: false, reason: Some(reason), .. }
+                if reason == "no"
+        ));
+        assert!(!direct.is_outgoing_target(peer, declined_id));
+    }
+
+    #[tokio::test]
+    async fn sender_guard_and_gate_close_clear_offers_and_notify() {
+        let (direct, status, _bulk, mut rx) = coordinator(DIRECT_OFFER_TTL, DIRECT_ACCEPTED_TTL);
+        let peer = PeerId([0x2c; 16]);
+        let offer_id = [0x39; 16];
+        let (tx, mut events) = mpsc::channel(8);
+        direct
+            .start_sender(peer, offer_id, summary(), tx)
+            .await
+            .expect("start sender");
+        let guard = direct.sender_guard(offer_id);
+        drop(guard);
+        assert!(!direct.is_outgoing_target(peer, offer_id));
+        direct
+            .handle_decision(
+                peer,
+                DirectFileDecision {
+                    offer_id,
+                    accepted: true,
+                    reason: None,
+                },
+            )
+            .await;
+        assert!(events.try_recv().is_err());
+
+        let offered_id = [0x3a; 16];
+        let incoming_id = [0x3d; 16];
+        let (tx, mut events) = mpsc::channel(8);
+        direct
+            .start_sender(peer, offered_id, summary(), tx)
+            .await
+            .expect("start sender");
+        direct
+            .handle_offer(
+                peer,
+                offer(peer, incoming_id),
+                "desk".to_owned(),
+                true,
+                false,
+            )
+            .await;
+        let _ = rx.try_recv();
+        direct.enforce_gate(true).await;
+        direct.take_sent();
+        direct.enforce_gate(false).await;
+        assert!(!direct.gate_receiver().borrow().open);
+        assert!(status.snapshot().pending_direct_offers.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DirectFileReceiveEvent::Revoke { offer_id }) if offer_id == incoming_id
+        ));
+        let event = events.try_recv().expect("gate close sender event");
+        assert!(matches!(
+            event,
+            DirectFileEvent::Decision {
+                offer_id,
+                accepted: false,
+                reason: Some(reason),
+            } if offer_id == offered_id && reason == GATE_CLOSED_REASON
+        ));
+        assert!(direct.take_sent().iter().any(|(target, message)| {
+            *target == peer
+                && matches!(
+                    message,
+                    MeshMessage::DirectFileDecision { decision }
+                        if decision.offer_id == incoming_id
+                            && !decision.accepted
+                            && decision.reason.as_deref() == Some(GATE_CLOSED_REASON)
+                )
+        }));
+    }
+
+    #[tokio::test]
+    async fn peer_disconnect_clears_both_sides() {
+        let (direct, status, _bulk, mut rx) = coordinator(DIRECT_OFFER_TTL, DIRECT_ACCEPTED_TTL);
+        let peer = PeerId([0x2d; 16]);
+        let offered_id = [0x3b; 16];
+        let (tx, mut events) = mpsc::channel(8);
+        direct
+            .start_sender(peer, offered_id, summary(), tx)
+            .await
+            .expect("start sender");
+        direct
+            .handle_offer(
+                peer,
+                offer(peer, [0x3c; 16]),
+                "desk".to_owned(),
+                true,
+                false,
+            )
+            .await;
+        let _ = rx.try_recv();
+        direct.on_peer_disconnected(peer).await;
+        assert!(!direct.is_outgoing_target(peer, offered_id));
+        assert!(status.snapshot().pending_direct_offers.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DirectFileReceiveEvent::Revoke { offer_id }) if offer_id == [0x3c; 16]
+        ));
+        assert!(matches!(
+            events.try_recv().expect("disconnect decision"),
+            DirectFileEvent::Decision {
+                offer_id,
+                accepted: false,
+                reason: Some(reason),
+            } if offer_id == offered_id && reason == PEER_DISCONNECTED_REASON
+        ));
+    }
+}

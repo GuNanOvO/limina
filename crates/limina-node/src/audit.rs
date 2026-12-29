@@ -269,6 +269,9 @@ pub(crate) fn command_kind(command: &Command) -> Option<&'static str> {
         Command::SetEdgeSuppress { .. } => Some("set_edge_suppress"),
         Command::SetGameMode { .. } => Some("set_game_mode"),
         Command::ClipboardSubscribe => Some("clipboard_subscribe"),
+        Command::DirectFileOfferSubscribe { .. } => Some("direct_file_offer_subscribe"),
+        Command::DirectFileReceiveSubscribe => Some("direct_file_receive_subscribe"),
+        Command::RespondDirectFileOffer { .. } => Some("respond_direct_file_offer"),
         Command::OpenBulkStream { .. } => Some("open_bulk_stream"),
         Command::CancelTransfer { .. } => Some("cancel_transfer"),
         Command::ReadNodeLog { .. } => Some("read_node_log"),
@@ -437,6 +440,31 @@ mod tests {
                 address: Some("203.0.113.10:29381".to_owned()),
             }),
             Some("set_peer_pinned_address")
+        );
+        assert_eq!(
+            command_kind(&Command::DirectFileOfferSubscribe {
+                target_peer: "ab".repeat(16),
+                offer_id: [1; 16],
+                file_summary: limina_proto::FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 1,
+                    skipped_symlinks: 0,
+                    preview_names: Vec::new(),
+                },
+            }),
+            Some("direct_file_offer_subscribe")
+        );
+        assert_eq!(
+            command_kind(&Command::DirectFileReceiveSubscribe),
+            Some("direct_file_receive_subscribe")
+        );
+        assert_eq!(
+            command_kind(&Command::RespondDirectFileOffer {
+                offer_id: [1; 16],
+                accepted: true,
+                reason: None,
+            }),
+            Some("respond_direct_file_offer")
         );
     }
 

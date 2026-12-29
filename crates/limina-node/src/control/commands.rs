@@ -9,15 +9,16 @@ use crate::status_feed::StatusFeed;
 use std::sync::{Arc, Mutex};
 
 use limina_ipc::{
-    ClipboardEvent, Command, IPC_PROTOCOL_VERSION, PeerIdentity, Reply, ReplyCode, SettingsPatch,
-    version_mismatch_reply,
+    ClipboardEvent, Command, DirectFileEvent, DirectFileReceiveEvent, IPC_PROTOCOL_VERSION,
+    PeerIdentity, Reply, ReplyCode, SettingsPatch, version_mismatch_reply,
 };
 use limina_layout::Layout;
 use limina_proto::OutputAnnounce;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::audit::{self, AuditLog};
-use crate::bulk::{BulkCoordinator, BulkUpgrade, ClipboardGateState};
+use crate::bulk::{BulkCoordinator, BulkRoute, BulkUpgrade, ClipboardGateState};
+use crate::direct_send::{DIRECT_EVENT_CHANNEL_CAPACITY, SenderSubscriptionGuard};
 use crate::events::Event;
 use crate::pairing::PairingService;
 
@@ -33,6 +34,7 @@ pub(super) struct CommandContext {
     pub(super) bulk: Arc<BulkCoordinator>,
     pub(super) clipboard_gate: tokio::sync::watch::Receiver<ClipboardGateState>,
     pub(super) clipboard_events: tokio::sync::broadcast::Sender<ClipboardEvent>,
+    pub(super) direct: crate::direct_send::DirectSendCoordinator,
 }
 
 /// How the transport loop finishes a command.
@@ -43,6 +45,17 @@ pub(super) enum Outcome {
     Close(Reply),
     /// Hand the connection to the clipboard subscription stream.
     ClipboardSubscription,
+    /// Hand the connection to a direct-file sender event stream.
+    DirectFileSubscription {
+        reply: Reply,
+        events: mpsc::Receiver<DirectFileEvent>,
+        guard: SenderSubscriptionGuard,
+    },
+    /// Hand the connection to a direct-file receiver event stream.
+    DirectFileReceiveSubscription {
+        reply: Reply,
+        events: tokio::sync::broadcast::Receiver<DirectFileReceiveEvent>,
+    },
     /// Hand the connection to the authoritative status subscription stream.
     StatusSubscription,
     /// Acknowledge `OpenBulkStream` and relay the upgraded binary connection.
@@ -67,6 +80,10 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             Outcome::Reply(reply) | Outcome::Close(reply) => (audit::outcome_of(reply), reply.code),
             Outcome::BulkUpgrade(upgrade) => {
                 (audit::outcome_of(&upgrade.reply), upgrade.reply.code)
+            }
+            Outcome::DirectFileSubscription { reply, .. }
+            | Outcome::DirectFileReceiveSubscription { reply, .. } => {
+                (audit::outcome_of(reply), reply.code)
             }
             Outcome::ClipboardSubscription | Outcome::StatusSubscription => ("accepted", None),
         };
@@ -391,22 +408,89 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
             })
             .await,
         ),
+        Command::DirectFileOfferSubscribe {
+            target_peer,
+            offer_id,
+            file_summary,
+        } => {
+            let (events_tx, events_rx) = mpsc::channel(DIRECT_EVENT_CHANNEL_CAPACITY);
+            let reply = request(&context.events, |reply| Event::DirectFileOfferSubscribe {
+                target_peer,
+                offer_id,
+                file_summary,
+                events: events_tx,
+                reply,
+            })
+            .await;
+            if reply.ok {
+                let guard = context.direct.sender_guard(offer_id);
+                Outcome::DirectFileSubscription {
+                    reply,
+                    events: events_rx,
+                    guard,
+                }
+            } else {
+                Outcome::Reply(reply)
+            }
+        }
+        Command::DirectFileReceiveSubscribe => Outcome::DirectFileReceiveSubscription {
+            reply: Reply::ok("direct file receive subscribed", None),
+            events: context.direct.subscribe_receive(),
+        },
+        Command::RespondDirectFileOffer {
+            offer_id,
+            accepted,
+            reason,
+        } => Outcome::Reply(
+            request(&context.events, |reply| Event::RespondDirectFileOffer {
+                offer_id,
+                accepted,
+                reason,
+                reply,
+            })
+            .await,
+        ),
         Command::OpenBulkStream {
             transfer_id,
             role,
             max_bytes,
-        } => match context
-            .bulk
-            .prepare_open(transfer_id, role, max_bytes, context.clipboard_gate.clone())
-            .await
-        {
-            Ok(upgrade) => Outcome::BulkUpgrade(Box::new(upgrade)),
-            Err(message) => Outcome::Reply(Reply::error(message)),
-        },
+        } => {
+            let direct = context
+                .direct
+                .open_bulk(transfer_id, role.clone(), max_bytes)
+                .await;
+            let result = match direct {
+                Ok(Some(upgrade)) => Ok(upgrade),
+                Ok(None) => {
+                    context
+                        .bulk
+                        .prepare_open(transfer_id, role, max_bytes, context.clipboard_gate.clone())
+                        .await
+                }
+                Err(message) => Err(message),
+            };
+            match result {
+                Ok(upgrade) => Outcome::BulkUpgrade(Box::new(upgrade)),
+                Err(message) => Outcome::Reply(Reply::error(message)),
+            }
+        }
         Command::CancelTransfer { transfer_id } => {
-            let _ = context
-                .clipboard_events
-                .send(ClipboardEvent::TransferCancelled { transfer_id });
+            if let Some((route, offer_id, _)) = context.bulk.transfer_info(transfer_id) {
+                match route {
+                    BulkRoute::Direct => context
+                        .direct
+                        .notify_transfer_cancelled(offer_id, transfer_id),
+                    BulkRoute::Clipboard => {
+                        let _ = context
+                            .clipboard_events
+                            .send(ClipboardEvent::TransferCancelled { transfer_id });
+                    }
+                }
+            } else {
+                let _ = context
+                    .clipboard_events
+                    .send(ClipboardEvent::TransferCancelled { transfer_id });
+            }
             context
                 .bulk
                 .cancel_transfer(transfer_id, limina_mesh::CLOSE_USER_CANCELLED)
@@ -706,6 +790,7 @@ mod tests {
         let deps = crate::control::ControlDeps {
             clipboard_gate: clipboard_gate_rx,
             clipboard_events,
+            direct: test.context.direct.clone(),
             bulk: test.context.bulk.clone(),
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
@@ -775,6 +860,13 @@ mod tests {
             audit: None,
         });
         let (clipboard_events, _) = tokio::sync::broadcast::channel(8);
+        let bulk = Arc::new(crate::bulk::BulkCoordinator::new(None));
+        let direct = crate::direct_send::DirectSendCoordinator::new(
+            local,
+            None,
+            status.clone(),
+            bulk.clone(),
+        );
         let context = CommandContext {
             status,
             layout: Arc::new(Mutex::new(Layout::default())),
@@ -783,9 +875,10 @@ mod tests {
             peer: PeerIdentity::default(),
             service_mode: false,
             audit: None,
-            bulk: Arc::new(crate::bulk::BulkCoordinator::new(None)),
+            bulk,
             clipboard_gate: tokio::sync::watch::channel(ClipboardGateState::opened()).1,
             clipboard_events,
+            direct,
         };
         TestControl {
             context,
@@ -824,6 +917,183 @@ mod tests {
             execute(Command::ClipboardSubscribe, &enabled.context).await,
             Outcome::ClipboardSubscription
         ));
+    }
+
+    #[tokio::test]
+    async fn direct_file_receive_subscribe_streams_without_clipboard_mode() {
+        use limina_ipc::{DirectFileReceiveEvent, PendingDirectOffer};
+        use limina_proto::{DirectFileOffer, PeerId};
+
+        let test = control_context(false);
+        let outcome = execute(Command::DirectFileReceiveSubscribe, &test.context).await;
+        let Outcome::DirectFileReceiveSubscription { reply, mut events } = outcome else {
+            panic!("expected direct receive subscription");
+        };
+        assert!(reply.ok, "{}", reply.message);
+        let peer = PeerId([0x66; 16]);
+        let offer = DirectFileOffer {
+            offer_id: [0x12; 16],
+            origin: peer,
+            file_summary: limina_proto::FileOfferSummary {
+                entries: 1,
+                total_bytes: 8,
+                skipped_symlinks: 0,
+                preview_names: vec!["a.bin".to_owned()],
+            },
+        };
+        test.context
+            .direct
+            .handle_offer(peer, offer, "desk".to_owned(), true, false)
+            .await;
+        let event = events.try_recv().expect("direct receive event");
+        assert!(matches!(
+            event,
+            DirectFileReceiveEvent::Offer { offer: PendingDirectOffer { offer_id, .. } }
+                if offer_id == [0x12; 16]
+        ));
+        assert_eq!(
+            test.context.status.snapshot().pending_direct_offers.len(),
+            1
+        );
+        test.context
+            .direct
+            .respond_offer([0x12; 16], false, Some("no".to_owned()), true)
+            .await
+            .expect("decline direct offer");
+        let revoke = events.try_recv().expect("direct revoke event");
+        assert!(matches!(
+            revoke,
+            DirectFileReceiveEvent::Revoke { offer_id } if offer_id == [0x12; 16]
+        ));
+        assert!(
+            test.context
+                .status
+                .snapshot()
+                .pending_direct_offers
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_file_offer_subscribe_rejects_invalid_inputs_as_replies() {
+        use limina_ipc::Reply;
+        use limina_proto::FileOfferSummary;
+
+        let mut test = control_context(false);
+        let summary = FileOfferSummary {
+            entries: 1,
+            total_bytes: 4,
+            skipped_symlinks: 0,
+            preview_names: Vec::new(),
+        };
+        let TestControl {
+            context, events, ..
+        } = &mut test;
+        let (outcome, ()) = tokio::join!(
+            execute(
+                Command::DirectFileOfferSubscribe {
+                    target_peer: "not-a-peer".to_owned(),
+                    offer_id: [0x21; 16],
+                    file_summary: summary,
+                },
+                context,
+            ),
+            async {
+                match events.recv().await.expect("direct offer subscribe event") {
+                    Event::DirectFileOfferSubscribe { reply, .. } => {
+                        reply
+                            .send(Reply::error("invalid target peer id"))
+                            .expect("reply channel");
+                    }
+                    _ => panic!("expected DirectFileOfferSubscribe event"),
+                }
+            }
+        );
+        match outcome {
+            Outcome::Reply(reply) => assert!(!reply.ok),
+            _ => panic!("invalid direct subscribe must not upgrade connection"),
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_file_offer_subscribe_success_returns_sender_subscription() {
+        use limina_ipc::Reply;
+        use limina_proto::FileOfferSummary;
+
+        let mut test = control_context(false);
+        let TestControl {
+            context, events, ..
+        } = &mut test;
+        let (outcome, ()) = tokio::join!(
+            execute(
+                Command::DirectFileOfferSubscribe {
+                    target_peer: "03030303030303030303030303030303".to_owned(),
+                    offer_id: [0x22; 16],
+                    file_summary: FileOfferSummary {
+                        entries: 1,
+                        total_bytes: 4,
+                        skipped_symlinks: 0,
+                        preview_names: Vec::new(),
+                    },
+                },
+                context,
+            ),
+            async {
+                match events.recv().await.expect("direct offer subscribe event") {
+                    Event::DirectFileOfferSubscribe { reply, .. } => {
+                        reply
+                            .send(Reply::ok("direct file offer subscribed", None))
+                            .expect("reply channel");
+                    }
+                    _ => panic!("expected DirectFileOfferSubscribe event"),
+                }
+            }
+        );
+        let Outcome::DirectFileSubscription {
+            reply,
+            mut events,
+            guard,
+        } = outcome
+        else {
+            panic!("expected direct sender subscription");
+        };
+        assert!(reply.ok, "{}", reply.message);
+        assert!(events.try_recv().is_err());
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn respond_direct_file_offer_unknown_fails_without_closing() {
+        let mut test = control_context(false);
+        let TestControl {
+            context, events, ..
+        } = &mut test;
+        let (outcome, ()) = tokio::join!(
+            execute(
+                Command::RespondDirectFileOffer {
+                    offer_id: [0x23; 16],
+                    accepted: true,
+                    reason: None,
+                },
+                context,
+            ),
+            async {
+                match events.recv().await.expect("respond direct offer event") {
+                    Event::RespondDirectFileOffer { reply, .. } => {
+                        reply
+                            .send(limina_ipc::Reply::error(
+                                "unknown or expired direct file offer",
+                            ))
+                            .expect("reply channel");
+                    }
+                    _ => panic!("expected RespondDirectFileOffer event"),
+                }
+            }
+        );
+        match outcome {
+            Outcome::Reply(reply) => assert!(!reply.ok),
+            _ => panic!("unknown respond must return an error reply"),
+        }
     }
 
     #[tokio::test]

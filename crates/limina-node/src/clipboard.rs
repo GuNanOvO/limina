@@ -52,6 +52,7 @@ pub(crate) struct ClipboardCoordinator {
     pub(crate) hard_disabled: bool,
     pub(crate) enabled: bool,
     pub(crate) bulk: Arc<BulkCoordinator>,
+    pub(crate) direct: crate::direct_send::DirectSendCoordinator,
     gate: watch::Sender<ClipboardGateState>,
     gate_closed: bool,
     local: PeerId,
@@ -83,11 +84,18 @@ impl ClipboardCoordinator {
         };
         let gate_closed = !gate.borrow().open;
         let (events, _) = broadcast::channel(128);
+        let direct = crate::direct_send::DirectSendCoordinator::new(
+            local,
+            mesh.clone(),
+            status.clone(),
+            bulk.clone(),
+        );
         Self {
             mode,
             hard_disabled,
             enabled: !mode.is_off(),
             bulk,
+            direct,
             gate,
             gate_closed,
             local,
@@ -120,6 +128,24 @@ impl ClipboardCoordinator {
         !self.gate_closed && self.gate.borrow().open
     }
 
+    pub(crate) fn offer_id_in_use(&self, offer_id: &[u8; 16]) -> bool {
+        self.local_announce
+            .as_ref()
+            .is_some_and(|announce| announce.offer_id == *offer_id)
+            || self
+                .remote_announces
+                .values()
+                .any(|announce| announce.offer_id == *offer_id)
+            || self
+                .pending_offer
+                .as_ref()
+                .is_some_and(|pending| pending.offer_id == *offer_id)
+            || self
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.offer_id == *offer_id)
+    }
+
     fn emit(&self, event: ClipboardEvent) {
         let _ = self.events.send(event);
     }
@@ -131,6 +157,7 @@ impl ClipboardCoordinator {
             status.clipboard_hard_disabled = self.hard_disabled;
             status.clipboard_pending_offer = self.pending_offer.clone();
             status.clipboard_transfer = self.transfer.clone();
+            status.pending_direct_offers = self.direct.pending_views();
         }
         self.status.mark_dirty();
     }
@@ -143,6 +170,7 @@ impl ClipboardCoordinator {
         status.clipboard_max_file_mib = settings.clipboard_max_file_mib;
         status.clipboard_pending_offer = self.pending_offer.clone();
         status.clipboard_transfer = self.transfer.clone();
+        status.pending_direct_offers = self.direct.pending_views();
     }
 
     fn clear_pending(&mut self) {

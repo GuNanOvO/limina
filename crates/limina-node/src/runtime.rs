@@ -812,6 +812,7 @@ impl Runtime {
         mut helper_restart: Option<HelperRestart>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         settings::configure_initial_action_hotkeys(self);
+        crate::clipboard_runtime::enforce_clipboard_gate(self).await;
         let mut last_status_refresh: Option<Instant> = None;
         loop {
             if self
@@ -13113,6 +13114,87 @@ mod runtime_event_tests {
             !runtime.clipboard.gate_receiver().borrow().open,
             "clipboard gate state must remain closed after unconfirmed wake"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_file_gate_bypasses_clipboard_mode_but_honors_session_safety() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        assert_eq!(runtime.clipboard.mode, limina_proto::ClipboardMode::Off);
+        assert!(!runtime.clipboard.enabled);
+        runtime
+            .clipboard
+            .close_for_gate(limina_proto::ClipboardRevokeReason::Disabled)
+            .await;
+        crate::clipboard_runtime::enforce_clipboard_gate(runtime).await;
+        assert!(runtime.clipboard.direct.gate_receiver().borrow().open);
+        assert!(!runtime.clipboard.gate_receiver().borrow().open);
+
+        runtime.session_state.session.platform_session = PlatformSession::Blocked;
+        crate::clipboard_runtime::enforce_clipboard_gate(runtime).await;
+        assert!(!runtime.clipboard.direct.gate_receiver().borrow().open);
+
+        runtime.session_state.session.platform_session = PlatformSession::Allowed;
+        runtime
+            .session_state
+            .session
+            .enter_sleep(NetworkPresence::Active, false);
+        crate::clipboard_runtime::enforce_clipboard_gate(runtime).await;
+        assert!(!runtime.clipboard.direct.gate_receiver().borrow().open);
+        let _ = runtime.session_state.session.leave_sleep();
+        runtime.session_state.session.forget_sleep();
+
+        crate::clipboard_runtime::enforce_clipboard_gate(runtime).await;
+        assert!(runtime.clipboard.direct.gate_receiver().borrow().open);
+        runtime.session_state.session.logind_lockdown = true;
+        crate::clipboard_runtime::enforce_clipboard_gate(runtime).await;
+        assert!(!runtime.clipboard.direct.gate_receiver().borrow().open);
+
+        runtime.session_state.session.logind_lockdown = false;
+        runtime.network.network_presence = NetworkPresence::Away;
+        crate::clipboard_runtime::enforce_clipboard_gate(runtime).await;
+        assert!(!runtime.clipboard.direct.gate_receiver().borrow().open);
+
+        runtime.network.network_presence = NetworkPresence::Active;
+        crate::clipboard_runtime::enforce_clipboard_gate(runtime).await;
+        assert!(runtime.clipboard.direct.gate_receiver().borrow().open);
+        assert!(!runtime.clipboard.gate_receiver().borrow().open);
+    }
+
+    #[tokio::test]
+    async fn direct_file_subscribe_rejects_peer_without_negotiated_capabilities() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let peer = PeerId([0x77; 16]);
+        manual_ready(runtime, peer);
+        let (events, _events_rx) = mpsc::channel(4);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        crate::direct_send::on_subscribe(
+            runtime,
+            hex(&peer.0),
+            [0x11; 16],
+            limina_proto::FileOfferSummary {
+                entries: 1,
+                total_bytes: 5,
+                skipped_symlinks: 0,
+                preview_names: Vec::new(),
+            },
+            events,
+            reply_tx,
+        )
+        .await;
+        let reply = reply_rx.await.expect("subscribe reply");
+        assert!(!reply.ok);
+        assert!(
+            reply
+                .message
+                .contains("does not support direct file sending"),
+            "{}",
+            reply.message
+        );
+        assert!(runtime.clipboard.direct.pending_views().is_empty());
+        assert!(runtime.network.connected.contains(&peer));
     }
 
     #[tokio::test]

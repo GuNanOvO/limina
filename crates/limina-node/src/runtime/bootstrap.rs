@@ -579,6 +579,7 @@ pub(super) async fn run_inner(
         ControlDeps {
             clipboard_gate: clipboard_gate_rx.clone(),
             clipboard_events: clipboard_events.clone(),
+            direct: clipboard.direct.clone(),
             bulk: bulk.clone(),
             shutdown: shutdown_flag.clone(),
         },

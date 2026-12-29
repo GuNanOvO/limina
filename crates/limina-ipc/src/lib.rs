@@ -4,8 +4,8 @@
 
 use limina_proto::{
     ActionHotkeyBinding, CLIPBOARD_AUTO_FILE_MIB_DEFAULT, CLIPBOARD_MAX_FILE_MIB_DEFAULT,
-    ClipboardAnnounce, ClipboardMode, ClipboardRevoke, LastPeerError, LayoutAnnounce,
-    OutputAnnounce, PeerId, SeamKey, Side, TopologyAnnounce,
+    ClipboardAnnounce, ClipboardMode, ClipboardRevoke, FileOfferSummary, LastPeerError,
+    LayoutAnnounce, OutputAnnounce, PeerId, SeamKey, Side, TopologyAnnounce,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Version of the daemon/client control protocol. Clients send
 /// [`Command::Hello`] before any operational command on every new connection.
-pub const IPC_PROTOCOL_VERSION: u16 = 8;
+pub const IPC_PROTOCOL_VERSION: u16 = 9;
 
 /// Human-readable message returned when an upgraded or stale client speaks a
 /// different control protocol version.
@@ -160,6 +160,22 @@ pub struct ClipboardPendingOfferView {
     pub names: Vec<String>,
 }
 
+/// A pending explicit file/folder offer awaiting local acceptance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDirectOffer {
+    pub offer_id: [u8; 16],
+    pub peer_id: PeerId,
+    pub peer_name: String,
+    #[serde(default)]
+    pub entries: u32,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub skipped_symlinks: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+}
+
 /// A clipboard event streamed to a subscribed clipboard worker connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -185,6 +201,40 @@ pub enum ClipboardEvent {
     /// The daemon cancelled one active clipboard transfer.
     TransferCancelled { transfer_id: [u8; 16] },
     /// Graceful stop notification for clipboard workers.
+    Shutdown,
+}
+
+/// Events streamed to an explicit direct-file sender subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DirectFileEvent {
+    Decision {
+        offer_id: [u8; 16],
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    ServeStream {
+        transfer_id: [u8; 16],
+        offer_id: [u8; 16],
+        lane: u8,
+        meta_cbor: Vec<u8>,
+        #[serde(default)]
+        lz4_allowed: bool,
+    },
+    TransferCancelled {
+        transfer_id: [u8; 16],
+    },
+    Shutdown,
+}
+
+/// Events streamed to a local receiver subscription for explicit file offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DirectFileReceiveEvent {
+    Offer { offer: PendingDirectOffer },
+    Revoke { offer_id: [u8; 16] },
+    DownloadGranted { offer: PendingDirectOffer },
     Shutdown,
 }
 
@@ -390,6 +440,23 @@ pub enum Command {
     /// Local clipboard worker reports active transfer progress.
     ClipboardTransferProgress {
         progress: Option<ClipboardTransferView>,
+    },
+    /// Register a sender subscription for an explicit direct file/folder
+    /// offer. The connection becomes a sender event stream after the ack.
+    DirectFileOfferSubscribe {
+        target_peer: String,
+        offer_id: [u8; 16],
+        file_summary: FileOfferSummary,
+    },
+    /// Stream explicit direct-file offers and download grants to a local
+    /// receiver worker independently of clipboard mode.
+    DirectFileReceiveSubscribe,
+    /// Accept or decline a pending explicit direct-file offer.
+    RespondDirectFileOffer {
+        offer_id: [u8; 16],
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Upgrade this control connection into a self-delimited binary stream
     /// after the daemon acknowledges the command.
@@ -899,6 +966,9 @@ pub struct Status {
     /// Active clipboard transfer progress, when one is running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clipboard_transfer: Option<ClipboardTransferView>,
+    /// Pending explicit file/folder offers awaiting local acceptance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_direct_offers: Vec<PendingDirectOffer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_revision: Option<u64>,
     /// Whether this daemon permits remote unlock.
@@ -1094,6 +1164,7 @@ impl Default for Status {
             clipboard_hard_disabled: false,
             clipboard_pending_offer: None,
             clipboard_transfer: None,
+            pending_direct_offers: Vec::new(),
             layout_revision: None,
             remote_unlock: false,
             allow_admin_windows: false,
@@ -1569,6 +1640,7 @@ mod tests {
                 clipboard_hard_disabled: false,
                 clipboard_pending_offer: None,
                 clipboard_transfer: None,
+                pending_direct_offers: Vec::new(),
                 calibration_session: None,
                 calibration_error: None,
                 layout_revision: Some(3),
@@ -2250,7 +2322,7 @@ mod tests {
 
     #[test]
     fn ipc_v8_bulk_events_and_commands_round_trip() {
-        assert_eq!(IPC_PROTOCOL_VERSION, 8);
+        assert_eq!(IPC_PROTOCOL_VERSION, 9);
         let peer = PeerId([3; 16]);
         let request = ClipboardEvent::BulkServeRequest {
             transfer_id: [1; 16],
@@ -2318,6 +2390,154 @@ mod tests {
             )
             .expect("decode cancel"),
             cancel
+        );
+    }
+
+    #[test]
+    fn ipc_v9_direct_file_events_commands_and_status_round_trip() {
+        let peer = PeerId([3; 16]);
+        let offer = PendingDirectOffer {
+            offer_id: [1; 16],
+            peer_id: peer,
+            peer_name: "desk".to_owned(),
+            entries: 2,
+            total_bytes: 4096,
+            skipped_symlinks: 1,
+            names: vec!["first.bin".to_owned()],
+        };
+        let offer_json = serde_json::to_value(&offer).expect("encode pending direct offer");
+        assert_eq!(
+            offer_json["offer_id"],
+            serde_json::to_value([1u8; 16]).expect("offer id JSON")
+        );
+        assert_eq!(
+            offer_json["peer_id"],
+            serde_json::to_value([3u8; 16]).expect("peer id JSON")
+        );
+        assert_eq!(offer_json["names"], serde_json::json!(["first.bin"]));
+        assert_eq!(
+            serde_json::from_value::<PendingDirectOffer>(offer_json.clone())
+                .expect("decode pending offer"),
+            offer
+        );
+
+        let sender_event = DirectFileEvent::ServeStream {
+            transfer_id: [4; 16],
+            offer_id: [1; 16],
+            lane: 4,
+            meta_cbor: vec![0xaa],
+            lz4_allowed: true,
+        };
+        let sender_json = serde_json::to_value(&sender_event).expect("encode serve event");
+        assert_eq!(sender_json["event"], "serve_stream");
+        assert_eq!(
+            serde_json::from_value::<DirectFileEvent>(sender_json.clone())
+                .expect("decode serve event"),
+            sender_event
+        );
+        let decision = DirectFileEvent::Decision {
+            offer_id: [1; 16],
+            accepted: false,
+            reason: Some("declined".to_owned()),
+        };
+        let decision_json = serde_json::to_value(&decision).expect("encode decision event");
+        assert_eq!(decision_json["event"], "decision");
+        assert_eq!(
+            serde_json::from_value::<DirectFileEvent>(decision_json).expect("decode decision"),
+            decision
+        );
+        assert_eq!(
+            serde_json::to_value(DirectFileEvent::Shutdown).expect("shutdown"),
+            serde_json::json!({"event": "shutdown"})
+        );
+
+        let receive_events = [
+            DirectFileReceiveEvent::Offer {
+                offer: offer.clone(),
+            },
+            DirectFileReceiveEvent::Revoke { offer_id: [1; 16] },
+            DirectFileReceiveEvent::DownloadGranted {
+                offer: offer.clone(),
+            },
+            DirectFileReceiveEvent::Shutdown,
+        ];
+        let expected_events = ["offer", "revoke", "download_granted", "shutdown"];
+        for (event, expected) in receive_events.into_iter().zip(expected_events) {
+            let value = serde_json::to_value(&event).expect("encode receive event");
+            assert_eq!(value["event"], expected);
+            assert_eq!(
+                serde_json::from_value::<DirectFileReceiveEvent>(value)
+                    .expect("decode receive event"),
+                event
+            );
+        }
+
+        let subscribe = Command::DirectFileOfferSubscribe {
+            target_peer: "03030303030303030303030303030303".to_owned(),
+            offer_id: [1; 16],
+            file_summary: FileOfferSummary {
+                entries: 2,
+                total_bytes: 4096,
+                skipped_symlinks: 1,
+                preview_names: vec!["first.bin".to_owned()],
+            },
+        };
+        let value = serde_json::to_value(&subscribe).expect("encode subscribe command");
+        assert_eq!(value["cmd"], "direct_file_offer_subscribe");
+        assert_eq!(
+            value["file_summary"],
+            serde_json::json!({
+                "entries": 2,
+                "total_bytes": 4096,
+                "skipped_symlinks": 1,
+                "preview_names": ["first.bin"]
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<Command>(value).expect("decode subscribe command"),
+            subscribe
+        );
+        for (command, cmd) in [
+            (
+                Command::DirectFileReceiveSubscribe,
+                "direct_file_receive_subscribe",
+            ),
+            (
+                Command::RespondDirectFileOffer {
+                    offer_id: [1; 16],
+                    accepted: true,
+                    reason: None,
+                },
+                "respond_direct_file_offer",
+            ),
+        ] {
+            let value = serde_json::to_value(&command).expect("encode direct command");
+            assert_eq!(value["cmd"], cmd);
+            assert_eq!(
+                serde_json::from_value::<Command>(value).expect("decode direct command"),
+                command
+            );
+        }
+
+        let status = Status {
+            pending_direct_offers: vec![offer.clone()],
+            ..Status::default()
+        };
+        let value = serde_json::to_value(&status).expect("encode direct status");
+        assert_eq!(value["pending_direct_offers"][0], offer_json);
+        assert_eq!(
+            serde_json::from_value::<Status>(value)
+                .expect("decode direct status")
+                .pending_direct_offers,
+            vec![offer]
+        );
+        let empty_value = serde_json::to_value(Status::default()).expect("encode empty status");
+        assert!(empty_value.get("pending_direct_offers").is_none());
+        assert!(
+            serde_json::from_value::<Status>(empty_value)
+                .expect("decode legacy status")
+                .pending_direct_offers
+                .is_empty()
         );
     }
 }

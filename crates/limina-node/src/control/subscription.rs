@@ -53,6 +53,76 @@ pub(super) async fn status_subscription(
     }
 }
 
+pub(super) async fn direct_file_subscription(
+    mut connection: ControlConnection,
+    reply: Reply,
+    mut events: mpsc::Receiver<DirectFileEvent>,
+    _guard: crate::direct_send::SenderSubscriptionGuard,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<()> {
+    connection.write_json_line(&reply).await?;
+    let (mut reader, mut write) = connection.into_split();
+    let mut discard = String::new();
+    let mut shutdown_tick = tokio::time::interval(Duration::from_millis(50));
+    shutdown_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            event = events.recv() => match event {
+                Some(event) => write.write_json_line(&event).await?,
+                None => return Ok(()),
+            },
+            _ = shutdown_tick.tick() => {
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = write.write_json_line(&DirectFileEvent::Shutdown).await;
+                    return Ok(());
+                }
+            }
+            line = read_discarded_line(&mut reader, &mut discard) => {
+                if line? == 0 {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn direct_file_receive_subscription(
+    mut connection: ControlConnection,
+    reply: Reply,
+    mut events: broadcast::Receiver<DirectFileReceiveEvent>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<()> {
+    connection.write_json_line(&reply).await?;
+    let (mut reader, mut write) = connection.into_split();
+    let mut discard = String::new();
+    let mut shutdown_tick = tokio::time::interval(Duration::from_millis(50));
+    shutdown_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            event = events.recv() => match event {
+                Ok(event) => write.write_json_line(&event).await?,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "direct file receive subscriber lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            },
+            _ = shutdown_tick.tick() => {
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = write.write_json_line(&DirectFileReceiveEvent::Shutdown).await;
+                    return Ok(());
+                }
+            }
+            line = read_discarded_line(&mut reader, &mut discard) => {
+                if line? == 0 {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
 pub(super) async fn clipboard_subscription(
     mut connection: ControlConnection,
     mut gate: tokio::sync::watch::Receiver<ClipboardGateState>,
@@ -138,7 +208,10 @@ pub(super) async fn clipboard_subscription(
 
 #[cfg(test)]
 mod tests {
-    use super::{clipboard_subscription, read_discarded_line};
+    use super::{
+        clipboard_subscription, direct_file_receive_subscription, direct_file_subscription,
+        read_discarded_line,
+    };
     use crate::bulk::ClipboardGateState;
     use limina_proto::PeerId;
     use std::sync::Arc;
@@ -256,6 +329,177 @@ mod tests {
             .expect("shutdown line");
         let event: ClipboardEvent = serde_json::from_str(line.trim()).expect("event json");
         assert_eq!(event, ClipboardEvent::Shutdown);
+        task.await
+            .expect("subscription task")
+            .expect("subscription result");
+    }
+
+    async fn connected_control() -> (
+        tempfile::TempDir,
+        limina_ipc::ControlClient,
+        limina_ipc::ControlConnection,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = crate::control::test_control_path(dir.path());
+        let mut listener = crate::control::bind_test_control(&socket)
+            .await
+            .expect("bind control");
+        let client = crate::control::connect_test_control(&socket)
+            .await
+            .expect("connect control");
+        let connection = listener.accept().await.expect("accept control");
+        (dir, client, connection)
+    }
+
+    #[tokio::test]
+    async fn direct_file_subscription_streams_decision_and_cleans_up_on_eof() {
+        use limina_ipc::DirectFileEvent;
+        use limina_proto::FileOfferSummary;
+
+        let (_dir, mut client, connection) = connected_control().await;
+        let local = PeerId([0x11; 16]);
+        let peer = PeerId([0x22; 16]);
+        let offer_id = [0x33; 16];
+        let status = Arc::new(crate::status_feed::StatusFeed::new(
+            limina_ipc::Status::default(),
+        ));
+        let bulk = Arc::new(crate::bulk::BulkCoordinator::new(None));
+        let direct = crate::direct_send::DirectSendCoordinator::new(local, None, status, bulk);
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(4);
+        direct
+            .start_sender(
+                peer,
+                offer_id,
+                FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 5,
+                    skipped_symlinks: 0,
+                    preview_names: Vec::new(),
+                },
+                events_tx,
+            )
+            .await
+            .expect("start sender");
+        let guard = direct.sender_guard(offer_id);
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = tokio::spawn(direct_file_subscription(
+            connection,
+            limina_ipc::Reply::ok("direct file offer subscribed", None),
+            events_rx,
+            guard,
+            shutdown,
+        ));
+        let mut ack = String::new();
+        assert!(client.read_line(&mut ack).await.expect("read ack") > 0);
+        let ack: limina_ipc::Reply = serde_json::from_str(ack.trim()).expect("ack json");
+        assert!(ack.ok);
+        direct
+            .handle_decision(
+                peer,
+                limina_proto::DirectFileDecision {
+                    offer_id,
+                    accepted: true,
+                    reason: None,
+                },
+            )
+            .await;
+        let mut line = String::new();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), client.read_line(&mut line))
+                .await
+                .expect("decision line timeout")
+                .expect("decision line")
+                > 0
+        );
+        let event: DirectFileEvent = serde_json::from_str(line.trim()).expect("decision json");
+        assert!(matches!(
+            event,
+            DirectFileEvent::Decision {
+                offer_id: got,
+                accepted: true,
+                ..
+            } if got == offer_id
+        ));
+        assert!(direct.is_outgoing_target(peer, offer_id));
+        drop(client);
+        task.await
+            .expect("subscription task")
+            .expect("subscription result");
+        assert!(
+            !direct.is_outgoing_target(peer, offer_id),
+            "EOF must drop the sender guard and unregister the offer"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_file_receive_subscription_streams_offer_and_revoke() {
+        use limina_ipc::DirectFileReceiveEvent;
+        use limina_proto::{DirectFileOffer, FileOfferSummary};
+
+        let (_dir, mut client, connection) = connected_control().await;
+        let local = PeerId([0x11; 16]);
+        let peer = PeerId([0x22; 16]);
+        let offer_id = [0x44; 16];
+        let status = Arc::new(crate::status_feed::StatusFeed::new(
+            limina_ipc::Status::default(),
+        ));
+        let bulk = Arc::new(crate::bulk::BulkCoordinator::new(None));
+        let direct = crate::direct_send::DirectSendCoordinator::new(local, None, status, bulk);
+        let events = direct.subscribe_receive();
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = tokio::spawn(direct_file_receive_subscription(
+            connection,
+            limina_ipc::Reply::ok("direct file receive subscribed", None),
+            events,
+            shutdown,
+        ));
+        let mut ack = String::new();
+        assert!(client.read_line(&mut ack).await.expect("read ack") > 0);
+        let ack: limina_ipc::Reply = serde_json::from_str(ack.trim()).expect("ack json");
+        assert!(ack.ok);
+        direct
+            .handle_offer(
+                peer,
+                DirectFileOffer {
+                    offer_id,
+                    origin: peer,
+                    file_summary: FileOfferSummary {
+                        entries: 1,
+                        total_bytes: 7,
+                        skipped_symlinks: 0,
+                        preview_names: vec!["a.bin".to_owned()],
+                    },
+                },
+                "desk".to_owned(),
+                true,
+                false,
+            )
+            .await;
+        let mut line = String::new();
+        assert!(client.read_line(&mut line).await.expect("offer line") > 0);
+        let event: DirectFileReceiveEvent = serde_json::from_str(line.trim()).expect("offer json");
+        assert!(matches!(
+            event,
+            DirectFileReceiveEvent::Offer { offer } if offer.offer_id == offer_id
+        ));
+        direct
+            .respond_offer(offer_id, false, Some("declined".to_owned()), true)
+            .await
+            .expect("decline direct offer");
+        line.clear();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), client.read_line(&mut line))
+                .await
+                .expect("revoke line timeout")
+                .expect("revoke line")
+                > 0
+        );
+        let event: DirectFileReceiveEvent = serde_json::from_str(line.trim()).expect("revoke json");
+        assert!(matches!(
+            event,
+            DirectFileReceiveEvent::Revoke { offer_id: got } if got == offer_id
+        ));
+        drop(client);
         task.await
             .expect("subscription task")
             .expect("subscription result");

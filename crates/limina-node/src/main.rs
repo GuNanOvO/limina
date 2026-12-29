@@ -18,6 +18,7 @@ mod clipboard;
 mod clipboard_runtime;
 mod consts;
 mod control;
+mod direct_send;
 mod edge_position;
 mod events;
 mod game_mode;

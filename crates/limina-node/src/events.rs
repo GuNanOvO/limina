@@ -1,12 +1,14 @@
 //! Events forwarded into the runtime event loop from control, pairing, mesh,
 //! and the helper bridge.
 
-use limina_ipc::{ClipboardPendingOfferView, ClipboardTransferView, Reply, SettingsPatch};
-use limina_proto::{
-    ClipboardAnnounce, ClipboardRevoke, InputEvent, OutputAnnounce, PeerId, SeamKey, Side,
-    TopologyAnnounce,
+use limina_ipc::{
+    ClipboardPendingOfferView, ClipboardTransferView, DirectFileEvent, Reply, SettingsPatch,
 };
-use tokio::sync::oneshot;
+use limina_proto::{
+    ClipboardAnnounce, ClipboardRevoke, FileOfferSummary, InputEvent, OutputAnnounce, PeerId,
+    SeamKey, Side, TopologyAnnounce,
+};
+use tokio::sync::{mpsc, oneshot};
 
 use limina_node::session::LogindState;
 
@@ -285,6 +287,19 @@ pub(crate) enum Event {
     },
     ClipboardTransferProgress {
         progress: Option<ClipboardTransferView>,
+        reply: oneshot::Sender<Reply>,
+    },
+    DirectFileOfferSubscribe {
+        target_peer: String,
+        offer_id: [u8; 16],
+        file_summary: FileOfferSummary,
+        events: mpsc::Sender<DirectFileEvent>,
+        reply: oneshot::Sender<Reply>,
+    },
+    RespondDirectFileOffer {
+        offer_id: [u8; 16],
+        accepted: bool,
+        reason: Option<String>,
         reply: oneshot::Sender<Reply>,
     },
 }

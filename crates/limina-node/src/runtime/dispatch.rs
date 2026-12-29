@@ -43,6 +43,8 @@ fn control_event_enforces_clipboard_gate(event: &Event) -> bool {
             | Event::Away { .. }
             | Event::ResumeNetwork { .. }
             | Event::Capture { enabled: false, .. }
+            | Event::DirectFileOfferSubscribe { .. }
+            | Event::RespondDirectFileOffer { .. }
     )
 }
 
@@ -491,6 +493,29 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         Event::ClipboardTransferProgress { progress, reply } => {
             clip::on_transfer_progress(runtime, progress, reply)
         }
+        Event::DirectFileOfferSubscribe {
+            target_peer,
+            offer_id,
+            file_summary,
+            events,
+            reply,
+        } => {
+            crate::direct_send::on_subscribe(
+                runtime,
+                target_peer,
+                offer_id,
+                file_summary,
+                events,
+                reply,
+            )
+            .await
+        }
+        Event::RespondDirectFileOffer {
+            offer_id,
+            accepted,
+            reason,
+            reply,
+        } => crate::direct_send::on_respond(runtime, offer_id, accepted, reason, reply).await,
         Event::TakeFocus { reply } => runtime.on_take_focus(reply).await,
         Event::Operate { target, reply } => runtime.on_operate(target, reply).await,
         Event::ReleaseTarget { reply } => runtime.on_release_target(reply).await,

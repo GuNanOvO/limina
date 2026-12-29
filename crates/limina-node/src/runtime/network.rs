@@ -1113,7 +1113,7 @@ impl Runtime {
             suppress::clear(self);
         }
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh disconnected");
-        self.clipboard.on_peer_disconnected(peer).await;
+        crate::clipboard_runtime::on_peer_disconnected(self, peer).await;
         if self
             .pending_lease
             .as_ref()
@@ -1538,39 +1538,10 @@ impl Runtime {
                 stream,
                 generation: _,
             } => {
-                let active = self
-                    .network
-                    .network_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .active()
-                    .map(ToOwned::to_owned);
-                if active.as_deref() != Some(network.as_str())
-                    || !self.network.connected.contains(&peer)
-                {
-                    tokio::spawn(async move {
-                        stream.abort(limina_mesh::CLOSE_GATE_CLOSED).await;
-                    });
-                    return;
-                }
-                let clipboard_enabled = self.clipboard.enabled;
-                let gate = self.clipboard.gate_receiver();
-                let bulk = self.clipboard.bulk.clone();
-                tokio::spawn(async move {
-                    crate::bulk::handle_incoming(
-                        crate::bulk::IncomingBulk {
-                            peer_id: peer,
-                            lane,
-                            offer_id,
-                            meta,
-                            stream,
-                        },
-                        clipboard_enabled,
-                        gate,
-                        &bulk,
-                    )
-                    .await;
-                });
+                crate::clipboard_runtime::on_incoming_bulk(
+                    self, peer, network, lane, offer_id, meta, stream,
+                )
+                .await;
             }
             MeshEvent::Rtt {
                 peer,
@@ -3606,13 +3577,17 @@ impl Runtime {
             MeshMessage::ClipboardRevoke { revoke } => {
                 crate::clipboard_runtime::on_mesh_revoke(self, peer, revoke).await;
             }
+            MeshMessage::DirectFileOffer { offer } => {
+                crate::direct_send::on_offer(self, peer, offer).await;
+            }
+            MeshMessage::DirectFileDecision { decision } => {
+                crate::direct_send::on_decision(self, peer, decision).await;
+            }
             MeshMessage::LocateCursor => super::visual::locate_cursor(self).await,
             MeshMessage::Ping { .. }
             | MeshMessage::Pong { .. }
             | MeshMessage::Hello { .. }
-            | MeshMessage::Reject { .. }
-            | MeshMessage::DirectFileOffer { .. }
-            | MeshMessage::DirectFileDecision { .. } => {}
+            | MeshMessage::Reject { .. } => {}
         }
         crate::clipboard_runtime::enforce_clipboard_gate(self).await;
     }
