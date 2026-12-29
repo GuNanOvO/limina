@@ -14,6 +14,7 @@
 )]
 
 use std::collections::HashMap;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,6 +28,9 @@ use limina_proto::{
     GNOME_COPIED_FILES_MIME, IMAGE_PNG_MIME, TEXT_HTML_MIME, TEXT_PLAIN_MIME, URI_LIST_MIME,
     is_sensitive_clipboard_mime,
 };
+use smithay_client_toolkit::reexports::calloop;
+use smithay_client_toolkit::reexports::calloop::generic::Generic;
+use smithay_client_toolkit::reexports::calloop::{Interest, Mode, PostAction};
 use tokio::sync::mpsc;
 use x11rb::CURRENT_TIME;
 use x11rb::NONE;
@@ -43,12 +47,13 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use zeroize::Zeroizing;
 
+use super::wayland::CommandSource;
 use super::{BackendCommand, BackendInput, LocalCapture, RemotePayload, origin_bytes};
 
 type XResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 type X11Result<T> = Result<T, String>;
 
-const DEBOUNCE: Duration = Duration::from_millis(80);
+const DEBOUNCE: Duration = Duration::from_millis(35);
 const TARGET_TIMEOUT: Duration = Duration::from_millis(2000);
 const INCR_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_TARGETS: usize = 512;
@@ -231,8 +236,7 @@ struct X11State {
     atoms: Atoms,
     max_request_bytes: u32,
     input_tx: mpsc::Sender<BackendInput>,
-    capture_tx: std::sync::mpsc::Sender<CaptureResult>,
-    capture_rx: std::sync::mpsc::Receiver<CaptureResult>,
+    capture_tx: calloop::channel::Sender<CaptureResult>,
     server_time: u32,
     generation: u64,
     pending_local: Option<PendingLocal>,
@@ -240,6 +244,8 @@ struct X11State {
     published: Option<Published>,
     outbound: HashMap<(Window, Atom), OutboundIncr>,
     enabled: bool,
+    fatal_error: Option<String>,
+    stopped: bool,
 }
 
 pub(super) fn run(
@@ -287,7 +293,25 @@ pub(super) fn run(
     let max_request_bytes = u32::from(connection.setup().maximum_request_length)
         .saturating_mul(4)
         .max(4096);
-    let (capture_tx, capture_rx) = std::sync::mpsc::channel();
+    let x11_fd = connection
+        .stream()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|err| format!("X11 connection fd clone failed: {err}"))?;
+    let mut event_loop: calloop::EventLoop<X11State> =
+        calloop::EventLoop::try_new().map_err(|err| format!("event loop failed: {err}"))?;
+    let loop_handle = event_loop.handle();
+    loop_handle
+        .insert_source(
+            Generic::new(x11_fd, Interest::READ, Mode::Level),
+            |_, _, state| {
+                state.drain_x11_events();
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|err| format!("X11 event source failed: {err}"))?;
+    let (capture_tx, capture_channel) = calloop::channel::channel();
+    let command_source = CommandSource::new(command_rx)?;
     let mut state = X11State {
         connection,
         window,
@@ -295,7 +319,6 @@ pub(super) fn run(
         max_request_bytes,
         input_tx,
         capture_tx,
-        capture_rx,
         server_time: 1,
         generation: 0,
         pending_local: None,
@@ -303,46 +326,109 @@ pub(super) fn run(
         published: None,
         outbound: HashMap::new(),
         enabled: false,
+        fatal_error: None,
+        stopped: false,
     };
+    loop_handle
+        .insert_source(capture_channel, |event, &mut (), state| {
+            if let calloop::channel::Event::Msg(result) = event {
+                state.on_capture_result(result);
+            }
+        })
+        .map_err(|err| format!("X11 capture channel failed: {err}"))?;
+    loop_handle
+        .insert_source(command_source, |command, &mut (), state| {
+            state.on_command(command);
+        })
+        .map_err(|err| format!("X11 command channel failed: {err}"))?;
     eprintln!("limina-bridge: clipboard via X11 selection");
     loop {
-        while let Ok(command) = command_rx.try_recv() {
-            match command {
-                BackendCommand::Publish(payload) => {
-                    if state.enabled {
-                        state.publish(payload)?;
-                    }
-                }
-                BackendCommand::SetEnabled(enabled) => {
-                    state.enabled = enabled;
-                    if !enabled {
-                        state.generation = state.generation.saturating_add(1);
-                        state.pending_local = None;
-                    }
-                }
-            }
+        state.drain_x11_events();
+        if state.stopped {
+            return Ok(());
         }
-        loop {
-            match state.connection.poll_for_event() {
-                Ok(Some(event)) => state.on_event(event),
-                Ok(None) => break,
-                Err(err) => {
-                    eprintln!("limina-bridge: X11 clipboard event error: {err}");
-                    return Ok(());
-                }
-            }
-        }
-        state.poll_captures();
         state.tick(Instant::now());
         if let Err(err) = state.connection.flush() {
             eprintln!("limina-bridge: X11 clipboard flush failed: {err}");
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(8));
+        if let Some(err) = state.fatal_error.take() {
+            return Err(err);
+        }
+        let now = Instant::now();
+        let timeout = state
+            .next_deadline(now)
+            .map(|deadline| deadline.saturating_duration_since(now));
+        if let Err(err) = event_loop.dispatch(timeout, &mut state) {
+            return Err(format!("X11 event loop failed: {err}"));
+        }
+        if let Some(err) = state.fatal_error.take() {
+            return Err(err);
+        }
+        if state.stopped {
+            return Ok(());
+        }
     }
 }
 
 impl X11State {
+    fn drain_x11_events(&mut self) {
+        loop {
+            match self.connection.poll_for_event() {
+                Ok(Some(event)) => self.on_event(event),
+                Ok(None) => break,
+                Err(err) => {
+                    eprintln!("limina-bridge: X11 clipboard event error: {err}");
+                    self.stopped = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn on_command(&mut self, command: BackendCommand) {
+        match command {
+            BackendCommand::Publish(payload) => {
+                if self.enabled
+                    && let Err(err) = self.publish(payload)
+                {
+                    self.fatal_error = Some(err);
+                }
+            }
+            BackendCommand::SetEnabled(enabled) => {
+                self.enabled = enabled;
+                if !enabled {
+                    self.generation = self.generation.saturating_add(1);
+                    self.pending_local = None;
+                }
+            }
+        }
+    }
+
+    fn on_capture_result(&mut self, result: CaptureResult) {
+        self.capture_in_flight = false;
+        if result.generation == self.generation {
+            let _ = self.input_tx.blocking_send(result.outcome);
+        }
+    }
+
+    fn next_deadline(&self, _now: Instant) -> Option<Instant> {
+        let pending_local = if self.capture_in_flight {
+            None
+        } else {
+            self.pending_local.as_ref().map(|pending| pending.deadline)
+        };
+        let outbound = self
+            .outbound
+            .values()
+            .map(|session| session.last_activity + OUTBOUND_INCR_IDLE)
+            .min();
+        match (pending_local, outbound) {
+            (Some(pending), Some(outbound)) => Some(pending.min(outbound)),
+            (pending, outbound) => pending.or(outbound),
+        }
+    }
+
     fn tick(&mut self, now: Instant) {
         if !self.capture_in_flight
             && self
@@ -374,21 +460,12 @@ impl X11State {
             .outbound
             .iter()
             .filter(|(_, session)| {
-                now.saturating_duration_since(session.last_activity) > OUTBOUND_INCR_IDLE
+                now.saturating_duration_since(session.last_activity) >= OUTBOUND_INCR_IDLE
             })
             .map(|(key, _)| *key)
             .collect();
         for key in expired {
             self.outbound.remove(&key);
-        }
-    }
-
-    fn poll_captures(&mut self) {
-        while let Ok(result) = self.capture_rx.try_recv() {
-            self.capture_in_flight = false;
-            if result.generation == self.generation {
-                let _ = self.input_tx.blocking_send(result.outcome);
-            }
         }
     }
 

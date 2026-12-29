@@ -23,6 +23,22 @@ use zbus::zvariant::Value;
 
 const PROGRESS_INTERVAL_MS: u64 = 250;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ProgressUpdate {
+    percent: u8,
+    bytes_per_second: Option<u64>,
+}
+
+fn progress_body(base: &str, percent: u8, bytes_per_second: Option<u64>) -> String {
+    match bytes_per_second.filter(|rate| *rate > 0) {
+        Some(rate) => format!(
+            "{base} {percent}% · {}/s",
+            limina_clipboard::pending::format_size(rate)
+        ),
+        None => format!("{base} {percent}%"),
+    }
+}
+
 pub(crate) fn card_marker_path() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
@@ -59,7 +75,7 @@ pub(crate) fn card_active() -> bool {
 }
 
 pub(crate) struct ProgressNotice {
-    updates: mpsc::Sender<u8>,
+    updates: mpsc::Sender<ProgressUpdate>,
     cancel: Option<oneshot::Sender<()>>,
     _task: JoinHandle<()>,
 }
@@ -69,8 +85,11 @@ pub(crate) struct OfferNotice {
 }
 
 impl ProgressNotice {
-    pub(crate) fn update(&self, percent: u8) {
-        let _ = self.updates.try_send(percent);
+    pub(crate) fn update(&self, percent: u8, bytes_per_second: Option<u64>) {
+        let _ = self.updates.try_send(ProgressUpdate {
+            percent,
+            bytes_per_second,
+        });
     }
 }
 
@@ -253,10 +272,6 @@ pub(crate) fn notify_error(title: String, body: String) {
     notify_with_icon(title, body, "dialog-warning", true);
 }
 
-pub(crate) fn notify_notice(title: String, body: String) {
-    notify_with_icon(title, body, "dialog-warning", true);
-}
-
 fn notify_with_icon(title: String, body: String, icon: &'static str, gate: bool) {
     if gate && card_active() {
         return;
@@ -308,7 +323,7 @@ where
             _task: tokio::spawn(async {}),
         };
     }
-    let (update_tx, mut update_rx) = mpsc::channel::<u8>(4);
+    let (update_tx, mut update_rx) = mpsc::channel::<ProgressUpdate>(4);
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let connection = match zbus::Connection::session().await {
@@ -348,9 +363,10 @@ where
         };
         let actions_list = vec!["cancel".to_owned(), "Cancel".to_owned()];
         let mut percentage = 0u8;
-        let send = |replaces_id: u32, percent: u8| {
+        let mut bytes_per_second: Option<u64> = None;
+        let send = |replaces_id: u32, percent: u8, bytes_per_second: Option<u64>| {
             let title = title.clone();
-            let body = format!("{body} {percent}%");
+            let body = progress_body(&body, percent, bytes_per_second);
             let actions_list = actions_list.clone();
             let hints = progress_hints(percent);
             let proxy = &proxy;
@@ -374,7 +390,7 @@ where
         };
         let reply = tokio::select! {
             _ = &mut cancel_rx => return,
-            reply = send(0, percentage) => reply,
+            reply = send(0, percentage, bytes_per_second) => reply,
         };
         let reply = match reply {
             Ok(reply) => reply,
@@ -422,9 +438,10 @@ where
                 }
                 _ = &mut cancel_rx => break,
                 update = update_rx.recv() => {
-                    let Some(percent) = update else { break; };
-                    let percent = percent.min(100);
-                    if percent == percentage {
+                    let Some(update) = update else { break; };
+                    let percent = update.percent.min(100);
+                    let rate = update.bytes_per_second.filter(|rate| *rate > 0);
+                    if percent == percentage && rate == bytes_per_second {
                         continue;
                     }
                     let now = tokio::time::Instant::now();
@@ -436,9 +453,10 @@ where
                     }
                     last_update = now;
                     percentage = percent;
+                    bytes_per_second = rate;
                     let reply = tokio::select! {
                         _ = &mut cancel_rx => break,
-                        reply = send(id, percentage) => reply,
+                        reply = send(id, percentage, bytes_per_second) => reply,
                     };
                     match reply {
                         Ok(reply) => match reply.body().deserialize::<u32>() {
