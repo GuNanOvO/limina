@@ -58,6 +58,22 @@ pub(crate) struct CanvasEpoch<'a> {
     pub(crate) reset_target: Option<CanvasResetTarget<'a>>,
 }
 
+fn peer_output_inventory(
+    nodes: &[limina_proto::TopologyNode],
+    peer_outputs: &[limina_ipc::PeerOutputs],
+) -> Vec<(limina_proto::PeerId, Vec<limina_proto::OutputAnnounce>)> {
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let hex = crate::model::peer_hex(node.peer);
+            peer_outputs
+                .iter()
+                .find(|report| report.peer_id == hex)
+                .map(|report| (node.peer, report.outputs.clone()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) fn topology_canvas(
     ui: &mut egui::Ui,
@@ -255,14 +271,20 @@ pub(crate) fn topology_canvas_with_reset(
         &viewport,
         (active_peer, local, hovered_peer),
     );
-    let seams = paint::seam_edges(
-        topology,
-        &nodes,
-        &positions,
-        drag.as_ref(),
-        pending.as_ref(),
-        &sizes,
-    );
+    let seams = if drag.is_some() {
+        let outputs = peer_output_inventory(&nodes, peer_outputs);
+        paint::seam_edges_with_outputs(
+            topology,
+            &nodes,
+            &positions,
+            drag.as_ref(),
+            pending.as_ref(),
+            &sizes,
+            &outputs,
+        )
+    } else {
+        paint::seam_edges(topology, &nodes, &positions, None, pending.as_ref(), &sizes)
+    };
     paint::paint_seams(&painter, &seams, &positions, &shapes, &viewport);
     paint::paint_guides(&painter, rect, &viewport, outcome.guide_x, outcome.guide_y);
     if drag.is_none()

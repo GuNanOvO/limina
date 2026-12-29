@@ -602,16 +602,14 @@ async fn on_outputs_reported(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.topology().is_some_and(|topology| {
-            let online = topology
-                .nodes()
-                .iter()
-                .filter(|node| {
-                    node.presence == NodePresence::Active
-                        && (node.peer == runtime.local
-                            || runtime.network.connected.contains(&node.peer))
-                })
-                .count();
-            online > 1 && graph.edges().is_empty()
+            crate::layout_projection::project(
+                topology,
+                runtime.local,
+                graph.outputs(),
+                &runtime.network.connected,
+                &runtime.network.peer_outputs,
+            )
+            .unresolved_warning
         })
     };
     if topology_mismatch {
@@ -791,6 +789,100 @@ mod tests {
                 "unrelated event {index} must not force clipboard gate churn"
             );
         }
+    }
+
+    #[test]
+    fn outputs_report_warning_respects_hidden_outputs() {
+        use std::collections::{HashMap, HashSet};
+
+        fn outputs_topology_unresolved(
+            topology: &limina_layout::Topology,
+            local: limina_proto::PeerId,
+            graph_outputs: &[limina_proto::OutputAnnounce],
+            connected: &HashSet<limina_proto::PeerId>,
+            peer_outputs: &HashMap<limina_proto::PeerId, (u64, Vec<limina_proto::OutputAnnounce>)>,
+        ) -> bool {
+            crate::layout_projection::project(
+                topology,
+                local,
+                graph_outputs,
+                connected,
+                peer_outputs,
+            )
+            .unresolved_warning
+        }
+
+        let local = limina_proto::PeerId([1; 16]);
+        let remote = limina_proto::PeerId([2; 16]);
+        let mut topology = limina_layout::Topology::empty(local, "local");
+        topology.upsert_node(remote, "remote").expect("remote");
+        let output = |id: u16| limina_proto::OutputAnnounce {
+            id,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        };
+        let connected: HashSet<_> = [remote].into_iter().collect();
+        let mut peer_outputs = HashMap::new();
+        peer_outputs.insert(remote, (1, vec![output(0)]));
+        let graph_outputs = vec![output(0)];
+
+        topology
+            .set_hidden_outputs(local, local, &[0])
+            .expect("hide local")
+            .expect("changed");
+        topology
+            .set_hidden_outputs(local, remote, &[0])
+            .expect("hide remote")
+            .expect("changed");
+        assert!(!outputs_topology_unresolved(
+            &topology,
+            local,
+            &graph_outputs,
+            &connected,
+            &peer_outputs,
+        ));
+
+        topology
+            .set_hidden_outputs(local, local, &[])
+            .expect("show local")
+            .expect("changed");
+        assert!(!outputs_topology_unresolved(
+            &topology,
+            local,
+            &graph_outputs,
+            &connected,
+            &peer_outputs,
+        ));
+
+        topology
+            .set_hidden_outputs(local, remote, &[])
+            .expect("show remote")
+            .expect("changed");
+        assert!(outputs_topology_unresolved(
+            &topology,
+            local,
+            &graph_outputs,
+            &connected,
+            &peer_outputs,
+        ));
+
+        let mut multi_outputs = HashMap::new();
+        multi_outputs.insert(remote, (1, vec![output(0)]));
+        topology
+            .set_hidden_outputs(local, local, &[0])
+            .expect("hide multi primary")
+            .expect("changed");
+        assert!(outputs_topology_unresolved(
+            &topology,
+            local,
+            &[output(0), output(1)],
+            &connected,
+            &multi_outputs,
+        ));
     }
 
     #[test]

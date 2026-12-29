@@ -279,9 +279,7 @@ fn normalize_record_endpoints(record: &mut PeerRecord) -> Result<(), ConfigError
     }
     let candidates = std::mem::take(&mut record.candidate_addresses);
     record.candidate_addresses = sanitize_candidates(candidates, record.pinned_address.as_deref())?;
-    if record.pinned_address.is_some() || record.address.is_none() {
-        sync_preferred_address(record);
-    }
+    sync_preferred_address(record);
     if record.session_port == 0
         && let Some(address) = record.address.as_deref()
     {
@@ -719,6 +717,7 @@ impl PeerStore {
         validate_network_id(&record.network_id)?;
         validate_peer_certificate(record.peer_id, &record.cert)?;
         let mut record = record;
+        record.pinned_address = None;
         let _lock = self.lock()?;
         let disk = PeerStore::load(&self.path)?;
         self.peers = disk.peers;
@@ -772,12 +771,10 @@ impl PeerStore {
                 if merged_record.session_port == 0 {
                     merged_record.session_port = address_port(pinned).unwrap_or(0);
                 }
+            } else if let Some(top) = merged_record.candidate_addresses.first() {
+                merged_record.address = Some(top.address.clone());
             } else if merged_record.address.is_none() {
-                merged_record.address = merged_record
-                    .candidate_addresses
-                    .first()
-                    .map(|endpoint| endpoint.address.clone())
-                    .or(existing_address);
+                merged_record.address = existing_address;
             }
             *existing = merged_record;
         } else {

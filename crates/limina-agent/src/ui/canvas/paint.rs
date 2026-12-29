@@ -363,6 +363,22 @@ pub(super) fn seam_edges(
     limina_proto::Side,
     limina_proto::PeerId,
 )> {
+    seam_edges_with_outputs(topology, nodes, positions, drag, pending, sizes, &[])
+}
+
+pub(super) fn seam_edges_with_outputs(
+    topology: &limina_layout::Topology,
+    nodes: &[limina_proto::TopologyNode],
+    positions: &BTreeMap<[u8; 16], egui::Pos2>,
+    drag: Option<&CanvasDrag>,
+    pending: Option<&CanvasPending>,
+    sizes: &[(limina_proto::PeerId, i32, i32)],
+    outputs_by_peer: &[(limina_proto::PeerId, Vec<limina_proto::OutputAnnounce>)],
+) -> Vec<(
+    limina_proto::PeerId,
+    limina_proto::Side,
+    limina_proto::PeerId,
+)> {
     if let Some(drag) = drag {
         let mut preview = topology.clone();
         for node in nodes {
@@ -375,7 +391,11 @@ pub(super) fn seam_edges(
                 );
             }
         }
-        match preview.sync_edges_from_positions(limina_proto::PeerId(drag.peer), sizes) {
+        match preview.sync_edges_from_positions_with_outputs(
+            limina_proto::PeerId(drag.peer),
+            sizes,
+            outputs_by_peer,
+        ) {
             Ok(Some(announce)) => visible_edge_tuples(nodes, &announce.edges),
             Ok(None) => visible_edge_tuples(nodes, preview.edges()),
             Err(_) => Vec::new(),
@@ -829,6 +849,62 @@ mod tests {
                 (local, limina_proto::Side::Right, remote),
                 (remote, limina_proto::Side::Left, local),
             ]
+        );
+    }
+
+    #[test]
+    fn seam_edges_with_outputs_keeps_visible_output_during_drag() {
+        let local = peer(1);
+        let remote = peer(2);
+        let mut topology = topology_with(&[local, remote]);
+        topology
+            .set_position(local, local, 0, 0)
+            .expect("local position");
+        topology
+            .set_position(local, remote, 100, 0)
+            .expect("remote position");
+        topology
+            .set_hidden_outputs(local, local, &[0])
+            .expect("hide primary output");
+        let nodes = topology.nodes().to_vec();
+        let positions = BTreeMap::from([
+            (local.0, egui::pos2(0.0, 0.0)),
+            (remote.0, egui::pos2(100.0, 0.0)),
+        ]);
+        let shapes = BTreeMap::from([(local.0, shape(100, 100)), (remote.0, shape(100, 100))]);
+        let drag = CanvasDrag {
+            peer: local.0,
+            start: egui::Pos2::ZERO,
+            pointer: egui::Pos2::ZERO,
+            viewport: viewport(&positions, &shapes),
+        };
+        let sizes = [(local, 100, 100), (remote, 100, 100)];
+        let output = |id| limina_proto::OutputAnnounce {
+            id,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        };
+        let outputs = [
+            (local, vec![output(0), output(1)]),
+            (remote, vec![output(0)]),
+        ];
+        assert!(seam_edges(&topology, &nodes, &positions, Some(&drag), None, &sizes).is_empty());
+        assert_eq!(
+            seam_edges_with_outputs(
+                &topology,
+                &nodes,
+                &positions,
+                Some(&drag),
+                None,
+                &sizes,
+                &outputs
+            )
+            .len(),
+            2
         );
     }
 

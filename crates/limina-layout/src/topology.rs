@@ -372,16 +372,26 @@ impl Topology {
             return Ok(None);
         }
         use std::collections::HashMap;
+        let visible_outputs: HashMap<PeerId, Vec<u16>> = self
+            .announce
+            .nodes
+            .iter()
+            .map(|node| (node.peer, visible_output_ids(node, outputs_by_peer)))
+            .collect();
         let visible_peers: Vec<PeerId> = self
             .announce
             .nodes
             .iter()
-            .filter(|node| node_has_visible_known_output(node, outputs_by_peer))
+            .filter(|node| {
+                visible_outputs
+                    .get(&node.peer)
+                    .is_some_and(|outputs| !outputs.is_empty())
+            })
             .map(|node| node.peer)
             .collect();
         let mut rectangles: HashMap<PeerId, (i32, i32, i32, i32)> = HashMap::new();
         for node in &self.announce.nodes {
-            if !node_has_visible_known_output(node, outputs_by_peer) {
+            if visible_outputs.get(&node.peer).is_none_or(Vec::is_empty) {
                 continue;
             }
             let (width, height) = sizes
@@ -438,8 +448,35 @@ impl Topology {
                 .get(&(*to, side.opposite()))
                 .is_some_and(|(back, _, _)| back == from)
             {
-                let (from_output, to_output) =
-                    previous.get(&(*from, *to)).copied().unwrap_or((0, 0));
+                let from_visible = visible_outputs
+                    .get(from)
+                    .and_then(|outputs| outputs.first().copied())
+                    .unwrap_or(0);
+                let to_visible = visible_outputs
+                    .get(to)
+                    .and_then(|outputs| outputs.first().copied())
+                    .unwrap_or(0);
+                let (from_output, to_output) = match previous.get(&(*from, *to)).copied() {
+                    Some((previous_from, previous_to)) => (
+                        if visible_outputs
+                            .get(from)
+                            .is_some_and(|outputs| outputs.contains(&previous_from))
+                        {
+                            previous_from
+                        } else {
+                            from_visible
+                        },
+                        if visible_outputs
+                            .get(to)
+                            .is_some_and(|outputs| outputs.contains(&previous_to))
+                        {
+                            previous_to
+                        } else {
+                            to_visible
+                        },
+                    ),
+                    None => (from_visible, to_visible),
+                };
                 edges.push(TopologyEdge {
                     from: *from,
                     side: *side,
@@ -1545,15 +1582,32 @@ fn node_has_visible_output(
     node_has_visible_output_list(node, outputs_by_peer.get(&node.peer).map(Vec::as_slice))
 }
 
-fn node_has_visible_known_output(
+fn visible_output_ids(
     node: &TopologyNode,
     outputs_by_peer: &[(PeerId, Vec<OutputAnnounce>)],
-) -> bool {
-    let outputs = outputs_by_peer
+) -> Vec<u16> {
+    let mut ids: Vec<u16> = match outputs_by_peer
         .iter()
         .find(|(peer, _)| *peer == node.peer)
-        .map(|(_, outputs)| outputs.as_slice());
-    node_has_visible_output_list(node, outputs)
+        .map(|(_, outputs)| outputs.as_slice())
+        .filter(|outputs| !outputs.is_empty())
+    {
+        Some(outputs) => outputs
+            .iter()
+            .filter(|output| !node.hidden_outputs.contains(&output.id))
+            .map(|output| output.id)
+            .collect(),
+        None => {
+            if node.hidden_outputs.contains(&0) {
+                Vec::new()
+            } else {
+                vec![0]
+            }
+        }
+    };
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 fn node_has_visible_output_list(node: &TopologyNode, outputs: Option<&[OutputAnnounce]>) -> bool {
@@ -2325,6 +2379,28 @@ mod tests {
             .expect("position sync")
             .expect("visible output keeps node active");
         assert_eq!(synced.edges.len(), 2);
+        let edge_ab = synced
+            .edges
+            .iter()
+            .find(|edge| edge.from == a && edge.to == b)
+            .expect("a to b edge");
+        assert_eq!(edge_ab.from_output, 1);
+        let edge_ba = synced
+            .edges
+            .iter()
+            .find(|edge| edge.from == b && edge.to == a)
+            .expect("b to a edge");
+        assert_eq!(edge_ba.to_output, 1);
+        let repeated = topology
+            .sync_edges_from_positions_with_outputs(a, &sizes, &outputs)
+            .expect("repeated position sync");
+        let edges = repeated
+            .map(|announce| announce.edges)
+            .unwrap_or_else(|| topology.edges().to_vec());
+        assert!(!edges.is_empty());
+        assert!(edges.iter().all(|edge| {
+            (edge.from != a || edge.from_output != 0) && (edge.to != a || edge.to_output != 0)
+        }));
     }
 
     #[test]

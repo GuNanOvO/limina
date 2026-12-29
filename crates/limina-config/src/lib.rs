@@ -546,6 +546,121 @@ mod tests {
     }
 
     #[test]
+    fn upsert_and_load_share_preferred_address_normalization() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers.toml");
+        let (peer, cert) = test_peer_material(0x72);
+        let mut store = PeerStore::load(&path).expect("load");
+        let mut first = PeerRecord::new_with_cert(peer, "peer", cert.clone())
+            .expect("record")
+            .with_address("192.0.2.99:29381")
+            .expect("legacy address")
+            .with_network("home")
+            .expect("network");
+        first.candidate_addresses = vec![
+            PeerEndpoint::new("198.51.100.20:29381", EndpointSource::Learned, 20, Some(20))
+                .expect("candidate 20"),
+            PeerEndpoint::new("198.51.100.10:29381", EndpointSource::Learned, 30, Some(10))
+                .expect("candidate 10"),
+        ];
+        store.upsert(first).expect("first upsert");
+        let stored = store.get_in("home", peer).expect("stored").clone();
+        assert_eq!(stored.address.as_deref(), Some("198.51.100.10:29381"));
+        assert_eq!(
+            stored
+                .candidate_addresses
+                .first()
+                .map(|c| c.address.as_str()),
+            Some("198.51.100.10:29381")
+        );
+        let loaded = PeerStore::load(&path).expect("load");
+        assert_eq!(loaded.get_in("home", peer), Some(&stored));
+
+        let mut second = PeerRecord::new_with_cert(peer, "peer", cert)
+            .expect("record")
+            .with_address("192.0.2.98:29381")
+            .expect("legacy address")
+            .with_network("home")
+            .expect("network");
+        second.candidate_addresses = vec![
+            PeerEndpoint::new("198.51.100.5:29381", EndpointSource::Learned, 40, Some(1))
+                .expect("candidate 5"),
+        ];
+        store.upsert(second).expect("second upsert");
+        let merged = store.get_in("home", peer).expect("merged").clone();
+        assert_eq!(merged.address.as_deref(), Some("198.51.100.5:29381"));
+        assert_eq!(
+            merged
+                .candidate_addresses
+                .first()
+                .map(|c| c.address.as_str()),
+            Some("198.51.100.5:29381")
+        );
+        let reloaded = PeerStore::load(&path).expect("reload");
+        assert_eq!(reloaded.get_in("home", peer), Some(&merged));
+
+        let pinned = PeerRecord::new_with_cert(
+            peer,
+            "peer",
+            store.get_in("home", peer).expect("record").cert.clone(),
+        )
+        .expect("record")
+        .with_address("192.0.2.97:29381")
+        .expect("legacy address")
+        .with_pinned_address("203.0.113.5:29381")
+        .expect("pin")
+        .with_network("home")
+        .expect("network");
+        store.upsert(pinned).expect("pinned upsert");
+        let after_pin = store.get_in("home", peer).expect("pinned record").clone();
+        assert_eq!(
+            after_pin.pinned_address.as_deref(),
+            Some("203.0.113.5:29381")
+        );
+        assert_eq!(after_pin.address.as_deref(), Some("203.0.113.5:29381"));
+        let reloaded_pin = PeerStore::load(&path).expect("reload pinned");
+        assert_eq!(reloaded_pin.get_in("home", peer), Some(&after_pin));
+    }
+
+    #[test]
+    fn insert_if_absent_strips_incoming_pins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers.toml");
+        let (peer, cert) = test_peer_material(0x73);
+        let mut store = PeerStore::load(&path).expect("load");
+        let mut gossip = PeerRecord::new_with_cert(peer, "gossip", cert)
+            .expect("record")
+            .with_address("198.51.100.10:29381")
+            .expect("address")
+            .with_network("home")
+            .expect("network");
+        gossip.pinned_address = Some("203.0.113.9:29381".to_owned());
+        gossip.candidate_addresses = vec![
+            PeerEndpoint::new("203.0.113.9:29381", EndpointSource::Pinned, 10, Some(5))
+                .expect("pinned candidate"),
+            PeerEndpoint::new("198.51.100.10:29381", EndpointSource::Learned, 5, Some(20))
+                .expect("learned candidate"),
+        ];
+        assert!(store.insert_if_absent(gossip).expect("insert gossip"));
+        let stored = store.get_in("home", peer).expect("stored").clone();
+        assert_eq!(stored.pinned_address, None);
+        assert!(
+            stored
+                .candidate_addresses
+                .iter()
+                .all(|candidate| candidate.source != EndpointSource::Pinned)
+        );
+        let loaded = PeerStore::load(&path).expect("load");
+        assert_eq!(loaded.get_in("home", peer), Some(&stored));
+        assert_eq!(
+            loaded
+                .get_in("home", peer)
+                .and_then(|record| record.pinned_address.as_deref()),
+            None
+        );
+    }
+
+    #[test]
     fn gossip_cannot_replace_an_existing_pin() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("peers.toml");
