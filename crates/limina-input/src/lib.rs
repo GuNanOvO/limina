@@ -297,8 +297,8 @@ mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Capture, GrabbedDevice, Injector, LinuxBackend, LocalMonitor, LocalMonitorEvent,
-    PreparedCapture, classify, discover, from_wire, to_wire,
+    Capture, CaptureTouchpadOptions, GrabbedDevice, Injector, LinuxBackend, LocalMonitor,
+    LocalMonitorEvent, PreparedCapture, classify, discover, from_wire, to_wire,
 };
 
 #[cfg(any(test, target_os = "windows"))]

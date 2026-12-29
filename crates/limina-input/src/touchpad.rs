@@ -19,7 +19,7 @@
     clippy::allow_attributes_without_reason
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -147,6 +147,7 @@ pub struct TouchpadTranslator {
     tap_cancelled: bool,
     dragging: bool,
     drag_arm_until_ms: Option<u64>,
+    held_buttons: BTreeSet<u16>,
 }
 
 impl TouchpadTranslator {
@@ -178,6 +179,7 @@ impl TouchpadTranslator {
             tap_cancelled: false,
             dragging: false,
             drag_arm_until_ms: None,
+            held_buttons: BTreeSet::new(),
         }
     }
 
@@ -190,7 +192,31 @@ impl TouchpadTranslator {
     }
 
     /// Drop all contact, gesture, button, and accumulator state.
+    ///
+    /// Held translated buttons are cleared without emitting releases; callers
+    /// that need a clean remote button state on pause/error/detach must use
+    /// [`Self::reset_with_releases`] instead.
     pub fn reset(&mut self) {
+        self.clear_state();
+    }
+
+    /// Drop all state and synthesize releases for any translated button still
+    /// held from an earlier frame (tap-and-drag or a physical clickpad press).
+    /// The returned events end with `SYN_REPORT` when any release is emitted.
+    pub fn reset_with_releases(&mut self) -> Vec<InputEvent> {
+        let held: Vec<u16> = self.held_buttons.iter().copied().collect();
+        self.clear_state();
+        let mut output = Vec::with_capacity(held.len() + 1);
+        for code in held {
+            output.push(key_event(code, 0));
+        }
+        if !output.is_empty() {
+            output.push(syn_report());
+        }
+        output
+    }
+
+    fn clear_state(&mut self) {
         self.contacts.clear();
         self.current_slot = 0;
         self.physical_button = None;
@@ -208,6 +234,16 @@ impl TouchpadTranslator {
         self.tap_cancelled = false;
         self.dragging = false;
         self.drag_arm_until_ms = None;
+        self.held_buttons.clear();
+    }
+
+    fn emit_key(&mut self, code: u16, value: i32, output: &mut Vec<InputEvent>) {
+        if value == 0 {
+            self.held_buttons.remove(&code);
+        } else {
+            self.held_buttons.insert(code);
+        }
+        output.push(key_event(code, value));
     }
 
     /// Translate one or more `SYN_REPORT`-delimited evdev frames.
@@ -267,7 +303,7 @@ impl TouchpadTranslator {
                         self.dragging = true;
                         self.drag_arm_until_ms = None;
                         self.tap_cancelled = true;
-                        out.push(key_event(BTN_LEFT, 1));
+                        self.emit_key(BTN_LEFT, 1, out);
                     }
                     self.contacts.insert(
                         slot,
@@ -319,12 +355,13 @@ impl TouchpadTranslator {
                         let button = clickpad_button(self.click_finger_count());
                         self.physical_button = Some(button);
                         self.tap_cancelled = true;
-                        out.push(key_event(button, 1));
+                        self.emit_key(button, 1, out);
                     }
-                } else if event.value == 0
-                    && let Some(button) = self.physical_button.take()
-                {
-                    out.push(key_event(button, 0));
+                } else if event.value == 0 {
+                    let button = self.physical_button.take();
+                    if let Some(button) = button {
+                        self.emit_key(button, 0, out);
+                    }
                 }
             }
             BTN_TOOL_FINGER => self.tool_finger = event.value != 0,
@@ -410,7 +447,7 @@ impl TouchpadTranslator {
         if self.dragging && active_non_palm != 1 {
             self.dragging = false;
             self.drag_arm_until_ms = None;
-            out.push(key_event(BTN_LEFT, 0));
+            self.emit_key(BTN_LEFT, 0, out);
         }
 
         let dt_ms = match self.last_motion_ms {
@@ -482,8 +519,8 @@ impl TouchpadTranslator {
             2 => BTN_RIGHT,
             _ => BTN_MIDDLE,
         };
-        out.push(key_event(button, 1));
-        out.push(key_event(button, 0));
+        self.emit_key(button, 1, out);
+        self.emit_key(button, 0, out);
         if self.gesture_fingers_max == 1 {
             self.drag_arm_until_ms = Some(now_ms.saturating_add(DRAG_WINDOW_MS));
         }
@@ -977,6 +1014,35 @@ mod tests {
         assert!(
             only_key(&tap).is_empty(),
             "partial multi-touch is not a tap"
+        );
+    }
+
+    #[test]
+    fn reset_with_releases_emits_held_button_releases() {
+        let mut translator = plain();
+        let _ = translator.translate(0, &contact(0, 1, 1000, 1000));
+        let down = translator.translate(20, &[key(BTN_LEFT, 1), syn()]);
+        assert_eq!(only_key(&down), vec![(BTN_LEFT, 1)]);
+        let releases = translator.reset_with_releases();
+        assert_eq!(only_key(&releases), vec![(BTN_LEFT, 0)]);
+        assert_eq!(
+            pairs(&releases).last(),
+            Some(&(EV_SYN, SYN_REPORT, 0)),
+            "button release is terminated by SYN_REPORT"
+        );
+        assert!(
+            translator.reset_with_releases().is_empty(),
+            "release is emitted only once"
+        );
+
+        let mut translator = plain();
+        let _ = translator.translate(0, &contact(0, 1, 1000, 1000));
+        let _ = translator.translate(100, &lift(0));
+        let drag = translator.translate(150, &contact(0, 2, 1000, 1000));
+        assert_eq!(only_key(&drag), vec![(BTN_LEFT, 1)]);
+        assert_eq!(
+            only_key(&translator.reset_with_releases()),
+            vec![(BTN_LEFT, 0)]
         );
     }
 
