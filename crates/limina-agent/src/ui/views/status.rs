@@ -2793,7 +2793,12 @@ mod tests {
         welcome.server.status.local_peer_id = "01".repeat(16);
         let mut single = welcome.clone();
         single.server.status.active_network = Some("net-1".to_owned());
-        for mut model in [Model::default(), welcome, single, online_multi_model()] {
+        let mut models = Vec::new();
+        models.push(Model::default());
+        models.push(welcome);
+        models.push(single);
+        models.push(online_multi_model());
+        for mut model in models {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,

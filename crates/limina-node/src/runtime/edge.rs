@@ -1245,6 +1245,7 @@ impl Runtime {
         }
         if let Some(expired) = self.leases.outbound().filter(|lease| lease.is_expired(now)) {
             self.leases.clear_outbound_if(expired.target, expired.epoch);
+            self.input_telemetry.reset_scroll_scaler();
             self.mesh
                 .send(
                     expired.target,

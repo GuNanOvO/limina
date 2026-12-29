@@ -2244,6 +2244,8 @@ mod helper_loop_ordering_tests {
                         Request::SetIdleInhibit { .. } => ("set_idle_inhibit", None),
                         Request::SetInjectionPolicy { .. } => ("set_injection_policy", None),
                         Request::ConfigureTouchpad { .. } => ("configure_touchpad", None),
+                        Request::QueryCursorPosition => ("query_cursor_position", None),
+                        Request::SetShakeTracking { .. } => ("set_shake_tracking", None),
                     };
                     let _ = observed.send(Observed {
                         kind,

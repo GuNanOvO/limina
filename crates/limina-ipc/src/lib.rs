@@ -225,6 +225,7 @@ impl PairingTarget {
 /// Commands accepted on the daemon's Unix control socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// First command on every control connection. `ipc_version` must equal
     /// [`IPC_PROTOCOL_VERSION`]; `app_version` is diagnostic only.
@@ -475,6 +476,12 @@ pub struct SettingsPatch {
     /// Per-source pointer speed overrides keyed by source peer hex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_pointer_scales: Option<std::collections::BTreeMap<String, u16>>,
+    /// Per-target scroll speed overrides in thousandths (1000 = 1.0x).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_scroll_scales: Option<std::collections::BTreeMap<String, u16>>,
+    /// Per-target natural-scroll inversion keyed by target peer hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_natural_scroll: Option<std::collections::BTreeMap<String, bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_suppress_shortcut: Option<String>,
     /// Local physical action hotkey bindings.
@@ -972,6 +979,12 @@ pub struct Status {
     /// Per-source pointer speed overrides keyed by source peer hex.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub peer_pointer_scales: std::collections::BTreeMap<String, u16>,
+    /// Per-target scroll speed overrides in thousandths (1000 = 1.0x).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub peer_scroll_scales: std::collections::BTreeMap<String, u16>,
+    /// Per-target natural-scroll inversion keyed by target peer hex.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub peer_natural_scroll: std::collections::BTreeMap<String, bool>,
     /// Whether edge-triggered switching is temporarily paused on this node.
     /// Pure memory state; never persisted and cleared on recovery/reconnect.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1104,6 +1117,8 @@ impl Default for Status {
             edge_push_px: 0,
             pointer_scale_milli: 0,
             peer_pointer_scales: BTreeMap::new(),
+            peer_scroll_scales: BTreeMap::new(),
+            peer_natural_scroll: BTreeMap::new(),
             edge_suppressed: false,
             edge_suppress_shortcut: String::new(),
             edge_suppress_notice: None,
@@ -1494,6 +1509,8 @@ mod tests {
             "running",
             Some(Status {
                 peer_pointer_scales: std::collections::BTreeMap::new(),
+                peer_scroll_scales: std::collections::BTreeMap::from([("0a".repeat(16), 1250)]),
+                peer_natural_scroll: std::collections::BTreeMap::from([("0a".repeat(16), true)]),
                 local_peer_id: "01010101010101010101010101010101".to_owned(),
                 mode: "Focus: self".to_owned(),
                 lock: "Unlocked".to_owned(),
@@ -1863,6 +1880,8 @@ mod tests {
         let command = Command::UpdateSettings {
             patch: SettingsPatch {
                 peer_pointer_scales: None,
+                peer_scroll_scales: None,
+                peer_natural_scroll: None,
                 blocked_shortcuts: Some(vec!["Super+L".to_owned()]),
                 corner_deadzone_px: Some(24),
                 edge_dwell_ms: Some(250),
@@ -1908,6 +1927,65 @@ mod tests {
                 patch: SettingsPatch::default()
             }
         );
+    }
+
+    #[test]
+    fn peer_scroll_fields_round_trip_and_accept_legacy_payloads() {
+        let peer = "0a".repeat(16);
+        let patch = SettingsPatch {
+            peer_scroll_scales: Some(BTreeMap::from([(peer.clone(), 1250)])),
+            peer_natural_scroll: Some(BTreeMap::from([(peer.clone(), true)])),
+            ..SettingsPatch::default()
+        };
+        let json = serde_json::to_string(&patch).expect("encode scroll patch");
+        assert!(
+            json.contains(&format!(r#""peer_scroll_scales":{{"{peer}":1250}}"#)),
+            "{json}"
+        );
+        assert!(
+            json.contains(&format!(r#""peer_natural_scroll":{{"{peer}":true}}"#)),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<SettingsPatch>(&json).expect("decode scroll patch"),
+            patch
+        );
+        assert_eq!(
+            serde_json::to_string(&SettingsPatch::default()).expect("encode empty patch"),
+            "{}"
+        );
+        let legacy: SettingsPatch = serde_json::from_str("{}").expect("decode legacy empty patch");
+        assert_eq!(legacy, SettingsPatch::default());
+
+        let status = Status {
+            peer_scroll_scales: BTreeMap::from([(peer.clone(), 750)]),
+            peer_natural_scroll: BTreeMap::from([(peer.clone(), true)]),
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&status).expect("encode scroll status");
+        assert!(
+            json.contains(&format!(r#""peer_scroll_scales":{{"{peer}":750}}"#)),
+            "{json}"
+        );
+        assert!(
+            json.contains(&format!(r#""peer_natural_scroll":{{"{peer}":true}}"#)),
+            "{json}"
+        );
+        let decoded: Status = serde_json::from_str(&json).expect("decode scroll status");
+        assert_eq!(decoded.peer_scroll_scales, status.peer_scroll_scales);
+        assert_eq!(decoded.peer_natural_scroll, status.peer_natural_scroll);
+
+        let mut legacy_status = serde_json::to_value(Status::default()).expect("default status");
+        let object = legacy_status.as_object_mut().expect("status object");
+        object.remove("peer_scroll_scales");
+        object.remove("peer_natural_scroll");
+        let legacy_status: Status = serde_json::from_value(legacy_status)
+            .expect("decode legacy status without scroll fields");
+        assert!(legacy_status.peer_scroll_scales.is_empty());
+        assert!(legacy_status.peer_natural_scroll.is_empty());
+        let empty = serde_json::to_string(&Status::default()).expect("encode empty status");
+        assert!(!empty.contains("peer_scroll_scales"), "{empty}");
+        assert!(!empty.contains("peer_natural_scroll"), "{empty}");
     }
 
     #[test]

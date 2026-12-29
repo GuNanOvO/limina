@@ -110,6 +110,7 @@ impl Runtime {
         }
         self.leases.clear_leases();
         self.input_telemetry.clear_lease_activity();
+        self.input_telemetry.reset_scroll_scaler();
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
         self.input_telemetry.lock_armed.clear();
@@ -130,6 +131,7 @@ impl Runtime {
         self.edge_state.handoff.target.reject("outbound stopped");
         self.input_telemetry.pointer.clear();
         self.input_telemetry.pointer_owner = None;
+        self.input_telemetry.reset_scroll_scaler();
         self.input_telemetry.sync_high_res_timer(false);
         if let Some(lease) = self.leases.clear_outbound() {
             self.mesh
@@ -173,6 +175,7 @@ impl Runtime {
         }
         let had_inbound = !inbounds.is_empty();
         self.input_telemetry.clear_lease_activity();
+        self.input_telemetry.reset_scroll_scaler();
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
         self.input_telemetry.lock_armed.clear();
@@ -211,6 +214,7 @@ impl Runtime {
     }
 
     pub(super) async fn cancel_pending_lease(&mut self, message: &str) {
+        self.input_telemetry.reset_scroll_scaler();
         if let Some(pending) = self.pending_lease.take() {
             self.edge_state.clear_warp_state();
             self.leases.clear_outbound_if(pending.target, pending.epoch);
@@ -240,6 +244,7 @@ impl Runtime {
     }
 
     async fn commit_pending_lease(&mut self, pending: PendingLease, elapsed: Duration) {
+        self.input_telemetry.reset_scroll_scaler();
         self.edge_state.pending_edge = None;
         self.edge_state.clear_warp_state();
         self.shortcut_filter.reset();
@@ -703,6 +708,7 @@ impl Runtime {
             LEASE_TTL_MS,
         ) {
             Ok((lease, previous)) => {
+                self.input_telemetry.reset_scroll_scaler();
                 self.pending_input_ack = None;
                 self.edge_state.entry_edge_armed = false;
                 self.edge_state.pending_handoff_source = None;
@@ -806,6 +812,7 @@ impl Runtime {
     /// can clear its pending marker. `flush_to_old` replays buffered physical
     /// input to the old session; teardown paths discard it.
     pub(super) async fn abort_handoff(&mut self, reason: &str, flush_to_old: bool) {
+        self.input_telemetry.reset_scroll_scaler();
         let Some(handoff) = self.edge_state.handoff.pending.take() else {
             if !flush_to_old {
                 self.edge_state.handoff.buffer.clear();
@@ -882,9 +889,12 @@ impl Runtime {
         &mut self,
         target: PeerId,
         epoch: u64,
-        events: Vec<InputEvent>,
+        mut events: Vec<InputEvent>,
     ) {
         let pointer_only = pointer_only_events(&events);
+        if !pointer_only {
+            super::input::scale_outbound_scroll(self, target, epoch, &mut events);
+        }
         let seq = if pointer_only {
             super::input::next_pointer_sequence(self, epoch)
         } else {
@@ -1279,6 +1289,7 @@ impl Runtime {
         }
         self.leases.clear_outbound_if(peer, epoch);
         self.input_telemetry.game_mode.disable();
+        self.input_telemetry.reset_scroll_scaler();
         suppress::clear(self);
         self.edge_state.clear_warp_state();
         self.edge_state.early_pointer.clear();
@@ -1435,6 +1446,7 @@ impl Runtime {
                 return;
             }
             self.input_telemetry.game_mode.disable();
+            self.input_telemetry.reset_scroll_scaler();
             suppress::clear(self);
             self.edge_state.clear_warp_state();
             self.edge_state.early_pointer.clear();

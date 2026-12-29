@@ -80,6 +80,7 @@ pub(super) fn apply_settings_patch_for(
                 .insert(peer.to_ascii_lowercase(), milli);
         }
     }
+    crate::runtime_support::apply_peer_scroll_patch(&mut settings, patch)?;
     crate::clipboard_runtime::apply_settings_patch(&mut settings, patch)?;
     if let Some(shortcut) = patch.edge_suppress_shortcut.as_ref() {
         settings.edge_suppress_shortcut = shortcut.trim().to_owned();
@@ -335,6 +336,7 @@ impl Runtime {
         let touchpad_patch = patch.capture_linux_touchpad;
         self.settings = settings.clone();
         self.pointer_scaler = next_scaler;
+        self.input_telemetry.reset_scroll_scaler();
         if self.settings.ignore_third_party_injected_input != previous_injection_policy {
             let _ = send_helper(
                 &self.helper,
@@ -417,6 +419,8 @@ impl Runtime {
             status.edge_push_px = settings.edge_push_px;
             status.pointer_scale_milli = (settings.pointer_scale * 1000.0).round() as u16;
             status.peer_pointer_scales = settings.peer_pointer_scales.clone();
+            status.peer_scroll_scales = settings.peer_scroll_scales.clone();
+            status.peer_natural_scroll = settings.peer_natural_scroll.clone();
             status.edge_suppressed = self.edge_state.suppress.active();
             status.edge_suppress_shortcut = settings.effective_edge_suppress_shortcut();
             status.edge_suppress_notice = self.edge_state.suppress.notice(Instant::now());

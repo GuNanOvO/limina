@@ -1458,6 +1458,11 @@ mod tests {
             edge_push_px: 120,
             pointer_scale: 1.5,
             peer_pointer_scales: std::collections::BTreeMap::from([("0a".repeat(16), 1500)]),
+            peer_scroll_scales: std::collections::BTreeMap::from([
+                ("0a".repeat(16), 750),
+                ("0b".repeat(16), 1500),
+            ]),
+            peer_natural_scroll: std::collections::BTreeMap::from([("0b".repeat(16), true)]),
             edge_suppress_shortcut: "LCtrl+LAlt+LShift+F11".to_owned(),
             action_hotkeys: Vec::new(),
             device_name: Some("Desk".to_owned()),
@@ -1511,6 +1516,44 @@ mod tests {
             ..LocalSettings::default()
         };
         assert!(invalid.validate().is_err());
+        for (milli, valid) in [(199, false), (200, true), (5000, true), (5001, false)] {
+            let settings = LocalSettings {
+                peer_scroll_scales: std::collections::BTreeMap::from([("0a".repeat(16), milli)]),
+                ..LocalSettings::default()
+            };
+            assert_eq!(settings.validate().is_ok(), valid, "scroll scale {milli}");
+        }
+        let invalid_key = LocalSettings {
+            peer_scroll_scales: std::collections::BTreeMap::from([("not-a-peer".to_owned(), 1000)]),
+            ..LocalSettings::default()
+        };
+        assert!(invalid_key.validate().is_err());
+        let invalid_natural = LocalSettings {
+            peer_natural_scroll: std::collections::BTreeMap::from([(
+                "not-a-peer".to_owned(),
+                true,
+            )]),
+            ..LocalSettings::default()
+        };
+        assert!(invalid_natural.validate().is_err());
+        let with_ui_peer = "0A".repeat(16);
+        let uppercase = LocalSettings {
+            peer_scroll_scales: std::collections::BTreeMap::from([(with_ui_peer.clone(), 1250)]),
+            peer_natural_scroll: std::collections::BTreeMap::from([(with_ui_peer, true)]),
+            ..LocalSettings::default()
+        };
+        uppercase
+            .save(&path)
+            .expect("save uppercase peer scroll settings");
+        let loaded = LocalSettings::load(&path).expect("load normalized peer scroll settings");
+        assert_eq!(
+            loaded.peer_scroll_scales,
+            std::collections::BTreeMap::from([("0a".repeat(16), 1250)])
+        );
+        assert_eq!(
+            loaded.peer_natural_scroll,
+            std::collections::BTreeMap::from([("0a".repeat(16), true)])
+        );
         let invalid = LocalSettings {
             pointer_scale: 0.0,
             ..LocalSettings::default()

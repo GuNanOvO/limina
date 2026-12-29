@@ -83,6 +83,14 @@ pub struct LocalSettings {
     /// remote peer's hex id. Empty entries inherit `pointer_scale`.
     #[serde(default)]
     pub peer_pointer_scales: BTreeMap<String, u16>,
+    /// Per-device scroll speed overrides in thousandths, keyed by the
+    /// controlled peer's hex id. Missing entries use 1000 (1.0x).
+    #[serde(default)]
+    pub peer_scroll_scales: BTreeMap<String, u16>,
+    /// Per-device natural-scroll inversion keyed by the controlled peer's hex
+    /// id. Missing entries use false.
+    #[serde(default)]
+    pub peer_natural_scroll: BTreeMap<String, bool>,
     /// Transient edge-switching pause shortcut. The pause state itself is
     /// memory-only and is never persisted in this file.
     #[serde(default = "default_edge_suppress_shortcut")]
@@ -342,6 +350,8 @@ impl Default for LocalSettings {
             edge_push_px: DEFAULT_EDGE_PUSH_PX,
             pointer_scale: default_pointer_scale(),
             peer_pointer_scales: BTreeMap::new(),
+            peer_scroll_scales: BTreeMap::new(),
+            peer_natural_scroll: BTreeMap::new(),
             edge_suppress_shortcut: default_edge_suppress_shortcut(),
             action_hotkeys: Vec::new(),
             device_name: None,
@@ -391,6 +401,41 @@ impl LocalSettings {
         for binding in &mut self.action_hotkeys {
             migrate(&mut binding.shortcut);
         }
+        if self.normalize_peer_keys() {
+            changed = true;
+        }
+        changed
+    }
+
+    fn normalize_peer_keys(&mut self) -> bool {
+        let mut changed = false;
+        let peer_pointer_scales = self
+            .peer_pointer_scales
+            .iter()
+            .map(|(peer, milli)| (peer.to_ascii_lowercase(), *milli))
+            .collect();
+        if peer_pointer_scales != self.peer_pointer_scales {
+            self.peer_pointer_scales = peer_pointer_scales;
+            changed = true;
+        }
+        let peer_scroll_scales = self
+            .peer_scroll_scales
+            .iter()
+            .map(|(peer, milli)| (peer.to_ascii_lowercase(), *milli))
+            .collect();
+        if peer_scroll_scales != self.peer_scroll_scales {
+            self.peer_scroll_scales = peer_scroll_scales;
+            changed = true;
+        }
+        let peer_natural_scroll = self
+            .peer_natural_scroll
+            .iter()
+            .map(|(peer, invert)| (peer.to_ascii_lowercase(), *invert))
+            .collect();
+        if peer_natural_scroll != self.peer_natural_scroll {
+            self.peer_natural_scroll = peer_natural_scroll;
+            changed = true;
+        }
         changed
     }
 
@@ -431,8 +476,10 @@ impl LocalSettings {
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
         let path = path.as_ref();
-        self.validate()?;
-        let mut text = encode_config_toml(path, self)?;
+        let mut normalized = self.clone();
+        normalized.normalize_peer_keys();
+        normalized.validate()?;
+        let mut text = encode_config_toml(path, &normalized)?;
         text = format!("schema_version = {CONFIG_SCHEMA_VERSION}\n{text}");
         let _lock = lock_config_state(path)?;
         write_private(path, text.as_bytes())?;
@@ -461,6 +508,25 @@ impl LocalSettings {
             if !(200..=5000).contains(milli) {
                 return Err(ConfigError::InvalidSettings(
                     "peer_pointer_scales values must be 200..=5000".to_owned(),
+                ));
+            }
+        }
+        for (peer, milli) in &self.peer_scroll_scales {
+            if peer.len() != 32 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(ConfigError::InvalidSettings(
+                    "peer_scroll_scales keys must be 32 hex characters".to_owned(),
+                ));
+            }
+            if !(200..=5000).contains(milli) {
+                return Err(ConfigError::InvalidSettings(
+                    "peer_scroll_scales values must be 200..=5000".to_owned(),
+                ));
+            }
+        }
+        for peer in self.peer_natural_scroll.keys() {
+            if peer.len() != 32 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(ConfigError::InvalidSettings(
+                    "peer_natural_scroll keys must be 32 hex characters".to_owned(),
                 ));
             }
         }

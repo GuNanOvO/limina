@@ -19,6 +19,7 @@ pub(crate) struct HelperEdgeCandidate {
 }
 
 #[cfg_attr(windows, allow(dead_code))]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Event {
     EdgePrepare,
     LocalActivity {

@@ -357,6 +357,8 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         capture_linux_touchpad: settings.capture_linux_touchpad,
         pointer_scale_milli: (settings.pointer_scale * 1000.0).round() as u16,
         peer_pointer_scales: settings.peer_pointer_scales.clone(),
+        peer_scroll_scales: settings.peer_scroll_scales.clone(),
+        peer_natural_scroll: settings.peer_natural_scroll.clone(),
         edge_suppressed: false,
         edge_suppress_shortcut: settings.effective_edge_suppress_shortcut(),
         edge_suppress_notice: None,

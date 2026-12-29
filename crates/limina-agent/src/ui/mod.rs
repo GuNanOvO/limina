@@ -454,6 +454,16 @@ fn merge_receiver_changes(
         &after.peer_pointer_scales,
     );
     merge_changed(
+        &mut real.peer_scroll_scales,
+        &before.peer_scroll_scales,
+        &after.peer_scroll_scales,
+    );
+    merge_changed(
+        &mut real.peer_natural_scroll,
+        &before.peer_natural_scroll,
+        &after.peer_natural_scroll,
+    );
+    merge_changed(
         &mut real.edge_suppress_shortcut,
         &before.edge_suppress_shortcut,
         &after.edge_suppress_shortcut,

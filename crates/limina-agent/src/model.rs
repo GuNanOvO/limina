@@ -794,6 +794,8 @@ pub struct ReceiverSettings {
     pub capture_linux_touchpad: bool,
     pub pointer_scale_milli: u16,
     pub peer_pointer_scales: std::collections::BTreeMap<String, u16>,
+    pub peer_scroll_scales: std::collections::BTreeMap<String, u16>,
+    pub peer_natural_scroll: std::collections::BTreeMap<String, bool>,
     pub allow_admin_windows: bool,
     pub visual_cues: bool,
     pub remote_unlock: bool,
@@ -872,6 +874,8 @@ impl Default for ReceiverSettings {
             capture_linux_touchpad: true,
             pointer_scale_milli: 1000,
             peer_pointer_scales: std::collections::BTreeMap::new(),
+            peer_scroll_scales: std::collections::BTreeMap::new(),
+            peer_natural_scroll: std::collections::BTreeMap::new(),
             allow_admin_windows: false,
             visual_cues: false,
             remote_unlock: false,
@@ -922,6 +926,8 @@ impl ReceiverSettings {
             capture_linux_touchpad: status.capture_linux_touchpad,
             pointer_scale_milli: status.pointer_scale_milli,
             peer_pointer_scales: status.peer_pointer_scales.clone(),
+            peer_scroll_scales: status.peer_scroll_scales.clone(),
+            peer_natural_scroll: status.peer_natural_scroll.clone(),
             allow_admin_windows: status.allow_admin_windows,
             visual_cues: status.visual_cues,
             remote_unlock: status.remote_unlock,
@@ -1141,6 +1147,20 @@ impl ReceiverSettings {
         }) {
             return Some(t(Key::SettingsBoundaryPointerRange).to_owned());
         }
+        if self.peer_scroll_scales.iter().any(|(peer, milli)| {
+            peer.len() != 32
+                || !peer.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || !(200..=5000).contains(milli)
+        }) {
+            return Some(t(Key::SettingsBoundaryScrollRange).to_owned());
+        }
+        if self
+            .peer_natural_scroll
+            .keys()
+            .any(|peer| peer.len() != 32 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Some(t(Key::SettingsBoundaryScrollRange).to_owned());
+        }
         if self.edge_dwell_ms > 5000 {
             return Some(t(Key::SettingsBoundaryDwellRange).to_owned());
         }
@@ -1295,6 +1315,16 @@ impl ReceiverSettings {
         {
             self.pointer_scale_milli = fresh.pointer_scale_milli;
         }
+        if let Some(scales) = &patch.peer_scroll_scales
+            && &self.peer_scroll_scales == scales
+        {
+            self.peer_scroll_scales = fresh.peer_scroll_scales;
+        }
+        if let Some(natural) = &patch.peer_natural_scroll
+            && &self.peer_natural_scroll == natural
+        {
+            self.peer_natural_scroll = fresh.peer_natural_scroll;
+        }
         if patch
             .edge_suppress_shortcut
             .as_deref()
@@ -1406,6 +1436,8 @@ impl ReceiverSettings {
         sync!(capture_linux_touchpad);
         sync!(pointer_scale_milli);
         sync!(peer_pointer_scales);
+        sync!(peer_scroll_scales);
+        sync!(peer_natural_scroll);
         sync!(allow_admin_windows);
         sync!(visual_cues);
         sync!(remote_unlock);
@@ -1589,6 +1621,7 @@ impl Default for Model {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Action {
     Show,
     Minimize,
@@ -5091,6 +5124,77 @@ mod tests {
             newer.capture_linux_touchpad,
             "newer local edit is preserved"
         );
+    }
+
+    #[test]
+    fn peer_scroll_settings_sync_validate_and_preserve_edits() {
+        set_lang(Lang::En);
+        let defaults = ReceiverSettings::default();
+        assert!(defaults.peer_scroll_scales.is_empty());
+        assert!(defaults.peer_natural_scroll.is_empty());
+        let peer = "aa".repeat(16);
+        let other = "bb".repeat(16);
+        let status = Status {
+            pointer_scale_milli: 1000,
+            peer_scroll_scales: std::collections::BTreeMap::from([(peer.clone(), 1250)]),
+            peer_natural_scroll: std::collections::BTreeMap::from([(peer.clone(), true)]),
+            ..Status::default()
+        };
+        let mut receiver = ReceiverSettings::from_status(&status);
+        assert_eq!(receiver.peer_scroll_scales.get(&peer), Some(&1250));
+        assert_eq!(receiver.peer_natural_scroll.get(&peer), Some(&true));
+
+        let patch = SettingsPatch {
+            peer_scroll_scales: Some(std::collections::BTreeMap::from([(peer.clone(), 750)])),
+            peer_natural_scroll: Some(std::collections::BTreeMap::from([(peer.clone(), false)])),
+            ..SettingsPatch::default()
+        };
+        let updated = Status {
+            pointer_scale_milli: 1000,
+            peer_scroll_scales: std::collections::BTreeMap::from([(peer.clone(), 750)]),
+            peer_natural_scroll: std::collections::BTreeMap::from([(peer.clone(), false)]),
+            ..Status::default()
+        };
+        receiver.peer_scroll_scales.insert(peer.clone(), 750);
+        receiver.peer_natural_scroll.insert(peer.clone(), false);
+        receiver.sync_after_patch(&updated, &patch);
+        assert_eq!(receiver.peer_scroll_scales.get(&peer), Some(&750));
+        assert_eq!(receiver.peer_natural_scroll.get(&peer), Some(&false));
+
+        let mut newer = ReceiverSettings::from_status(&status);
+        let previous = newer.clone();
+        let fresh = ReceiverSettings::from_status(&updated);
+        assert!(!newer.sync_from_server(&previous, &fresh));
+        assert_eq!(newer.peer_scroll_scales.get(&peer), Some(&750));
+        assert_eq!(newer.peer_natural_scroll.get(&peer), Some(&false));
+
+        let mut edited = ReceiverSettings::from_status(&status);
+        edited.peer_scroll_scales.insert(peer.clone(), 3000);
+        let previous = ReceiverSettings::from_status(&status);
+        assert!(edited.sync_from_server(&previous, &fresh));
+        assert_eq!(edited.peer_scroll_scales.get(&peer), Some(&3000));
+        assert_eq!(edited.peer_natural_scroll.get(&peer), Some(&false));
+
+        for bad in [0, 199, 5001] {
+            receiver.peer_scroll_scales.insert(other.clone(), bad);
+            assert!(
+                receiver.boundary_settings_error().is_some(),
+                "scroll speed {bad} must be rejected"
+            );
+        }
+        receiver.peer_scroll_scales.insert(other.clone(), 200);
+        let boundary_error = receiver.boundary_settings_error();
+        assert!(boundary_error.is_none(), "{boundary_error:?}");
+        receiver.peer_scroll_scales.insert(other.clone(), 5000);
+        assert!(receiver.boundary_settings_error().is_none());
+        for bad_peer in ["not-a-peer".to_owned(), "0g".repeat(16)] {
+            receiver.peer_scroll_scales.insert(bad_peer.clone(), 1000);
+            assert!(receiver.boundary_settings_error().is_some());
+            receiver.peer_scroll_scales.remove(&bad_peer);
+            receiver.peer_natural_scroll.insert(bad_peer.clone(), true);
+            assert!(receiver.boundary_settings_error().is_some());
+            receiver.peer_natural_scroll.remove(&bad_peer);
+        }
     }
 
     #[test]

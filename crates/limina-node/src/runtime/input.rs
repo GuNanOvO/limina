@@ -1,5 +1,7 @@
 use super::*;
-use crate::runtime_support::peer_scale_key;
+use crate::runtime_support::{
+    lock_chord_held, lock_chord_trigger, peer_scale_key, remote_lock_should_send, sas_chord_held,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EdgePosition {
@@ -7,67 +9,7 @@ pub(super) struct EdgePosition {
     pub position: Option<i32>,
 }
 
-const SAS_LEFT_CTRL: u16 = 29;
-const SAS_RIGHT_CTRL: u16 = 97;
-const SAS_LEFT_ALT: u16 = 56;
-const SAS_RIGHT_ALT: u16 = 100;
-const SAS_DELETE: u16 = 111;
-const LOCK_LEFT_SUPER: u16 = 125;
-const LOCK_RIGHT_SUPER: u16 = 126;
-const LOCK_KEY_L: u16 = 38;
 const EDGE_PREPARE_COOLDOWN: Duration = Duration::from_secs(5);
-
-fn lock_chord_held(held: &HeldInput) -> bool {
-    (held.contains_key(LOCK_LEFT_SUPER) || held.contains_key(LOCK_RIGHT_SUPER))
-        && held.contains_key(LOCK_KEY_L)
-}
-
-/// Detect the first physical `Win+L` press in a filtered inbound batch.
-/// Auto-repeat (`value == 2`) and a held L never re-trigger.
-fn lock_chord_trigger(held: Option<&HeldInput>, events: &[InputEvent]) -> bool {
-    let mut left = held.is_some_and(|held| held.contains_key(LOCK_LEFT_SUPER));
-    let mut right = held.is_some_and(|held| held.contains_key(LOCK_RIGHT_SUPER));
-    let mut l_held = held.is_some_and(|held| held.contains_key(LOCK_KEY_L));
-    for event in events {
-        if event.kind != 1 {
-            continue;
-        }
-        let down = event.value != 0;
-        match event.code {
-            LOCK_LEFT_SUPER => left = down,
-            LOCK_RIGHT_SUPER => right = down,
-            LOCK_KEY_L => {
-                if down && event.value == 1 && (left || right) && !l_held {
-                    return true;
-                }
-                l_held = down;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Per-source dedup for the remote lock action. Mirrors `sas_armed`: the
-/// chord must be released before another trigger can fire. A complete tap
-/// delivered in one batch has `triggered == true` while `chord_held == false`;
-/// the trigger takes precedence so the lock is not discarded.
-fn remote_lock_should_send(
-    target_is_windows: bool,
-    session_locked: bool,
-    lock_armed: &mut std::collections::HashSet<PeerId>,
-    source: PeerId,
-    triggered: bool,
-    chord_held: bool,
-) -> bool {
-    if triggered && target_is_windows && !session_locked {
-        return lock_armed.insert(source);
-    }
-    if !chord_held {
-        lock_armed.remove(&source);
-    }
-    false
-}
 
 async fn send_sas_after_release(
     helper: &Option<HelperHandle>,
@@ -113,24 +55,36 @@ impl Drop for RemoteLockTestTarget {
     }
 }
 
-fn sas_chord_held(keys: impl Iterator<Item = u16>) -> bool {
-    let (mut ctrl, mut alt, mut delete) = (false, false, false);
-    for key in keys {
-        match key {
-            SAS_LEFT_CTRL | SAS_RIGHT_CTRL => ctrl = true,
-            SAS_LEFT_ALT | SAS_RIGHT_ALT => alt = true,
-            SAS_DELETE => delete = true,
-            _ => {}
-        }
-    }
-    ctrl && alt && delete
-}
-
 fn pure_pointer_batch(events: &[InputEvent]) -> bool {
     !events.is_empty()
         && events
             .iter()
             .all(|event| event.kind == 0 || (event.kind == 2 && matches!(event.code, 0 | 1)))
+}
+
+pub(super) fn scale_outbound_scroll(
+    runtime: &mut Runtime,
+    target: PeerId,
+    epoch: u64,
+    events: &mut Vec<InputEvent>,
+) {
+    let mut key_buffer = [0u8; 32];
+    let key = peer_scale_key(&target.0, &mut key_buffer);
+    let scale_milli = runtime
+        .settings
+        .peer_scroll_scales
+        .get(key)
+        .copied()
+        .unwrap_or(1000);
+    let invert = runtime
+        .settings
+        .peer_natural_scroll
+        .get(key)
+        .copied()
+        .unwrap_or(false);
+    runtime
+        .input_telemetry
+        .apply_outbound_scroll(target, epoch, scale_milli, invert, events);
 }
 
 /// Global coordinate where the pointer leaves a local output through
@@ -1694,6 +1648,7 @@ impl Runtime {
                     .await;
                 return;
             }
+            scale_outbound_scroll(self, target, lease_epoch, &mut events);
             let seq = next_input_sequence(self, lease_epoch);
             if !events.is_empty() {
                 self.note_outbound_input(target, lease_epoch, seq);
@@ -2353,10 +2308,10 @@ mod sas_tests {
 
 #[cfg(test)]
 mod lock_tests {
-    use super::{
+    use crate::helper_bridge::{HelperCommand, HelperHandle};
+    use crate::runtime_support::{
         LOCK_KEY_L, LOCK_LEFT_SUPER, LOCK_RIGHT_SUPER, lock_chord_trigger, remote_lock_should_send,
     };
-    use crate::helper_bridge::{HelperCommand, HelperHandle};
     use limina_input::HeldInput;
     use limina_input::shortcuts::{ShortcutFilter, parse_shortcut};
     use limina_proto::{InputEvent, PeerId};

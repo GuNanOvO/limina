@@ -1524,6 +1524,8 @@ mod local_settings_tests {
             edge_push_px: Some(120),
             pointer_scale_milli: Some(1500),
             peer_pointer_scales: None,
+            peer_scroll_scales: None,
+            peer_natural_scroll: None,
             edge_suppress_shortcut: Some("Ctrl+Alt+Shift+Pause".to_owned()),
             action_hotkeys: None,
             remote_unlock: Some(true),
@@ -12124,10 +12126,80 @@ mod runtime_event_tests {
             .activate_outbound(old, 5, now, 1)
             .expect("old active");
         runtime.focus_state.sync_projection(&runtime.leases);
+        let mut warm = vec![rel_event(11, 1)];
+        super::input::scale_outbound_scroll(runtime, old, 5, &mut warm);
+        assert_eq!(runtime.input_telemetry.scroll_owner, Some((old, 5)));
         tokio::time::sleep(Duration::from_millis(3)).await;
         let _reply = operate(runtime, new).await;
+        assert_eq!(runtime.input_telemetry.scroll_owner, None);
         assert!(runtime.released_outbounds.contains(&(old, 5)));
         assert!(runtime.edge_state.warp_pending || runtime.pending_lease.is_some());
+        assert_eq!(
+            runtime.pending_lease.as_ref().map(|pending| pending.target),
+            Some(new)
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_outbound_edge_claim_resets_scroll_scaler() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let old = PeerId([0xca; 16]);
+        let new = PeerId([0xcb; 16]);
+        allow_session(runtime);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .create_active("edge-scroll-reset")
+            .expect("active network");
+        runtime.network.sync_active_network();
+        runtime.network.connected.insert(new);
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: new,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .begin_outbound(old, 5, now, 1)
+            .expect("old outbound");
+        runtime
+            .leases
+            .activate_outbound(old, 5, now, 1)
+            .expect("old active");
+        runtime.focus_state.sync_projection(&runtime.leases);
+        let mut warm = vec![rel_event(11, 1)];
+        super::input::scale_outbound_scroll(runtime, old, 5, &mut warm);
+        assert_eq!(runtime.input_telemetry.scroll_owner, Some((old, 5)));
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        runtime
+            .on_edge_command(0, Side::Right, 500, None, reply_tx, false, false, false)
+            .await;
+        assert_eq!(runtime.input_telemetry.scroll_owner, None);
+        assert!(runtime.released_outbounds.contains(&(old, 5)));
         assert_eq!(
             runtime.pending_lease.as_ref().map(|pending| pending.target),
             Some(new)
@@ -14330,6 +14402,183 @@ mod runtime_event_tests {
         assert_eq!(pointer.seq, 7);
         assert_eq!((pointer.x_norm, pointer.y_norm), (400, 600));
     }
+    #[test]
+    fn peer_scroll_settings_patch_validates_normalizes_and_rejects_invalid() {
+        let peer = "0a".repeat(16);
+        let upper = "0A".repeat(16);
+        let patch = SettingsPatch {
+            peer_scroll_scales: Some(std::collections::BTreeMap::from([(upper.clone(), 1250)])),
+            peer_natural_scroll: Some(std::collections::BTreeMap::from([(upper, true)])),
+            ..SettingsPatch::default()
+        };
+        let (settings, _) =
+            apply_settings_patch(LocalSettings::default(), &patch).expect("valid scroll settings");
+        assert_eq!(
+            settings.peer_scroll_scales,
+            std::collections::BTreeMap::from([(peer.clone(), 1250)])
+        );
+        assert_eq!(
+            settings.peer_natural_scroll,
+            std::collections::BTreeMap::from([(peer.clone(), true)])
+        );
+        for milli in [0, 199, 5001] {
+            let invalid = SettingsPatch {
+                peer_scroll_scales: Some(std::collections::BTreeMap::from([(peer.clone(), milli)])),
+                ..SettingsPatch::default()
+            };
+            assert!(
+                apply_settings_patch(LocalSettings::default(), &invalid).is_err(),
+                "scroll scale {milli} must be rejected"
+            );
+        }
+        for bad_peer in ["not-a-peer".to_owned(), "0a".repeat(15), "0g".repeat(16)] {
+            let invalid = SettingsPatch {
+                peer_scroll_scales: Some(std::collections::BTreeMap::from([(
+                    bad_peer.clone(),
+                    1000,
+                )])),
+                ..SettingsPatch::default()
+            };
+            assert!(
+                apply_settings_patch(LocalSettings::default(), &invalid).is_err(),
+                "scroll scale key {bad_peer} must be rejected"
+            );
+            let invalid = SettingsPatch {
+                peer_natural_scroll: Some(std::collections::BTreeMap::from([(bad_peer, true)])),
+                ..SettingsPatch::default()
+            };
+            assert!(apply_settings_patch(LocalSettings::default(), &invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn scroll_scale_update_persists_projects_status_and_resets_scaler() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let target = PeerId([0x71; 16]);
+        let peer = hex(&target.0);
+        let mut warm = vec![rel_event(11, 1)];
+        super::input::scale_outbound_scroll(runtime, target, 1, &mut warm);
+        assert_eq!(runtime.input_telemetry.scroll_owner, Some((target, 1)));
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_update_settings(
+                SettingsPatch {
+                    peer_scroll_scales: Some(std::collections::BTreeMap::from([(
+                        peer.clone(),
+                        1250,
+                    )])),
+                    peer_natural_scroll: Some(std::collections::BTreeMap::from([(
+                        peer.clone(),
+                        true,
+                    )])),
+                    ..SettingsPatch::default()
+                },
+                reply_tx,
+            )
+            .await;
+        assert!(reply_rx.await.expect("settings reply").ok);
+        assert_eq!(runtime.input_telemetry.scroll_owner, None);
+        assert_eq!(runtime.settings.peer_scroll_scales.get(&peer), Some(&1250));
+        assert_eq!(runtime.settings.peer_natural_scroll.get(&peer), Some(&true));
+        let persisted = LocalSettings::load(&runtime.settings_path).expect("persisted settings");
+        assert_eq!(persisted.peer_scroll_scales.get(&peer), Some(&1250));
+        assert_eq!(persisted.peer_natural_scroll.get(&peer), Some(&true));
+        let status = runtime.shared_status.lock().expect("status mutex");
+        assert_eq!(status.peer_scroll_scales.get(&peer), Some(&1250));
+        assert_eq!(status.peer_natural_scroll.get(&peer), Some(&true));
+    }
+
+    #[tokio::test]
+    async fn outbound_scroll_scales_inverts_and_resets_across_targets_and_leases() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target_a = PeerId([0x72; 16]);
+        let target_b = PeerId([0x73; 16]);
+        runtime
+            .settings
+            .peer_scroll_scales
+            .insert(hex(&target_a.0), 1500);
+        runtime
+            .settings
+            .peer_scroll_scales
+            .insert(hex(&target_b.0), 2000);
+        runtime
+            .settings
+            .peer_natural_scroll
+            .insert(hex(&target_b.0), true);
+
+        let mut first = vec![rel_event(11, 1)];
+        super::input::scale_outbound_scroll(runtime, target_a, 1, &mut first);
+        assert_eq!(first[0].value, 1);
+        let mut second = vec![rel_event(11, 1)];
+        super::input::scale_outbound_scroll(runtime, target_a, 1, &mut second);
+        assert_eq!(second[0].value, 2, "residual accumulates for the owner");
+
+        let mut inverted = vec![rel_event(11, 120)];
+        super::input::scale_outbound_scroll(runtime, target_b, 2, &mut inverted);
+        assert_eq!(inverted.len(), 2);
+        assert_eq!((inverted[0].code, inverted[0].value), (11, -240));
+        assert_eq!((inverted[1].code, inverted[1].value), (8, -2));
+        assert_eq!(runtime.input_telemetry.scroll_owner, Some((target_b, 2)));
+
+        runtime.stop_outbound().await;
+        assert_eq!(runtime.input_telemetry.scroll_owner, None);
+        let mut fresh = vec![rel_event(11, 1)];
+        super::input::scale_outbound_scroll(runtime, target_a, 1, &mut fresh);
+        assert_eq!(fresh[0].value, 1, "lease reset must drop stale residual");
+    }
+
+    #[tokio::test]
+    async fn outbound_scroll_applies_once_on_reliable_send_and_handoff_replay() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0x74; 16]);
+        manual_ready(runtime, target);
+        let reply_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        assert!(reply_rx.await.expect("ack reply").ok);
+        runtime
+            .settings
+            .peer_scroll_scales
+            .insert(hex(&target.0), 1500);
+
+        runtime.on_input_event(rel_event(11, 1)).await;
+        runtime.on_input_event(syn_event()).await;
+        assert_eq!(runtime.input_telemetry.scroll_owner, Some((target, epoch)));
+        let mut next = vec![rel_event(11, 1)];
+        super::input::scale_outbound_scroll(runtime, target, epoch, &mut next);
+        assert_eq!(
+            next[0].value, 2,
+            "reliable send must scale the wheel frame exactly once"
+        );
+
+        let next_target = PeerId([0x75; 16]);
+        let next_epoch = epoch + 1;
+        runtime
+            .settings
+            .peer_scroll_scales
+            .insert(hex(&next_target.0), 1500);
+        runtime
+            .send_handoff_batch(next_target, next_epoch, vec![rel_event(11, 1), syn_event()])
+            .await;
+        assert_eq!(
+            runtime.input_telemetry.scroll_owner,
+            Some((next_target, next_epoch))
+        );
+        let mut after = vec![rel_event(11, 1)];
+        super::input::scale_outbound_scroll(runtime, next_target, next_epoch, &mut after);
+        assert_eq!(
+            after[0].value, 2,
+            "handoff replay must scale buffered frames once under the new target"
+        );
+    }
+
     #[tokio::test]
     async fn per_peer_pointer_scale_overrides_only_its_source() {
         let mut node = test_node(None).await;
