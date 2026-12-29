@@ -52,7 +52,9 @@ The default edge-suppress shortcut is `Ctrl+Alt+Shift+Pause` and can be changed
 in Settings.
 
 Limina forwards physical key positions; dead keys, AltGr, Caps/Num Lock, and IME
-composition are interpreted by the target OS layout.
+composition are interpreted by the target OS layout. See
+[`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) for keyboard/IME guidance, connection
+checks, and the manual verification checklist.
 
 Display geometry is exchanged in logical pixels; Windows reports physical panel
 pixels and converts them with `OutputAnnounce.scale_milli` to logical size.

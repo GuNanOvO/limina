@@ -173,6 +173,7 @@ Limina 是一个包含 15 个 crate 的 Rust workspace（Rust stable，edition 2
 ## 文档
 
 - [`docs/PLATFORMS.md`](docs/PLATFORMS.md) — 公开平台/能力矩阵与硬件验证边界
+- [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) — 键盘/CapsLock/AltGr 与输入法行为、连接/防火墙排查及人工验证清单
 - [`docs/NETWORKS.md`](docs/NETWORKS.md) — 网络、配对流程、租约、拓扑算法、持久化与协议边界
 - [`docs/RELEASE-VERIFICATION.md`](docs/RELEASE-VERIFICATION.md) — 发布产物的校验和与 GitHub 构建来源证明校验
 - [`packaging/README.md`](packaging/README.md) — Linux 打包、systemd/udev、setup、升级与卸载

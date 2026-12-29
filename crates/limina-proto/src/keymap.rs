@@ -1047,6 +1047,7 @@ mod tests {
     const KEY_A: u16 = 30;
     const KEY_COMPOSE: u16 = 127;
     const KEY_LEFTCTRL: u16 = 29;
+    const KEY_CAPSLOCK: u16 = 58;
     const KEY_LEFTSHIFT: u16 = 42;
     const KEY_LEFTALT: u16 = 56;
     const KEY_LEFTMETA: u16 = 125;
@@ -1341,6 +1342,33 @@ mod tests {
                 "hid round trip for evdev {evdev}"
             );
         }
+    }
+
+    #[test]
+    fn chinese_ime_capslock_and_altgr_keep_physical_mappings() {
+        assert_eq!(evdev_to_scan(KEY_CAPSLOCK), Some(ScanCode::plain(0x3A)));
+        assert_eq!(scan_to_evdev(ScanCode::plain(0x3A)), Some(KEY_CAPSLOCK));
+        assert_eq!(evdev_to_vk(KEY_CAPSLOCK), Some(0x14));
+        assert_eq!(vk_to_evdev(0x14), Some(KEY_CAPSLOCK));
+        assert_eq!(evdev_to_hid(KEY_CAPSLOCK), Some(HidUsage::keyboard(0x39)));
+        assert_ne!(
+            evdev_to_scan(KEY_CAPSLOCK),
+            Some(ScanCode::extended(0x3A)),
+            "Caps Lock is a plain set-1 scan, not an E0-extended key"
+        );
+
+        // The mapping is stateless: press, auto-repeat, and release all
+        // address the same physical key. The target OS/IME owns the toggle.
+        for _ in 0..3 {
+            assert_eq!(evdev_to_scan(KEY_CAPSLOCK), Some(ScanCode::plain(0x3A)));
+        }
+
+        // AltGr stays the physical right Alt, distinct from left Ctrl and
+        // extended E0 scan 0x38; the target layout composes third-level keys.
+        assert_eq!(evdev_to_scan(KEY_RIGHTALT), Some(ScanCode::extended(0x38)));
+        assert_eq!(scan_to_evdev(ScanCode::extended(0x38)), Some(KEY_RIGHTALT));
+        assert_eq!(evdev_to_scan(KEY_LEFTCTRL), Some(ScanCode::plain(0x1D)));
+        assert_ne!(evdev_to_scan(KEY_RIGHTALT), evdev_to_scan(KEY_LEFTCTRL));
     }
 
     #[test]
