@@ -12,14 +12,20 @@ use crate::ui::theme::{
 };
 
 pub(crate) const CARD_WIDTH_U32: u32 = 380;
-pub(crate) const CARD_HEIGHT_U32: u32 = 184;
 pub(crate) const CARD_WIDTH: f32 = CARD_WIDTH_U32 as f32;
-pub(crate) const CARD_HEIGHT: f32 = CARD_HEIGHT_U32 as f32;
 
 const FOCUS_DWELL: Duration = Duration::from_millis(250);
 const READY_HOLD: Duration = Duration::from_millis(2500);
-const PASSIVE_PROMPT_DELAY: Duration = Duration::from_secs(30);
+const PASSIVE_PROMPT_DELAY: Duration = Duration::from_secs(5);
 const OPTIMISTIC_RECEIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const CARD_BODY_LINE: f32 = 21.0;
+const CARD_CAPTION_LINE: f32 = 18.0;
+const CARD_TITLE_LINE: f32 = 22.0;
+const CARD_ICON_SIZE: f32 = 32.0;
+const CARD_META_GAP: f32 = 2.0;
+const CARD_BUTTON_HEIGHT: f32 = 26.0;
+const CARD_PROGRESS_HEIGHT: f32 = 6.0;
+const CARD_VERTICAL_SLACK: f32 = 4.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CardContent {
@@ -323,8 +329,87 @@ impl ClipboardCardTracker {
             let expiry = optimistic.started_at + OPTIMISTIC_RECEIVE_TIMEOUT;
             deadline = Some(deadline.map_or(expiry, |current| current.min(expiry)));
         }
+        let transfer_shadowed = self
+            .prev
+            .as_ref()
+            .is_some_and(|status| status.clipboard_transfer.is_some())
+            || self.ready_until.is_some()
+            || self.optimistic.is_some();
+        if let Some((offer_id, seen_at)) = self.pending_first_seen
+            && self.prompted_offer != Some(offer_id)
+            && self.dismissed_offer != Some(offer_id)
+            && !transfer_shadowed
+        {
+            let passive = seen_at + PASSIVE_PROMPT_DELAY;
+            deadline = Some(deadline.map_or(passive, |current| current.min(passive)));
+        }
         deadline
     }
+}
+
+fn card_header_height(has_meta: bool) -> f32 {
+    if has_meta {
+        CARD_TITLE_LINE + CARD_META_GAP + CARD_CAPTION_LINE
+    } else {
+        CARD_ICON_SIZE
+    }
+}
+
+fn card_file_list_height(names: &[String], max_rows: usize) -> f32 {
+    let rows = names
+        .iter()
+        .filter(|name| !name.trim().is_empty())
+        .take(max_rows)
+        .count();
+    if rows == 0 {
+        return 0.0;
+    }
+    let row_count = rows as f32;
+    SPACE_2 + 2.0 * SPACE_1 + row_count * CARD_BODY_LINE + (row_count - 1.0).max(0.0)
+}
+
+fn computed_card_height(content: &CardContent) -> f32 {
+    let (header, rows_height, controls) = match content {
+        CardContent::Offer { names, .. } => (
+            card_header_height(true),
+            card_file_list_height(names, 2),
+            SPACE_2 + CARD_BUTTON_HEIGHT,
+        ),
+        CardContent::Receiving {
+            cancellable,
+            bytes_per_second,
+            names,
+            ..
+        } => {
+            let meta = bytes_per_second.is_some_and(|rate| rate > 0);
+            let actions = if *cancellable {
+                SPACE_2 + CARD_BUTTON_HEIGHT
+            } else {
+                0.0
+            };
+            (
+                card_header_height(meta),
+                card_file_list_height(names, 2),
+                SPACE_2 + CARD_PROGRESS_HEIGHT + actions,
+            )
+        }
+        CardContent::Ready { names } => (
+            card_header_height(true),
+            card_file_list_height(names, 3),
+            0.0,
+        ),
+        CardContent::Failed { names, .. } => (
+            card_header_height(true),
+            card_file_list_height(names, 3),
+            0.0,
+        ),
+    };
+    let outer = 2.0 * SPACE_3;
+    outer + header + rows_height + controls + CARD_VERTICAL_SLACK
+}
+
+pub(crate) fn card_height_u32(content: &CardContent) -> u32 {
+    computed_card_height(content).ceil() as u32
 }
 
 fn size_label(bytes: u64) -> String {
@@ -759,7 +844,7 @@ mod tests {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(CARD_WIDTH, CARD_HEIGHT),
+                    egui::vec2(CARD_WIDTH, card_height_u32(&content) as f32),
                 )),
                 ..Default::default()
             };
@@ -876,6 +961,49 @@ mod tests {
             }),
             ..Status::default()
         }
+    }
+
+    #[test]
+    fn passive_prompt_deadline_is_scheduled() {
+        let mut tracker = ClipboardCardTracker::default();
+        let idle = offer_status();
+        let t0 = Instant::now();
+        assert!(tracker.update(&idle, t0).is_none());
+        assert_eq!(tracker.next_deadline(), Some(t0 + PASSIVE_PROMPT_DELAY));
+        let content = tracker
+            .update(&idle, t0 + PASSIVE_PROMPT_DELAY)
+            .expect("passive offer prompt");
+        assert!(matches!(content, CardContent::Offer { .. }));
+    }
+
+    #[test]
+    fn passive_deadline_is_suppressed_while_transfer_shadows_offer() {
+        let mut tracker = ClipboardCardTracker::default();
+        let idle = offer_status();
+        let t0 = Instant::now();
+        assert!(tracker.update(&idle, t0).is_none());
+        let mut busy = idle.clone();
+        busy.clipboard_transfer = Some(limina_ipc::ClipboardTransferView {
+            transfer_id: [8; 16],
+            peer_id: limina_proto::PeerId([2; 16]),
+            offer_id: [9; 16],
+            receiving: true,
+            percent: 10,
+            cancellable: true,
+            error: None,
+            completed: false,
+            bytes_per_second: Some(1024),
+            names: vec!["other.bin".to_owned()],
+        });
+        assert!(matches!(
+            tracker.update(&busy, t0 + Duration::from_millis(100)),
+            Some(CardContent::Receiving { .. })
+        ));
+        assert!(tracker.next_deadline().is_none());
+        assert!(matches!(
+            tracker.update(&idle, t0 + PASSIVE_PROMPT_DELAY + Duration::from_millis(1)),
+            Some(CardContent::Offer { .. })
+        ));
     }
 
     #[test]

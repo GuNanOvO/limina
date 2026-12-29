@@ -16,7 +16,6 @@
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -31,6 +30,10 @@ use raw_window_handle::{
 };
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop;
+use smithay_client_toolkit::reexports::calloop::channel::{
+    Channel, Event as ChannelEvent, Sender as ChannelSender,
+};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::pointer::{
     BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler,
@@ -52,10 +55,9 @@ use wayland_client::{Connection, Proxy, QueueHandle};
 use crate::ShellEvent;
 use crate::settings::ThemePreference;
 use crate::ui::views::clipboard_card::{
-    CARD_HEIGHT, CARD_HEIGHT_U32, CARD_WIDTH, CARD_WIDTH_U32, CardContent, clipboard_card_ui,
+    CARD_WIDTH_U32, CardContent, card_height_u32, clipboard_card_ui,
 };
 
-const TICK: Duration = Duration::from_millis(16);
 const CARD_NAMESPACE: &str = "limina-clipboard-card";
 const CARD_MARGIN: i32 = 16;
 const CARD_BOTTOM_MARGIN: i32 = 56;
@@ -72,17 +74,17 @@ pub(crate) enum CardCommand {
 }
 
 pub(crate) struct WaylandCard {
-    commands: Sender<CardCommand>,
+    commands: ChannelSender<CardCommand>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WaylandCard {
     pub(crate) fn spawn(proxy: EventLoopProxy<ShellEvent>) -> Self {
-        let (commands, receiver) = mpsc::channel();
+        let (commands, channel) = calloop::channel::channel();
         let thread = thread::Builder::new()
             .name("limina-clipboard-card".to_owned())
             .spawn(move || {
-                if let Err(err) = run(receiver, proxy.clone()) {
+                if let Err(err) = run(channel, proxy.clone()) {
                     tracing::warn!(%err, "Wayland clipboard card unavailable");
                     let _ = proxy.send_event(ShellEvent::ClipboardCardAvailable(false));
                 }
@@ -141,7 +143,6 @@ struct CardState {
     compositor: CompositorState,
     layer_shell: LayerShell,
     qh: QueueHandle<CardState>,
-    commands: Receiver<CardCommand>,
     proxy: EventLoopProxy<ShellEvent>,
     content: Option<CardContent>,
     theme: ThemePreference,
@@ -155,12 +156,13 @@ struct CardState {
     events: Vec<egui::Event>,
     started: Instant,
     dirty: bool,
+    shutdown: bool,
     available_sent: Option<bool>,
     surface_retry_at: Option<Instant>,
     entered_output: Option<wl_output::WlOutput>,
 }
 
-fn run(commands: Receiver<CardCommand>, proxy: EventLoopProxy<ShellEvent>) -> Result<(), String> {
+fn run(commands: Channel<CardCommand>, proxy: EventLoopProxy<ShellEvent>) -> Result<(), String> {
     let conn = Connection::connect_to_env()
         .map_err(|err| format!("cannot connect to Wayland display: {err}"))?;
     let (globals, event_queue) = registry_queue_init::<CardState>(&conn)
@@ -209,7 +211,6 @@ fn run(commands: Receiver<CardCommand>, proxy: EventLoopProxy<ShellEvent>) -> Re
         compositor,
         layer_shell,
         qh,
-        commands,
         proxy: proxy.clone(),
         content: None,
         theme: ThemePreference::System,
@@ -230,23 +231,34 @@ fn run(commands: Receiver<CardCommand>, proxy: EventLoopProxy<ShellEvent>) -> Re
         events: Vec::new(),
         started: Instant::now(),
         dirty: false,
+        shutdown: false,
         available_sent: None,
         surface_retry_at: None,
         entered_output: None,
     };
     state.set_available(true);
-    let mut event_loop =
-        smithay_client_toolkit::reexports::calloop::EventLoop::<CardState>::try_new()
-            .map_err(|err| format!("card event loop failed: {err}"))?;
+    let mut event_loop = calloop::EventLoop::<CardState>::try_new()
+        .map_err(|err| format!("card event loop failed: {err}"))?;
     smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource::new(
         state.conn.clone(),
         event_queue,
     )
     .insert(event_loop.handle())
     .map_err(|err| format!("card Wayland source failed: {}", err.error))?;
+    event_loop
+        .handle()
+        .insert_source(
+            commands,
+            |event, &mut (), state: &mut CardState| match event {
+                ChannelEvent::Msg(command) => state.handle_command(command),
+                ChannelEvent::Closed => state.shutdown = true,
+            },
+        )
+        .map_err(|err| format!("card command source failed: {}", err.error))?;
     loop {
+        let timeout = state.next_timeout();
         event_loop
-            .dispatch(TICK, &mut state)
+            .dispatch(timeout, &mut state)
             .map_err(|err| format!("card Wayland dispatch failed: {err}"))?;
         if !state.tick() {
             break;
@@ -288,38 +300,49 @@ impl CardState {
             .unwrap_or(1)
     }
 
-    fn tick(&mut self) -> bool {
-        let mut shutdown = false;
-        while let Ok(command) = self.commands.try_recv() {
-            match command {
-                CardCommand::Show {
-                    content,
-                    theme,
-                    system_dark,
-                } => {
-                    self.content = Some(content);
-                    self.theme = theme;
-                    self.system_dark = system_dark;
+    fn handle_command(&mut self, command: CardCommand) {
+        match command {
+            CardCommand::Show {
+                content,
+                theme,
+                system_dark,
+            } => {
+                self.content = Some(content);
+                self.theme = theme;
+                self.system_dark = system_dark;
+                self.dirty = true;
+                self.sync_surface_height();
+            }
+            CardCommand::Hide => {
+                self.content = None;
+                self.dirty = false;
+                self.surface_retry_at = None;
+                self.destroy_surface();
+            }
+            CardCommand::Repaint => {
+                if self.content.is_some() {
                     self.dirty = true;
-                    if self.surface.is_none() {
-                        self.create_surface();
-                    }
-                }
-                CardCommand::Hide => {
-                    self.content = None;
-                    self.surface_retry_at = None;
-                    self.destroy_surface();
-                }
-                CardCommand::Repaint => {
-                    self.dirty = true;
-                }
-                CardCommand::Shutdown => {
-                    shutdown = true;
-                    break;
                 }
             }
+            CardCommand::Shutdown => {
+                self.shutdown = true;
+            }
         }
-        if shutdown {
+    }
+
+    fn next_timeout(&self) -> Option<Duration> {
+        if self.shutdown || (self.dirty && self.content.is_some()) {
+            return Some(Duration::ZERO);
+        }
+        if self.content.is_some() && self.surface.is_none() && self.surface_retry_at.is_none() {
+            return Some(Duration::ZERO);
+        }
+        self.surface_retry_at
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn tick(&mut self) -> bool {
+        if self.shutdown {
             return false;
         }
         let now = Instant::now();
@@ -328,7 +351,8 @@ impl CardState {
             && self.surface_retry_at.is_none_or(|at| now >= at)
         {
             self.surface_retry_at = None;
-            self.create_surface();
+            let height = self.content.as_ref().map_or(0, card_height_u32);
+            self.create_surface(height);
         }
         if self.dirty && self.content.is_some() {
             self.dirty = false;
@@ -342,7 +366,25 @@ impl CardState {
         true
     }
 
-    fn create_surface(&mut self) {
+    fn sync_surface_height(&mut self) {
+        let Some(height) = self.content.as_ref().map(card_height_u32) else {
+            return;
+        };
+        let changed = self.surface.as_mut().is_some_and(|card| {
+            if card.height == height {
+                return false;
+            }
+            card.height = height;
+            card.layer.set_size(CARD_WIDTH_U32, height);
+            card.layer.commit();
+            true
+        });
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    fn create_surface(&mut self, height: u32) {
         if self.surface.is_some() {
             return;
         }
@@ -356,7 +398,7 @@ impl CardState {
         );
         layer.set_anchor(Anchor::BOTTOM | Anchor::RIGHT);
         layer.set_margin(0, CARD_MARGIN, CARD_BOTTOM_MARGIN, 0);
-        layer.set_size(CARD_WIDTH_U32, CARD_HEIGHT_U32);
+        layer.set_size(CARD_WIDTH_U32, height);
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.commit();
@@ -364,7 +406,7 @@ impl CardState {
             layer,
             configured: false,
             width: CARD_WIDTH_U32,
-            height: CARD_HEIGHT_U32,
+            height,
         });
     }
 
@@ -482,11 +524,9 @@ impl CardState {
         let Some(ctx) = self.egui_ctx.as_ref() else {
             return Ok(());
         };
+        let card_size = egui::vec2(card_width as f32, card_height as f32);
         let mut raw_input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(CARD_WIDTH, CARD_HEIGHT),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, card_size)),
             time: Some(self.started.elapsed().as_secs_f64()),
             events: std::mem::take(&mut self.events),
             ..Default::default()
@@ -495,10 +535,7 @@ impl CardState {
             egui::ViewportId::ROOT,
             egui::ViewportInfo {
                 native_pixels_per_point: Some(self.scale as f32),
-                inner_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(CARD_WIDTH, CARD_HEIGHT),
-                )),
+                inner_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, card_size)),
                 focused: Some(true),
                 ..Default::default()
             },
@@ -730,9 +767,10 @@ impl PointerHandler for CardState {
             if event.surface.id() != card_surface {
                 continue;
             }
-            let x = event.position.0.to_string().parse::<f32>().unwrap_or(0.0);
-            let y = event.position.1.to_string().parse::<f32>().unwrap_or(0.0);
-            let pos = egui::pos2(x, y);
+            let pos = egui::pos2(
+                pointer_coordinate(event.position.0),
+                pointer_coordinate(event.position.1),
+            );
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                     self.pointer_pos = Some(pos);
@@ -774,6 +812,14 @@ impl ProvidesRegistryState for CardState {
     }
 
     registry_handlers![OutputState, SeatState];
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "compositor pointer coordinates are local card values that fit in f32"
+)]
+fn pointer_coordinate(value: f64) -> f32 {
+    value as f32
 }
 
 delegate_compositor!(CardState);
