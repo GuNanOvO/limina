@@ -256,7 +256,7 @@ impl ActionHotkeyDetector {
             self.monitor_held.remove(&code);
         }
         let was_buffered = self.buffered_keys.remove(&code);
-        self.flushed.remove(&code);
+        let was_flushed = self.flushed.remove(&code);
         if self.blocked.remove(&code) {
             self.duplicate_release.insert(code);
             return (
@@ -272,7 +272,7 @@ impl ActionHotkeyDetector {
                 consumed: self.duplicate_release.remove(&code),
                 action: None,
             },
-            was_buffered && !self.buffered.is_empty(),
+            (was_buffered || was_flushed) && !self.buffered.is_empty(),
         )
     }
 
@@ -782,6 +782,59 @@ mod tests {
         let mut frame = vec![key(29, 0), syn];
         assert!(pointer.filter_events(&mut frame).is_empty());
         assert_eq!(frame, vec![key(29, 0), syn]);
+    }
+
+    #[test]
+    fn releasing_flushed_modifier_flushes_other_buffered_modifier_in_order() {
+        let emergency = shortcut("LCtrl+LAlt+LShift+F12");
+        let suppress = shortcut("LCtrl+LAlt+LShift+Pause");
+        let rules = must(ActionHotkeyRules::parse(
+            &[ActionHotkeyBinding {
+                shortcut: "LCtrl+LAlt+MouseBack".to_owned(),
+                action: HotkeyAction::ToggleGameMode,
+            }],
+            &emergency,
+            &suppress,
+        ));
+        let mut detector = ActionHotkeyDetector::default();
+        detector.configure(rules);
+        let syn = InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        };
+        let wheel = InputEvent {
+            kind: 2,
+            code: 11,
+            value: 1,
+        };
+        let ctrl_down = key(29, 1);
+        let ctrl_up = key(29, 0);
+        let alt_down = key(56, 1);
+        let alt_up = key(56, 0);
+        let mut frame = vec![ctrl_down, syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert!(frame.is_empty(), "LCtrl must buffer for chord detection");
+        let mut frame = vec![wheel, syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert_eq!(frame, vec![ctrl_down, wheel, syn]);
+        let mut frame = vec![alt_down, syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert!(frame.is_empty(), "LAlt must buffer for chord detection");
+        let mut frame = vec![ctrl_up, syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert_eq!(
+            frame,
+            vec![alt_down, ctrl_up, syn],
+            "buffered LAlt must be emitted before the flushed LCtrl release"
+        );
+        let mut frame = vec![alt_up, syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert_eq!(
+            frame,
+            vec![alt_up, syn],
+            "LAlt release must not replay an orphan press"
+        );
     }
 
     #[test]
