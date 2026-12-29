@@ -24,6 +24,7 @@ mod game_mode;
 mod helper_bridge;
 mod input_telemetry;
 mod layout_projection;
+mod locate_cursor;
 mod mdns_discovery;
 mod pairing;
 mod platform;
