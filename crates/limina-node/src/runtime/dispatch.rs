@@ -115,12 +115,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .handoff
                 .target
                 .reject("helper reconnected");
-            let desired = runtime
-                .session_state
-                .session
-                .capture_desired(runtime.focus_state.focus, runtime.local);
-            runtime.apply_capture(desired).await;
-            runtime.refresh_runtime_status();
+            runtime.input_telemetry.input_conflict_warning = None;
             let _ = send_helper(
                 &runtime.helper,
                 HelperCommand::SetInjectionPolicy(
@@ -134,6 +129,12 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .map(|status| status.inhibit_idle_active)
                 .unwrap_or(false);
             let _ = send_helper(&runtime.helper, HelperCommand::SetIdleInhibit(idle)).await;
+            let desired = runtime
+                .session_state
+                .session
+                .capture_desired(runtime.focus_state.focus, runtime.local);
+            runtime.apply_capture(desired).await;
+            runtime.refresh_runtime_status();
         }
         Event::HelperDisconnected => {
             suppress::clear(runtime);
@@ -220,6 +221,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .reject_inbound_leases(inbounds, RejectReason::SessionUnavailable)
                 .await;
             runtime.input_telemetry.rdp_session_active = false;
+            runtime.input_telemetry.input_conflict_warning = None;
             runtime.refresh_runtime_status();
         }
         Event::HelperSessionInfo { rdp_session_active } => {

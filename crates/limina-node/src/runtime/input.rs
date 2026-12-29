@@ -438,6 +438,21 @@ fn peer_scale_key<'a>(peer: &[u8; 16], buffer: &'a mut [u8; 32]) -> &'a str {
     std::str::from_utf8(&buffer[..]).unwrap_or("")
 }
 
+pub(super) fn active_inbound_modifiers(runtime: &Runtime, now_ms: u64) -> u8 {
+    runtime
+        .inbound_held
+        .iter()
+        .filter(|(peer, _)| {
+            runtime
+                .leases
+                .inbound_for(**peer)
+                .is_some_and(|lease| !lease.is_expired(now_ms))
+        })
+        .fold(0, |mask, (_, held)| {
+            mask | limina_node::edge_policy::inbound_modifier_mask(held.keys())
+        })
+}
+
 impl Runtime {
     pub(super) fn inbound_policy_for(
         &self,
@@ -935,6 +950,21 @@ impl Runtime {
             ));
             return;
         }
+        let policy = self
+            .edge_state
+            .inbound_policy(lease.source, lease.epoch)
+            .unwrap_or_default();
+        if limina_node::edge_policy::edge_paused_by_modifiers(
+            policy.pause_edge_while_modifier_held(),
+            self.edge_state.local_modifiers,
+            active_inbound_modifiers(self, now_ms),
+        ) {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::EdgeSuppressed,
+                "modifier key is down",
+            ));
+            return;
+        }
         let (entry_edge, entry_armed) = self.edge_state.entry_edge_for(lease.source);
         if target_edge_decision(entry_edge, entry_armed, side, lease.source, target)
             != EdgeDecision::RequestHandoff
@@ -1255,11 +1285,21 @@ impl Runtime {
     }
 
     pub(super) async fn on_local_key(&mut self, event: InputEvent) {
-        self.input_telemetry.note_activity(&event, Self::now_ms());
+        let now_ms = Self::now_ms();
+        self.input_telemetry.note_activity(&event, now_ms);
         self.edge_state.local_modifiers = limina_node::edge_policy::update_local_modifiers(
             self.edge_state.local_modifiers,
             &event,
         );
+        let modifiers_held = limina_node::edge_policy::edge_paused_by_modifiers(
+            self.settings.pause_edge_while_modifier_held,
+            self.edge_state.local_modifiers,
+            active_inbound_modifiers(self, now_ms),
+        );
+        if self.edge_state.helper_edge_held && !modifiers_held {
+            self.edge_state.helper_edge_held = false;
+            self.reset_helper_edge_latch(true);
+        }
         let now = Instant::now();
         let focus_local = self.focus_state.focus == self.local;
         let lease_active = self.leases.has_active_inbound(Self::now_ms());
@@ -1928,7 +1968,6 @@ impl Runtime {
     }
 
     pub(super) async fn release_inbound_source_input(&mut self, source: PeerId) {
-        self.edge_state.local_modifiers = 0;
         self.shortcut_filter.remove(source);
         self.input_telemetry.sas_armed.remove(&source);
         self.input_telemetry.lock_armed.remove(&source);
@@ -2064,6 +2103,7 @@ impl Runtime {
             self.buffer_early_pointer(peer, epoch, events);
             return;
         }
+        self.input_telemetry.note_events(&events, now);
         self.last_remote_pointer_at = Some(Instant::now());
         self.edge_state.last_remote_pointer_source = Some(peer);
         let mut events = events;

@@ -108,6 +108,31 @@ fn overlay_peer_live(
     }
 }
 
+fn existing_live_maps(
+    status: &limina_ipc::Status,
+) -> (HashMap<PeerId, String>, HashMap<PeerId, (u32, u32)>) {
+    let mut versions = HashMap::new();
+    let mut rtt = HashMap::new();
+    let peers = status.peers.iter().chain(
+        status
+            .networks
+            .iter()
+            .flat_map(|network| network.members.iter()),
+    );
+    for peer in peers {
+        let Some(peer_id) = limina_proto::parse_peer_id_hex(&peer.peer_id) else {
+            continue;
+        };
+        if let Some(version) = peer.app_version.as_ref() {
+            versions.insert(peer_id, version.clone());
+        }
+        if let (Some(srtt), Some(rttvar)) = (peer.rtt_ms, peer.rttvar_ms) {
+            rtt.insert(peer_id, (srtt, rttvar));
+        }
+    }
+    (versions, rtt)
+}
+
 pub(crate) fn project_peer_live(
     status: &mut limina_ipc::Status,
     versions: &HashMap<PeerId, String>,
@@ -178,7 +203,7 @@ fn refresh_network_status_live(
         .filter(|peer| active_members.contains(peer))
         .copied()
         .collect();
-    let views = network_views_live(
+    let mut views = network_views_live(
         state.store(),
         store,
         &active_connected,
@@ -186,7 +211,7 @@ fn refresh_network_status_live(
         versions,
         rtt,
     );
-    let active_peers = active
+    let mut active_peers = active
         .as_deref()
         .map(|id| {
             store
@@ -205,6 +230,17 @@ fn refresh_network_status_live(
         })
         .unwrap_or_default();
     if let Ok(mut status) = status.lock() {
+        if versions.is_none() && rtt.is_none() {
+            let (versions, rtt) = existing_live_maps(&status);
+            for peer in &mut active_peers {
+                overlay_peer_live(peer, &versions, &rtt);
+            }
+            for network in &mut views {
+                for member in &mut network.members {
+                    overlay_peer_live(member, &versions, &rtt);
+                }
+            }
+        }
         status.active_network = active;
         status.networks = views;
         status.topology = topology;

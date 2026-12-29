@@ -1063,9 +1063,7 @@ impl Runtime {
                 .edge_state
                 .inbound_policy(lease.source, lease.epoch)
                 .unwrap_or_default();
-            let inbound_modifiers = self.inbound_held.get(&lease.source).map_or(0, |held| {
-                limina_node::edge_policy::inbound_modifier_mask(held.keys())
-            });
+            let inbound_modifiers = super::input::active_inbound_modifiers(self, now);
             if limina_node::edge_policy::edge_paused_by_modifiers(
                 policy.pause_edge_while_modifier_held(),
                 self.edge_state.local_modifiers,

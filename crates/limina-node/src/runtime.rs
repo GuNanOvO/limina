@@ -3000,7 +3000,11 @@ mod runtime_event_tests {
 
     #[tokio::test]
     async fn modifier_hold_pauses_edge_crossing_until_released() {
-        let FakeHelper { handle, .. } = fake_helper();
+        let FakeHelper {
+            handle,
+            mut critical,
+            ..
+        } = fake_helper();
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
@@ -3049,12 +3053,13 @@ mod runtime_event_tests {
         assert_ne!(runtime.edge_state.local_modifiers, 0);
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
-            .on_edge_command(0, Side::Right, 500, None, reply_tx, false, false, false)
+            .on_edge_command(0, Side::Right, 500, None, reply_tx, false, false, true)
             .await;
         let reply = reply_rx.await.expect("edge reply");
         assert_eq!(reply.code, Some(ReplyCode::EdgeSuppressed));
         assert_eq!(reply.message, "modifier key is down");
         assert!(runtime.pending_lease.is_none());
+        assert!(runtime.edge_state.helper_edge_held);
 
         runtime
             .on_local_key(InputEvent {
@@ -3064,6 +3069,15 @@ mod runtime_event_tests {
             })
             .await;
         assert_eq!(runtime.edge_state.local_modifiers, 0);
+        assert!(!runtime.edge_state.helper_edge_held);
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::ApplyNow(InputBatch {
+                epoch: 0,
+                seq: 0,
+                ..
+            }))
+        ));
         let (reply_tx, mut reply_rx) = oneshot::channel();
         runtime
             .on_edge_command(0, Side::Right, 500, None, reply_tx, false, false, false)
