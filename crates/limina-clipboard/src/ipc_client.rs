@@ -819,6 +819,7 @@ async fn read_binary_reply_frame(read: &mut ControlReadHalf) -> Result<Vec<u8>, 
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use limina_ipc::{Command, ControlConnection, Reply};

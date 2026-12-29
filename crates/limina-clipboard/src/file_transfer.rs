@@ -675,18 +675,22 @@ pub fn decode_file_paths(
     classify_file_paths(mime, bytes, received_roots).ok()
 }
 
+fn push_file_uri(out: &mut String, path: &Path) {
+    let text = path.to_string_lossy();
+    if text.starts_with('/') {
+        out.push_str("file://");
+        out.push_str(&percent_encode_path(&text));
+    } else {
+        out.push_str("file:///");
+        out.push_str(&percent_encode_path(&text.replace('\\', "/")));
+    }
+}
+
 /// Encode received absolute paths as a `text/uri-list` clipboard payload.
 pub fn encode_uri_list(paths: &[PathBuf]) -> Vec<u8> {
     let mut out = String::new();
     for path in paths {
-        let text = path.to_string_lossy();
-        if text.starts_with('/') {
-            out.push_str("file://");
-            out.push_str(&percent_encode_path(&text));
-        } else {
-            out.push_str("file:///");
-            out.push_str(&percent_encode_path(&text.replace('\\', "/")));
-        }
+        push_file_uri(&mut out, path);
         out.push_str("\r\n");
     }
     out.into_bytes()
@@ -696,8 +700,7 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> Vec<u8> {
 pub fn encode_gnome_copied_files(paths: &[PathBuf]) -> Vec<u8> {
     let mut out = String::from("copy\n");
     for path in paths {
-        out.push_str("file://");
-        out.push_str(&percent_encode_path(&path.to_string_lossy()));
+        push_file_uri(&mut out, path);
         out.push('\n');
     }
     out.into_bytes()
@@ -1509,12 +1512,18 @@ pub fn available_space(path: &std::path::Path) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::ipc_client::ClipboardClient;
+    #[cfg(unix)]
     use limina_ipc::{BulkStreamRole, Command, ControlConnection, Reply};
+    #[cfg(unix)]
     use limina_proto::PeerId;
+    #[cfg(unix)]
     use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[cfg(unix)]
     async fn test_accept_hello(listener: &mut limina_ipc::ControlListener) -> ControlConnection {
         let mut connection = listener.accept().await.expect("accept");
         let mut line = String::new();
@@ -1530,6 +1539,7 @@ mod tests {
         connection
     }
 
+    #[cfg(unix)]
     async fn test_read_command(connection: &mut ControlConnection) -> Option<Command> {
         let mut line = String::new();
         match connection.read_line(&mut line).await {
@@ -1538,6 +1548,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     async fn test_accept_bulk(
         listener: &mut limina_ipc::ControlListener,
     ) -> (lw::BulkFetchHeader, ControlConnection) {
@@ -1559,6 +1570,7 @@ mod tests {
         (header, bulk)
     }
 
+    #[cfg(unix)]
     #[derive(Clone, Copy)]
     enum TestFetchBehavior {
         Full,
@@ -1584,6 +1596,16 @@ mod tests {
         }
     }
 
+    fn raw_file_uri(path: &Path) -> String {
+        let text = path.to_string_lossy();
+        if text.starts_with('/') {
+            format!("file://{text}")
+        } else {
+            format!("file:///{}", text.replace('\\', "/"))
+        }
+    }
+
+    #[cfg(unix)]
     async fn spawn_test_lane4_server(
         mut listener: limina_ipc::ControlListener,
         manifest: lw::BulkManifest,
@@ -1784,6 +1806,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn transient_fetch_failure_preserves_partial_and_resumes_with_prefix_digest() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1869,6 +1892,7 @@ mod tests {
         assert!(!partial_root.exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn non_retryable_fetch_failure_cleans_partial_tree() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1917,6 +1941,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn multi_file_resume_skips_verified_completed_file_and_downloads_remainder() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1991,6 +2016,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn existing_mismatched_final_file_is_rejected_without_overwrite() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2070,7 +2096,7 @@ mod tests {
             single,
             std::slice::from_ref(&first)
         ));
-        let display_uri = format!("file://{}", first.display());
+        let display_uri = raw_file_uri(&first);
         assert!(plain_text_matches_files(
             display_uri.as_str(),
             std::slice::from_ref(&first)
@@ -2109,10 +2135,16 @@ mod tests {
         assert!(is_file_path_list_text(
             "file:///tmp/a.png\r\nfile:///tmp/b.png\r\n"
         ));
-        assert!(is_file_path_list_text("/tmp/a.png\n/tmp/b.png"));
+        let local_first = std::env::temp_dir().join("a.png");
+        let local_second = std::env::temp_dir().join("b.png");
+        let local_paths = format!("{}\n{}", local_first.display(), local_second.display());
+        assert!(is_file_path_list_text(&local_paths));
         assert!(is_file_path_list_text("copy\nfile:///tmp/a.png\n"));
         assert!(!is_file_path_list_text("hello world"));
-        assert!(!is_file_path_list_text("line one\n/tmp/a.png"));
+        assert!(!is_file_path_list_text(&format!(
+            "line one\n{}",
+            local_first.display()
+        )));
         assert!(!is_file_path_list_text(""));
     }
 
@@ -2140,6 +2172,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn capture_rejects_colon_filename_with_explicit_reason() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2193,6 +2226,7 @@ mod tests {
             assert!(mixed.summary().validate());
         }
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn receive_offer_materializes_manifest_and_file_under_received_cache() {
         use limina_ipc::{BulkStreamRole, Command, ControlConnection, Reply};
@@ -2327,6 +2361,7 @@ mod tests {
         server.await.expect("server");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn receive_empty_file_persists_empty_digest_and_reports_complete() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2378,10 +2413,8 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let file = temp.path().join("a b.txt");
         std::fs::write(&file, b"x").expect("file");
-        let uri = format!(
-            "file://{}\r\n",
-            percent_encode_path(&file.to_string_lossy())
-        );
+        let uri = String::from_utf8(encode_uri_list(std::slice::from_ref(&file)))
+            .expect("uri list is utf-8");
         assert_eq!(
             decode_file_paths(
                 limina_proto::URI_LIST_MIME,
@@ -2390,10 +2423,8 @@ mod tests {
             ),
             Some(vec![file.clone()])
         );
-        let gnome = format!(
-            "copy\nfile://{}\n",
-            percent_encode_path(&file.to_string_lossy())
-        );
+        let gnome = String::from_utf8(encode_gnome_copied_files(std::slice::from_ref(&file)))
+            .expect("gnome list is utf-8");
         assert_eq!(
             decode_file_paths(
                 limina_proto::GNOME_COPIED_FILES_MIME,
@@ -2418,12 +2449,9 @@ mod tests {
             ),
             Err(FileListRejection::NotFileList)
         );
-        let cut = format!(
-            "cut\nfile://{}\n",
-            percent_encode_path(&temp.path().join("a b.txt").to_string_lossy())
-        );
+        let cut = gnome.replacen("copy\n", "cut\n", 1).into_bytes();
         assert_eq!(
-            classify_file_paths(limina_proto::GNOME_COPIED_FILES_MIME, cut.as_bytes(), &[]),
+            classify_file_paths(limina_proto::GNOME_COPIED_FILES_MIME, &cut, &[]),
             Err(FileListRejection::Rejected)
         );
         assert_eq!(
@@ -2465,16 +2493,15 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let file = temp.path().join("a.txt");
         std::fs::write(&file, b"x").expect("file");
-        let mixed = format!(
-            "file://{}\r\nfile:///limina-missing/b.txt\r\n",
-            percent_encode_path(&file.to_string_lossy())
-        );
+        let mut mixed = encode_uri_list(std::slice::from_ref(&file));
+        mixed.extend_from_slice(b"file:///limina-missing/b.txt\r\n");
         assert_eq!(
-            classify_file_paths(limina_proto::URI_LIST_MIME, mixed.as_bytes(), &[]),
+            classify_file_paths(limina_proto::URI_LIST_MIME, &mixed, &[]),
             Err(FileListRejection::NotFileList)
         );
     }
 
+    #[cfg(unix)]
     async fn spawn_test_serve_worker(
         mut listener: limina_ipc::ControlListener,
         offer_id: [u8; 16],
@@ -2572,6 +2599,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn serve_file_range_pipelines_compressed_chunks_and_resumes() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2651,6 +2679,7 @@ mod tests {
         assert_eq!(results.get(1).expect("resume"), &expected_resume);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn multi_chunk_receive_pipeline_resumes_with_prefix_digest() {
         let temp = tempfile::tempdir().expect("tempdir");

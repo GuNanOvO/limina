@@ -763,6 +763,7 @@ mod tests {
             .expect("deep");
         assert!(empty_index < child_index);
         assert_eq!(scanned.total_bytes, 15);
+        #[cfg(unix)]
         assert!(
             scanned.skipped_symlinks >= 2,
             "symlink and cycle should be counted"

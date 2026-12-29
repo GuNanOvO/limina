@@ -689,6 +689,77 @@ where
 }
 
 #[cfg(test)]
+mod pure_tests {
+    use super::*;
+
+    #[test]
+    fn xdg_download_dir_parser_expands_home_and_rejects_unsafe_values() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        assert_eq!(
+            xdg_download_dir_from_user_dirs(
+                "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n",
+                Some(&home)
+            ),
+            Some(home.join("Downloads"))
+        );
+        assert_eq!(
+            xdg_download_dir_from_user_dirs(
+                "XDG_DOWNLOAD_DIR=\"$HOME/My Downloads\"\n",
+                Some(&home)
+            ),
+            Some(home.join("My Downloads"))
+        );
+        let absolute = dir.path().join("Downloads");
+        let absolute_text = absolute.to_string_lossy().replace('\\', "/");
+        let absolute_line = format!("XDG_DOWNLOAD_DIR=\"{absolute_text}\"\n");
+        assert_eq!(
+            xdg_download_dir_from_user_dirs(&absolute_line, None),
+            Some(PathBuf::from(absolute_text))
+        );
+        assert_eq!(
+            xdg_download_dir_from_user_dirs(
+                "XDG_DOWNLOAD_DIR=\"relative/Downloads\"\n",
+                Some(&home)
+            ),
+            None
+        );
+        assert_eq!(
+            xdg_download_dir_from_user_dirs(
+                "XDG_DOWNLOAD_DIR=\"$HOME/../Downloads\"\n",
+                Some(&home)
+            ),
+            None
+        );
+        assert_eq!(
+            xdg_download_dir_from_user_dirs("XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n", None),
+            None
+        );
+        assert_eq!(
+            xdg_download_dir_from_user_dirs("XDG_DOWNLOAD_DIR=\"/\"\n", None),
+            None
+        );
+    }
+
+    #[test]
+    fn downloads_base_rejects_bidi_control_characters() {
+        let base = std::env::temp_dir().join("limina-downloads");
+        assert!(validate_downloads_base(base.clone()).is_some());
+        let bidi = base.with_file_name("limina\u{202E}downloads");
+        assert_eq!(validate_downloads_base(bidi), None);
+    }
+
+    #[test]
+    fn too_large_reason_uses_configured_limit() {
+        assert_eq!(direct_offer_too_large_reason(1024, 1), None);
+        let reason =
+            direct_offer_too_large_reason(1024 * 1024 + 1, 1).expect("oversized offer reason");
+        assert!(reason.contains("File is too large"));
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use crate::cache;
@@ -1417,69 +1488,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn xdg_download_dir_parser_expands_home_and_rejects_unsafe_values() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let home = dir.path().join("home");
-        assert_eq!(
-            xdg_download_dir_from_user_dirs(
-                "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n",
-                Some(&home)
-            ),
-            Some(home.join("Downloads"))
-        );
-        assert_eq!(
-            xdg_download_dir_from_user_dirs(
-                "XDG_DOWNLOAD_DIR=\"$HOME/My Downloads\"\n",
-                Some(&home)
-            ),
-            Some(home.join("My Downloads"))
-        );
-        let absolute = dir.path().join("Downloads");
-        let absolute_line = format!("XDG_DOWNLOAD_DIR=\"{}\"\n", absolute.display());
-        assert_eq!(
-            xdg_download_dir_from_user_dirs(&absolute_line, None),
-            Some(absolute.clone())
-        );
-        assert_eq!(
-            xdg_download_dir_from_user_dirs(
-                "XDG_DOWNLOAD_DIR=\"relative/Downloads\"\n",
-                Some(&home)
-            ),
-            None
-        );
-        assert_eq!(
-            xdg_download_dir_from_user_dirs(
-                "XDG_DOWNLOAD_DIR=\"$HOME/../Downloads\"\n",
-                Some(&home)
-            ),
-            None
-        );
-        assert_eq!(
-            xdg_download_dir_from_user_dirs("XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n", None),
-            None
-        );
-        assert_eq!(
-            xdg_download_dir_from_user_dirs("XDG_DOWNLOAD_DIR=\"/\"\n", None),
-            None
-        );
-    }
-
-    #[test]
-    fn downloads_base_rejects_bidi_control_characters() {
-        let base = std::env::temp_dir().join("limina-downloads");
-        assert!(validate_downloads_base(base.clone()).is_some());
-        let bidi = base.with_file_name("limina\u{202E}downloads");
-        assert_eq!(validate_downloads_base(bidi), None);
-    }
-
-    #[test]
-    fn too_large_reason_uses_configured_limit() {
-        assert_eq!(direct_offer_too_large_reason(1024, 1), None);
-        let reason =
-            direct_offer_too_large_reason(1024 * 1024 + 1, 1).expect("oversized offer reason");
-        assert!(reason.contains("File is too large"));
-    }
     #[tokio::test]
     async fn receive_and_export_direct_rejects_preview_name_mismatch_and_cleans_staging() {
         let temp = tempfile::tempdir().expect("tempdir");

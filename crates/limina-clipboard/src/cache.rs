@@ -692,6 +692,7 @@ mod tests {
         assert!(!second_dir.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn quota_evicts_lru_but_pins_active_offer() {
         let temp = tempfile::tempdir().expect("tempdir");

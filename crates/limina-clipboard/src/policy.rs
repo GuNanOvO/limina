@@ -667,7 +667,15 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("a file.txt");
         std::fs::write(&path, b"data").expect("write");
-        let uri = format!("file://{}", path.display().to_string().replace(' ', "%20"));
+        let display = path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        let uri = if display.starts_with('/') {
+            format!("file://{display}")
+        } else {
+            format!("file:///{display}")
+        };
         let uris = parse_uri_list(uri.as_bytes()).expect("parse uri");
         assert_eq!(local_file_paths(&uris), Some(vec![path.clone()]));
         assert_eq!(

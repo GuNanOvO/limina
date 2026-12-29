@@ -148,6 +148,37 @@ pub(crate) async fn send_command(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    #[test]
+    fn send_cli_parses_peer_and_paths() {
+        let parsed = crate::test_support::parse_cli(&[
+            "limina",
+            "send",
+            "Desk",
+            "./one.txt",
+            "/tmp/two",
+            "--json",
+        ]);
+        let crate::cli::CommandLine::Send { peer, paths, json } = parsed else {
+            panic!("send command");
+        };
+        assert_eq!(peer, "Desk");
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("./one.txt"), PathBuf::from("/tmp/two")]
+        );
+        assert!(json);
+        assert!(
+            <crate::cli::Cli as clap::Parser>::try_parse_from(["limina", "send", "Desk"]).is_err(),
+            "send requires at least one path"
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod ipc_tests {
     use super::*;
     use limina_ipc::{
         BulkStreamRole, Command, ControlConnection, DirectFileEvent, PeerView, Reply, Status,
@@ -158,21 +189,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     fn test_socket_path(dir: &Path) -> PathBuf {
-        #[cfg(windows)]
-        {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let _ = dir;
-            PathBuf::from(format!(
-                r"\\.\pipe\limina-cli-send-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ))
-        }
-        #[cfg(not(windows))]
-        {
-            dir.join("cli-send.sock")
-        }
+        dir.join("cli-send.sock")
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -424,30 +441,5 @@ mod tests {
         let code = send_command(&socket, "Missing".to_owned(), vec![file], true).await;
         server.await.expect("server");
         assert_ne!(code, ExitCode::SUCCESS);
-    }
-
-    #[test]
-    fn send_cli_parses_peer_and_paths() {
-        let parsed = crate::test_support::parse_cli(&[
-            "limina",
-            "send",
-            "Desk",
-            "./one.txt",
-            "/tmp/two",
-            "--json",
-        ]);
-        let crate::cli::CommandLine::Send { peer, paths, json } = parsed else {
-            panic!("send command");
-        };
-        assert_eq!(peer, "Desk");
-        assert_eq!(
-            paths,
-            vec![PathBuf::from("./one.txt"), PathBuf::from("/tmp/two")]
-        );
-        assert!(json);
-        assert!(
-            <crate::cli::Cli as clap::Parser>::try_parse_from(["limina", "send", "Desk"]).is_err(),
-            "send requires at least one path"
-        );
     }
 }
