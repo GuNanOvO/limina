@@ -50,6 +50,11 @@ pub const FILE_OFFER_PREVIEW_NAMES_MAX: usize = 4;
 pub const FILE_OFFER_PREVIEW_NAME_MAX_BYTES: usize = 120;
 /// Maximum age of a file announcement eligible for automatic fetch.
 pub const CLIPBOARD_FILE_FRESHNESS_MS: u64 = 5 * 60 * 1000;
+/// Wire payload bounds for direct file offers and decisions.
+pub const MAX_DIRECT_FILE_OFFER_PAYLOAD_BYTES: u32 = 16 * 1024;
+pub const MAX_DIRECT_FILE_DECISION_PAYLOAD_BYTES: u32 = 1024;
+/// Maximum UTF-8 byte length of a direct-file decision reason.
+pub const MAX_DIRECT_FILE_DECISION_REASON_BYTES: usize = 512;
 
 /// Clipboard sharing mode. Default is fully enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -145,6 +150,40 @@ impl FileOfferSummary {
                 .preview_names
                 .iter()
                 .all(|name| valid_preview_name(name))
+    }
+}
+
+/// Explicit direct-send offer for a file or folder tree. This is independent
+/// of clipboard state and is delivered unicast over Lane 2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectFileOffer {
+    pub offer_id: [u8; 16],
+    pub origin: PeerId,
+    pub file_summary: FileOfferSummary,
+}
+
+impl DirectFileOffer {
+    pub fn validate(&self) -> bool {
+        self.offer_id != [0u8; 16] && self.origin.0 != [0u8; 16] && self.file_summary.validate()
+    }
+}
+
+/// Receiver decision for one direct-send offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectFileDecision {
+    pub offer_id: [u8; 16],
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl DirectFileDecision {
+    pub fn validate(&self) -> bool {
+        self.offer_id != [0u8; 16]
+            && self.reason.as_ref().is_none_or(|reason| {
+                reason.len() <= MAX_DIRECT_FILE_DECISION_REASON_BYTES
+                    && !reason.chars().any(char::is_control)
+            })
     }
 }
 
@@ -513,5 +552,60 @@ mod tests {
             ..revoke.clone()
         };
         assert!(!zero.validate());
+    }
+
+    #[test]
+    fn direct_file_offer_and_decision_validate_bounds() {
+        let summary = FileOfferSummary {
+            entries: 2,
+            total_bytes: 2048,
+            skipped_symlinks: 0,
+            preview_names: vec!["folder".to_owned()],
+        };
+        let offer = DirectFileOffer {
+            offer_id: [5; 16],
+            origin: PeerId([6; 16]),
+            file_summary: summary.clone(),
+        };
+        assert!(offer.validate());
+        let mut zero_id = offer.clone();
+        zero_id.offer_id = [0; 16];
+        assert!(!zero_id.validate());
+        let mut zero_origin = offer.clone();
+        zero_origin.origin = PeerId([0; 16]);
+        assert!(!zero_origin.validate());
+        let mut bad_summary = offer;
+        bad_summary.file_summary.entries = 0;
+        assert!(!bad_summary.validate());
+
+        let decision = DirectFileDecision {
+            offer_id: [5; 16],
+            accepted: false,
+            reason: Some("declined".to_owned()),
+        };
+        assert!(decision.validate());
+        let zero = DirectFileDecision {
+            offer_id: [0; 16],
+            ..decision.clone()
+        };
+        assert!(!zero.validate());
+        let too_long = DirectFileDecision {
+            offer_id: [5; 16],
+            accepted: false,
+            reason: Some("x".repeat(MAX_DIRECT_FILE_DECISION_REASON_BYTES + 1)),
+        };
+        assert!(!too_long.validate());
+        let control = DirectFileDecision {
+            offer_id: [5; 16],
+            accepted: false,
+            reason: Some("bad\nreason".to_owned()),
+        };
+        assert!(!control.validate());
+        let accepted_without_reason = DirectFileDecision {
+            offer_id: [5; 16],
+            accepted: true,
+            reason: None,
+        };
+        assert!(accepted_without_reason.validate());
     }
 }

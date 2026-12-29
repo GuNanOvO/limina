@@ -23,6 +23,10 @@ pub(crate) enum Command {
         meta: Vec<u8>,
         reply: oneshot::Sender<Result<BulkStream, MeshError>>,
     },
+    Capabilities {
+        peer: PeerId,
+        reply: oneshot::Sender<Option<u64>>,
+    },
 }
 
 impl Command {
@@ -35,6 +39,7 @@ impl Command {
             Self::SetNetwork(..) => "set-network",
             Self::Disconnect(..) => "disconnect",
             Self::OpenBulk { .. } => "open-bulk",
+            Self::Capabilities { .. } => "capabilities",
         }
     }
 }
@@ -122,6 +127,24 @@ impl MeshHandle {
 
     pub fn port_fallback_from(&self) -> Option<u16> {
         self.port_fallback_from
+    }
+
+    /// Return the negotiated capability bits for one connected peer, or `None`
+    /// when the peer is not connected.
+    pub async fn peer_capabilities(&self, peer: PeerId) -> Option<u64> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(Command::Capabilities { peer, reply })
+            .await
+            .ok()?;
+        response.await.ok().flatten()
+    }
+
+    /// Whether one connected peer negotiated all bits in `capability`.
+    pub async fn peer_supports_capability(&self, peer: PeerId, capability: u64) -> bool {
+        self.peer_capabilities(peer)
+            .await
+            .is_some_and(|bits| bits & capability == capability)
     }
 
     pub fn reload(&self) {
@@ -348,6 +371,40 @@ mod tests {
             port_fallback_from: None,
             deferred: Arc::new(DeferredCommands::default()),
         }
+    }
+
+    #[tokio::test]
+    async fn peer_capability_query_round_trips_through_command_channel() {
+        let (commands, mut rx) = mpsc::channel(1);
+        let handle = handle_with(commands);
+        let target = PeerId([0x33; 16]);
+        let query = tokio::spawn(async move {
+            (
+                handle.peer_capabilities(target).await,
+                handle
+                    .peer_supports_capability(target, limina_proto::wire::CAP_DIRECT_SEND_V1)
+                    .await,
+            )
+        });
+        let command = rx.recv().await.expect("capability command");
+        match command {
+            Command::Capabilities { peer, reply } => {
+                assert_eq!(peer, target);
+                let _ = reply.send(Some(limina_proto::wire::CAP_DIRECT_SEND_V1));
+            }
+            _ => panic!("expected capability query"),
+        }
+        let command = rx.recv().await.expect("capability command");
+        match command {
+            Command::Capabilities { peer, reply } => {
+                assert_eq!(peer, target);
+                let _ = reply.send(Some(limina_proto::wire::CAP_DIRECT_SEND_V1));
+            }
+            _ => panic!("expected capability query"),
+        }
+        let (capabilities, supports) = query.await.expect("query task");
+        assert_eq!(capabilities, Some(limina_proto::wire::CAP_DIRECT_SEND_V1));
+        assert!(supports);
     }
 
     #[tokio::test]

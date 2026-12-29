@@ -24,6 +24,7 @@ use crate::protocol::{
 pub(crate) const LOCAL_CAPABILITIES: u64 = lw::CAP_INPUT_V1
     | lw::CAP_KEY_REDUNDANT_TAIL
     | lw::CAP_CALIBRATION_V1
+    | lw::CAP_DIRECT_SEND_V1
     | lw::CAP_CLIPBOARD_V2
     | lw::CAP_FILES_BULK_V1
     | lw::CAP_LZ4_CHUNK;
@@ -283,6 +284,7 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
             corner_deadzone_px,
             pointer_scale_milli,
             pause_edge_while_modifier_held,
+            suppress_edges,
         } => Ok(lw::WireMessage::LeaseClaim(lw::LeaseClaim {
             target: parse_peer(target, "target")?,
             source: parse_peer(source, "source")?,
@@ -298,7 +300,7 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
             corner_deadzone_px: *corner_deadzone_px,
             pointer_scale_milli: *pointer_scale_milli,
             pause_edge_while_modifier_held: *pause_edge_while_modifier_held,
-            suppress_edges: None,
+            suppress_edges: *suppress_edges,
         })),
         MeshMessage::LeasePolicy {
             target,
@@ -309,6 +311,7 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
             corner_deadzone_px,
             pointer_scale_milli,
             pause_edge_while_modifier_held,
+            suppress_edges,
         } => Ok(lw::WireMessage::LeasePolicy(lw::LeasePolicy {
             target: parse_peer(target, "target")?,
             source: parse_peer(source, "source")?,
@@ -318,7 +321,7 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
             corner_deadzone_px: *corner_deadzone_px,
             pointer_scale_milli: *pointer_scale_milli,
             pause_edge_while_modifier_held: *pause_edge_while_modifier_held,
-            suppress_edges: None,
+            suppress_edges: *suppress_edges,
         })),
         MeshMessage::LeaseAck {
             target,
@@ -538,6 +541,12 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
         MeshMessage::ClipboardRevoke { revoke } => {
             Ok(lw::WireMessage::ClipboardRevoke(revoke.clone()))
         }
+        MeshMessage::DirectFileOffer { offer } => {
+            Ok(lw::WireMessage::DirectFileOffer(offer.clone()))
+        }
+        MeshMessage::DirectFileDecision { decision } => {
+            Ok(lw::WireMessage::DirectFileDecision(decision.clone()))
+        }
     }
 }
 
@@ -598,6 +607,7 @@ pub(crate) fn wire_to_mesh(
             corner_deadzone_px: message.corner_deadzone_px,
             pointer_scale_milli: message.pointer_scale_milli,
             pause_edge_while_modifier_held: message.pause_edge_while_modifier_held,
+            suppress_edges: message.suppress_edges,
         }),
         lw::WireMessage::LeasePolicy(message) => Ok(MeshMessage::LeasePolicy {
             target: peer_hex(message.target),
@@ -608,6 +618,7 @@ pub(crate) fn wire_to_mesh(
             corner_deadzone_px: message.corner_deadzone_px,
             pointer_scale_milli: message.pointer_scale_milli,
             pause_edge_while_modifier_held: message.pause_edge_while_modifier_held,
+            suppress_edges: message.suppress_edges,
         }),
         lw::WireMessage::LeaseAck(message) => Ok(MeshMessage::LeaseAck {
             target: peer_hex(message.target),
@@ -724,6 +735,13 @@ pub(crate) fn wire_to_mesh(
             Ok(MeshMessage::ClipboardAnnounce { announce })
         }
         lw::WireMessage::ClipboardRevoke(revoke) => Ok(MeshMessage::ClipboardRevoke { revoke }),
+        lw::WireMessage::DirectFileOffer(offer) => Ok(MeshMessage::DirectFileOffer { offer }),
+        lw::WireMessage::DirectFileDecision(decision) => {
+            Ok(MeshMessage::DirectFileDecision { decision })
+        }
+        lw::WireMessage::LocateCursor(_) => {
+            Err("LocateCursor has no mesh message conversion".to_owned())
+        }
     }
 }
 
@@ -852,7 +870,9 @@ pub(crate) fn message_lane(message: &MeshMessage) -> Result<lw::StreamKind, Stri
         | MeshMessage::NetworkClosed { .. }
         | MeshMessage::IdentifyScreen { .. }
         | MeshMessage::ClipboardAnnounce { .. }
-        | MeshMessage::ClipboardRevoke { .. } => Ok(lw::StreamKind::Control),
+        | MeshMessage::ClipboardRevoke { .. }
+        | MeshMessage::DirectFileOffer { .. }
+        | MeshMessage::DirectFileDecision { .. } => Ok(lw::StreamKind::Control),
     }
 }
 
@@ -902,6 +922,13 @@ pub(crate) fn pointer_datagram(
 mod tests {
     use super::*;
     use crate::protocol::MeshMessage;
+
+    #[test]
+    fn local_capabilities_advertise_direct_send_and_keep_lane4_bulk() {
+        assert_ne!(LOCAL_CAPABILITIES & lw::CAP_DIRECT_SEND_V1, 0);
+        assert_ne!(LOCAL_CAPABILITIES & lw::CAP_FILES_BULK_V1, 0);
+        assert_ne!(LOCAL_CAPABILITIES & lw::CAP_CLIPBOARD_V2, 0);
+    }
 
     #[test]
     fn simple_lease_and_input_messages_round_trip_through_wire() {
@@ -1056,6 +1083,7 @@ mod tests {
                 corner_deadzone_px: Some(8),
                 pointer_scale_milli: Some(1000),
                 pause_edge_while_modifier_held: Some(true),
+                suppress_edges: Some(true),
             },
             MeshMessage::LeasePolicy {
                 target: peer_hex(peer2),
@@ -1066,6 +1094,7 @@ mod tests {
                 corner_deadzone_px: Some(12),
                 pointer_scale_milli: Some(1250),
                 pause_edge_while_modifier_held: Some(false),
+                suppress_edges: Some(false),
             },
             MeshMessage::LeaseAck {
                 target: peer_hex(peer2),
@@ -1192,8 +1221,27 @@ mod tests {
             },
             MeshMessage::Ping { seq: 9 },
             MeshMessage::Pong { seq: 9 },
+            MeshMessage::DirectFileOffer {
+                offer: limina_proto::DirectFileOffer {
+                    offer_id: [0x61; 16],
+                    origin: peer,
+                    file_summary: limina_proto::FileOfferSummary {
+                        entries: 1,
+                        total_bytes: 123,
+                        skipped_symlinks: 0,
+                        preview_names: vec!["report.pdf".to_owned()],
+                    },
+                },
+            },
+            MeshMessage::DirectFileDecision {
+                decision: limina_proto::DirectFileDecision {
+                    offer_id: [0x61; 16],
+                    accepted: true,
+                    reason: None,
+                },
+            },
         ];
-        assert_eq!(messages.len(), 27);
+        assert_eq!(messages.len(), 29);
         for message in messages {
             let wire = to_wire_frame(&message).expect("to wire");
             let spec = *lw::require_message_spec(wire.msg_type()).expect("spec");

@@ -1,6 +1,10 @@
-use crate::wire::caps::{CAP_CALIBRATION_V1, CAP_CLIPBOARD_V2, CAP_INPUT_V1};
+use crate::wire::caps::{
+    CAP_CALIBRATION_V1, CAP_CLIPBOARD_V2, CAP_DIRECT_SEND_V1, CAP_INPUT_V1, CAP_LOCATE_CURSOR_V1,
+};
 use crate::wire::stream::StreamKind;
 use crate::wire::{WireReject, WireResult};
+
+pub use crate::{MAX_DIRECT_FILE_DECISION_PAYLOAD_BYTES, MAX_DIRECT_FILE_OFFER_PAYLOAD_BYTES};
 
 pub const MSG_INPUT_DISCRETE: u16 = 0x0101;
 pub const MSG_INPUT_APPLIED: u16 = 0x0102;
@@ -32,6 +36,9 @@ pub const MSG_DIAG_PONG: u16 = 0x020D;
 pub const MSG_IDENTIFY_SCREEN: u16 = 0x020E;
 pub const MSG_NETWORK_MEMBER_LEFT: u16 = 0x020F;
 pub const MSG_NETWORK_CLOSED: u16 = 0x0210;
+pub const MSG_DIRECT_FILE_OFFER: u16 = 0x0212;
+pub const MSG_DIRECT_FILE_DECISION: u16 = 0x0213;
+pub const MSG_LOCATE_CURSOR: u16 = 0x0214;
 
 pub const MAX_INPUT_PAYLOAD_BYTES: u32 = 16 * 1024;
 pub const MAX_LEASE_PAYLOAD_BYTES: u32 = 2 * 1024;
@@ -46,6 +53,7 @@ pub const MAX_IDENTIFY_PAYLOAD_BYTES: u32 = 1024;
 pub const MAX_TOGGLE_PAYLOAD_BYTES: u32 = 1024;
 pub const MAX_CLIPBOARD_ANNOUNCE_PAYLOAD_BYTES: u32 = 16 * 1024;
 pub const MAX_CLIPBOARD_REVOKE_PAYLOAD_BYTES: u32 = 1024;
+pub const MAX_LOCATE_PAYLOAD_BYTES: u32 = 256;
 
 pub const MAX_NETWORK_MEMBERS: usize = 64;
 pub const MAX_NETWORK_TOMBSTONES: usize = 128;
@@ -277,6 +285,22 @@ pub const MESSAGE_SPECS: &[MessageSpec] = &[
         sensitive_payload: false,
     },
     MessageSpec {
+        msg_type: MSG_DIRECT_FILE_OFFER,
+        lane: StreamKind::Control,
+        required_cap: CAP_DIRECT_SEND_V1,
+        max_payload_bytes: MAX_DIRECT_FILE_OFFER_PAYLOAD_BYTES,
+        gate: GateState::ActiveNetworkOnly,
+        sensitive_payload: true,
+    },
+    MessageSpec {
+        msg_type: MSG_DIRECT_FILE_DECISION,
+        lane: StreamKind::Control,
+        required_cap: CAP_DIRECT_SEND_V1,
+        max_payload_bytes: MAX_DIRECT_FILE_DECISION_PAYLOAD_BYTES,
+        gate: GateState::ActiveNetworkOnly,
+        sensitive_payload: true,
+    },
+    MessageSpec {
         msg_type: MSG_DIAG_PING,
         lane: StreamKind::Control,
         required_cap: 0,
@@ -316,6 +340,14 @@ pub const MESSAGE_SPECS: &[MessageSpec] = &[
         gate: GateState::ActiveNetworkOnly,
         sensitive_payload: false,
     },
+    MessageSpec {
+        msg_type: MSG_LOCATE_CURSOR,
+        lane: StreamKind::Control,
+        required_cap: CAP_LOCATE_CURSOR_V1,
+        max_payload_bytes: MAX_LOCATE_PAYLOAD_BYTES,
+        gate: GateState::ActiveNetworkOnly,
+        sensitive_payload: false,
+    },
 ];
 
 pub fn message_spec(msg_type: u16) -> Option<&'static MessageSpec> {
@@ -339,7 +371,7 @@ pub struct LegacyMessageMapping {
 }
 
 /// One-to-one mapping of every pre-LWP mesh message variant.
-pub const LEGACY_MESSAGE_MAP: [LegacyMessageMapping; 30] = [
+pub const LEGACY_MESSAGE_MAP: [LegacyMessageMapping; 32] = [
     LegacyMessageMapping {
         legacy_name: "Hello",
         target: LegacyTarget::Frame {
@@ -525,6 +557,20 @@ pub const LEGACY_MESSAGE_MAP: [LegacyMessageMapping; 30] = [
         legacy_name: "ClipboardRevoke",
         target: LegacyTarget::Frame {
             msg_type: MSG_CLIPBOARD_REVOKE,
+            lane: StreamKind::Control,
+        },
+    },
+    LegacyMessageMapping {
+        legacy_name: "DirectFileOffer",
+        target: LegacyTarget::Frame {
+            msg_type: MSG_DIRECT_FILE_OFFER,
+            lane: StreamKind::Control,
+        },
+    },
+    LegacyMessageMapping {
+        legacy_name: "DirectFileDecision",
+        target: LegacyTarget::Frame {
+            msg_type: MSG_DIRECT_FILE_DECISION,
             lane: StreamKind::Control,
         },
     },

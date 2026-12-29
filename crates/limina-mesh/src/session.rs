@@ -1487,16 +1487,28 @@ async fn process_stream_frame(
     raw: &[u8],
     ctx: &ReaderCtx,
 ) -> Result<(), u32> {
-    let decoded = lw::decode_frame(
+    let decoded = match lw::decode_frame(
         lane,
         ctx.capabilities.bits(),
         lw::GateState::ActiveNetworkOnly,
         raw,
-    )
-    .map_err(|err| {
-        tracing::warn!(?lane, %err, peer = %lwp::peer_hex(ctx.peer), "LWP frame rejected");
-        CLOSE_PROTOCOL_VIOLATION
-    })?;
+    ) {
+        Ok(decoded) => decoded,
+        Err(lw::WireReject::CapabilityRequired { required, .. })
+            if required == lw::CAP_DIRECT_SEND_V1 =>
+        {
+            tracing::debug!(
+                ?lane,
+                peer = %lwp::peer_hex(ctx.peer),
+                "dropping direct file frame without negotiated capability"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            tracing::warn!(?lane, %err, peer = %lwp::peer_hex(ctx.peer), "LWP frame rejected");
+            return Err(CLOSE_PROTOCOL_VIOLATION);
+        }
+    };
     match decoded.message {
         lw::WireMessage::InputDiscrete(input) => {
             let message = lwp::wire_to_mesh(
@@ -1551,7 +1563,9 @@ async fn process_stream_frame(
         | lw::WireMessage::DiagPing(_)
         | lw::WireMessage::DiagPong(_)
         | lw::WireMessage::ClipboardAnnounce(_)
-        | lw::WireMessage::ClipboardRevoke(_)) => {
+        | lw::WireMessage::ClipboardRevoke(_)
+        | lw::WireMessage::DirectFileOffer(_)
+        | lw::WireMessage::DirectFileDecision(_)) => {
             let message = lwp::wire_to_mesh(message, ctx.peer, &ctx.network).map_err(|err| {
                 tracing::warn!(%err, "LWP message conversion failed");
                 CLOSE_PROTOCOL_VIOLATION
@@ -1565,6 +1579,7 @@ async fn process_stream_frame(
             }
             emit_mesh_message(ctx, message).await;
         }
+        lw::WireMessage::LocateCursor(_) => {}
     }
     Ok(())
 }
@@ -1854,6 +1869,14 @@ async fn write_control_message(
     ) && !capabilities.contains(lw::CAP_CLIPBOARD_V2)
     {
         tracing::debug!("dropping clipboard frame for peer without CAP_CLIPBOARD_V2");
+        return Ok(());
+    }
+    if matches!(
+        message,
+        MeshMessage::DirectFileOffer { .. } | MeshMessage::DirectFileDecision { .. }
+    ) && !capabilities.contains(lw::CAP_DIRECT_SEND_V1)
+    {
+        tracing::debug!("dropping direct file frame for peer without CAP_DIRECT_SEND_V1");
         return Ok(());
     }
     let (lane, frame) = lwp::encode_message_frame(message).map_err(MeshError::Protocol)?;
@@ -2479,6 +2502,15 @@ async fn run_command_loop(
                     StopCommand::drain(CLOSE_NORMAL, "disconnected"),
                 )
                 .await;
+            }
+            Command::Capabilities { peer, reply } => {
+                let capabilities = shared
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&peer)
+                    .map(|entry| entry.capabilities.bits());
+                let _ = reply.send(capabilities);
             }
             Command::OpenBulk {
                 peer,
@@ -3884,6 +3916,171 @@ mod tests {
         assert_eq!(lane, lw::StreamKind::Control);
         control.write_raw_frame(&frame).await.expect("write frame");
         assert_eq!(close_code(&session).await, CLOSE_PROTOCOL_VIOLATION);
+    }
+
+    #[tokio::test]
+    async fn direct_file_capability_query_and_messages_round_trip() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let caps = lw::CAP_INPUT_V1 | lw::CAP_DIRECT_SEND_V1 | lw::CAP_FILES_BULK_V1;
+        let (session, mut control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+        assert_eq!(
+            server.handle.peer_capabilities(client_peer).await,
+            Some(caps)
+        );
+        assert!(
+            server
+                .handle
+                .peer_supports_capability(client_peer, lw::CAP_DIRECT_SEND_V1)
+                .await
+        );
+        assert!(
+            server
+                .handle
+                .peer_supports_capability(client_peer, lw::CAP_FILES_BULK_V1)
+                .await
+        );
+
+        let offer = MeshMessage::DirectFileOffer {
+            offer: limina_proto::DirectFileOffer {
+                offer_id: [0x71; 16],
+                origin: client_peer,
+                file_summary: limina_proto::FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 64,
+                    skipped_symlinks: 0,
+                    preview_names: vec!["a.bin".to_owned()],
+                },
+            },
+        };
+        let (lane, frame) = lwp::encode_message_frame(&offer).expect("encode offer");
+        assert_eq!(lane, lw::StreamKind::Control);
+        control.write_raw_frame(&frame).await.expect("write offer");
+        let received = wait_message(&mut server.events, |message| {
+            matches!(message, MeshMessage::DirectFileOffer { .. })
+        })
+        .await;
+        assert_eq!(received, offer);
+
+        let decision = MeshMessage::DirectFileDecision {
+            decision: limina_proto::DirectFileDecision {
+                offer_id: [0x71; 16],
+                accepted: false,
+                reason: Some("declined".to_owned()),
+            },
+        };
+        server.handle.send(client_peer, decision.clone()).await;
+        let raw = tokio::time::timeout(Duration::from_secs(2), control.read_raw_frame())
+            .await
+            .expect("read decision timeout")
+            .expect("read decision")
+            .expect("decision frame");
+        let decoded = lw::decode_frame(
+            lw::StreamKind::Control,
+            caps,
+            lw::GateState::ActiveNetworkOnly,
+            &raw,
+        )
+        .expect("decode decision");
+        assert_eq!(
+            decoded.message,
+            lwp::to_wire_frame(&decision).expect("wire decision")
+        );
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn unadvertised_direct_file_frames_drop_without_closing() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let caps = lw::CAP_INPUT_V1;
+        let (session, mut control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+        assert_eq!(
+            server.handle.peer_capabilities(client_peer).await,
+            Some(caps)
+        );
+        assert!(
+            !server
+                .handle
+                .peer_supports_capability(client_peer, lw::CAP_DIRECT_SEND_V1)
+                .await
+        );
+
+        let offer = MeshMessage::DirectFileOffer {
+            offer: limina_proto::DirectFileOffer {
+                offer_id: [0x72; 16],
+                origin: client_peer,
+                file_summary: limina_proto::FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 1,
+                    skipped_symlinks: 0,
+                    preview_names: Vec::new(),
+                },
+            },
+        };
+        server.handle.send(client_peer, offer.clone()).await;
+        server
+            .handle
+            .send(client_peer, MeshMessage::Ping { seq: 77 })
+            .await;
+        let raw = tokio::time::timeout(Duration::from_secs(2), control.read_raw_frame())
+            .await
+            .expect("read ping timeout")
+            .expect("read ping")
+            .expect("ping frame");
+        let decoded = lw::decode_frame(
+            lw::StreamKind::Control,
+            caps,
+            lw::GateState::ActiveNetworkOnly,
+            &raw,
+        )
+        .expect("decode ping");
+        assert_eq!(
+            decoded.message,
+            lw::WireMessage::DiagPing(lw::DiagPing { seq: 77 })
+        );
+
+        let (_, offer_frame) = lwp::encode_message_frame(&offer).expect("encode offer frame");
+        control
+            .write_raw_frame(&offer_frame)
+            .await
+            .expect("write direct frame");
+        let ping = MeshMessage::Ping { seq: 88 };
+        let (_, ping_frame) = lwp::encode_message_frame(&ping).expect("encode ping frame");
+        control
+            .write_raw_frame(&ping_frame)
+            .await
+            .expect("write ping frame");
+        let received = wait_message(&mut server.events, |message| {
+            matches!(message, MeshMessage::Ping { seq: 88 })
+        })
+        .await;
+        assert_eq!(received, ping);
+        assert!(!session.is_closed());
     }
 
     #[tokio::test]

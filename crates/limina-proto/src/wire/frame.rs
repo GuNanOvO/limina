@@ -4,9 +4,10 @@ use crate::wire::messages::*;
 use crate::wire::registry::{
     GateState, MSG_CALIBRATION_CLOSE, MSG_CALIBRATION_DRAFT, MSG_CALIBRATION_OPEN,
     MSG_CLIPBOARD_ANNOUNCE, MSG_CLIPBOARD_REVOKE, MSG_DIAG_PING, MSG_DIAG_PONG,
-    MSG_IDENTIFY_SCREEN, MSG_INPUT_APPLIED, MSG_INPUT_DISCRETE, MSG_INPUT_REJECTED, MSG_LEASE_ACK,
-    MSG_LEASE_CLAIM, MSG_LEASE_HANDOFF, MSG_LEASE_HANDOFF_REJECT, MSG_LEASE_HEARTBEAT,
-    MSG_LEASE_POLICY, MSG_LEASE_REJECT, MSG_LEASE_RELEASE, MSG_LEASE_RETURN, MSG_NETWORK_CLOSED,
+    MSG_DIRECT_FILE_DECISION, MSG_DIRECT_FILE_OFFER, MSG_IDENTIFY_SCREEN, MSG_INPUT_APPLIED,
+    MSG_INPUT_DISCRETE, MSG_INPUT_REJECTED, MSG_LEASE_ACK, MSG_LEASE_CLAIM, MSG_LEASE_HANDOFF,
+    MSG_LEASE_HANDOFF_REJECT, MSG_LEASE_HEARTBEAT, MSG_LEASE_POLICY, MSG_LEASE_REJECT,
+    MSG_LEASE_RELEASE, MSG_LEASE_RETURN, MSG_LOCATE_CURSOR, MSG_NETWORK_CLOSED,
     MSG_NETWORK_MEMBER_LEFT, MSG_NETWORK_SNAPSHOT, MSG_OUTPUTS_ANNOUNCE, MSG_PRESENCE_UPDATE,
     MSG_SESSION_HELLO, MSG_SESSION_REJECT, MSG_TOGGLE_EDGE_SUPPRESS, MSG_TOPOLOGY_ANNOUNCE,
     MessageSpec, require_message_spec,
@@ -50,6 +51,7 @@ fn encode_body(message: &WireMessage, spec: &MessageSpec) -> WireResult<Vec<u8>>
         WireMessage::NetworkMemberLeft(value) => encode_cbor(value, limit),
         WireMessage::NetworkClosed(value) => encode_cbor(value, limit),
         WireMessage::IdentifyScreen(value) => encode_cbor(value, limit),
+        WireMessage::LocateCursor(_) => Ok(Vec::new()),
         WireMessage::CalibrationOpen(value) => encode_cbor(value, limit),
         WireMessage::CalibrationDraft(value) => encode_cbor(value, limit),
         WireMessage::CalibrationClose(value) => encode_cbor(value, limit),
@@ -57,6 +59,8 @@ fn encode_body(message: &WireMessage, spec: &MessageSpec) -> WireResult<Vec<u8>>
         WireMessage::DiagPong(value) => encode_cbor(value, limit),
         WireMessage::ClipboardAnnounce(value) => encode_cbor(value, limit),
         WireMessage::ClipboardRevoke(value) => encode_cbor(value, limit),
+        WireMessage::DirectFileOffer(value) => encode_cbor(value, limit),
+        WireMessage::DirectFileDecision(value) => encode_cbor(value, limit),
     }
 }
 
@@ -95,6 +99,14 @@ fn decode_body(spec: &MessageSpec, payload: &[u8]) -> WireResult<WireMessage> {
         MSG_NETWORK_MEMBER_LEFT => Ok(WireMessage::NetworkMemberLeft(decode_cbor(payload, limit)?)),
         MSG_NETWORK_CLOSED => Ok(WireMessage::NetworkClosed(decode_cbor(payload, limit)?)),
         MSG_IDENTIFY_SCREEN => Ok(WireMessage::IdentifyScreen(decode_cbor(payload, limit)?)),
+        MSG_LOCATE_CURSOR => {
+            if !payload.is_empty() {
+                return Err(WireReject::InvalidMessage(
+                    "locate cursor frame payload must be empty",
+                ));
+            }
+            Ok(WireMessage::LocateCursor(LocateCursor))
+        }
         MSG_CALIBRATION_OPEN => Ok(WireMessage::CalibrationOpen(decode_cbor(payload, limit)?)),
         MSG_CALIBRATION_DRAFT => Ok(WireMessage::CalibrationDraft(decode_cbor(payload, limit)?)),
         MSG_CALIBRATION_CLOSE => Ok(WireMessage::CalibrationClose(decode_cbor(payload, limit)?)),
@@ -102,6 +114,10 @@ fn decode_body(spec: &MessageSpec, payload: &[u8]) -> WireResult<WireMessage> {
         MSG_DIAG_PONG => Ok(WireMessage::DiagPong(decode_cbor(payload, limit)?)),
         MSG_CLIPBOARD_ANNOUNCE => Ok(WireMessage::ClipboardAnnounce(decode_cbor(payload, limit)?)),
         MSG_CLIPBOARD_REVOKE => Ok(WireMessage::ClipboardRevoke(decode_cbor(payload, limit)?)),
+        MSG_DIRECT_FILE_OFFER => Ok(WireMessage::DirectFileOffer(decode_cbor(payload, limit)?)),
+        MSG_DIRECT_FILE_DECISION => Ok(WireMessage::DirectFileDecision(decode_cbor(
+            payload, limit,
+        )?)),
         other => Err(WireReject::UnknownMessage(other)),
     }
 }
