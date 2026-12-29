@@ -16,8 +16,8 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 use crate::{
-    FORWARD_ATTEMPTS, STATUS_FRAME, edge_cancel_payload, edge_payload, edge_position_payload,
-    encode_frame, final_forward_attempt, hello_frame, layer_shell::VisualOverlay, parse_edge_side,
+    FORWARD_ATTEMPTS, edge_cancel_payload, edge_payload, edge_position_payload, encode_frame,
+    final_forward_attempt, hello_frame, layer_shell::VisualOverlay, parse_edge_side,
     parse_output_id, parse_reply, parse_screens_json, screens_payload,
 };
 
@@ -109,7 +109,9 @@ impl Bridge {
     }
 
     async fn leave(&self) -> zbus::fdo::Result<()> {
-        let _ = self.forward_on(&self.control, edge_cancel_payload()).await;
+        let _ = self
+            .forward_on(&self.approach_control, edge_cancel_payload())
+            .await;
         Ok(())
     }
 
@@ -764,38 +766,88 @@ pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-async fn read_status(
-    socket: &PathBuf,
-    connection: &mut Option<BufReader<UnixStream>>,
-) -> Option<Status> {
-    let result = tokio::time::timeout(Duration::from_millis(100), async {
-        if connection.is_none() {
-            let stream = UnixStream::connect(socket).await.ok()?;
-            let mut reader = BufReader::new(stream);
-            handshake(&mut reader).await.ok()?;
-            *connection = Some(reader);
-        }
-        let stream = connection.as_mut()?;
-        stream.get_mut().write_all(STATUS_FRAME).await.ok()?;
-        let mut line = String::new();
-        if stream.read_line(&mut line).await.ok()? == 0 {
-            return None;
-        }
-        parse_reply(&line)?.status
-    })
-    .await;
-    match result {
-        Ok(status) => {
-            if status.is_none() {
-                *connection = None;
+const STATUS_SUBSCRIBE_FRAME: &[u8] = b"{\"cmd\":\"status_subscribe\"}\n";
+const STATUS_CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
+const STATUS_RECONNECT_BASE: Duration = Duration::from_millis(200);
+const STATUS_RECONNECT_MAX: Duration = Duration::from_secs(2);
+const REMOTE_HIDE_DELAY: Duration = Duration::from_millis(300);
+const CURSOR_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+struct StatusSubscription {
+    statuses: tokio::sync::mpsc::Receiver<Status>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StatusSubscription {
+    fn spawn(mut reader: BufReader<UnixStream>) -> Self {
+        let (sender, statuses) = tokio::sync::mpsc::channel(16);
+        let task = tokio::spawn(async move {
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                let Ok(status) = serde_json::from_str::<Status>(line.trim()) else {
+                    return;
+                };
+                if sender.send(status).await.is_err() {
+                    return;
+                }
             }
-            status
-        }
-        Err(_) => {
-            *connection = None;
-            None
-        }
+        });
+        Self { statuses, task }
     }
+
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+enum WaitOutcome {
+    Shutdown,
+    Continue,
+    GraceExpired,
+    CursorRetry,
+    Status(Box<Status>),
+    Disconnected,
+}
+
+async fn connect_status_subscription(socket: &Path) -> io::Result<(BufReader<UnixStream>, Status)> {
+    let stream = UnixStream::connect(socket).await?;
+    let mut reader = BufReader::new(stream);
+    handshake(&mut reader).await?;
+    reader.get_mut().write_all(STATUS_SUBSCRIBE_FRAME).await?;
+    let mut line = String::new();
+    if reader.read_line(&mut line).await? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "daemon closed during status subscribe",
+        ));
+    }
+    let reply = parse_reply(&line).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid status subscribe reply")
+    })?;
+    if !reply.ok {
+        return Err(io::Error::other(format!(
+            "daemon rejected status subscribe: {}",
+            reply.message
+        )));
+    }
+    let status = reply
+        .status
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing initial status"))?;
+    Ok((reader, status))
+}
+
+fn observe_status(status: &Status, remote_since: &mut Option<Instant>) -> bool {
+    let remote = status.enabled && status.peer.is_some();
+    if !remote {
+        *remote_since = None;
+        return false;
+    }
+    remote_since.get_or_insert_with(Instant::now).elapsed() >= REMOTE_HIDE_DELAY
 }
 
 fn kwin_setting() -> Option<Option<String>> {
@@ -860,6 +912,135 @@ async fn unload_owned_effect<E: KwinEffects>(
     }
 }
 
+async fn show_cursor(
+    proxy: &zbus::Proxy<'_>,
+    owned: &AtomicBool,
+    recovery: &KwinRecovery,
+    hidden: &mut bool,
+    reported_error: &mut bool,
+    context: &str,
+) -> bool {
+    if !*hidden && !owned.load(Ordering::SeqCst) {
+        return true;
+    }
+    if owned.load(Ordering::SeqCst) {
+        match unload_owned_effect(Some(proxy), owned, recovery).await {
+            Ok(()) => {
+                *hidden = false;
+                *reported_error = false;
+                true
+            }
+            Err(err) => {
+                if !*reported_error {
+                    eprintln!("limina-bridge: {context} failed: {err}");
+                    *reported_error = true;
+                }
+                false
+            }
+        }
+    } else {
+        *hidden = false;
+        true
+    }
+}
+
+async fn hide_cursor(
+    proxy: &zbus::Proxy<'_>,
+    owned: &AtomicBool,
+    recovery: &KwinRecovery,
+    hidden: &mut bool,
+    reported_error: &mut bool,
+) -> bool {
+    if *hidden {
+        return true;
+    }
+    match tokio::time::timeout(Duration::from_secs(1), KwinEffects::is_loaded(proxy)).await {
+        Ok(Ok(true)) => {
+            *hidden = true;
+            *reported_error = false;
+            true
+        }
+        Ok(Ok(false)) => {
+            if !recovery.claim_ownership() {
+                if !*reported_error {
+                    eprintln!(
+                        "limina-bridge: refusing to load hidecursor without a KWin recovery state file"
+                    );
+                    *reported_error = true;
+                }
+                false
+            } else {
+                // Claim ownership before the D-Bus call so shutdown or a crash
+                // can always unload a load that was in flight when aborted.
+                owned.store(true, Ordering::SeqCst);
+                match tokio::time::timeout(Duration::from_secs(1), KwinEffects::load(proxy)).await {
+                    Ok(Ok(())) => {
+                        *hidden = true;
+                        *reported_error = false;
+                        true
+                    }
+                    Ok(Err(err)) => {
+                        owned.store(false, Ordering::SeqCst);
+                        let _ = recovery.set_loaded_by_limina(false);
+                        if !*reported_error {
+                            eprintln!("limina-bridge: cursor visibility failed: {err}");
+                            *reported_error = true;
+                        }
+                        false
+                    }
+                    Err(_) => {
+                        // The load may still have landed. Keep ownership and
+                        // let unload or crash recovery reconcile.
+                        *hidden = true;
+                        if !*reported_error {
+                            eprintln!("limina-bridge: cursor visibility timed out");
+                            *reported_error = true;
+                        }
+                        true
+                    }
+                }
+            }
+        }
+        Ok(Err(err)) => {
+            if !*reported_error {
+                eprintln!("limina-bridge: cursor effect query failed: {err}");
+                *reported_error = true;
+            }
+            false
+        }
+        Err(_) => {
+            if !*reported_error {
+                eprintln!("limina-bridge: cursor effect query timed out");
+                *reported_error = true;
+            }
+            false
+        }
+    }
+}
+
+async fn sync_cursor_visibility(
+    proxy: &zbus::Proxy<'_>,
+    owned: &AtomicBool,
+    recovery: &KwinRecovery,
+    hidden: &mut bool,
+    reported_error: &mut bool,
+    want_hidden: bool,
+) -> bool {
+    if want_hidden {
+        hide_cursor(proxy, owned, recovery, hidden, reported_error).await
+    } else {
+        show_cursor(
+            proxy,
+            owned,
+            recovery,
+            hidden,
+            reported_error,
+            "cursor visibility",
+        )
+        .await
+    }
+}
+
 async fn cursor_visibility_loop(
     socket: PathBuf,
     connection: zbus::Connection,
@@ -883,151 +1064,179 @@ async fn cursor_visibility_loop(
     };
     let mut hidden = false;
     let mut reported_error = false;
-    let mut status_misses = 0u8;
+    let mut want_hidden = false;
+    let mut cursor_retry_at: Option<tokio::time::Instant> = None;
     let mut remote_since: Option<Instant> = None;
-    let mut status_connection: Option<BufReader<UnixStream>> = None;
+    let mut subscription: Option<StatusSubscription> = None;
+    let mut reconnect_delay = STATUS_RECONNECT_BASE;
     loop {
         if *shutdown.borrow() {
             break;
         }
-        match read_status(&socket, &mut status_connection).await {
-            Some(status) => {
-                status_misses = 0;
-                let remote = status.enabled && status.peer.is_some();
-                let want_hidden = if remote {
-                    remote_since.get_or_insert_with(Instant::now).elapsed()
-                        >= Duration::from_millis(300)
-                } else {
+        if subscription.is_none() {
+            let connected =
+                tokio::time::timeout(STATUS_CONNECT_TIMEOUT, connect_status_subscription(&socket))
+                    .await;
+            match connected {
+                Ok(Ok((reader, status))) => {
+                    reconnect_delay = STATUS_RECONNECT_BASE;
+                    subscription = Some(StatusSubscription::spawn(reader));
+                    want_hidden = observe_status(&status, &mut remote_since);
+                    if sync_cursor_visibility(
+                        &proxy,
+                        &owned,
+                        &recovery,
+                        &mut hidden,
+                        &mut reported_error,
+                        want_hidden,
+                    )
+                    .await
+                    {
+                        cursor_retry_at = None;
+                    } else {
+                        cursor_retry_at = Some(tokio::time::Instant::now() + CURSOR_RETRY_DELAY);
+                    }
+                    continue;
+                }
+                _ => {
                     remote_since = None;
-                    false
-                };
-                if want_hidden {
-                    if !hidden {
-                        match tokio::time::timeout(
-                            Duration::from_secs(1),
-                            KwinEffects::is_loaded(&proxy),
-                        )
-                        .await
-                        {
-                            Ok(Ok(true)) => {
-                                hidden = true;
-                                reported_error = false;
-                            }
-                            Ok(Ok(false)) => {
-                                if !recovery.claim_ownership() {
-                                    if !reported_error {
-                                        eprintln!(
-                                            "limina-bridge: refusing to load hidecursor without a KWin recovery state file"
-                                        );
-                                        reported_error = true;
-                                    }
-                                } else {
-                                    // Claim ownership before the D-Bus call so
-                                    // shutdown or a crash can always unload a
-                                    // load that was in flight when aborted.
-                                    owned.store(true, Ordering::SeqCst);
-                                    match tokio::time::timeout(
-                                        Duration::from_secs(1),
-                                        KwinEffects::load(&proxy),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(())) => {
-                                            hidden = true;
-                                            reported_error = false;
-                                        }
-                                        Ok(Err(err)) => {
-                                            owned.store(false, Ordering::SeqCst);
-                                            let _ = recovery.set_loaded_by_limina(false);
-                                            if !reported_error {
-                                                eprintln!(
-                                                    "limina-bridge: cursor visibility failed: {err}"
-                                                );
-                                                reported_error = true;
-                                            }
-                                        }
-                                        Err(_) => {
-                                            // The load may still have landed.
-                                            // Keep ownership and let unload or
-                                            // crash recovery reconcile.
-                                            hidden = true;
-                                            if !reported_error {
-                                                eprintln!(
-                                                    "limina-bridge: cursor visibility timed out"
-                                                );
-                                                reported_error = true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(Err(err)) => {
-                                if !reported_error {
-                                    eprintln!("limina-bridge: cursor effect query failed: {err}");
-                                    reported_error = true;
-                                }
-                            }
-                            Err(_) => {
-                                if !reported_error {
-                                    eprintln!("limina-bridge: cursor effect query timed out");
-                                    reported_error = true;
-                                }
+                    // A dead daemon must not leave the cursor hidden forever.
+                    let _ = show_cursor(
+                        &proxy,
+                        &owned,
+                        &recovery,
+                        &mut hidden,
+                        &mut reported_error,
+                        "dead-daemon unload",
+                    )
+                    .await;
+                    tokio::select! {
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow() {
+                                break;
                             }
                         }
+                        _ = tokio::time::sleep(reconnect_delay) => {}
                     }
-                } else if hidden || owned.load(Ordering::SeqCst) {
-                    if owned.load(Ordering::SeqCst) {
-                        match unload_owned_effect(Some(&proxy), &owned, &recovery).await {
-                            Ok(()) => {
-                                hidden = false;
-                                reported_error = false;
-                            }
-                            Err(err) => {
-                                if !reported_error {
-                                    eprintln!("limina-bridge: cursor visibility failed: {err}");
-                                    reported_error = true;
-                                }
-                            }
-                        }
-                    } else {
-                        hidden = false;
-                    }
-                }
-            }
-            None => {
-                status_misses = status_misses.saturating_add(1);
-                // A dead daemon must not leave the cursor hidden forever.
-                if hidden && status_misses >= 2 {
-                    if owned.load(Ordering::SeqCst) {
-                        match unload_owned_effect(Some(&proxy), &owned, &recovery).await {
-                            Ok(()) => {
-                                hidden = false;
-                                reported_error = false;
-                            }
-                            Err(err) => {
-                                if !reported_error {
-                                    eprintln!("limina-bridge: dead-daemon unload failed: {err}");
-                                    reported_error = true;
-                                }
-                            }
-                        }
-                    } else {
-                        hidden = false;
-                    }
+                    reconnect_delay = (reconnect_delay * 2).min(STATUS_RECONNECT_MAX);
+                    continue;
                 }
             }
         }
-        // Focus handoffs must unhide the target cursor well before a user
-        // perceives the pointer as stuck. 500ms polling was visible as a
-        // one-second freeze after crossing.
-        tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
+        let outcome = {
+            let Some(active) = subscription.as_mut() else {
+                continue;
+            };
+            let retry_deadline = cursor_retry_at;
+            let grace = async {
+                if let Some(delay) = remote_since.and_then(|since| {
+                    REMOTE_HIDE_DELAY
+                        .checked_sub(since.elapsed())
+                        .filter(|delay| !delay.is_zero())
+                }) {
+                    tokio::time::sleep(delay).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        WaitOutcome::Shutdown
+                    } else {
+                        WaitOutcome::Continue
+                    }
+                }
+                _ = grace => WaitOutcome::GraceExpired,
+                _ = async {
+                    match retry_deadline {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => WaitOutcome::CursorRetry,
+                status = active.statuses.recv() => match status {
+                    Some(status) => WaitOutcome::Status(Box::new(status)),
+                    None => WaitOutcome::Disconnected,
+                },
+            }
+        };
+        match outcome {
+            WaitOutcome::Shutdown => break,
+            WaitOutcome::Continue => continue,
+            WaitOutcome::GraceExpired => {
+                want_hidden = true;
+                if sync_cursor_visibility(
+                    &proxy,
+                    &owned,
+                    &recovery,
+                    &mut hidden,
+                    &mut reported_error,
+                    true,
+                )
+                .await
+                {
+                    cursor_retry_at = None;
+                } else {
+                    cursor_retry_at = Some(tokio::time::Instant::now() + CURSOR_RETRY_DELAY);
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            WaitOutcome::CursorRetry => {
+                if sync_cursor_visibility(
+                    &proxy,
+                    &owned,
+                    &recovery,
+                    &mut hidden,
+                    &mut reported_error,
+                    want_hidden,
+                )
+                .await
+                {
+                    cursor_retry_at = None;
+                } else {
+                    cursor_retry_at = Some(tokio::time::Instant::now() + CURSOR_RETRY_DELAY);
+                }
+            }
+            WaitOutcome::Status(status) => {
+                let status = *status;
+                want_hidden = observe_status(&status, &mut remote_since);
+                if sync_cursor_visibility(
+                    &proxy,
+                    &owned,
+                    &recovery,
+                    &mut hidden,
+                    &mut reported_error,
+                    want_hidden,
+                )
+                .await
+                {
+                    cursor_retry_at = None;
+                } else {
+                    cursor_retry_at = Some(tokio::time::Instant::now() + CURSOR_RETRY_DELAY);
+                }
+            }
+            WaitOutcome::Disconnected => {
+                if let Some(subscription) = subscription.take() {
+                    subscription.stop().await;
+                }
+                remote_since = None;
+                reconnect_delay = STATUS_RECONNECT_BASE;
+                want_hidden = false;
+                cursor_retry_at = None;
+                let _ = show_cursor(
+                    &proxy,
+                    &owned,
+                    &recovery,
+                    &mut hidden,
+                    &mut reported_error,
+                    "dead-daemon unload",
+                )
+                .await;
+            }
         }
+    }
+    if let Some(subscription) = subscription.take() {
+        subscription.stop().await;
     }
 }
 
@@ -1379,5 +1588,143 @@ mod tests {
         )
         .expect("legacy state parses");
         assert!(legacy.loaded_by_limina);
+    }
+
+    #[tokio::test]
+    async fn leave_cancels_immediately_while_edge_is_in_flight() {
+        const HELLO_REPLY: &[u8] = b"{\"ok\":true,\"message\":\"hello\"}\n";
+        const EDGE_REPLY: &[u8] = b"{\"ok\":true,\"message\":\"edge accepted\"}\n";
+        const CANCEL_REPLY: &[u8] = b"{\"ok\":true,\"message\":\"edge cancel acknowledged\"}\n";
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let events = events_tx.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let _ = reader.get_mut().write_all(HELLO_REPLY).await;
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line.contains("\"cmd\":\"edge\"") {
+                        let _ = events.send("edge");
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        let _ = reader.get_mut().write_all(EDGE_REPLY).await;
+                    } else if line.contains("\"cmd\":\"edge_cancel\"") {
+                        let _ = events.send("cancel");
+                        let _ = reader.get_mut().write_all(CANCEL_REPLY).await;
+                    }
+                });
+            }
+        });
+        let bridge = Bridge {
+            socket: Arc::new(socket.clone()),
+            control: Arc::new(tokio::sync::Mutex::new(None)),
+            screens_control: Arc::new(tokio::sync::Mutex::new(None)),
+            approach_control: Arc::new(tokio::sync::Mutex::new(None)),
+        };
+        let edge_bridge = bridge.clone();
+        let edge_task = tokio::spawn(async move {
+            edge_bridge
+                .edge(0, "right".to_owned(), 1920, 540, 1920, 1080)
+                .await
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+                .await
+                .expect("edge request observed"),
+            Some("edge")
+        );
+        tokio::time::timeout(Duration::from_millis(300), bridge.leave())
+            .await
+            .expect("Leave must not wait for the in-flight Edge reply")
+            .expect("leave succeeds");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), events_rx.recv())
+                .await
+                .expect("cancel request observed"),
+            Some("cancel")
+        );
+        let accepted = tokio::time::timeout(Duration::from_secs(2), edge_task)
+            .await
+            .expect("edge completes")
+            .expect("edge task joins")
+            .expect("edge reply");
+        assert!(accepted);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn status_subscription_receives_initial_snapshot_and_pushes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+        let pushed = Status {
+            enabled: true,
+            peer: Some("peer-a".to_owned()),
+            ..Default::default()
+        };
+        let pushed_json = serde_json::to_string(&pushed).expect("encode pushed status");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.expect("hello read") > 0);
+            reader
+                .get_mut()
+                .write_all(b"{\"ok\":true,\"message\":\"hello\"}\n")
+                .await
+                .expect("hello reply");
+            line.clear();
+            assert!(reader.read_line(&mut line).await.expect("subscribe read") > 0);
+            assert!(line.contains("\"cmd\":\"status_subscribe\""), "{line}");
+            let ack = Reply::ok("status subscribed", Some(Status::default()));
+            let mut bytes = serde_json::to_vec(&ack).expect("encode ack");
+            bytes.push(b'\n');
+            reader.get_mut().write_all(&bytes).await.expect("ack write");
+            let mut bytes = pushed_json.into_bytes();
+            bytes.push(b'\n');
+            reader
+                .get_mut()
+                .write_all(&bytes)
+                .await
+                .expect("push write");
+        });
+        let (reader, initial) =
+            tokio::time::timeout(Duration::from_secs(1), connect_status_subscription(&socket))
+                .await
+                .expect("connect timeout")
+                .expect("subscribe connects");
+        assert!(!initial.enabled);
+        assert!(initial.peer.is_none());
+        let mut subscription = StatusSubscription::spawn(reader);
+        let update = tokio::time::timeout(Duration::from_secs(1), async move {
+            let update = subscription
+                .statuses
+                .recv()
+                .await
+                .expect("pushed status received");
+            assert!(
+                subscription.statuses.recv().await.is_none(),
+                "closed subscription must end the stream"
+            );
+            subscription.stop().await;
+            update
+        })
+        .await
+        .expect("push timeout");
+        assert!(update.enabled);
+        assert_eq!(update.peer.as_deref(), Some("peer-a"));
+        server.await.expect("server joins");
     }
 }

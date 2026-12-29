@@ -9,24 +9,25 @@ const SERVICE = "org.limina.Bridge";
 const PATH = "/org/limina/Bridge";
 const INTERFACE = "org.limina.Bridge";
 const EDGE_TOLERANCE = 1;
+const EDGE_REARM_PX = 12;
 const EDGE_APPROACH = 48;
 const SEAM_TOLERANCE = 4;
 const EDGE_REPEAT_MS = 20;
 const EDGE_RETRY_BASE_MS = 100;
 const EDGE_RETRY_MAX_MS = 2000;
-const APPROACH_REPEAT_MS = 250;
 // The daemon may hold the Edge reply while it re-checks remote attribution
 // and the source resolves a handoff (claim ack + release). Keep the edge
 // latched longer than that round trip; only a truly lost callback may reset.
 const EDGE_PENDING_MS = 1500;
+const SCREENS_RETRY_MS = 1000;
 
 let lastEdgeAt = 0;
 let lastEdgeSide = "";
 let edgeArmed = true;
-let lastApproachAt = 0;
 let lastApproachSide = "";
 let lastScreen = null;
 let lastScreensJson = "";
+let lastScreensAttemptAt = 0;
 let edgePending = false;
 let edgePendingAt = 0;
 let edgeRetryAt = 0;
@@ -54,6 +55,10 @@ function screenFor(point) {
 
 function nearSide(screen, point) {
     return outerSideAt(screen, point, EDGE_APPROACH);
+}
+
+function rearmSide(screen, point) {
+    return outerSideAt(screen, point, EDGE_REARM_PX);
 }
 
 function hasNeighbour(screen, side, point) {
@@ -145,11 +150,18 @@ function reportScreens() {
     if (json === lastScreensJson) {
         return;
     }
+    lastScreensAttemptAt = Date.now();
     callDBus(SERVICE, PATH, INTERFACE, "Screens", json, function (ok) {
         if (ok) {
             lastScreensJson = json;
         }
     });
+}
+
+function retryScreensIfNeeded() {
+    if (lastScreensJson === "" && Date.now() - lastScreensAttemptAt >= SCREENS_RETRY_MS) {
+        reportScreens();
+    }
 }
 
 function screenIdFor(screen) {
@@ -166,9 +178,9 @@ function screenIdFor(screen) {
 }
 
 function onCursorChanged() {
-    // Retry a report the bridge missed at startup, but only when the output
-    // geometry actually changed; never contend with Edge every five seconds.
-    reportScreens();
+    if (lastScreensJson === "") {
+        retryScreensIfNeeded();
+    }
     const point = workspace.cursorPos;
     const screen = screenFor(point);
     if (!screen) {
@@ -176,9 +188,7 @@ function onCursorChanged() {
     }
     const near = nearSide(screen, point);
     if (near !== "") {
-        const approachNow = Date.now();
-        if (near !== lastApproachSide || approachNow - lastApproachAt >= APPROACH_REPEAT_MS) {
-            lastApproachAt = approachNow;
+        if (near !== lastApproachSide) {
             lastApproachSide = near;
             callDBus(SERVICE, PATH, INTERFACE, "Approach");
         }
@@ -209,17 +219,14 @@ function onCursorChanged() {
         }
     }
     if (side === "") {
-        // Re-arm only after the pointer is well clear of every edge. A
-        // 1px-inside point is still inside the injected warp's entry zone;
-        // re-arming there lets the next tiny motion immediately fire Edge and
-        // bounce focus back to the source. Require the 48px approach distance
-        // before leaving the edge state.
-        if (near === "") {
-            if (!edgeArmed || edgePending || lastEdgeSide !== "") {
+        // Re-arm once the pointer is clear of the injected warp's entry zone,
+        // without waiting for the much wider approach notification radius.
+        if (!edgeArmed || edgePending || lastEdgeSide !== "") {
+            if (rearmSide(screen, point) === "") {
                 callDBus(SERVICE, PATH, INTERFACE, "Leave");
+                edgeArmed = true;
+                lastEdgeSide = "";
             }
-            edgeArmed = true;
-            lastEdgeSide = "";
         }
         edgeRetryAt = 0;
         edgeRejectSide = "";
@@ -297,12 +304,16 @@ function onCursorChanged() {
     );
 }
 
-workspace.cursorPosChanged.connect(onCursorChanged);
-workspace.screensChanged.connect(function () {
+function refreshScreens() {
     lastScreen = null;
     lastScreensJson = "";
+    lastScreensAttemptAt = 0;
     reportScreens();
-});
+}
+
+workspace.cursorPosChanged.connect(onCursorChanged);
+workspace.screensChanged.connect(refreshScreens);
+workspace.virtualScreenSizeChanged.connect(refreshScreens);
 callDBus(SERVICE, PATH, INTERFACE, "Hello");
 reportScreens();
 onCursorChanged();

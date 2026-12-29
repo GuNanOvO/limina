@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use smithay_client_toolkit::globals::GlobalData;
 use smithay_client_toolkit::reexports::calloop::EventLoop;
+use smithay_client_toolkit::reexports::calloop::channel::{
+    Event as ChannelEvent, Sender as ChannelSender, channel,
+};
+use smithay_client_toolkit::reexports::calloop::ping::{Ping, PingSource, make_ping};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{
     wp_viewport, wp_viewporter,
@@ -52,14 +56,12 @@ use limina_ipc::{
 };
 use limina_proto::Side as CueSide;
 
-use crate::control::{ControlLink, StatusConnection, read_status, spawn_edge_request};
-use crate::x11::{EdgeGate, EdgeHit};
+use crate::control::ControlLink;
+use crate::x11::{EdgeGate, EdgeHit, StatusEvent, spawn_status_subscription};
 use crate::{edge_cancel_payload, edge_payload, edge_position_payload, screens_payload};
 
-/// The event loop wakes at least this often to service status polls, edge
-/// repeats, and the shutdown flag.
-const TICK: Duration = Duration::from_millis(16);
-const STATUS_POLL: Duration = Duration::from_millis(50);
+/// Animation cadence while a passive visual cue is actually on screen.
+const VISUAL_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const REBUILD_THROTTLE: Duration = Duration::from_millis(100);
 const REPORT_RETRY: Duration = Duration::from_millis(1000);
 const EDGE_REQUEST_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -526,6 +528,17 @@ impl VisualCueState {
             elapsed_ms,
         })
     }
+
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let active = self.active.as_ref()?;
+        let expires = active
+            .started
+            .checked_add(Duration::from_millis(u64::from(active.cue.duration_ms)))?;
+        if now >= expires {
+            return Some(now);
+        }
+        Some(now.checked_add(VISUAL_FRAME_INTERVAL)?.min(expires))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -823,6 +836,16 @@ struct VisualSurface {
     busy: bool,
 }
 
+struct EdgeReply {
+    id: u64,
+    reply: Option<Reply>,
+}
+
+struct PendingEdgeRequest {
+    id: u64,
+    hit: EdgeHit,
+}
+
 struct LayerShellState {
     conn: Connection,
     registry_state: RegistryState,
@@ -847,15 +870,15 @@ struct LayerShellState {
     report_error_logged: bool,
     socket: PathBuf,
     control: ControlLink,
-    status_connection: Option<StatusConnection>,
-    next_status: Instant,
     remote_focus: Option<bool>,
     status_misses: u8,
     seat_pointer: Option<ThemedPointer>,
     pointer_bar: Option<PointerState>,
     edge_gate: EdgeGate,
     edge_position_link: ControlLink,
-    edge_request: Option<(EdgeHit, std::sync::mpsc::Receiver<Option<Reply>>)>,
+    edge_reply_tx: ChannelSender<EdgeReply>,
+    edge_request: Option<PendingEdgeRequest>,
+    edge_next_id: u64,
     last_edge_position: Option<(u16, &'static str, i32, i32)>,
     edge_active: bool,
     edge_repeat: Duration,
@@ -892,10 +915,6 @@ impl LayerShellState {
 
     fn tick(&mut self, qh: &QueueHandle<Self>) -> Result<(), LayerShellError> {
         let now = Instant::now();
-        if now >= self.next_status {
-            self.next_status = now + STATUS_POLL;
-            self.poll_status();
-        }
         if self.outputs_dirty || self.force_rebuild {
             let current = self.collect_outputs();
             if !self.force_rebuild && same_geometry(&current, &self.geometry) {
@@ -909,8 +928,10 @@ impl LayerShellState {
         }
         self.sync_visual_cue(qh)?;
         if self.mode.handles_edges() {
-            self.poll_edge_request(now);
-            if self.pointer_bar.is_some() {
+            if self.pointer_bar.is_some()
+                && self.edge_request.is_none()
+                && self.edge_gate.retry_at().is_some_and(|at| now >= at)
+            {
                 self.attempt_edge(now, false);
             }
             self.reconcile_cursor();
@@ -919,6 +940,60 @@ impl LayerShellState {
             }
         }
         Ok(())
+    }
+
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut next: Option<Instant> = None;
+        let mut consider = |deadline: Instant| {
+            next = Some(next.map_or(deadline, |current| current.min(deadline)));
+        };
+        if self.outputs_dirty && !self.force_rebuild {
+            consider(self.last_rebuild + REBUILD_THROTTLE);
+        }
+        if let Some(deadline) = self.visual.next_deadline(now) {
+            consider(deadline);
+        }
+        if self.mode.handles_edges() {
+            if self.needs_output_report() {
+                consider(self.report_retry_at);
+            }
+            if self.pointer_bar.is_some()
+                && self.edge_request.is_none()
+                && let Some(deadline) = self.edge_gate.retry_at()
+            {
+                consider(deadline);
+            }
+        }
+        next
+    }
+
+    fn needs_output_report(&self) -> bool {
+        self.last_reported.as_ref() != Some(&self.geometry)
+            && !(self.geometry.is_empty() && self.last_reported.is_none())
+    }
+
+    fn on_status_event(&mut self, event: StatusEvent) {
+        let now = Instant::now();
+        match event {
+            StatusEvent::Status(status) => {
+                let status = *status;
+                if self.mode.handles_edges() {
+                    let remote = status.enabled && status.peer.is_some();
+                    self.remote_focus = Some(remote);
+                    self.status_misses = 0;
+                }
+                self.visual
+                    .observe(status.visual_cues, status.visual_cue, now);
+            }
+            StatusEvent::Disconnected => {
+                if self.mode.handles_edges() {
+                    self.status_misses = self.status_misses.saturating_add(1);
+                    if self.status_misses >= STATUS_MISS_LIMIT {
+                        self.remote_focus = None;
+                    }
+                }
+            }
+        }
     }
 
     fn apply_outputs(
@@ -1205,14 +1280,11 @@ impl LayerShellState {
     }
 
     fn report_outputs(&mut self, now: Instant) {
-        if self.last_reported.as_ref() == Some(&self.geometry) {
-            return;
-        }
         // Before the first successful report an empty output list only means
         // the compositor has not sent geometry yet. Once something was
         // reported, an empty list is a real geometry change (all outputs
         // unplugged) and must clear the daemon layout.
-        if self.geometry.is_empty() && self.last_reported.is_none() {
+        if !self.needs_output_report() {
             return;
         }
         if self
@@ -1227,30 +1299,6 @@ impl LayerShellState {
             if !self.report_error_logged {
                 eprintln!("limina-bridge: could not report layer-shell outputs to the daemon");
                 self.report_error_logged = true;
-            }
-        }
-    }
-
-    fn poll_status(&mut self) {
-        let now = Instant::now();
-        let status = read_status(&self.socket, &mut self.status_connection);
-        match status {
-            Some(status) => {
-                if self.mode.handles_edges() {
-                    let remote = status.enabled && status.peer.is_some();
-                    self.remote_focus = Some(remote);
-                    self.status_misses = 0;
-                }
-                self.visual
-                    .observe(status.visual_cues, status.visual_cue, now);
-            }
-            None => {
-                if self.mode.handles_edges() {
-                    self.status_misses = self.status_misses.saturating_add(1);
-                    if self.status_misses >= STATUS_MISS_LIMIT {
-                        self.remote_focus = None;
-                    }
-                }
             }
         }
     }
@@ -1380,24 +1428,21 @@ impl LayerShellState {
         }
     }
 
-    fn poll_edge_request(&mut self, now: Instant) {
-        let outcome =
-            self.edge_request
-                .as_ref()
-                .and_then(|(pending_hit, rx)| match rx.try_recv() {
-                    Ok(reply) => Some((*pending_hit, reply)),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((*pending_hit, None)),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                });
-        let Some((pending_hit, reply)) = outcome else {
+    fn on_edge_reply(&mut self, reply: EdgeReply) {
+        let Some(pending) = self.edge_request.as_ref() else {
             return;
         };
+        if pending.id != reply.id {
+            return;
+        }
+        let pending_hit = pending.hit;
         self.edge_request = None;
         self.last_edge_position = None;
-        if reply.is_some_and(|reply| reply.ok) {
+        if reply.reply.is_some_and(|reply| reply.ok) {
             self.edge_gate.accept(pending_hit);
         } else {
-            self.edge_gate.reject(pending_hit, now, self.edge_repeat);
+            self.edge_gate
+                .reject(pending_hit, Instant::now(), self.edge_repeat);
             self.edge_active = false;
         }
     }
@@ -1407,8 +1452,8 @@ impl LayerShellState {
             let _ = self.edge_gate.update(None, now);
             return;
         };
-        if let Some((pending_hit, _)) = self.edge_request.as_ref() {
-            if pending_hit.output == hit.output && pending_hit.side == hit.side {
+        if let Some(pending) = self.edge_request.as_ref() {
+            if pending.hit.output == hit.output && pending.hit.side == hit.side {
                 let position = (hit.output, hit.side, hit.x, hit.y);
                 if self.last_edge_position != Some(position) {
                     self.last_edge_position = Some(position);
@@ -1427,13 +1472,15 @@ impl LayerShellState {
         }
         self.last_edge_position = Some((hit.output, hit.side, hit.x, hit.y));
         self.edge_active = true;
-        self.edge_request = Some((
-            hit,
-            spawn_edge_request(
-                self.socket.clone(),
-                edge_payload(hit.output, hit.side, hit.x, hit.y, hit.width, hit.height),
-            ),
-        ));
+        self.edge_next_id = self.edge_next_id.wrapping_add(1);
+        let id = self.edge_next_id;
+        self.edge_request = Some(PendingEdgeRequest { id, hit });
+        spawn_edge_request(
+            self.socket.clone(),
+            id,
+            edge_payload(hit.output, hit.side, hit.x, hit.y, hit.width, hit.height),
+            self.edge_reply_tx.clone(),
+        );
     }
 
     fn shutdown(&mut self) {
@@ -1459,6 +1506,25 @@ impl Drop for LayerShellState {
         self.visual_surfaces.clear();
         self.bars.clear();
         let _ = self.conn.flush();
+    }
+}
+
+fn spawn_edge_request(
+    socket: PathBuf,
+    id: u64,
+    payload: serde_json::Value,
+    reply_tx: ChannelSender<EdgeReply>,
+) {
+    let thread_tx = reply_tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("limina-edge-request".to_owned())
+        .spawn(move || {
+            let mut link = ControlLink::new(socket);
+            let reply = link.request(&payload);
+            let _ = thread_tx.send(EdgeReply { id, reply });
+        });
+    if spawned.is_err() {
+        let _ = reply_tx.send(EdgeReply { id, reply: None });
     }
 }
 
@@ -1516,26 +1582,50 @@ fn bind_viewporter(
 
 pub(crate) struct VisualOverlay {
     stop: Arc<AtomicBool>,
+    ping: Option<Ping>,
     worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl VisualOverlay {
     pub(crate) fn spawn(socket: PathBuf) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let (ping, ping_source) = match make_ping() {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!(
+                    "limina-bridge: visual cue overlay unavailable: cannot create wakeup: {err}"
+                );
+                return Self {
+                    stop,
+                    ping: None,
+                    worker: None,
+                };
+            }
+        };
         let worker_stop = stop.clone();
         let worker = tokio::task::spawn_blocking(move || {
-            if let Err(err) = run_loop(socket, Duration::ZERO, worker_stop, LayerMode::VisualOnly) {
+            if let Err(err) = run_loop(
+                socket,
+                Duration::ZERO,
+                worker_stop,
+                ping_source,
+                LayerMode::VisualOnly,
+            ) {
                 eprintln!("limina-bridge: visual cue overlay unavailable: {err}");
             }
         });
         Self {
             stop,
+            ping: Some(ping),
             worker: Some(worker),
         }
     }
 
     pub(crate) async fn shutdown(mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(ping) = self.ping.as_ref() {
+            ping.ping();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = tokio::time::timeout(Duration::from_secs(1), worker).await;
         }
@@ -1545,6 +1635,9 @@ impl VisualOverlay {
 impl Drop for VisualOverlay {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(ping) = self.ping.as_ref() {
+            ping.ping();
+        }
     }
 }
 
@@ -1552,8 +1645,10 @@ impl Drop for VisualOverlay {
 pub async fn run(socket: PathBuf, repeat: Duration) -> Result<(), LayerShellError> {
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = stop.clone();
+    let (ping, ping_source) = make_ping()
+        .map_err(|err| LayerShellError::Runtime(format!("cannot create shutdown wakeup: {err}")))?;
     let mut worker = tokio::task::spawn_blocking(move || {
-        run_loop(socket, repeat, worker_stop, LayerMode::Edges)
+        run_loop(socket, repeat, worker_stop, ping_source, LayerMode::Edges)
     });
     let signal = tokio::select! {
         result = &mut worker => {
@@ -1565,6 +1660,7 @@ pub async fn run(socket: PathBuf, repeat: Duration) -> Result<(), LayerShellErro
         signal = crate::shutdown_signal() => signal,
     };
     stop.store(true, Ordering::SeqCst);
+    ping.ping();
     let outcome = match worker.await {
         Ok(result) => result,
         Err(err) => Err(LayerShellError::Runtime(format!(
@@ -1584,6 +1680,7 @@ fn run_loop(
     socket: PathBuf,
     repeat: Duration,
     stop: Arc<AtomicBool>,
+    ping_source: PingSource,
     mode: LayerMode,
 ) -> Result<(), LayerShellError> {
     let conn = Connection::connect_to_env().map_err(|err| {
@@ -1619,6 +1716,9 @@ fn run_loop(
         None
     };
 
+    let (status_tx, status_channel) = channel::<StatusEvent>();
+    let (edge_tx, edge_channel) = channel::<EdgeReply>();
+    let status_socket = socket.clone();
     let mut state = LayerShellState {
         conn: conn.clone(),
         registry_state: RegistryState::new(&globals),
@@ -1644,14 +1744,14 @@ fn run_loop(
         socket: socket.clone(),
         control: ControlLink::with_timeout(socket.clone(), EDGE_REQUEST_TIMEOUT),
         edge_position_link: ControlLink::with_timeout(socket, EDGE_REQUEST_TIMEOUT),
-        status_connection: None,
-        next_status: Instant::now(),
         remote_focus: None,
         status_misses: 0,
         seat_pointer: None,
         pointer_bar: None,
         edge_gate: EdgeGate::default(),
+        edge_reply_tx: edge_tx,
         edge_request: None,
+        edge_next_id: 0,
         last_edge_position: None,
         edge_active: false,
         edge_repeat: repeat,
@@ -1660,19 +1760,48 @@ fn run_loop(
         cursor_error_logged: false,
     };
 
-    let mut event_loop = EventLoop::try_new()
+    let mut event_loop: EventLoop<LayerShellState> = EventLoop::try_new()
         .map_err(|err| LayerShellError::Runtime(format!("cannot start event loop: {err}")))?;
     WaylandSource::new(conn, event_queue)
         .insert(event_loop.handle())
         .map_err(|err| {
             LayerShellError::Runtime(format!("cannot add Wayland event source: {err:?}"))
         })?;
+    event_loop
+        .handle()
+        .insert_source(ping_source, |(), &mut (), _state| {})
+        .map_err(|err| LayerShellError::Runtime(format!("cannot add shutdown wakeup: {err}")))?;
+    event_loop
+        .handle()
+        .insert_source(status_channel, |event, &mut (), state| {
+            if let ChannelEvent::Msg(event) = event {
+                state.on_status_event(event);
+            }
+        })
+        .map_err(|err| {
+            LayerShellError::Runtime(format!("cannot add status subscription: {err}"))
+        })?;
+    event_loop
+        .handle()
+        .insert_source(edge_channel, |event, &mut (), state| {
+            if let ChannelEvent::Msg(reply) = event {
+                state.on_edge_reply(reply);
+            }
+        })
+        .map_err(|err| LayerShellError::Runtime(format!("cannot add edge reply channel: {err}")))?;
+    let _status_subscription = spawn_status_subscription(status_socket, move |event| {
+        let _ = status_tx.send(event);
+    });
 
     while !stop.load(Ordering::Relaxed) {
-        event_loop.dispatch(TICK, &mut state).map_err(|err| {
+        state.tick(&qh)?;
+        let now = Instant::now();
+        let timeout = state
+            .next_deadline(now)
+            .map(|deadline| deadline.saturating_duration_since(now));
+        event_loop.dispatch(timeout, &mut state).map_err(|err| {
             LayerShellError::Runtime(format!("Wayland event dispatch failed: {err}"))
         })?;
-        state.tick(&qh)?;
     }
     state.shutdown();
     Ok(())
@@ -1933,6 +2062,7 @@ impl PointerHandler for LayerShellState {
                         .is_some_and(|state| state.surface == event.surface.id()) =>
                 {
                     self.update_pointer_position(&event.surface, event.position);
+                    self.attempt_edge(Instant::now(), false);
                 }
                 _ => {}
             }

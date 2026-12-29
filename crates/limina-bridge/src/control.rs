@@ -7,14 +7,10 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use limina_ipc::{Reply, Status};
+use limina_ipc::Reply;
 use serde_json::Value;
 
-use crate::{STATUS_FRAME, encode_frame, parse_reply};
-
-/// Timeout for a status probe. Status polls happen on a cadence, so keep this
-/// short enough that the desktop event loop stays responsive.
-pub const STATUS_TIMEOUT: Duration = Duration::from_millis(100);
+use crate::{encode_frame, parse_reply};
 
 /// Timeout for an edge or output-report request.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -95,27 +91,4 @@ pub fn spawn_edge_request(
         let _ = sender.send(link.request(&payload));
     });
     receiver
-}
-
-/// Poll daemon status on a dedicated connection. `None` means the daemon was
-/// unreachable or sent an unreadable reply.
-pub fn read_status(socket: &Path, connection: &mut Option<StatusConnection>) -> Option<Status> {
-    let result = read_status_inner(socket, connection);
-    if result.is_none() {
-        *connection = None;
-    }
-    result
-}
-
-fn read_status_inner(socket: &Path, connection: &mut Option<StatusConnection>) -> Option<Status> {
-    if connection.is_none() {
-        *connection = connect(socket, STATUS_TIMEOUT);
-    }
-    let stream = connection.as_mut()?;
-    stream.get_mut().write_all(STATUS_FRAME).ok()?;
-    let mut line = String::new();
-    if stream.read_line(&mut line).ok()? == 0 {
-        return None;
-    }
-    parse_reply(&line)?.status
 }

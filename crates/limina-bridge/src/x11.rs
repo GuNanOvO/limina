@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use limina_ipc::{
-    Reply, VISUAL_CUE_BLUE, VISUAL_CUE_GREEN, VISUAL_CUE_RED, VISUAL_EDGE_THICKNESS,
-    VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect, cue_alpha, edge_flash_rect,
-    ring_radius,
+    Command, Reply, Status, VISUAL_CUE_BLUE, VISUAL_CUE_GREEN, VISUAL_CUE_RED,
+    VISUAL_EDGE_THICKNESS, VISUAL_RING_STROKE, VisualCue, VisualCueKind, VisualRect, cue_alpha,
+    edge_flash_rect, ring_radius,
 };
 use limina_proto::Side;
 use serde_json::{Value, json};
@@ -26,13 +26,17 @@ use x11rb::protocol::xproto::{
     StackMode, VisualClass, Window, WindowClass,
 };
 
-use crate::control::{ControlLink, StatusConnection, read_status, spawn_edge_request};
+use crate::control::{ControlLink, spawn_edge_request};
 use crate::{edge_cancel_payload, edge_payload, edge_position_payload, screens_payload};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const SCREEN_POLL: Duration = Duration::from_millis(250);
-const STATUS_POLL: Duration = Duration::from_millis(50);
 const REPORT_RETRY: Duration = Duration::from_millis(1000);
+/// Retry cadence for a failed status subscription. Connected subscriptions
+/// block on the daemon stream and never wake the bridge while idle.
+const STATUS_RETRY_INITIAL: Duration = Duration::from_millis(100);
+const STATUS_RETRY_MAX: Duration = Duration::from_secs(1);
+const STATUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Opaque accent rose used by the passive visual-cue overlay.
 const VISUAL_CUE_RGB: (u8, u8, u8) = (VISUAL_CUE_RED, VISUAL_CUE_GREEN, VISUAL_CUE_BLUE);
 const VISUAL_CUE_MAX_ALPHA: u8 = 255;
@@ -120,6 +124,113 @@ impl EdgeGate {
         self.latched = None;
         self.rejected = Some((now + repeat, hit.output, hit.side));
     }
+
+    /// Deadline for retrying a rejected side while the pointer stays on it.
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.rejected.map(|(until, _, _)| until)
+    }
+}
+
+/// One event from the daemon status subscription.
+pub(crate) enum StatusEvent {
+    Status(Box<Status>),
+    Disconnected,
+}
+
+/// Handle for the background status subscription task. Dropping it cancels
+/// the subscription and closes its control connection.
+pub(crate) struct StatusSubscription {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StatusSubscription {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Subscribe to daemon status updates and deliver every snapshot or
+/// disconnect to `deliver`. Reconnects with bounded backoff after the stream
+/// ends; a connected idle daemon produces no timer wakeups.
+pub(crate) fn spawn_status_subscription<F>(socket: PathBuf, mut deliver: F) -> StatusSubscription
+where
+    F: FnMut(StatusEvent) + Send + 'static,
+{
+    let task = tokio::spawn(async move {
+        let mut backoff = STATUS_RETRY_INITIAL;
+        loop {
+            let connected = subscribe_status_once(&socket, &mut deliver).await;
+            deliver(StatusEvent::Disconnected);
+            if connected {
+                backoff = STATUS_RETRY_INITIAL;
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(STATUS_RETRY_MAX);
+        }
+    });
+    StatusSubscription { task }
+}
+
+async fn subscribe_status_once<F>(socket: &std::path::Path, deliver: &mut F) -> bool
+where
+    F: FnMut(StatusEvent),
+{
+    let mut client =
+        match tokio::time::timeout(STATUS_CONNECT_TIMEOUT, limina_ipc::connect(socket)).await {
+            Ok(Ok(client)) => client,
+            _ => return false,
+        };
+    if !handshake_status_client(&mut client).await {
+        return false;
+    }
+    let Some(initial) = subscribe_status_stream(&mut client).await else {
+        return false;
+    };
+    deliver(StatusEvent::Status(Box::new(initial)));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match client.read_line(&mut line).await {
+            Ok(0) | Err(_) => return true,
+            Ok(_) => {
+                if let Ok(status) = serde_json::from_str::<Status>(line.trim()) {
+                    deliver(StatusEvent::Status(Box::new(status)));
+                }
+            }
+        }
+    }
+}
+
+async fn handshake_status_client(client: &mut limina_ipc::ControlClient) -> bool {
+    let hello = limina_ipc::hello_command(env!("CARGO_PKG_VERSION"));
+    let mut reply_line = String::new();
+    let handshake = async {
+        client.write_json_line(&hello).await?;
+        client.read_line(&mut reply_line).await
+    };
+    match tokio::time::timeout(STATUS_CONNECT_TIMEOUT, handshake).await {
+        Ok(Ok(count)) if count > 0 => {}
+        _ => return false,
+    }
+    serde_json::from_str::<Reply>(reply_line.trim()).is_ok_and(|reply| reply.ok)
+}
+
+async fn subscribe_status_stream(client: &mut limina_ipc::ControlClient) -> Option<Status> {
+    let subscribe = async { client.write_json_line(&Command::StatusSubscribe).await };
+    match tokio::time::timeout(STATUS_CONNECT_TIMEOUT, subscribe).await {
+        Ok(Ok(())) => {}
+        _ => return None,
+    }
+    let mut ack_line = String::new();
+    match tokio::time::timeout(STATUS_CONNECT_TIMEOUT, client.read_line(&mut ack_line)).await {
+        Ok(Ok(count)) if count > 0 => {}
+        _ => return None,
+    }
+    let ack = serde_json::from_str::<Reply>(ack_line.trim()).ok()?;
+    if !ack.ok {
+        return None;
+    }
+    ack.status
 }
 
 /// Put monitors in the same order as the KWin script: left to right, then top
@@ -322,6 +433,43 @@ impl<'a, C: Connection + ?Sized> HiddenCursor<'a, C> {
 
     fn is_hidden(&self) -> bool {
         self.hidden
+    }
+}
+
+fn apply_cursor_visibility<C: Connection + ?Sized>(
+    visibility: &mut CursorVisibility,
+    cursor: &mut HiddenCursor<'_, C>,
+    cursor_control: bool,
+    cursor_error_logged: &mut bool,
+    remote: Option<bool>,
+) {
+    if !cursor_control {
+        return;
+    }
+    match visibility.update(remote) {
+        CursorAction::Hide => {
+            if let Err(err) = cursor.hide() {
+                visibility.set_hidden(false);
+                if !*cursor_error_logged {
+                    eprintln!("limina-bridge: could not hide cursor: {err}");
+                    *cursor_error_logged = true;
+                }
+            } else {
+                *cursor_error_logged = false;
+            }
+        }
+        CursorAction::Show => {
+            if let Err(err) = cursor.show() {
+                visibility.set_hidden(true);
+                if !*cursor_error_logged {
+                    eprintln!("limina-bridge: could not show cursor: {err}");
+                    *cursor_error_logged = true;
+                }
+            } else {
+                *cursor_error_logged = false;
+            }
+        }
+        CursorAction::None => {}
     }
 }
 
@@ -918,8 +1066,10 @@ fn run_loop(
     let mut monitor_error_logged = false;
     let mut edge_gate = EdgeGate::default();
     let mut edge_active = false;
-    let mut status_connection: Option<StatusConnection> = None;
-    let mut next_status = Instant::now();
+    let (status_tx, status_rx) = std::sync::mpsc::sync_channel(32);
+    let _status_subscription = spawn_status_subscription(socket.clone(), move |event| {
+        let _ = status_tx.try_send(event);
+    });
     let mut next_screens = Instant::now() + SCREEN_POLL;
     let mut visibility = CursorVisibility::default();
     let mut cursor = HiddenCursor::new(&connection, root);
@@ -1066,44 +1216,32 @@ fn run_loop(
             last_edge_position = None;
         }
 
-        if now >= next_status {
-            next_status = now + STATUS_POLL;
-            let status = read_status(&socket, &mut status_connection);
-            if let Some(status) = status.as_ref() {
-                cue_state.observe(
-                    status.visual_cues,
-                    status.visual_cue.as_ref(),
-                    Instant::now(),
-                );
-            }
-            let remote = status
-                .as_ref()
-                .map(|status| status.enabled && status.peer.is_some());
-            if cursor_control {
-                match visibility.update(remote) {
-                    CursorAction::Hide => {
-                        if let Err(err) = cursor.hide() {
-                            visibility.set_hidden(false);
-                            if !cursor_error_logged {
-                                eprintln!("limina-bridge: could not hide cursor: {err}");
-                                cursor_error_logged = true;
-                            }
-                        } else {
-                            cursor_error_logged = false;
-                        }
-                    }
-                    CursorAction::Show => {
-                        if let Err(err) = cursor.show() {
-                            visibility.set_hidden(true);
-                            if !cursor_error_logged {
-                                eprintln!("limina-bridge: could not show cursor: {err}");
-                                cursor_error_logged = true;
-                            }
-                        } else {
-                            cursor_error_logged = false;
-                        }
-                    }
-                    CursorAction::None => {}
+        while let Ok(event) = status_rx.try_recv() {
+            match event {
+                StatusEvent::Status(status) => {
+                    let status = *status;
+                    cue_state.observe(
+                        status.visual_cues,
+                        status.visual_cue.as_ref(),
+                        Instant::now(),
+                    );
+                    let remote = Some(status.enabled && status.peer.is_some());
+                    apply_cursor_visibility(
+                        &mut visibility,
+                        &mut cursor,
+                        cursor_control,
+                        &mut cursor_error_logged,
+                        remote,
+                    );
+                }
+                StatusEvent::Disconnected => {
+                    apply_cursor_visibility(
+                        &mut visibility,
+                        &mut cursor,
+                        cursor_control,
+                        &mut cursor_error_logged,
+                        None,
+                    );
                 }
             }
         }

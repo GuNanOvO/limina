@@ -45,8 +45,6 @@ fn encode_frame(payload: &serde_json::Value) -> Result<Vec<u8>, serde_json::Erro
     Ok(line)
 }
 
-const STATUS_FRAME: &[u8] = b"{\"cmd\":\"status\"}\n";
-
 /// Greeting frame sent first on every control connection.
 pub(crate) fn hello_frame() -> Result<Vec<u8>, serde_json::Error> {
     let mut line = serde_json::to_vec(&limina_ipc::hello_command(env!("CARGO_PKG_VERSION")))?;
@@ -311,15 +309,6 @@ mod tests {
         assert_eq!(frame.iter().filter(|byte| **byte == b'\n').count(), 1);
         let value: serde_json::Value =
             serde_json::from_slice(&frame[..frame.len() - 1]).expect("frame body is JSON");
-        assert_eq!(value, json!({ "cmd": "status" }));
-    }
-
-    #[test]
-    fn status_frame_is_a_single_json_line() {
-        assert_eq!(STATUS_FRAME.last(), Some(&b'\n'));
-        let body = &STATUS_FRAME[..STATUS_FRAME.len() - 1];
-        assert!(!body.contains(&b'\n'));
-        let value: serde_json::Value = serde_json::from_slice(body).expect("status frame is JSON");
         assert_eq!(value, json!({ "cmd": "status" }));
     }
 
