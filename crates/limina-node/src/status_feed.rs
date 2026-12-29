@@ -122,6 +122,9 @@ impl StatusFeed {
             if let Some(notice) = status.edge_suppress_notice.as_mut() {
                 notice.remaining_ms = 0;
             }
+            if let Some(metrics) = status.helper_metrics.as_mut() {
+                metrics.collected_at_ms = 0;
+            }
         }
         published != current
     }
@@ -192,6 +195,27 @@ mod tests {
             assert!(!guard.connected);
         }
         assert!(!feed.dirty.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn helper_metrics_timestamp_only_change_does_not_publish() {
+        let published = Status {
+            helper_metrics: Some(limina_ipc::HelperMetrics {
+                open_fds: Some(3),
+                open_handles: None,
+                collected_at_ms: 100,
+            }),
+            ..Status::default()
+        };
+        let mut current = published.clone();
+        current
+            .helper_metrics
+            .as_mut()
+            .expect("metrics")
+            .collected_at_ms = 200;
+        assert!(!StatusFeed::changed_for_publish(&published, &current));
+        current.helper_metrics.as_mut().expect("metrics").open_fds = Some(4);
+        assert!(StatusFeed::changed_for_publish(&published, &current));
     }
 
     #[test]
