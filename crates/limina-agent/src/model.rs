@@ -271,12 +271,33 @@ impl CalibrationUi {
 }
 
 impl Model {
-    pub fn ensure_firewall_status(&mut self) {
-        if self.firewall_status.is_none() {
-            self.firewall_status = Some(limina_discovery::firewall::probe(
-                self.server.status.listen_port,
-            ));
+    pub fn ensure_firewall_status(&mut self) -> bool {
+        if self.firewall_status.is_some() {
+            return false;
         }
+        if self.firewall_probe.is_some() {
+            let ready = self
+                .firewall_probe
+                .as_ref()
+                .and_then(|probe| probe.lock().ok().and_then(|mut slot| slot.take()));
+            if let Some(status) = ready {
+                self.firewall_status = Some(status);
+                self.firewall_probe = None;
+                return false;
+            }
+            return true;
+        }
+        let slot = Arc::new(Mutex::new(None));
+        let result = Arc::clone(&slot);
+        let listen_port = self.server.status.listen_port;
+        std::thread::spawn(move || {
+            let status = limina_discovery::firewall::probe(listen_port);
+            if let Ok(mut slot) = result.lock() {
+                *slot = Some(status);
+            }
+        });
+        self.firewall_probe = Some(slot);
+        true
     }
 
     pub fn firewall_hint_command(&self) -> Option<String> {
@@ -440,6 +461,7 @@ pub struct Model {
     pub commute_scan_at: Option<std::time::Instant>,
     pub diagnostics_open: bool,
     pub firewall_status: Option<limina_discovery::firewall::FirewallStatus>,
+    pub firewall_probe: Option<Arc<Mutex<Option<limina_discovery::firewall::FirewallStatus>>>>,
     pub node_log_tail: Option<String>,
     pub node_log_loading: bool,
     pub local_log_tail: Option<String>,
@@ -1402,6 +1424,7 @@ impl Default for Model {
             commute_scan_at: None,
             diagnostics_open: false,
             firewall_status: None,
+            firewall_probe: None,
             node_log_tail: None,
             node_log_loading: false,
             local_log_tail: None,

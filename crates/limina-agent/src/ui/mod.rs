@@ -199,7 +199,9 @@ impl AgentApp {
             .as_deref()
             .is_some_and(|text| text.contains(firewall_hint))
         {
-            model.ensure_firewall_status();
+            if model.ensure_firewall_status() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
             model.firewall_hint_command()
         } else {
             None

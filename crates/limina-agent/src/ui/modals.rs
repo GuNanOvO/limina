@@ -301,7 +301,9 @@ pub(crate) fn diagnostics_dialog(
         return;
     }
     let width = modal_content_width(ctx, 440.0);
-    model.ensure_firewall_status();
+    if model.ensure_firewall_status() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
     let firewall_cmd = model.firewall_hint_command();
     let firewall_summary = model.firewall_status.as_ref().map(ToString::to_string);
     let status = &model.server.status;
@@ -446,6 +448,7 @@ pub(crate) fn diagnostics_dialog(
                             model.node_log_loading = true;
                             model.node_log_tail = None;
                             model.firewall_status = None;
+                            model.firewall_probe = None;
                             let _ = actions.send(Action::LoadLocalLog(log_path.to_path_buf()));
                             let _ = actions.send(Action::LoadNodeLog);
                         }

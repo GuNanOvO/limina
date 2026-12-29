@@ -817,7 +817,10 @@ fn firewall_guidance_banner(ui: &mut egui::Ui, model: &mut Model) {
     if !needed {
         return;
     }
-    model.ensure_firewall_status();
+    if model.ensure_firewall_status() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+    }
     let Some(command) = model.firewall_hint_command() else {
         return;
     };
