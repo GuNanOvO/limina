@@ -17279,15 +17279,18 @@ mod runtime_event_tests {
             mut critical,
             ..
         } = fake_helper();
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&queries);
         let responder = tokio::spawn(async move {
-            let Some(HelperCommand::QueryCursorPosition(reply)) = critical.recv().await else {
-                panic!("expected cursor position query");
-            };
-            let _ = reply.send(Some((350, 250)));
+            while let Some(command) = critical.recv().await {
+                if let HelperCommand::QueryCursorPosition(reply) = command {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = reply.send(Some((350, 250)));
+                }
+            }
         });
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
-        runtime.settings.visual_cues = true;
         runtime
             .network
             .layout
@@ -17299,9 +17302,35 @@ mod runtime_event_tests {
         let source = PeerId([0x77; 16]);
         runtime.network.connected.insert(source);
         runtime
-            .on_mesh_message(source, network, limina_mesh::MeshMessage::LocateCursor)
+            .on_mesh_message(
+                source,
+                network.clone(),
+                limina_mesh::MeshMessage::LocateCursor,
+            )
             .await;
-        responder.await.expect("cursor responder");
+        assert_eq!(
+            queries.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "visual cues disabled must not query helper"
+        );
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .is_none()
+        );
+
+        runtime.settings.visual_cues = true;
+        runtime
+            .on_mesh_message(
+                source,
+                network.clone(),
+                limina_mesh::MeshMessage::LocateCursor,
+            )
+            .await;
+        assert_eq!(queries.load(std::sync::atomic::Ordering::SeqCst), 1);
         let sequence = {
             let status = runtime.shared_status.lock().expect("status");
             let cue = status.visual_cue.as_ref().expect("locate cue");
@@ -17311,6 +17340,24 @@ mod runtime_event_tests {
             assert_eq!(cue.y, Some(200));
             cue.sequence
         };
+        runtime
+            .on_mesh_message(source, network, limina_mesh::MeshMessage::LocateCursor)
+            .await;
+        assert_eq!(
+            queries.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "rate-limited burst must not query helper again"
+        );
+        assert_eq!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .as_ref()
+                .map(|cue| cue.sequence),
+            Some(sequence)
+        );
         assert_eq!(
             runtime
                 .input_telemetry
@@ -17342,6 +17389,73 @@ mod runtime_event_tests {
                 .visual_cue
                 .is_none()
         );
+        responder.abort();
+    }
+
+    #[tokio::test]
+    async fn locate_cursor_timeout_falls_back_without_clearing_leases() {
+        let FakeHelper {
+            handle,
+            mut critical,
+            ..
+        } = fake_helper();
+        let responder = tokio::spawn(async move {
+            if let Some(HelperCommand::QueryCursorPosition(reply)) = critical.recv().await {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = reply.send(Some((350, 250)));
+            }
+        });
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.visual_cues = true;
+        runtime
+            .network
+            .layout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set(vec![locate_output(7, 100, 50, 1000, 800)], Vec::new())
+            .expect("layout outputs");
+        let target = PeerId([0x5c; 16]);
+        let epoch = 11;
+        runtime
+            .leases
+            .begin_outbound(target, epoch, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("begin outbound");
+        runtime
+            .leases
+            .activate_outbound(target, epoch, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("activate outbound");
+        let started = Instant::now();
+        visual::locate_cursor(runtime).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "helper timeout must not delay fallback until the delayed reply"
+        );
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            let cue = status.visual_cue.as_ref().expect("fallback cue");
+            assert_eq!(cue.output, 7);
+            assert_eq!(cue.x, Some(500));
+            assert_eq!(cue.y, Some(400));
+        }
+        assert!(
+            runtime
+                .leases
+                .outbound()
+                .is_some_and(|lease| lease.target == target && lease.epoch == epoch),
+            "cursor query timeout must preserve active leases"
+        );
+        let mut disconnected = false;
+        while let Ok(event) = runtime.events_rx.try_recv() {
+            if matches!(event, Event::HelperDisconnected) {
+                disconnected = true;
+            }
+        }
+        assert!(
+            !disconnected,
+            "cursor query timeout must not disconnect helper"
+        );
+        responder.abort();
     }
 
     #[tokio::test]
@@ -17369,6 +17483,7 @@ mod runtime_event_tests {
             x: 12,
             y: 34,
         });
+        runtime.input_telemetry.last_locate_at_ms = None;
         visual::locate_cursor(runtime).await;
         {
             let status = runtime.shared_status.lock().expect("status");
@@ -17387,6 +17502,82 @@ mod runtime_event_tests {
                 .visual_cue
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn local_motion_and_edge_positions_refresh_locate_fallback() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.visual_cues = true;
+        runtime
+            .network
+            .layout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set(vec![locate_output(4, 0, 0, 800, 600)], Vec::new())
+            .expect("layout outputs");
+        dispatch::on_control_event(
+            runtime,
+            Event::EdgePosition {
+                output: 4,
+                side: Side::Left,
+                along: 500,
+                position: Some(100),
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime
+                .input_telemetry
+                .last_local_cursor
+                .map(|point| (point.output, point.x, point.y)),
+            Some((4, 0, 100))
+        );
+        runtime.on_local_pointer_delta(120, 30).await;
+        assert_eq!(
+            runtime
+                .input_telemetry
+                .last_local_cursor
+                .map(|point| (point.output, point.x, point.y)),
+            Some((4, 120, 130))
+        );
+        runtime
+            .on_input_event(InputEvent {
+                kind: 2,
+                code: 0,
+                value: 20,
+            })
+            .await;
+        runtime
+            .on_input_event(InputEvent {
+                kind: 2,
+                code: 1,
+                value: 10,
+            })
+            .await;
+        runtime
+            .on_input_event(InputEvent {
+                kind: 0,
+                code: 0,
+                value: 0,
+            })
+            .await;
+        assert_eq!(
+            runtime
+                .input_telemetry
+                .last_local_cursor
+                .map(|point| (point.output, point.x, point.y)),
+            Some((4, 140, 140))
+        );
+        visual::locate_cursor(runtime).await;
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            let cue = status.visual_cue.as_ref().expect("last cursor cue");
+            assert_eq!(cue.kind, limina_ipc::VisualCueKind::LocateCursor);
+            assert_eq!(cue.output, 4);
+            assert_eq!(cue.x, Some(140));
+            assert_eq!(cue.y, Some(140));
+        }
     }
 
     #[tokio::test]
@@ -17505,6 +17696,136 @@ mod runtime_event_tests {
             critical.try_recv(),
             Ok(HelperCommand::SetShakeTracking(false))
         ));
+    }
+
+    #[tokio::test]
+    async fn shake_to_locate_sends_capability_gated_locate_cursor_to_remote() {
+        let (mut a_node, mut b_node, _c_node, _network) =
+            three_connected_nodes("shake-locate").await;
+        let b_peer = b_node.runtime.local;
+        let epoch = 7;
+        a_node
+            .runtime
+            .leases
+            .begin_outbound(b_peer, epoch, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("begin outbound");
+        a_node
+            .runtime
+            .leases
+            .activate_outbound(b_peer, epoch, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("activate outbound");
+        b_node.runtime.settings.visual_cues = true;
+        b_node
+            .runtime
+            .network
+            .layout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set(vec![locate_output(4, 0, 0, 800, 600)], Vec::new())
+            .expect("target outputs");
+        for dx in [60, -60, 60, -60, 60] {
+            a_node
+                .runtime
+                .on_input_event(InputEvent {
+                    kind: 2,
+                    code: 0,
+                    value: dx,
+                })
+                .await;
+            a_node
+                .runtime
+                .on_input_event(InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                })
+                .await;
+        }
+        assert!(
+            a_node
+                .runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .is_none(),
+            "remote shake must not render the cue on the source"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received = None;
+        while Instant::now() < deadline && received.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, b_node.runtime.mesh_rx.recv()).await {
+                Ok(Some(event)) => {
+                    b_node.runtime.on_mesh_event(event).await;
+                    received = b_node
+                        .runtime
+                        .shared_status
+                        .lock()
+                        .expect("status")
+                        .visual_cue
+                        .clone();
+                }
+                _ => break,
+            }
+        }
+        let cue = received.expect("remote target must publish a locate cue");
+        assert_eq!(cue.kind, limina_ipc::VisualCueKind::LocateCursor);
+        assert_eq!(cue.output, 4);
+        assert_eq!(cue.x, Some(400));
+        assert_eq!(cue.y, Some(300));
+    }
+
+    #[tokio::test]
+    async fn lease_reject_resets_shake_history() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0x5a; 16]);
+        let epoch = 9;
+        runtime
+            .leases
+            .begin_outbound(target, epoch, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("begin outbound");
+        runtime
+            .leases
+            .activate_outbound(target, epoch, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("activate outbound");
+        let frame = |dx: i32, now: u64, telemetry: &mut InputTelemetry| {
+            let triggered = telemetry.observe_shake_event(
+                &InputEvent {
+                    kind: 2,
+                    code: 0,
+                    value: dx,
+                },
+                now,
+            );
+            triggered
+                | telemetry.observe_shake_event(
+                    &InputEvent {
+                        kind: 0,
+                        code: 0,
+                        value: 0,
+                    },
+                    now,
+                )
+        };
+        for (index, dx) in [40, -40, 40, -40].into_iter().enumerate() {
+            let now = 1_000 + u64::try_from(index).unwrap_or(0) * 100;
+            assert!(!frame(dx, now, &mut runtime.input_telemetry));
+        }
+        runtime
+            .on_lease_reject(
+                target,
+                hex(&target.0),
+                hex(&runtime.local.0),
+                epoch,
+                "rejected".to_owned(),
+            )
+            .await;
+        assert!(
+            !frame(40, 2_000, &mut runtime.input_telemetry),
+            "lease rejection must reset shake detector history"
+        );
     }
 
     #[tokio::test]

@@ -85,13 +85,16 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             side,
             along,
             position,
-        } => crate::edge_position::on_edge_position(
-            &mut runtime.edge_state,
-            output,
-            side,
-            along,
-            position,
-        ),
+        } => {
+            edge::record_cursor_position(runtime, output, side, along, position);
+            crate::edge_position::on_edge_position(
+                &mut runtime.edge_state,
+                output,
+                side,
+                along,
+                position,
+            );
+        }
         Event::HelperEdge { candidates } => {
             runtime.on_helper_edge(candidates).await;
         }

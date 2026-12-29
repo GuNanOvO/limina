@@ -401,7 +401,7 @@ impl HelperBackend for UnixBackend {
     }
 
     async fn query_cursor_position(&mut self) -> Reply {
-        handle_query_cursor_position()
+        handle_query_cursor_position().await
     }
 
     async fn set_shake_tracking(&mut self, enabled: bool) -> Reply {
@@ -939,8 +939,61 @@ async fn handle_set_shake_tracking(state: &mut ClientState, enabled: bool) -> Re
     })
 }
 
-fn handle_query_cursor_position() -> Reply {
-    cursor_position_reply(x11_query_pointer_position())
+const CURSOR_QUERY_TIMEOUT: Duration = Duration::from_millis(80);
+
+type CursorQueryReply = tokio::sync::oneshot::Sender<io::Result<(i32, i32)>>;
+
+static CURSOR_QUERY_WORKER: std::sync::LazyLock<
+    Result<std::sync::mpsc::SyncSender<CursorQueryReply>, String>,
+> = std::sync::LazyLock::new(|| {
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<CursorQueryReply>(0);
+    std::thread::Builder::new()
+        .name("limina-cursor-query".to_owned())
+        .spawn(move || {
+            while let Ok(reply) = receiver.recv() {
+                let _ = reply.send(x11_query_pointer_position());
+            }
+        })
+        .map(|_| sender)
+        .map_err(|err| format!("cursor query worker spawn failed: {err}"))
+});
+
+fn cursor_query_worker() -> io::Result<&'static std::sync::mpsc::SyncSender<CursorQueryReply>> {
+    CURSOR_QUERY_WORKER
+        .as_ref()
+        .map_err(|err| io::Error::other(err.clone()))
+}
+
+fn wayland_session_type(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.eq_ignore_ascii_case("wayland"))
+}
+
+fn runs_on_wayland() -> bool {
+    wayland_session_type(std::env::var("XDG_SESSION_TYPE").ok().as_deref())
+}
+
+async fn cursor_position_bounded() -> io::Result<(i32, i32)> {
+    if runs_on_wayland() {
+        return Err(io::Error::other(
+            "global cursor position is unavailable on Wayland",
+        ));
+    }
+    let (reply, response) = tokio::sync::oneshot::channel();
+    cursor_query_worker()?
+        .try_send(reply)
+        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "cursor query busy"))?;
+    match tokio::time::timeout(CURSOR_QUERY_TIMEOUT, response).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(io::Error::other("cursor query worker stopped")),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "cursor query timed out",
+        )),
+    }
+}
+
+async fn handle_query_cursor_position() -> Reply {
+    cursor_position_reply(cursor_position_bounded().await)
 }
 
 fn cursor_position_reply(result: io::Result<(i32, i32)>) -> Reply {
@@ -1290,7 +1343,12 @@ fn x11_query_pointer_position() -> io::Result<(i32, i32)> {
     use x11rb::protocol::xproto::ConnectionExt as _;
     let (connection, screen_number) =
         x11rb::connect(None).map_err(|err| io::Error::other(format!("X11 connect: {err}")))?;
-    let root = connection.setup().roots[screen_number].root;
+    let root = connection
+        .setup()
+        .roots
+        .get(screen_number)
+        .map(|screen| screen.root)
+        .ok_or_else(|| io::Error::other("X11 screen unavailable"))?;
     let reply = connection
         .query_pointer(root)
         .map_err(|err| io::Error::other(format!("X11 query pointer: {err}")))?
@@ -1838,6 +1896,14 @@ mod tests {
             cursor_position_reply(Err(std::io::Error::other("no display"))),
             Reply::error("cursor position unavailable")
         );
+    }
+
+    #[test]
+    fn wayland_session_detection_rejects_xwayland_coordinates() {
+        assert!(wayland_session_type(Some("wayland")));
+        assert!(wayland_session_type(Some("Wayland")));
+        assert!(!wayland_session_type(Some("x11")));
+        assert!(!wayland_session_type(None));
     }
 
     #[tokio::test]

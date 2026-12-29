@@ -799,11 +799,8 @@ impl Runtime {
             self.edge_state.warp_source = Some(source);
             self.edge_state.last_warp = Some((Instant::now(), side.to_owned(), warp_generation));
             if let Some((x, y)) = entry {
-                self.input_telemetry.last_local_cursor = Some(crate::locate_cursor::CursorPoint {
-                    output: to_output,
-                    x,
-                    y,
-                });
+                self.input_telemetry
+                    .record_local_cursor(to_output, x, y, output.2, output.3);
             }
         } else {
             tracing::warn!(target: "limina_node::runtime", "warp not queued; cursor stays on the source edge");
@@ -885,12 +882,15 @@ impl Runtime {
             self.edge_state.last_warp = Some((Instant::now(), side, warp_generation));
             if let Some((x, y)) = entry
                 && let Some(output_id) = target_output_id
+                && let Some(output) = source_output.as_ref()
             {
-                self.input_telemetry.last_local_cursor = Some(crate::locate_cursor::CursorPoint {
-                    output: output_id,
+                self.input_telemetry.record_local_cursor(
+                    output_id,
                     x,
                     y,
-                });
+                    output.width,
+                    output.height,
+                );
             }
         } else {
             tracing::warn!(target: "limina_node::runtime", "return warp not queued; cursor stays on the source edge");
@@ -1548,6 +1548,7 @@ impl Runtime {
     }
 
     pub(super) async fn on_input_event(&mut self, event: InputEvent) {
+        // Helper frames lack capture timestamps; bounded batching limits clock compression.
         let now_ms = Self::now_ms();
         self.input_telemetry.note_activity(&event, now_ms);
         let shake_triggered = self.settings.shake_to_locate

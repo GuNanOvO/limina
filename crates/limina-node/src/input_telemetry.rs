@@ -10,7 +10,7 @@ use limina_input::windows_convert::{REL_HWHEEL, REL_WHEEL};
 use limina_input::{EV_REL, REL_HWHEEL_HI_RES, REL_WHEEL_HI_RES};
 use limina_ipc::Status;
 use limina_node::input_state::RttEstimator;
-use limina_proto::{InputEvent, PeerId};
+use limina_proto::{InputEvent, OutputAnnounce, PeerId, Side};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShakeMotionSource {
@@ -54,6 +54,8 @@ pub(crate) struct InputTelemetry {
     pub(crate) shake_frame: (i32, i32),
     pub(crate) shake_last_feed: Option<(u64, i32, i32, ShakeMotionSource)>,
     pub(crate) last_local_cursor: Option<crate::locate_cursor::CursorPoint>,
+    pub(crate) last_local_cursor_bounds: Option<(u16, u16)>,
+    pub(crate) last_locate_at_ms: Option<u64>,
 }
 
 impl InputTelemetry {
@@ -67,10 +69,92 @@ impl InputTelemetry {
         self.shake_detector.reset();
         self.shake_frame = (0, 0);
         self.shake_last_feed = None;
+        self.last_locate_at_ms = None;
     }
 
     pub(crate) fn clear_local_cursor(&mut self) {
         self.last_local_cursor = None;
+        self.last_local_cursor_bounds = None;
+    }
+
+    pub(crate) fn claim_locate_request(&mut self, now_ms: u64) -> bool {
+        const MIN_INTERVAL_MS: u64 = 250;
+        if self
+            .last_locate_at_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < MIN_INTERVAL_MS)
+        {
+            return false;
+        }
+        self.last_locate_at_ms = Some(now_ms);
+        true
+    }
+
+    pub(crate) fn record_local_cursor(
+        &mut self,
+        output: u16,
+        x: i32,
+        y: i32,
+        width: u16,
+        height: u16,
+    ) {
+        self.last_local_cursor = Some(crate::locate_cursor::CursorPoint { output, x, y });
+        self.last_local_cursor_bounds = (width > 0 && height > 0).then_some((width, height));
+    }
+
+    pub(crate) fn record_resolved_cursor(
+        &mut self,
+        outputs: &[OutputAnnounce],
+        point: crate::locate_cursor::CursorPoint,
+    ) {
+        let Some(output) = outputs.iter().find(|output| output.id == point.output) else {
+            return;
+        };
+        self.record_local_cursor(point.output, point.x, point.y, output.width, output.height);
+    }
+
+    pub(crate) fn record_edge_cursor(
+        &mut self,
+        outputs: &[OutputAnnounce],
+        output_id: u16,
+        side: Side,
+        along: u16,
+        position: Option<i32>,
+    ) {
+        let Some(output) = outputs.iter().find(|output| output.id == output_id) else {
+            return;
+        };
+        if output.width == 0 || output.height == 0 {
+            return;
+        }
+        let width = i32::from(output.width);
+        let height = i32::from(output.height);
+        let extent = match side {
+            Side::Left | Side::Right => height,
+            Side::Top | Side::Bottom => width,
+        };
+        let max = extent.saturating_sub(1);
+        let coordinate = position
+            .map(|value| value.clamp(0, max))
+            .unwrap_or_else(|| (i32::from(along.min(1000)) * extent / 1000).clamp(0, max));
+        let (x, y) = match side {
+            Side::Left => (0, coordinate),
+            Side::Right => (width.saturating_sub(1), coordinate),
+            Side::Top => (coordinate, 0),
+            Side::Bottom => (coordinate, height.saturating_sub(1)),
+        };
+        self.record_local_cursor(output_id, x, y, output.width, output.height);
+    }
+
+    fn move_local_cursor(&mut self, dx: i32, dy: i32) {
+        let (Some(cursor), Some((width, height))) =
+            (&mut self.last_local_cursor, self.last_local_cursor_bounds)
+        else {
+            return;
+        };
+        let max_x = i32::from(width).saturating_sub(1);
+        let max_y = i32::from(height).saturating_sub(1);
+        cursor.x = cursor.x.saturating_add(dx).clamp(0, max_x);
+        cursor.y = cursor.y.saturating_add(dy).clamp(0, max_y);
     }
 
     pub(crate) fn observe_shake_event(&mut self, event: &InputEvent, now_ms: u64) -> bool {
@@ -112,6 +196,7 @@ impl InputTelemetry {
             return false;
         }
         self.shake_last_feed = Some((now_ms, dx, dy, source));
+        self.move_local_cursor(dx, dy);
         self.shake_detector.push(now_ms, dx, dy)
     }
 
@@ -317,6 +402,41 @@ mod tests {
         assert!(!triggered);
         triggered |= telemetry.observe_local_pointer_delta(500, 40, 0);
         assert!(triggered);
+    }
+
+    #[test]
+    fn local_motion_tracks_and_clamps_cached_cursor() {
+        let mut telemetry = InputTelemetry::default();
+        let outputs = [OutputAnnounce {
+            id: 2,
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }];
+        telemetry.record_edge_cursor(&outputs, 2, Side::Left, 500, Some(300));
+        let point = telemetry.last_local_cursor.expect("seeded cursor");
+        assert_eq!((point.output, point.x, point.y), (2, 0, 300));
+        assert!(!telemetry.observe_local_pointer_delta(0, 100, 25));
+        let point = telemetry.last_local_cursor.expect("moved cursor");
+        assert_eq!((point.x, point.y), (100, 325));
+        let _ = telemetry.observe_local_pointer_delta(100, 5000, 5000);
+        let point = telemetry.last_local_cursor.expect("clamped cursor");
+        assert_eq!((point.x, point.y), (799, 599));
+        telemetry.record_edge_cursor(&outputs, 2, Side::Top, 250, Some(200));
+        let point = telemetry.last_local_cursor.expect("top edge cursor");
+        assert_eq!((point.output, point.x, point.y), (2, 200, 0));
+    }
+
+    #[test]
+    fn locate_requests_are_rate_limited() {
+        let mut telemetry = InputTelemetry::default();
+        assert!(telemetry.claim_locate_request(1_000));
+        assert!(!telemetry.claim_locate_request(1_100));
+        assert!(!telemetry.claim_locate_request(1_249));
+        assert!(telemetry.claim_locate_request(1_250));
     }
 
     #[test]

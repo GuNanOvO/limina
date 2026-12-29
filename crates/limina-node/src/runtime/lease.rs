@@ -1294,6 +1294,7 @@ impl Runtime {
         super::input::exit_game_mode(self).await;
         self.leases.clear_outbound_if(peer, epoch);
         self.input_telemetry.reset_scroll_scaler();
+        self.input_telemetry.reset_shake();
         suppress::clear(self);
         self.edge_state.clear_warp_state();
         self.edge_state.early_pointer.clear();

@@ -314,6 +314,7 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         calibration_session: None,
         calibration_error: None,
         visual_cues: settings.visual_cues,
+        shake_to_locate: settings.shake_to_locate,
         connected: false,
         listen_port,
         port_fallback_from,
@@ -914,5 +915,34 @@ mod tests {
         assert!(EmergencyConfig::from_settings(&settings).is_ok());
         let loaded = LocalSettings::load(&path).expect("load repaired settings");
         assert_eq!(loaded.emergency_shortcut, "LCtrl+LAlt+LShift+F12");
+    }
+
+    #[test]
+    fn initial_status_uses_stored_shake_setting() {
+        use clap::Parser as _;
+        let args = crate::cli::Args::try_parse_from(["liminad"]).expect("parse args");
+        let settings = LocalSettings {
+            shake_to_locate: false,
+            ..LocalSettings::default()
+        };
+        let status = build_initial_status(StatusInit {
+            args: &args,
+            settings: &settings,
+            local: PeerId([0x11; 16]),
+            name: "desk",
+            listen_port: 0,
+            port_fallback_from: None,
+            peers: Vec::new(),
+            layout: limina_proto::LayoutAnnounce {
+                revision: 1,
+                outputs: Vec::new(),
+                edges: Vec::new(),
+            },
+            active_network: None,
+            networks: Vec::new(),
+            topology: None,
+            presence: NetworkPresence::Left,
+        });
+        assert!(!status.shake_to_locate);
     }
 }

@@ -32,6 +32,15 @@ fn publish_any(runtime: &mut Runtime, mut cue: limina_ipc::VisualCue) {
 }
 
 pub(super) async fn locate_cursor(runtime: &mut Runtime) {
+    if !runtime.settings.visual_cues || runtime.calibration.active() {
+        return;
+    }
+    if !runtime
+        .input_telemetry
+        .claim_locate_request(Runtime::now_ms())
+    {
+        return;
+    }
     let queried = crate::helper_bridge::query_cursor_position(&runtime.helper).await;
     let (_, outputs) = local_outputs(&runtime.network.layout);
     let point = crate::locate_cursor::resolve_point(
@@ -39,8 +48,10 @@ pub(super) async fn locate_cursor(runtime: &mut Runtime) {
         queried,
         runtime.input_telemetry.last_local_cursor,
     );
-    if queried.is_some() && !outputs.is_empty() {
-        runtime.input_telemetry.last_local_cursor = Some(point);
+    if queried.is_some() {
+        runtime
+            .input_telemetry
+            .record_resolved_cursor(&outputs, point);
     }
     publish(
         runtime,

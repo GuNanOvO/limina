@@ -40,6 +40,7 @@ const INPUT_BATCH_LIMIT: usize = 64;
 /// A stalled control pipe must never hold injection or process teardown
 /// indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CURSOR_QUERY_TIMEOUT: Duration = Duration::from_millis(80);
 const OUTPUT_QUEUE_CAPACITY: usize = 512;
 /// A destroyed foreground window can make the integrity query fail for one
 /// frame. Retry once after this short delay before releasing capture.
@@ -1306,10 +1307,19 @@ impl HelperBackend for WindowsState {
     }
 
     async fn query_cursor_position(&mut self) -> Reply {
-        let position = display::cursor_position().and_then(|(x, y)| {
-            let monitors = display::monitors();
-            display::logical_cursor_position(&monitors, x, y)
-        });
+        let position = tokio::time::timeout(
+            CURSOR_QUERY_TIMEOUT,
+            tokio::task::spawn_blocking(|| {
+                display::cursor_position().and_then(|(x, y)| {
+                    let monitors = display::monitors();
+                    display::logical_cursor_position(&monitors, x, y)
+                })
+            }),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
         cursor_position_reply(position)
     }
 

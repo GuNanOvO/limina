@@ -3,6 +3,23 @@
 
 use super::*;
 
+pub(super) fn record_cursor_position(
+    runtime: &mut Runtime,
+    output: u16,
+    side: Side,
+    along: u16,
+    position: Option<i32>,
+) {
+    let layout = runtime
+        .network
+        .layout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    runtime
+        .input_telemetry
+        .record_edge_cursor(layout.outputs(), output, side, along, position);
+}
+
 /// Why an edge command is refused before any route is resolved. Keeping the
 /// policy separate from the stateful command path makes the latch and
 /// suppression boundaries directly testable.
@@ -905,6 +922,13 @@ impl Runtime {
         let mut saw_deadzone = false;
         let now = Self::now_ms();
         for candidate in candidates {
+            record_cursor_position(
+                self,
+                candidate.output,
+                candidate.side,
+                candidate.along,
+                Some(candidate.position),
+            );
             if self.corner_deadzone_hit(candidate.output, candidate.side, candidate.along) {
                 saw_deadzone = true;
                 continue;
@@ -1000,6 +1024,7 @@ impl Runtime {
         push_ready: bool,
         helper_edge: bool,
     ) {
+        record_cursor_position(self, output, side, along, position);
         if let Some(rejection) =
             pre_cursor_rejection(self.calibration.dragging(), self.network.network_presence)
         {
