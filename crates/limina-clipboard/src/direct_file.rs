@@ -1419,7 +1419,8 @@ mod tests {
 
     #[test]
     fn xdg_download_dir_parser_expands_home_and_rejects_unsafe_values() {
-        let home = PathBuf::from("/home/example");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
         assert_eq!(
             xdg_download_dir_from_user_dirs(
                 "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n",
@@ -1434,9 +1435,11 @@ mod tests {
             ),
             Some(home.join("My Downloads"))
         );
+        let absolute = dir.path().join("Downloads");
+        let absolute_line = format!("XDG_DOWNLOAD_DIR=\"{}\"\n", absolute.display());
         assert_eq!(
-            xdg_download_dir_from_user_dirs("XDG_DOWNLOAD_DIR=\"/srv/Downloads\"\n", None),
-            Some(PathBuf::from("/srv/Downloads"))
+            xdg_download_dir_from_user_dirs(&absolute_line, None),
+            Some(absolute.clone())
         );
         assert_eq!(
             xdg_download_dir_from_user_dirs(

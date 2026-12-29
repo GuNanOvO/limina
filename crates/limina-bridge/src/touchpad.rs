@@ -292,14 +292,14 @@ mod tests {
 
     #[test]
     fn kde_config_path_prefers_xdg_then_home() {
-        let xdg = kde_config_path_from(
-            Some(OsStr::new("/tmp/config")),
-            Some(OsStr::new("/home/me")),
-        )
-        .expect("xdg path");
-        assert_eq!(xdg, PathBuf::from("/tmp/config/kcminputrc"));
-        let home = kde_config_path_from(None, Some(OsStr::new("/home/me"))).expect("home path");
-        assert_eq!(home, PathBuf::from("/home/me/.config/kcminputrc"));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config");
+        let home = dir.path().join("home");
+        let xdg = kde_config_path_from(Some(config.as_os_str()), Some(home.as_os_str()))
+            .expect("xdg path");
+        assert_eq!(xdg, config.join("kcminputrc"));
+        let resolved = kde_config_path_from(None, Some(home.as_os_str())).expect("home path");
+        assert_eq!(resolved, home.join(".config/kcminputrc"));
         assert_eq!(kde_config_path_from(None, None), None);
     }
 
