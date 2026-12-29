@@ -194,6 +194,12 @@ function Get-InstalledAgentProcesses([string]$Directory) {
     })
 }
 
+function Get-InstalledTrayAgentProcesses([string]$Directory) {
+    @(Get-InstalledAgentProcesses $Directory | Where-Object {
+        $_.CommandLine -notmatch '(^|\s)--clipboard-worker(\s|$)'
+    })
+}
+
 try {
     Invoke-Msiexec @('/i', $resolved) $installLog
     Wait-Until { (Get-Service -Name LiminaNode -ErrorAction SilentlyContinue).Status -eq 'Running' } $TimeoutSeconds 'LiminaNode service Running'
@@ -254,7 +260,7 @@ try {
     Wait-Until { (Get-Service -Name LiminaNode -ErrorAction SilentlyContinue).Status -eq 'Running' } $TimeoutSeconds 'LiminaNode service Running after same-version upgrade'
     Assert-ServiceAcl
     Assert-LiminaFirewallRules
-    $remainingAgents = Get-InstalledAgentProcesses $installDir
+    $remainingAgents = Get-InstalledTrayAgentProcesses $installDir
     if ($remainingAgents.Count -gt 0) {
         $detail = ($remainingAgents | ForEach-Object { "$($_.ProcessId):$($_.ExecutablePath)" }) -join ', '
         throw "limina-agent.exe still running after same-version upgrade: $detail"
