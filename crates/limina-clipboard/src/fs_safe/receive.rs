@@ -2,12 +2,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 #[cfg(any(windows, test))]
 use std::io::{Read, Write};
-use std::path::Path;
-#[cfg(any(windows, test))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::manifest::{ScannedSource, file_identity_from_file, is_link_or_reparse};
-#[cfg(any(windows, test))]
 use super::paths::{valid_component, valid_relative_path};
 
 #[cfg(any(windows, test))]
@@ -78,7 +75,9 @@ pub fn open_scanned_source(source: &ScannedSource) -> io::Result<File> {
 }
 
 /// Build an absolute path beneath `base` only from safe relative components.
-#[cfg(any(windows, test))]
+/// This helper is lexical and does not resolve or follow links; callers must
+/// still create/open entries with no-follow primitives such as the Unix
+/// `*_at_root` helpers or Windows reparse-point checks.
 pub fn safe_join_relative(base: &Path, rel_path: &str) -> io::Result<PathBuf> {
     if !valid_relative_path(rel_path) {
         return Err(io::Error::new(
@@ -99,7 +98,6 @@ pub fn safe_join_relative(base: &Path, rel_path: &str) -> io::Result<PathBuf> {
     Ok(result)
 }
 
-#[cfg(any(windows, test))]
 fn ensure_directory(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -131,7 +129,6 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
 }
 
 /// Create or validate a directory chain below `base` without following links.
-#[cfg(any(windows, test))]
 pub fn ensure_relative_dir(base: &Path, rel_dir: &str) -> io::Result<PathBuf> {
     ensure_directory(base)?;
     let mut current = base.to_path_buf();
@@ -174,6 +171,55 @@ pub fn part_length_if_safe(part_path: &Path) -> io::Result<u64> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(error),
     }
+}
+
+/// Create a new output file beneath `root` exclusively, without following
+/// symlinks or reparse points on the final component. The parent chain is
+/// validated with `ensure_relative_dir` first.
+pub fn create_output_file_nofollow(root: &Path, relative_path: &str) -> io::Result<File> {
+    if !valid_relative_path(relative_path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe relative path",
+        ));
+    }
+    let (parent_rel, name) = match relative_path.rsplit_once('/') {
+        Some((parent, name)) => (Some(parent), name),
+        None => (None, relative_path),
+    };
+    let parent = match parent_rel {
+        Some(parent) => ensure_relative_dir(root, parent)?,
+        None => {
+            ensure_directory(root)?;
+            root.to_path_buf()
+        }
+    };
+    if !valid_component(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe path component",
+        ));
+    }
+    let target = parent.join(name);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    apply_safe_open_flags(&mut options, false);
+    let file = options.open(&target)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || is_link_or_reparse(&opened) {
+        drop(file);
+        let _ = fs::remove_file(&target);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output handle is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 #[cfg(any(windows, test))]

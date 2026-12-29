@@ -14,6 +14,7 @@
 )]
 
 pub mod cache;
+pub mod direct_export;
 pub mod file_transfer;
 pub mod formats;
 pub mod fs_safe;

@@ -92,6 +92,16 @@ pub struct FileTransferProgress {
     pub total_bytes: u64,
 }
 
+/// Progress reported while serving one Lane 4 manifest or file-range stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lane4ServeProgress {
+    pub transfer_id: [u8; 16],
+    /// Manifest requests report `None`; file-range requests report the entry.
+    pub file_index: Option<u32>,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+}
+
 pub fn progress_percent(completed_bytes: u64, total_bytes: u64) -> u8 {
     if total_bytes == 0 {
         return 0;
@@ -193,6 +203,22 @@ pub async fn serve_lane4_request(
     offer: &LocalFileOffer,
     lz4_allowed: bool,
 ) -> Result<(), String> {
+    serve_lane4_request_with_progress(client, transfer_id, meta_cbor, offer, lz4_allowed, |_| {})
+        .await
+}
+
+/// Serve one inbound Lane 4 request and report per-chunk progress to `on_progress`.
+pub async fn serve_lane4_request_with_progress<F>(
+    client: &ClipboardClient,
+    transfer_id: [u8; 16],
+    meta_cbor: &[u8],
+    offer: &LocalFileOffer,
+    lz4_allowed: bool,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(Lane4ServeProgress),
+{
     let header = lw::BulkFetchHeader::decode_meta(meta_cbor)
         .map_err(|_| "invalid bulk request".to_owned())?;
     if header.offer_id != offer.manifest.offer_id {
@@ -200,20 +226,24 @@ pub async fn serve_lane4_request(
     }
     match header.mode {
         BulkFetchMode::ManifestOnly => {
-            serve_manifest(client, transfer_id, &header, offer, lz4_allowed).await
+            serve_manifest(
+                client,
+                transfer_id,
+                &header,
+                offer,
+                lz4_allowed,
+                &mut on_progress,
+            )
+            .await
         }
-        BulkFetchMode::FileRange {
-            file_index,
-            start_offset,
-        } => {
+        BulkFetchMode::FileRange { .. } => {
             serve_file_range(
                 client,
                 transfer_id,
                 &header,
                 offer,
-                file_index,
-                start_offset,
                 lz4_allowed,
+                &mut on_progress,
             )
             .await
         }
@@ -236,13 +266,17 @@ async fn send_rejection(
     finish_timed(&mut write).await
 }
 
-async fn serve_manifest(
+async fn serve_manifest<F>(
     client: &ClipboardClient,
     transfer_id: [u8; 16],
     header: &BulkFetchHeader,
     offer: &LocalFileOffer,
     lz4_allowed: bool,
-) -> Result<(), String> {
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(Lane4ServeProgress),
+{
     let encoded = match lw::encode_manifest_only(&offer.manifest, lz4_allowed) {
         Ok(encoded) => encoded,
         Err(_) => {
@@ -268,18 +302,34 @@ async fn serve_manifest(
         .map_err(|err| err.to_string())?;
     write_all_timed(&mut write, &reply).await?;
     write_all_timed(&mut write, &encoded.bytes).await?;
-    finish_timed(&mut write).await
+    finish_timed(&mut write).await?;
+    on_progress(Lane4ServeProgress {
+        transfer_id,
+        file_index: None,
+        completed_bytes: total_bytes,
+        total_bytes,
+    });
+    Ok(())
 }
 
-async fn serve_file_range(
+async fn serve_file_range<F>(
     client: &ClipboardClient,
     transfer_id: [u8; 16],
     header: &BulkFetchHeader,
     offer: &LocalFileOffer,
-    file_index: u32,
-    start_offset: u64,
     lz4_allowed: bool,
-) -> Result<(), String> {
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(Lane4ServeProgress),
+{
+    let BulkFetchMode::FileRange {
+        file_index,
+        start_offset,
+    } = header.mode
+    else {
+        return Err("bulk request is not a file range".to_owned());
+    };
     let Some(entry_index) = usize::try_from(file_index).ok() else {
         return send_rejection(
             client,
@@ -379,7 +429,7 @@ async fn serve_file_range(
 
     // Hashing a long resume prefix can exceed the rendezvous timeout, so the
     // service stream is already open before the blocking worker starts.
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(FILE_PIPELINE_BLOCKS);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<(Vec<u8>, u64)>(FILE_PIPELINE_BLOCKS);
     let worker = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let mut file = file;
         let mut hasher = lw::StreamHasher::new(file_size);
@@ -412,7 +462,8 @@ async fn serve_file_range(
             let chunk = FileRangeChunk::from_data(&slice, final_chunk, digest, lz4_allowed)
                 .map_err(|_| "cannot encode file chunk".to_owned())?;
             let encoded = lw::encode_file_range_chunk(&chunk).map_err(|err| err.to_string())?;
-            if frame_tx.blocking_send(encoded).is_err() {
+            let chunk_len = u64::try_from(take).unwrap_or(u64::MAX);
+            if frame_tx.blocking_send((encoded, chunk_len)).is_err() {
                 return Ok(());
             }
             if final_chunk {
@@ -423,11 +474,19 @@ async fn serve_file_range(
     });
 
     let mut write_result = Ok(());
-    while let Some(frame) = frame_rx.recv().await {
+    let mut served = 0u64;
+    while let Some((frame, chunk_len)) = frame_rx.recv().await {
         if let Err(err) = write_all_timed(&mut write, &frame).await {
             write_result = Err(err);
             break;
         }
+        served = served.saturating_add(chunk_len);
+        on_progress(Lane4ServeProgress {
+            transfer_id,
+            file_index: Some(file_index),
+            completed_bytes: start_offset.saturating_add(served).min(file_size),
+            total_bytes: file_size,
+        });
     }
     drop(frame_rx);
     let worker_result = worker
@@ -2355,15 +2414,45 @@ mod tests {
         let client = ClipboardClient::connect(&socket, "test")
             .await
             .expect("connect");
-        for header in &headers {
+        let mut progress = Vec::new();
+        for (index, header) in headers.iter().enumerate() {
             let meta = header.encode_meta().expect("meta");
-            serve_lane4_request(&client, [0x62u8; 16], &meta, &offer, true)
+            if index == 0 {
+                serve_lane4_request_with_progress(
+                    &client,
+                    [0x62u8; 16],
+                    &meta,
+                    &offer,
+                    true,
+                    |event| progress.push(event),
+                )
                 .await
                 .expect("serve");
+            } else {
+                serve_lane4_request(&client, [0x62u8; 16], &meta, &offer, true)
+                    .await
+                    .expect("serve");
+            }
         }
         let results = server.await.expect("server");
         assert_eq!(results.len(), 2);
         assert_eq!(results.first().expect("full"), &content);
+        assert!(!progress.is_empty());
+        assert!(progress.iter().all(|event| {
+            event.transfer_id == [0x62u8; 16]
+                && event.file_index == Some(0)
+                && event.total_bytes == u64::try_from(content.len()).expect("content len")
+        }));
+        assert!(progress.windows(2).all(|pair| {
+            let (Some(first), Some(second)) = (pair.first(), pair.get(1)) else {
+                return true;
+            };
+            first.completed_bytes <= second.completed_bytes
+        }));
+        assert_eq!(
+            progress.last().map(|event| event.completed_bytes),
+            Some(u64::try_from(content.len()).expect("content len"))
+        );
         let offset = usize::try_from(resume_offset).expect("offset");
         let expected_resume = content.get(offset..).expect("resume suffix");
         assert_eq!(results.get(1).expect("resume"), &expected_resume);

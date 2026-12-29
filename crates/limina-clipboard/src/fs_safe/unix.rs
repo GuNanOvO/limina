@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::Path;
+use std::path::{Component, Path};
 
 #[cfg(not(any(
     target_os = "linux",
@@ -32,6 +32,7 @@ pub enum OpenError {
     Path(PathError),
     Io(io::Error),
     NotRegular,
+    Symlink,
 }
 
 impl fmt::Display for OpenError {
@@ -40,6 +41,7 @@ impl fmt::Display for OpenError {
             Self::Path(err) => err.fmt(formatter),
             Self::Io(err) => write!(formatter, "filesystem error: {err}"),
             Self::NotRegular => formatter.write_str("not a regular file"),
+            Self::Symlink => formatter.write_str("path is a symlink"),
         }
     }
 }
@@ -397,6 +399,197 @@ pub fn remove_receive_file(root: &Path, relative_path: &str) -> Result<(), OpenE
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(err) => Err(err.into()),
     }
+}
+
+fn open_child_dir_no_follow<P: AsFd + ?Sized>(
+    parent: &P,
+    name: &str,
+    create: bool,
+) -> Result<OwnedFd, OpenError> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(parent, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(fd),
+        Err(err) if err == Errno::NOENT && create => {
+            match mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
+                Ok(()) => {}
+                Err(exists) if exists == Errno::EXIST => {}
+                Err(other) => return Err(other.into()),
+            }
+            match openat(parent, name, flags, Mode::empty()) {
+                Ok(fd) => Ok(fd),
+                Err(err) if err == Errno::LOOP || err == Errno::NOTDIR => Err(OpenError::Symlink),
+                Err(err) => Err(err.into()),
+            }
+        }
+        Err(err) if err == Errno::LOOP || err == Errno::NOTDIR => Err(OpenError::Symlink),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn walk_dir_path(path: &Path, create: bool) -> Result<File, OpenError> {
+    let mut dir = if path.is_absolute() {
+        open(
+            Path::new("/"),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?
+    } else {
+        open(
+            Path::new("."),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?
+    };
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Prefix(_) => {
+                return Err(OpenError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path prefix is not supported on Unix",
+                )));
+            }
+            Component::ParentDir => return Err(OpenError::Path(PathError::DotDot)),
+            Component::Normal(name) => {
+                let name = name.to_str().ok_or_else(|| {
+                    OpenError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "path component is not valid UTF-8",
+                    ))
+                })?;
+                dir = open_child_dir_no_follow(&dir, name, create)?;
+            }
+        }
+    }
+    Ok(File::from(dir))
+}
+
+/// Open an existing directory path with `O_DIRECTORY | O_NOFOLLOW` at every
+/// component, rejecting symlinks and non-directories.
+pub fn open_dir_no_follow(path: &Path) -> Result<File, OpenError> {
+    walk_dir_path(path, false)
+}
+
+/// Ensure a directory path exists, creating missing components with mode
+/// `0700` and opening every component with `O_DIRECTORY | O_NOFOLLOW`.
+pub fn ensure_dir_all_no_follow(path: &Path) -> Result<File, OpenError> {
+    walk_dir_path(path, true)
+}
+
+fn open_relative_parent_from_root(
+    root: &File,
+    parents: &[&str],
+    create: bool,
+) -> Result<OwnedFd, OpenError> {
+    let mut dir = openat(
+        root,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    for component in parents {
+        dir = open_child_dir_no_follow(&dir, component, create)?;
+    }
+    Ok(dir)
+}
+
+/// Create a directory exclusively below an already-open root, walking each
+/// parent with `O_NOFOLLOW`. Returns `AlreadyExists` when the final component
+/// exists.
+pub fn create_dir_exclusive_in_root(root: &File, relative_path: &str) -> Result<File, OpenError> {
+    let (last, parents) = split_receive_path(relative_path)?;
+    let parent = open_relative_parent_from_root(root, &parents, true)?;
+    match mkdirat(&parent, last, Mode::from_raw_mode(0o700)) {
+        Ok(()) => {}
+        Err(err) if err == Errno::EXIST => {
+            return Err(OpenError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination directory already exists",
+            )));
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let dir = match openat(
+        &parent,
+        last,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(dir) => dir,
+        Err(err) if err == Errno::LOOP || err == Errno::NOTDIR => {
+            return Err(OpenError::Symlink);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    Ok(File::from(dir))
+}
+
+/// Create a regular file exclusively below an already-open root, walking all
+/// parents with `O_NOFOLLOW` and opening the final component with
+/// `O_CREAT | O_EXCL | O_NOFOLLOW`.
+pub fn create_file_exclusive_in_root(root: &File, relative_path: &str) -> Result<File, OpenError> {
+    let (last, parents) = split_receive_path(relative_path)?;
+    let parent = open_relative_parent_from_root(root, &parents, false)?;
+    let fd = openat(
+        &parent,
+        last,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    Ok(File::from(fd))
+}
+
+/// Open an existing directory below an already-open root with no-follow
+/// traversal at every component.
+pub fn open_relative_dir_from_root(root: &File, relative_path: &str) -> Result<File, OpenError> {
+    let (last, parents) = split_receive_path(relative_path)?;
+    let parent = open_relative_parent_from_root(root, &parents, false)?;
+    let dir = match openat(
+        &parent,
+        last,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(dir) => dir,
+        Err(err) if err == Errno::LOOP || err == Errno::NOTDIR => {
+            return Err(OpenError::Symlink);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    Ok(File::from(dir))
+}
+
+/// Open an existing regular file below an already-open root with no-follow
+/// traversal, non-blocking open, and an `fstat` check on the returned handle.
+pub fn open_relative_regular_from_root(
+    root: &File,
+    relative_path: &str,
+) -> Result<SafeFile, OpenError> {
+    let (last, parents) = split_receive_path(relative_path)?;
+    let parent = open_relative_parent_from_root(root, &parents, false)?;
+    let fd = match openat(
+        &parent,
+        last,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(err) if err == Errno::LOOP || err == Errno::NOTDIR => {
+            return Err(OpenError::Symlink);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let stat = fstat(&fd)?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file() {
+        return Err(OpenError::NotRegular);
+    }
+    let len = u64::try_from(stat.st_size).map_err(|_| OpenError::NotRegular)?;
+    Ok(SafeFile {
+        file: File::from(fd),
+        len,
+        dev: stat.st_dev,
+        ino: stat.st_ino,
+    })
 }
 
 /// Apply private file metadata before renaming a completed receive file:
