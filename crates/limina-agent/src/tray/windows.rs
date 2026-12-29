@@ -37,9 +37,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::i18n::{Key, t};
 use crate::model::{
-    Action, Model, TrayAction, TrayIconState, TrayNetwork, service_online,
-    tray_can_toggle_presence, tray_icon_state, tray_inactive_networks, tray_presence_away,
-    tray_status_text,
+    Action, Model, TrayAction, TrayIconState, TrayNetwork, clipboard_transfer_label,
+    service_online, tray_attention, tray_can_toggle_presence, tray_icon_state,
+    tray_inactive_networks, tray_presence_away, tray_status_text, tray_tooltip_text,
 };
 use crate::tray::icons;
 
@@ -69,6 +69,9 @@ const DISCOVER_ID: usize = 6;
 const RECONNECT_ID: usize = 7;
 const NETWORK_TOGGLE_ID: usize = 8;
 const TAKE_FOCUS_ID: usize = 9;
+const PENDING_ACCEPT_ID: usize = 10;
+const PENDING_DECLINE_ID: usize = 11;
+const TRANSFER_CANCEL_ID: usize = 12;
 const NETWORK_SWITCH_BASE_ID: usize = 100;
 
 /// Platform-neutral handle used by the model worker to refresh the menu.
@@ -87,13 +90,20 @@ pub(crate) struct TrayHandle {
 struct TraySnapshot {
     tooltip: String,
     icon_state: TrayIconState,
+    attention: bool,
 }
 
 fn tray_snapshot(model: &Model) -> TraySnapshot {
     TraySnapshot {
         tooltip: tray_tooltip(model),
         icon_state: tray_icon_state(model),
+        attention: tray_attention(model),
     }
+}
+
+fn snapshot_icon(icons: &[isize; 6], snapshot: &TraySnapshot) -> HICON {
+    let index = snapshot.icon_state.index() * 2 + usize::from(snapshot.attention);
+    icons[index] as HICON
 }
 
 impl TrayHandle {
@@ -245,7 +255,7 @@ fn run(
 struct TrayContext {
     model: Arc<Mutex<Model>>,
     actions: UnboundedSender<Action>,
-    icons: [isize; 3],
+    icons: [isize; 6],
     owns_icons: bool,
     last: Mutex<TraySnapshot>,
     pending: Arc<Mutex<Option<TraySnapshot>>>,
@@ -373,6 +383,7 @@ fn setup(
         .unwrap_or(TraySnapshot {
             tooltip: TOOLTIP.to_owned(),
             icon_state: TrayIconState::Offline,
+            attention: false,
         });
     CONTEXT.with(|slot| {
         *slot.borrow_mut() = Some(Arc::new(TrayContext {
@@ -386,11 +397,7 @@ fn setup(
         }));
     });
 
-    let data = notify_icon_data(
-        window,
-        icons[initial.icon_state.index()] as HICON,
-        &initial.tooltip,
-    );
+    let data = notify_icon_data(window, snapshot_icon(&icons, &initial), &initial.tooltip);
     // SAFETY: `data` is a fully initialized NOTIFYICONDATAW for this window
     // and the shell only reads it during the call.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
@@ -508,35 +515,39 @@ fn create_state_icon(rgba: &[u8]) -> Result<HICON, std::io::Error> {
 
 fn create_tray_icons(
     module: windows_sys::Win32::Foundation::HMODULE,
-) -> Result<([isize; 3], bool), String> {
+) -> Result<([isize; 6], bool), String> {
     let states = [
         TrayIconState::Sharing,
         TrayIconState::Paused,
         TrayIconState::Offline,
     ];
-    let mut icons = [0isize; 3];
-    for (index, state) in states.into_iter().enumerate() {
-        match create_state_icon(icons::rgba(state)) {
-            Ok(icon) => icons[index] = icon as isize,
-            Err(error) => {
-                trace_icon_error("creating a Windows tray state icon failed", error);
-                for icon in icons {
-                    if icon != 0 {
-                        // SAFETY: earlier loop iterations created this HICON.
-                        unsafe {
-                            DestroyIcon(icon as HICON);
+    let mut icons = [0isize; 6];
+    let mut index = 0usize;
+    for state in states {
+        for attention in [false, true] {
+            match create_state_icon(icons::rgba_with_attention(state, attention)) {
+                Ok(icon) => icons[index] = icon as isize,
+                Err(error) => {
+                    trace_icon_error("creating a Windows tray state icon failed", error);
+                    for icon in icons {
+                        if icon != 0 {
+                            // SAFETY: earlier loop iterations created this HICON.
+                            unsafe {
+                                DestroyIcon(icon as HICON);
+                            }
                         }
                     }
+                    let (fallback, fallback_owned) = load_fallback_tray_icon(module);
+                    if fallback.is_null() {
+                        return Err(format!(
+                            "LoadIconW failed: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    return Ok(([fallback as isize; 6], fallback_owned));
                 }
-                let (fallback, fallback_owned) = load_fallback_tray_icon(module);
-                if fallback.is_null() {
-                    return Err(format!(
-                        "LoadIconW failed: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                return Ok(([fallback as isize; 3], fallback_owned));
             }
+            index += 1;
         }
     }
     Ok((icons, true))
@@ -569,7 +580,7 @@ fn update_tray_from_model(window: HWND) {
     }
     let data = notify_icon_data(
         window,
-        context.icons[snapshot.icon_state.index()] as HICON,
+        snapshot_icon(&context.icons, &snapshot),
         &snapshot.tooltip,
     );
     // SAFETY: data identifies the live notification icon for this window.
@@ -784,7 +795,50 @@ fn dispatch_menu_selection(
     }
 }
 
+fn dispatch_clipboard_menu_id(id: usize) -> bool {
+    if !matches!(
+        id,
+        PENDING_ACCEPT_ID | PENDING_DECLINE_ID | TRANSFER_CANCEL_ID
+    ) {
+        return false;
+    }
+    let Some(context) = current_context() else {
+        return true;
+    };
+    let Ok(model) = context.model.lock() else {
+        return true;
+    };
+    match id {
+        PENDING_ACCEPT_ID => {
+            if let Some(offer) = model.server.status.clipboard_pending_offer.as_ref() {
+                send_action(Action::ClipboardAcceptOffer(offer.offer_id));
+            }
+        }
+        PENDING_DECLINE_ID => {
+            if let Some(offer) = model.server.status.clipboard_pending_offer.as_ref() {
+                send_action(Action::ClipboardDeclineOffer(offer.offer_id));
+            }
+        }
+        TRANSFER_CANCEL_ID => {
+            if let Some(transfer) = model
+                .server
+                .status
+                .clipboard_transfer
+                .as_ref()
+                .filter(|transfer| transfer.error.is_none() && transfer.cancellable)
+            {
+                send_action(Action::ClipboardCancelTransfer(transfer.transfer_id));
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 fn dispatch_current_menu_id(id: usize) {
+    if dispatch_clipboard_menu_id(id) {
+        return;
+    }
     let Some(context) = current_context() else {
         return;
     };
@@ -808,7 +862,16 @@ fn show_menu(window: HWND) {
     let Some(context) = current_context() else {
         return;
     };
-    let (summary, capture_enabled, online, presence_away, can_toggle_presence, networks) = context
+    let (
+        summary,
+        capture_enabled,
+        online,
+        presence_away,
+        can_toggle_presence,
+        networks,
+        pending_offer,
+        transfer,
+    ) = context
         .model
         .lock()
         .map(|model| {
@@ -819,6 +882,13 @@ fn show_menu(window: HWND) {
                 tray_presence_away(&model),
                 tray_can_toggle_presence(&model),
                 tray_inactive_networks(&model),
+                model.server.status.clipboard_pending_offer.clone(),
+                model
+                    .server
+                    .status
+                    .clipboard_transfer
+                    .clone()
+                    .filter(|transfer| transfer.error.is_none() && !transfer.completed),
             )
         })
         .unwrap_or_else(|_| {
@@ -829,6 +899,8 @@ fn show_menu(window: HWND) {
                 false,
                 false,
                 Vec::new(),
+                None,
+                None,
             )
         });
     // SAFETY: creating an empty popup menu has no preconditions.
@@ -837,6 +909,28 @@ fn show_menu(window: HWND) {
         return;
     }
     append_item_state(menu, 0, &summary, false);
+    if pending_offer.is_some() || transfer.is_some() {
+        if let Some(offer) = pending_offer.as_ref() {
+            let size = crate::model::clipboard_size_label(offer.total_bytes);
+            let label = crate::i18n::format(
+                Key::TrayClipboardOffer,
+                &[
+                    ("peer", &offer.peer_name),
+                    ("size", &size),
+                    ("entries", &offer.entries.to_string()),
+                ],
+            );
+            append_item_state(menu, PENDING_ACCEPT_ID, &label, true);
+            append_item_state(menu, PENDING_DECLINE_ID, t(Key::TrayClipboardDecline), true);
+        }
+        if let Some(transfer) = transfer.as_ref() {
+            let label = clipboard_transfer_label(transfer);
+            append_item_state(menu, 0, &label, false);
+            if transfer.cancellable {
+                append_item_state(menu, TRANSFER_CANCEL_ID, t(Key::TrayClipboardCancel), true);
+            }
+        }
+    }
     // SAFETY: `menu` is live and a separator takes no text.
     unsafe {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -913,13 +1007,15 @@ fn show_menu(window: HWND) {
         PostMessageW(window, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }
-    dispatch_menu_selection(
-        selected as usize,
-        online,
-        capture_enabled,
-        presence_away,
-        &networks,
-    );
+    if !dispatch_clipboard_menu_id(selected as usize) {
+        dispatch_menu_selection(
+            selected as usize,
+            online,
+            capture_enabled,
+            presence_away,
+            &networks,
+        );
+    }
 }
 
 fn append_network_submenu(
@@ -1000,7 +1096,7 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 fn tray_tooltip(model: &Model) -> String {
-    let tooltip = tray_status_text(model);
+    let tooltip = tray_tooltip_text(model);
     if tooltip.trim().is_empty() {
         TOOLTIP.to_owned()
     } else {
@@ -1052,10 +1148,11 @@ fn re_add_icon(window: HWND) {
         .unwrap_or(TraySnapshot {
             tooltip: TOOLTIP.to_owned(),
             icon_state: TrayIconState::Offline,
+            attention: false,
         });
     let data = notify_icon_data(
         window,
-        context.icons[snapshot.icon_state.index()] as HICON,
+        snapshot_icon(&context.icons, &snapshot),
         &snapshot.tooltip,
     );
     // SAFETY: `data` identifies the live tray window and the shell reads it
@@ -1090,6 +1187,40 @@ fn copy_tooltip(tip: &mut [u16; 128], tooltip: &str) {
 mod tests {
     use super::*;
     use crate::model::ServerState;
+
+    #[test]
+    fn snapshot_icon_selects_badged_variant_when_attention_is_set() {
+        let icons = [1, 2, 3, 4, 5, 6];
+        let snapshot = |icon_state, attention| TraySnapshot {
+            tooltip: String::new(),
+            icon_state,
+            attention,
+        };
+        assert_eq!(
+            snapshot_icon(&icons, &snapshot(TrayIconState::Sharing, false)) as isize,
+            1
+        );
+        assert_eq!(
+            snapshot_icon(&icons, &snapshot(TrayIconState::Sharing, true)) as isize,
+            2
+        );
+        assert_eq!(
+            snapshot_icon(&icons, &snapshot(TrayIconState::Paused, false)) as isize,
+            3
+        );
+        assert_eq!(
+            snapshot_icon(&icons, &snapshot(TrayIconState::Paused, true)) as isize,
+            4
+        );
+        assert_eq!(
+            snapshot_icon(&icons, &snapshot(TrayIconState::Offline, false)) as isize,
+            5
+        );
+        assert_eq!(
+            snapshot_icon(&icons, &snapshot(TrayIconState::Offline, true)) as isize,
+            6
+        );
+    }
 
     #[test]
     fn menu_commands_map_to_worker_actions() {
@@ -1259,11 +1390,12 @@ mod tests {
         let context = Arc::new(TrayContext {
             model: Arc::new(Mutex::new(Model::default())),
             actions,
-            icons: [0; 3],
+            icons: [0; 6],
             owns_icons: false,
             last: Mutex::new(TraySnapshot {
                 tooltip: TOOLTIP.to_owned(),
                 icon_state: TrayIconState::Sharing,
+                attention: false,
             }),
             pending: Arc::new(Mutex::new(None)),
             taskbar_created_message: 0,

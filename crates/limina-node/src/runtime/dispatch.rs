@@ -363,6 +363,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                     runtime.mesh.reconnect();
                     runtime.network.connected.clear();
                 }
+                runtime.network.sync_active_network();
                 refresh_network_status(
                     &runtime.shared_status,
                     &runtime.network.network_state,

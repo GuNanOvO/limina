@@ -11,9 +11,7 @@ use std::time::{Duration, Instant};
 use limina_config::{Identity, LocalSettings, NetworkStore, Paths, PeerRecord, PeerStore};
 use limina_input::HeldInput;
 use limina_input::pointer::PointerScaler;
-use limina_input::shortcuts::{
-    Shortcut, ShortcutFilter, is_safe_single_key, parse_shortcut, shortcuts_conflict,
-};
+use limina_input::shortcuts::{Shortcut, is_safe_single_key, parse_shortcut, shortcuts_conflict};
 use limina_ipc::{LeaseView, RejectView, Reply, ReplyCode, SettingsPatch, Status};
 use limina_layout::{Layout, map_overlap_position};
 use limina_mesh::{LeaseExit, MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
@@ -53,7 +51,6 @@ use limina_node::watchdog::FocusWatchdog;
 
 mod bootstrap;
 mod calibration;
-mod calibration_state;
 mod dispatch;
 pub(crate) mod edge;
 mod focus;
@@ -74,6 +71,11 @@ mod status;
 mod suppress;
 mod visual;
 
+pub(crate) use crate::runtime_support::{
+    InboundShortcutFilter, in_corner_deadzone, local_outputs, parse_peer, pointer_only_events,
+    valid_outputs, validated_return_warp_side,
+};
+
 use bootstrap::run_inner;
 use lease::HandoffState;
 #[cfg(test)]
@@ -90,53 +92,19 @@ const HANDOFF_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 const HANDOFF_PENDING_TTL_MS: u64 = 2_000;
 pub(super) const WARP_PENDING_TIMEOUT: Duration = Duration::from_millis(500);
 
-pub(crate) fn valid_outputs(outputs: &[OutputAnnounce]) -> bool {
-    outputs.len() <= 16
-        && outputs.iter().all(|output| {
-            output.width > 0
-                && output.height > 0
-                && output.width <= 32_000
-                && output.height <= 32_000
-                && output.x.unsigned_abs() <= 1_000_000
-                && output.y.unsigned_abs() <= 1_000_000
-        })
-        && {
-            let mut ids: Vec<u16> = outputs.iter().map(|output| output.id).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            ids.len() == outputs.len()
-        }
-}
-
-fn pointer_only_events(events: &[InputEvent]) -> bool {
-    const REL_X: u16 = 0;
-    const REL_Y: u16 = 1;
-    !events.is_empty()
-        && events.iter().all(|event| {
-            event.kind == 0 || (event.kind == 2 && matches!(event.code, REL_X | REL_Y))
-        })
-}
 fn wake_is_hot_status(wake: &Wake) -> bool {
     match wake {
         Wake::PointerFlush => true,
         Wake::Input(Some(events)) => pointer_only_events(events),
         Wake::Mesh(Some(MeshEvent::Pointer { .. }))
-        | Wake::Control(Some(Event::LocalActivity { .. })) => true,
+        | Wake::Control(Some(Event::LocalActivity { .. }))
+        | Wake::Control(Some(Event::EdgePrepare)) => true,
         Wake::Mesh(Some(MeshEvent::Message {
             message: MeshMessage::Input { events, .. },
             ..
         })) => pointer_only_events(events),
         _ => false,
     }
-}
-
-pub(crate) fn local_outputs(layout: &Arc<Mutex<Layout>>) -> (u64, Vec<OutputAnnounce>) {
-    let graph = crate::pairing::lock_recover(layout);
-    (graph.revision(), graph.outputs().to_vec())
-}
-
-pub(crate) fn parse_peer(text: &str) -> Option<PeerId> {
-    limina_proto::parse_peer_id_hex(text)
 }
 
 #[cfg(unix)]
@@ -631,64 +599,6 @@ pub(crate) async fn run_with_shutdown(
     .await
 }
 
-fn in_corner_deadzone(along: u16, extent: i32, deadzone_px: u16) -> bool {
-    if deadzone_px == 0 || extent <= 0 {
-        return false;
-    }
-    let threshold = ((u32::from(deadzone_px) * 1000).div_ceil(extent as u32)).min(500) as u16;
-    along < threshold || along > 1000u16.saturating_sub(threshold)
-}
-
-/// A return-edge warp needs a parseable target exit side and a normalized
-/// position. Bare, manual, teardown, or malformed releases carry no exit.
-fn validated_return_warp_side(side: &str, along: u16) -> Option<Side> {
-    if along > 1000 {
-        return None;
-    }
-    Side::parse(side)
-}
-
-#[derive(Debug)]
-struct InboundShortcutFilter {
-    rules: Vec<Shortcut>,
-    per_source: HashMap<PeerId, ShortcutFilter>,
-}
-
-impl InboundShortcutFilter {
-    fn new(rules: Vec<Shortcut>) -> Self {
-        Self {
-            rules,
-            per_source: HashMap::new(),
-        }
-    }
-
-    fn set_rules(&mut self, rules: Vec<Shortcut>) {
-        self.rules = rules.clone();
-        for filter in self.per_source.values_mut() {
-            filter.set_rules(rules.clone());
-        }
-    }
-
-    fn reset(&mut self) {
-        self.per_source.clear();
-    }
-
-    fn remove(&mut self, source: PeerId) {
-        self.per_source.remove(&source);
-    }
-
-    fn filter(&mut self, source: PeerId, events: &[InputEvent]) -> Vec<InputEvent> {
-        if !self.per_source.contains_key(&source) {
-            let filter = ShortcutFilter::new(self.rules.clone());
-            self.per_source.insert(source, filter);
-        }
-        self.per_source
-            .get_mut(&source)
-            .expect("inbound filter inserted")
-            .filter(events)
-    }
-}
-
 #[derive(Default)]
 struct InputPeerState {
     last: (u64, u64),
@@ -929,12 +839,16 @@ impl Runtime {
                 } => Wake::HelperRestart(request),
             };
             let hot_status_path = wake_is_hot_status(&wake);
+            let focus_tick = matches!(wake, Wake::FocusTick);
+            let mut focus_tick_refreshed_status = false;
             match wake {
                 Wake::Watchdog => {
                     #[cfg(unix)]
                     let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
                 }
-                Wake::FocusTick => self.on_focus_tick().await,
+                Wake::FocusTick => {
+                    focus_tick_refreshed_status = self.on_focus_tick().await;
+                }
                 Wake::OutputsTick => dispatch::on_outputs_tick(self).await,
                 Wake::EdgePushTimeout => self.on_edge_push_timeout(),
                 Wake::PointerFlush => self.on_pointer_flush().await,
@@ -969,13 +883,19 @@ impl Runtime {
                     && self.network.network_presence == NetworkPresence::Active
                     && self.session_state.session.platform_session == PlatformSession::Allowed,
             );
-            self.maybe_refresh_runtime_status(&mut last_status_refresh, hot_status_path);
+            if focus_tick {
+                if focus_tick_refreshed_status {
+                    last_status_refresh = Some(Instant::now());
+                }
+            } else {
+                self.maybe_refresh_runtime_status(&mut last_status_refresh, hot_status_path);
+            }
         }
         Ok(())
     }
 
-    async fn on_focus_tick(&mut self) {
-        self.refresh_runtime_status();
+    async fn on_focus_tick(&mut self) -> bool {
+        let mut status_changed = false;
         self.edge_state
             .early_pointer
             .retain(|(_, _, at, _)| at.elapsed() < Duration::from_millis(100));
@@ -1030,7 +950,10 @@ impl Runtime {
             )
         });
         match emergency_outcome {
-            Some(EmergencyOutcome::Reclaimed) => self.trigger_local_emergency().await,
+            Some(EmergencyOutcome::Reclaimed) => {
+                self.trigger_local_emergency().await;
+                status_changed = true;
+            }
             Some(EmergencyOutcome::Local) => suppress::clear(self),
             Some(EmergencyOutcome::Refused) => {
                 tracing::info!("emergency gesture refused while inactive or rate-limited")
@@ -1048,6 +971,7 @@ impl Runtime {
             }
             tracing::warn!("outbound target is unreachable; returning local input");
             self.stop_outbound().await;
+            status_changed = true;
         }
         if self.settings.watchdog_enabled
             && self
@@ -1065,6 +989,7 @@ impl Runtime {
             }
             tracing::warn!("input ack timed out; releasing the outbound lease");
             self.stop_outbound().await;
+            status_changed = true;
         }
         if self
             .pending_lease
@@ -1072,6 +997,7 @@ impl Runtime {
             .is_some_and(|pending| now >= pending.deadline)
         {
             self.cancel_pending_lease("input lease ack timed out").await;
+            status_changed = true;
             if let Some(reason) = self
                 .focus_state
                 .focus_watchdog
@@ -1087,6 +1013,7 @@ impl Runtime {
             .is_some_and(|handoff| now >= handoff.deadline)
         {
             self.abort_handoff("handoff ack timed out", true).await;
+            status_changed = true;
             if let Some(reason) = self
                 .focus_state
                 .focus_watchdog
@@ -1113,6 +1040,7 @@ impl Runtime {
         }
         let expired_inbounds = self.leases.take_expired_inbounds(now_ms);
         if !expired_inbounds.is_empty() {
+            status_changed = true;
             suppress::clear(self);
             let remaining = self.leases.has_active_inbound(now_ms);
             if !remaining {
@@ -1125,6 +1053,7 @@ impl Runtime {
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             }
             for lease in &expired_inbounds {
+                input::invalidate_input_reorder(self, lease.source);
                 self.input_telemetry.sas_armed.remove(&lease.source);
                 self.input_telemetry.lock_armed.remove(&lease.source);
                 self.cancel_remote_edge_pending_for(
@@ -1159,6 +1088,7 @@ impl Runtime {
             }
             tracing::warn!("outbound lease expired; returning local input");
             self.stop_outbound().await;
+            status_changed = true;
         }
         if let Some(lease) = self.outbound_active()
             && now_ms.saturating_sub(self.input_telemetry.lease_heartbeat_ms) >= 2_000
@@ -1177,6 +1107,10 @@ impl Runtime {
                 )
                 .await;
         }
+        if status_changed {
+            self.refresh_runtime_status();
+        }
+        status_changed
     }
 
     async fn trigger_local_emergency(&mut self) {
@@ -1870,6 +1804,11 @@ mod runtime_event_tests {
         outputs_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let settings_path = dir.path().join("settings.toml");
         let focus_generation_path = dir.path().join("focus.generation");
+        let active_network = network_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active()
+            .map(ToOwned::to_owned);
         let runtime = Runtime {
             network: network_state::NetworkRuntimeState {
                 peer_store: store,
@@ -1882,6 +1821,7 @@ mod runtime_event_tests {
                 peer_outputs: HashMap::new(),
                 discovery_announcement: None,
                 away_network: None,
+                active_network,
                 network_presence: NetworkPresence::Left,
                 connected: HashSet::new(),
                 outputs_revision: 0,
@@ -2088,6 +2028,7 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .create_active("manual-network")
             .expect("active manual network");
+        runtime.network.sync_active_network();
         runtime.network.connected.insert(target);
         runtime.session_state.session.capture_intent = CaptureIntent::On;
     }
@@ -2853,6 +2794,7 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .create_active("manual-network")
             .expect("active manual network");
+        runtime.network.sync_active_network();
         let mut reply_rx = operate(runtime, target).await;
         let reply = reply_rx.try_recv().expect("offline target is rejected");
         assert_eq!(reply.code, Some(ReplyCode::EdgePeerDisconnected));
@@ -2992,6 +2934,7 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .create_active("manual-network")
             .expect("active manual network");
+        runtime.network.sync_active_network();
         let target = PeerId([0xc1; 16]);
         runtime.network.connected.insert(target);
         runtime
@@ -3051,6 +2994,41 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn edge_prepare_requires_a_connected_peer_and_cooldown() {
+        let FakeHelper {
+            handle,
+            mut critical,
+            ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        create_active_network(runtime, "edge-prepare");
+        runtime.on_edge_prepare().await;
+        assert!(
+            critical.try_recv().is_err(),
+            "no connected peer means no edge approach hint"
+        );
+        runtime.network.connected.insert(PeerId([0xd1; 16]));
+        runtime.on_edge_prepare().await;
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::PrepareLocal)
+        ));
+        runtime.on_edge_prepare().await;
+        assert!(
+            critical.try_recv().is_err(),
+            "a second approach inside the 5 s cooldown must be skipped"
+        );
+        runtime.edge_state.last_edge_prepare_at = Some(Instant::now() - Duration::from_secs(6));
+        runtime.on_edge_prepare().await;
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::PrepareLocal)
+        ));
+    }
+
+    #[tokio::test]
     async fn edge_suppress_does_not_block_manual_take_focus() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
@@ -3062,6 +3040,7 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .create_active("manual-network")
             .expect("active manual network");
+        runtime.network.sync_active_network();
         suppress::set_explicit(runtime, true, false);
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime.on_take_focus(reply_tx).await;
@@ -3106,6 +3085,7 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .create_active("edge-cancel-network")
             .expect("active edge network");
+        runtime.network.sync_active_network();
         let target = PeerId([0xe3; 16]);
         runtime.network.connected.insert(target);
         runtime
@@ -3773,13 +3753,15 @@ mod runtime_event_tests {
     }
 
     fn create_active_network(runtime: &mut Runtime, name: &str) -> String {
-        runtime
+        let id = runtime
             .network
             .network_state
             .lock()
             .expect("network state mutex")
             .create_active(name)
-            .expect("active network")
+            .expect("active network");
+        runtime.network.sync_active_network();
+        id
     }
 
     fn join_network(runtime: &mut Runtime, name: &str) -> String {
@@ -3794,6 +3776,8 @@ mod runtime_event_tests {
         state
             .join(&id, name, topology.announcement())
             .expect("join network");
+        drop(state);
+        runtime.network.sync_active_network();
         id
     }
 
@@ -3832,6 +3816,7 @@ mod runtime_event_tests {
                 .active(),
             Some(next.as_str())
         );
+        assert_eq!(runtime.network.active_network(), Some(next.as_str()));
         assert_eq!(
             runtime.network.away_network.as_deref(),
             Some(previous.as_str())
@@ -3892,6 +3877,7 @@ mod runtime_event_tests {
                 .active(),
             Some(home.as_str())
         );
+        assert_eq!(runtime.network.active_network(), Some(home.as_str()));
         assert_eq!(
             runtime.network.away_network.as_deref(),
             Some(office.as_str())
@@ -4644,6 +4630,7 @@ mod runtime_event_tests {
             assert_eq!(announcement.network_id.as_deref(), Some(office.as_str()));
             assert_eq!(announcement.network_name.as_deref(), Some("office"));
         }
+        assert_eq!(runtime.network.active_network(), Some(office.as_str()));
 
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
@@ -4659,6 +4646,7 @@ mod runtime_event_tests {
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime.on_network_leave(office.clone(), reply_tx).await;
         assert!(reply_rx.await.expect("leave reply").ok);
+        assert_eq!(runtime.network.active_network(), None);
         {
             let announcement = shared.lock().expect("announcement mutex");
             assert_eq!(announcement.network_id, None);
@@ -4678,9 +4666,11 @@ mod runtime_event_tests {
             .active()
             .expect("active temporary")
             .to_owned();
+        assert_eq!(runtime.network.active_network(), Some(temporary.as_str()));
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime.on_network_close(temporary, reply_tx).await;
         assert!(reply_rx.await.expect("close reply").ok);
+        assert_eq!(runtime.network.active_network(), None);
         let announcement = shared.lock().expect("announcement mutex");
         assert_eq!(announcement.network_id, None);
         assert_eq!(announcement.network_name, None);
@@ -8224,6 +8214,7 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .create_active("manual-network")
             .expect("active network");
+        runtime.network.sync_active_network();
         let local = runtime.local;
         let peer_a = PeerId([0xab; 16]);
         let peer_c = PeerId([0xcd; 16]);
@@ -8390,6 +8381,7 @@ mod runtime_event_tests {
             .leases
             .accept_claim(local, source, 6, now, LEASE_TTL_MS)
             .expect("inbound lease");
+        input::start_input_reorder(runtime, source, 6);
 
         runtime.on_local_activity(false).await;
         assert_eq!(
@@ -8406,6 +8398,14 @@ mod runtime_event_tests {
         runtime.on_local_activity(true).await;
         assert!(runtime.leases.inbounds().first().copied().is_none());
         assert!(runtime.leases.cooldown_until_ms().is_some());
+        assert!(
+            runtime
+                .last_input
+                .get(&source)
+                .and_then(|state| state.reorder.active_epoch())
+                .is_none(),
+            "local preemption must invalidate the source's input reorder epoch"
+        );
         assert_eq!(
             runtime
                 .last_input_reject
@@ -8427,9 +8427,18 @@ mod runtime_event_tests {
                 LEASE_TTL_MS,
             )
             .expect("inbound lease");
+        input::start_input_reorder(runtime, pointer_source, 7);
         runtime.on_local_activity(false).await;
         assert!(runtime.leases.inbounds().first().copied().is_none());
         assert!(runtime.leases.cooldown_until_ms().is_some());
+        assert!(
+            runtime
+                .last_input
+                .get(&pointer_source)
+                .and_then(|state| state.reorder.active_epoch())
+                .is_none(),
+            "pointer preemption must invalidate the source's input reorder epoch"
+        );
         assert_eq!(
             runtime
                 .last_input_reject
@@ -8601,6 +8610,7 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .create_active("test-network")
             .expect("active test network");
+        node.runtime.network.sync_active_network();
         let (reply_tx, reply_rx) = oneshot::channel();
         dispatch::on_control_event(
             &mut node.runtime,
@@ -8876,6 +8886,7 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .create_active("test-network")
             .expect("active test network");
+        node.runtime.network.sync_active_network();
         dispatch::on_control_event(
             &mut node.runtime,
             Event::OutputsReported {
@@ -9942,6 +9953,7 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .create_active("net")
             .expect("active network");
+        runtime.network.sync_active_network();
         let RemoteMesh {
             peer,
             events: mut remote_events,
@@ -9995,6 +10007,7 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .create_active("net")
             .expect("active network");
+        runtime.network.sync_active_network();
         let RemoteMesh {
             peer,
             events: mut remote_events,
@@ -10040,6 +10053,7 @@ mod runtime_event_tests {
     #[test]
     fn pointer_input_messages_are_classified_as_hot_status_wakes() {
         assert!(wake_is_hot_status(&Wake::PointerFlush));
+        assert!(wake_is_hot_status(&Wake::Control(Some(Event::EdgePrepare))));
         let peer = PeerId([0xd4; 16]);
         let wake = Wake::Mesh(Some(MeshEvent::Message {
             peer,
@@ -10093,6 +10107,87 @@ mod runtime_event_tests {
         );
         runtime.maybe_refresh_runtime_status(&mut last, false);
         assert_eq!(super::status::status_refresh_calls(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn active_lease_focus_ticks_do_not_rebuild_or_publish_status() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        let peer = PeerId([0xaa; 16]);
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                runtime.local,
+                peer,
+                7,
+                Runtime::now_ms(),
+                LEASE_TTL_MS,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("active inbound lease");
+        let status = runtime.shared_status.clone();
+        let mut rx = status.subscribe();
+        let publisher = tokio::spawn(status.clone().run());
+        let snapshots_before = status.snapshot_count();
+        let refreshes_before = super::status::status_refresh_calls();
+        for _ in 0..5 {
+            assert!(
+                !runtime.on_focus_tick().await,
+                "an active lease focus tick changes no status"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            super::status::status_refresh_calls(),
+            refreshes_before,
+            "focus ticks during an active lease must not rebuild status"
+        );
+        assert_eq!(
+            status.snapshot_count(),
+            snapshots_before,
+            "focus ticks during an active lease must not snapshot status"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.changed())
+                .await
+                .is_err(),
+            "active lease focus ticks must not push snapshots"
+        );
+
+        let expired = PeerId([0xbb; 16]);
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                runtime.local,
+                expired,
+                8,
+                Runtime::now_ms(),
+                5,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("short inbound lease");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            runtime.on_focus_tick().await,
+            "lease expiry must refresh the status projection"
+        );
+        assert_eq!(super::status::status_refresh_calls(), refreshes_before + 1);
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status lock")
+                .inbounds
+                .iter()
+                .all(|lease| lease.epoch != 8),
+            "expired lease must leave the projected inbound list"
+        );
+        publisher.abort();
     }
 
     #[tokio::test]
@@ -13249,6 +13344,7 @@ mod runtime_event_tests {
             .expect("network state")
             .create_active("push-coordinates")
             .expect("active network");
+        runtime.network.sync_active_network();
         let RemoteMesh {
             peer: target,
             events: mut remote_events,
@@ -13359,6 +13455,7 @@ mod runtime_event_tests {
             .expect("network state")
             .create_active("push-protected")
             .expect("active network");
+        runtime.network.sync_active_network();
         runtime.network.connected.insert(target);
         let source = OutputAnnounce {
             id: 0,
@@ -15049,6 +15146,7 @@ mod runtime_event_tests {
             .expect("network state")
             .create_active("blend-edge")
             .expect("active network");
+        runtime.network.sync_active_network();
         let source = PeerId([0x9b; 16]);
         runtime
             .leases

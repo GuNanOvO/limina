@@ -456,6 +456,7 @@ pub(super) async fn run_inner(
         .unwrap_or(mesh_listen_port);
     let discovery_announcement =
         build_discovery_announcement(&args, local, &name, mesh_advertise_port, &network_state);
+    let active_network = initial_active.clone();
     let status = Arc::new(StatusFeed::new(build_initial_status(StatusInit {
         args: &args,
         settings: &settings,
@@ -757,6 +758,7 @@ pub(super) async fn run_inner(
             peer_outputs,
             discovery_announcement,
             away_network: None,
+            active_network,
             network_presence: initial_presence,
             connected: HashSet::new(),
             outputs_revision: initial_outputs_revision,

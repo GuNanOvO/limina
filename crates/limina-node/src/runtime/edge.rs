@@ -85,6 +85,8 @@ pub(crate) struct EdgeCoordinator {
     pub(crate) pending_remote_push: Option<PendingRemotePush>,
     pub(super) pending_remote_dwell: Option<(u64, PeerId, u64)>,
     pub(super) helper_edge_held: bool,
+    /// Last time `on_edge_prepare` asked the helper to warm local devices.
+    pub(super) last_edge_prepare_at: Option<Instant>,
     /// Latest left/right/middle buttons held by a local pointer.
     pub(super) local_buttons: u8,
     /// Whether the helper monitor can report relative displacement.
@@ -126,6 +128,7 @@ impl EdgeCoordinator {
             pending_remote_push: None,
             pending_remote_dwell: None,
             helper_edge_held: false,
+            last_edge_prepare_at: None,
             local_buttons: 0,
             local_push_available: false,
             push_tracking_armed: false,
@@ -1029,6 +1032,7 @@ impl Runtime {
                 self.focus_state.note_focus_transition();
             }
             for lease in &expired {
+                super::input::invalidate_input_reorder(self, lease.source);
                 self.input_telemetry.sas_armed.remove(&lease.source);
                 self.input_telemetry.lock_armed.remove(&lease.source);
                 self.cancel_remote_edge_pending_for(

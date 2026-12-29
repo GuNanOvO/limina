@@ -48,6 +48,8 @@ ksni.workspace = true
 wayland-client = { workspace = true, features = ["system"] }
 wayland-protocols = { workspace = true, features = ["client", "unstable"] }
 wayland-backend.workspace = true
+smithay-client-toolkit.workspace = true
+wayland-protocols-wlr = { version = "=0.3.9", default-features = false, features = ["client"] }
 
 [target.'cfg(windows)'.dependencies]
 limina-clipboard = { path = "../limina-clipboard" }

@@ -6,6 +6,8 @@
 
 #[cfg(unix)]
 mod unix;
+#[cfg(target_os = "linux")]
+mod wayland_card;
 #[cfg(any(test, windows))]
 mod windows;
 #[cfg(windows)]
@@ -18,6 +20,8 @@ pub(crate) use unix::{
     autostart, control, diagnostics, paths, service, setup,
     shortcuts_inhibitor::ShortcutsInhibitor, shutdown, start_portable_node,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use wayland_card::WaylandCard;
 #[cfg(windows)]
 pub(crate) use windows::clipboard_worker::{
     claim_mutex as claim_clipboard_worker_mutex, resolve_socket as resolve_clipboard_worker_socket,
@@ -28,13 +32,91 @@ pub(crate) use windows::paths::clipboard_log_candidates;
 pub(crate) use windows::{
     autostart, control, diagnostics, enable_dwm_shadow, limina_service_installed,
     open_network_settings, paths, public_network_active, run_elevated_cli, service,
-    set_dwm_transparent, setup, shortcuts_inhibitor::ShortcutsInhibitor, shutdown,
+    set_dwm_transparent, set_no_activate, setup, shortcuts_inhibitor::ShortcutsInhibitor, shutdown,
     start_portable_node,
 };
 #[cfg(windows)]
 pub(crate) use windows_clipboard::run as run_clipboard_worker;
 #[cfg(windows)]
 pub(crate) use windows_overlay::notify as notify_visual_cue;
+
+fn clipboard_card_marker_path() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|value| !value.is_empty())
+                    .map(|profile| {
+                        std::path::PathBuf::from(profile)
+                            .join("AppData")
+                            .join("Local")
+                    })
+            })?;
+        Some(base.join("limina").join("clipboard-card.active"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|value| !value.is_empty())
+            .map(|dir| {
+                std::path::PathBuf::from(dir)
+                    .join("limina")
+                    .join("clipboard-card.active")
+            })
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ClipboardCardMarker {
+    path: Option<std::path::PathBuf>,
+    active: bool,
+}
+
+impl ClipboardCardMarker {
+    pub(crate) fn new() -> Self {
+        Self {
+            path: clipboard_card_marker_path(),
+            active: false,
+        }
+    }
+
+    pub(crate) fn set(&mut self, active: bool) {
+        if active == self.active {
+            return;
+        }
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        if active {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(path, format!("{}\n", std::process::id())).is_ok() {
+                self.active = true;
+            }
+        } else {
+            let removed = match std::fs::remove_file(path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            if removed {
+                self.active = false;
+            }
+        }
+    }
+}
+
+impl Drop for ClipboardCardMarker {
+    fn drop(&mut self) {
+        if self.active {
+            self.set(false);
+        }
+    }
+}
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const SHORTCUT_MODIFIER_NAMES: [&str; 8] = [

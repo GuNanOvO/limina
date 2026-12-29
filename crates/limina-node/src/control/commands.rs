@@ -9,7 +9,7 @@ use crate::status_feed::StatusFeed;
 use std::sync::{Arc, Mutex};
 
 use limina_ipc::{
-    Command, IPC_PROTOCOL_VERSION, PeerIdentity, Reply, ReplyCode, SettingsPatch,
+    ClipboardEvent, Command, IPC_PROTOCOL_VERSION, PeerIdentity, Reply, ReplyCode, SettingsPatch,
     version_mismatch_reply,
 };
 use limina_layout::Layout;
@@ -32,6 +32,7 @@ pub(super) struct CommandContext {
     pub(super) audit: Option<Arc<AuditLog>>,
     pub(super) bulk: Arc<BulkCoordinator>,
     pub(super) clipboard_gate: tokio::sync::watch::Receiver<ClipboardGateState>,
+    pub(super) clipboard_events: tokio::sync::broadcast::Sender<ClipboardEvent>,
 }
 
 /// How the transport loop finishes a command.
@@ -371,6 +372,9 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
             Err(message) => Outcome::Reply(Reply::error(message)),
         },
         Command::CancelTransfer { transfer_id } => {
+            let _ = context
+                .clipboard_events
+                .send(ClipboardEvent::TransferCancelled { transfer_id });
             context
                 .bulk
                 .cancel_transfer(transfer_id, limina_mesh::CLOSE_USER_CANCELLED)
@@ -738,6 +742,7 @@ mod tests {
             code_ttl: Duration::from_secs(120),
             audit: None,
         });
+        let (clipboard_events, _) = tokio::sync::broadcast::channel(8);
         let context = CommandContext {
             status,
             layout: Arc::new(Mutex::new(Layout::default())),
@@ -748,12 +753,31 @@ mod tests {
             audit: None,
             bulk: Arc::new(crate::bulk::BulkCoordinator::new(None)),
             clipboard_gate: tokio::sync::watch::channel(ClipboardGateState::opened()).1,
+            clipboard_events,
         };
         TestControl {
             context,
             events: events_rx,
             _dir: dir,
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_transfer_broadcasts_clipboard_event() {
+        let test = control_context(true);
+        let mut events = test.context.clipboard_events.subscribe();
+        let outcome = execute(
+            Command::CancelTransfer {
+                transfer_id: [9; 16],
+            },
+            &test.context,
+        )
+        .await;
+        assert!(matches!(outcome, Outcome::Reply(reply) if reply.ok));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(limina_ipc::ClipboardEvent::TransferCancelled { transfer_id }) if transfer_id == [9; 16]
+        ));
     }
 
     #[tokio::test]

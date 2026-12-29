@@ -12,15 +12,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures_util::{Stream, StreamExt};
-use limina_ipc::{Status, VisualCue, VisualCueKind};
+use limina_ipc::{VisualCue, VisualCueKind};
 use serde_json::{Map, Value, json};
 
-use crate::control::{ControlLink, StatusConnection, read_status};
+use crate::control::ControlLink;
+use crate::x11::{StatusEvent, spawn_status_subscription};
 use crate::{edge_payload, screens_payload};
 
 const BUS_NAME: &str = "org.limina.GnomeShell";
-const STATUS_POLL: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CURSOR_RETRY: Duration = Duration::from_millis(100);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const CURSOR_TIMEOUT: Duration = Duration::from_secs(1);
@@ -376,42 +377,6 @@ impl Forwarder {
     }
 }
 
-/// Persistent status poller. The control client uses bounded socket timeouts,
-/// so a wedged daemon cannot stall the D-Bus loop indefinitely.
-struct StatusPoller {
-    socket: PathBuf,
-    connection: Option<StatusConnection>,
-}
-
-impl StatusPoller {
-    fn new(socket: &Path) -> Self {
-        Self {
-            socket: socket.to_path_buf(),
-            connection: None,
-        }
-    }
-
-    async fn poll(&mut self) -> Option<Status> {
-        let socket = self.socket.clone();
-        let mut connection = self.connection.take();
-        match tokio::task::spawn_blocking(move || {
-            let status = read_status(&socket, &mut connection);
-            (connection, status)
-        })
-        .await
-        {
-            Ok((connection, status)) => {
-                self.connection = connection;
-                status
-            }
-            Err(_) => {
-                self.connection = None;
-                None
-            }
-        }
-    }
-}
-
 /// Session signals are registered once and kept across retries: a SIGTERM that
 /// arrives while the bridge is reconnecting is still delivered.
 struct Shutdown {
@@ -638,38 +603,69 @@ where
     E: Stream<Item = Edge> + Unpin,
     L: Stream<Item = EdgeLeave> + Unpin,
 {
-    let mut status = StatusPoller::new(socket);
-    let mut ticker = tokio::time::interval(STATUS_POLL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (status_tx, mut status_rx) = tokio::sync::mpsc::channel(32);
+    let _status_subscription = spawn_status_subscription(socket.to_path_buf(), move |event| {
+        let _ = status_tx.try_send(event);
+    });
     let mut cursor = CursorState::default();
     let mut cursor_log = RateLimit::new(LOG_INTERVAL);
     let mut visual = VisualCueState::default();
     let mut visual_log = RateLimit::new(LOG_INTERVAL);
+    let mut remote_focus: Option<bool> = None;
+    let mut cursor_retry_at: Option<tokio::time::Instant> = None;
 
     loop {
+        let output_retry = forwarding
+            .pending_outputs
+            .is_some()
+            .then_some(tokio::time::Instant::from_std(forwarding.output_retry_at));
         tokio::select! {
             result = shutdown.wait() => {
                 restore_cursor(proxy, &mut cursor, &mut cursor_log).await;
                 return SessionEnd::Shutdown(result);
             }
-            _ = ticker.tick() => {
+            () = sleep_until_deadline(output_retry) => {
                 forwarding.retry_outputs().await;
-                let status = status.poll().await;
-                let remote = status
-                    .as_ref()
-                    .map(|status| status.enabled && status.peer.is_some());
-                let action = cursor.update(remote);
-                apply_cursor(proxy, &mut cursor, action, &mut cursor_log).await;
-                if let Some(status) = status.as_ref() {
-                    let action = visual.update(status.visual_cues, status.visual_cue.as_ref());
-                    apply_visual(proxy, action, &mut visual_log).await;
+            }
+            () = sleep_until_deadline(cursor_retry_at) => {
+                let action = cursor.update(remote_focus);
+                if apply_cursor(proxy, &mut cursor, action, &mut cursor_log).await {
+                    cursor_retry_at = None;
+                } else {
+                    cursor_retry_at = Some(tokio::time::Instant::now() + CURSOR_RETRY);
+                }
+            }
+            Some(event) = status_rx.recv() => {
+                match event {
+                    StatusEvent::Status(status) => {
+                        let status = *status;
+                        let remote = status.enabled && status.peer.is_some();
+                        remote_focus = Some(remote);
+                        let action = cursor.update(Some(remote));
+                        if apply_cursor(proxy, &mut cursor, action, &mut cursor_log).await {
+                            cursor_retry_at = None;
+                        } else {
+                            cursor_retry_at = Some(tokio::time::Instant::now() + CURSOR_RETRY);
+                        }
+                        let action = visual.update(status.visual_cues, status.visual_cue.as_ref());
+                        apply_visual(proxy, action, &mut visual_log).await;
+                    }
+                    StatusEvent::Disconnected => {
+                        remote_focus = None;
+                        let action = cursor.update(None);
+                        if apply_cursor(proxy, &mut cursor, action, &mut cursor_log).await {
+                            cursor_retry_at = None;
+                        } else {
+                            cursor_retry_at = Some(tokio::time::Instant::now() + CURSOR_RETRY);
+                        }
+                    }
                 }
             }
             signal = outputs.next() => {
                 match signal {
                     Some(signal) => {
                         // An extension re-enable/restart resets its cursor
-                        // independently; resync before the next status tick.
+                        // independently; resync before the next status update.
                         cursor.mark(false);
                         forwarding.outputs(signal).await;
                     }
@@ -698,6 +694,13 @@ where
                 }
             }
         }
+    }
+}
+
+async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -920,16 +923,25 @@ async fn apply_cursor(
     cursor: &mut CursorState,
     action: CursorAction,
     log: &mut RateLimit,
-) {
+) -> bool {
     let (hidden, verb) = match action {
         CursorAction::Hide => (true, "hide"),
         CursorAction::Show => (false, "show"),
-        CursorAction::None => return,
+        CursorAction::None => return true,
     };
     match tokio::time::timeout(CURSOR_TIMEOUT, proxy.set_cursor_hidden(hidden)).await {
-        Ok(Ok(())) => cursor.mark(hidden),
-        Ok(Err(err)) => log_rate_limited(log, format_args!("could not {verb} cursor: {err}")),
-        Err(_) => log_rate_limited(log, format_args!("{verb} cursor timed out")),
+        Ok(Ok(())) => {
+            cursor.mark(hidden);
+            true
+        }
+        Ok(Err(err)) => {
+            log_rate_limited(log, format_args!("could not {verb} cursor: {err}"));
+            false
+        }
+        Err(_) => {
+            log_rate_limited(log, format_args!("{verb} cursor timed out"));
+            false
+        }
     }
 }
 

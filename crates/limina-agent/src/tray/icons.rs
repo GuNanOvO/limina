@@ -22,15 +22,32 @@ static VARIANTS: LazyLock<[Vec<u8>; 3]> = LazyLock::new(|| {
     ]
 });
 
+static ATTENTION_VARIANTS: LazyLock<[Vec<u8>; 3]> = LazyLock::new(|| {
+    let base = &*VARIANTS;
+    [
+        with_attention_dot(&base[0]),
+        with_attention_dot(&base[1]),
+        with_attention_dot(&base[2]),
+    ]
+});
+
 /// Return the 32x32 RGBA pixels for one tray visual state.
 pub(crate) fn rgba(state: TrayIconState) -> &'static [u8] {
     &VARIANTS[state.index()]
 }
 
+pub(crate) fn rgba_with_attention(state: TrayIconState, attention: bool) -> &'static [u8] {
+    if attention {
+        &ATTENTION_VARIANTS[state.index()]
+    } else {
+        rgba(state)
+    }
+}
+
 /// Return ARGB bytes in network byte order for a Linux StatusNotifierItem.
 #[cfg(unix)]
-pub(crate) fn ksni_pixmap(state: TrayIconState) -> ksni::Icon {
-    let source = rgba(state);
+pub(crate) fn ksni_pixmap(state: TrayIconState, attention: bool) -> ksni::Icon {
+    let source = rgba_with_attention(state, attention);
     let mut data = Vec::with_capacity(source.len());
     for pixel in source.as_chunks::<4>().0 {
         data.extend_from_slice(&[pixel[3], pixel[0], pixel[1], pixel[2]]);
@@ -71,6 +88,44 @@ fn faded_gray(source: &[u8]) -> Vec<u8> {
         let gray = (lum + 35).min(210) as u8;
         let faded_alpha = (u16::from(alpha) * 150 / 255) as u8;
         out.extend_from_slice(&[gray, gray, gray, faded_alpha]);
+    }
+    out
+}
+
+fn with_attention_dot(source: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(source.len());
+    for pixel in source.as_chunks::<4>().0 {
+        out.extend_from_slice(pixel);
+    }
+    const CENTER_X: f32 = 25.0;
+    const CENTER_Y: f32 = 25.0;
+    const OUTER_RADIUS: f32 = 6.4;
+    const INNER_RADIUS: f32 = 4.9;
+    for y in 0..ICON_SIZE {
+        for x in 0..ICON_SIZE {
+            let dx = x as f32 + 0.5 - CENTER_X;
+            let dy = y as f32 + 0.5 - CENTER_Y;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let index = (y * ICON_SIZE + x) * 4;
+            let mut dst = [
+                out[index] as f32,
+                out[index + 1] as f32,
+                out[index + 2] as f32,
+                out[index + 3] as f32 / 255.0,
+            ];
+            let outer = (OUTER_RADIUS - distance).clamp(0.0, 1.0);
+            let inner = (INNER_RADIUS - distance).clamp(0.0, 1.0);
+            if outer > 0.0 {
+                blend_over(&mut dst, [255.0, 255.0, 255.0], outer);
+            }
+            if inner > 0.0 {
+                blend_over(&mut dst, [199.0, 90.0, 107.0], inner);
+            }
+            out[index] = dst[0].round().clamp(0.0, 255.0) as u8;
+            out[index + 1] = dst[1].round().clamp(0.0, 255.0) as u8;
+            out[index + 2] = dst[2].round().clamp(0.0, 255.0) as u8;
+            out[index + 3] = (dst[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
     }
     out
 }
@@ -160,6 +215,17 @@ mod tests {
             offline_white > 2,
             "offline icon alert dot needs its white ring"
         );
+    }
+
+    #[test]
+    fn attention_badge_changes_the_bottom_right_pixels() {
+        let base = rgba(TrayIconState::Sharing);
+        let badged = rgba_with_attention(TrayIconState::Sharing, true);
+        assert_eq!(base.len(), badged.len());
+        assert_ne!(base, badged);
+        let index = (25 * ICON_SIZE + 25) * 4;
+        assert_ne!(&base[index..index + 4], &badged[index..index + 4]);
+        assert_eq!(rgba_with_attention(TrayIconState::Sharing, false), base);
     }
 
     #[test]

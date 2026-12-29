@@ -156,6 +156,13 @@
                   Return="check" />
     <InstallExecuteSequence>
       <Custom Action="LiminaSetPerMachineFolder" Before="WixSetPerMachineFolder" />
+      <!-- Run the CloseApplication sweep after StopServices so the node service
+           and its clipboard worker are stopped before the agent is closed or
+           terminated. Override the util extension's platform-specific virtual
+           action instead of adding a duplicate action. -->
+      <Custom Action="override Wix4CloseApplications_$(sys.BUILDARCHSHORT)"
+              After="StopServices"
+              Condition="VersionNT &gt; 400" />
       <Custom Action="PurgeLiminaData" After="StopServices"
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND LIMINA_PURGE_DATA=&quot;1&quot;" />
       <Custom Action="LaunchAgent" After="InstallFinalize"

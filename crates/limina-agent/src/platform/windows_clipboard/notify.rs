@@ -15,22 +15,23 @@
 
 use std::cell::RefCell;
 use std::mem::size_of;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::LazyLock;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_INFO, NIF_MESSAGE, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONHIDE,
     NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
-    PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, WM_APP, WM_DESTROY, WM_TIMER,
-    WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HICON,
+    IDI_APPLICATION, KillTimer, LoadIconW, MSG, PostQuitMessage, RegisterClassW, SetTimer,
+    TranslateMessage, WM_APP, WM_DESTROY, WM_TIMER, WNDCLASSW,
 };
 
 const NOTICE_CALLBACK_MESSAGE: u32 = WM_APP + 1;
@@ -38,12 +39,38 @@ const NOTICE_ICON_ID: u32 = 1;
 const NOTICE_TIMER_ID: usize = 1;
 const NOTICE_TIMER_MS: u32 = 25;
 const NOTICE_CLASS_NAME: &str = "LiminaClipboardProgressNotice";
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+enum NoticeCommand {
+    Stop,
+    Progress {
+        percent: u8,
+        bytes_per_second: Option<u64>,
+    },
+}
 
 struct NoticeState {
-    stop: Receiver<()>,
+    hwnd: HWND,
+    icon: HICON,
+    title: String,
+    body: String,
+    commands: Receiver<NoticeCommand>,
+    percent: Option<u8>,
+    bytes_per_second: Option<u64>,
+    last_update: Instant,
     on_click: Option<Box<dyn FnOnce() + Send>>,
     on_timeout: Option<Box<dyn FnOnce() + Send>>,
     deadline: Option<Instant>,
+}
+
+fn progress_body(base: &str, percent: u8, bytes_per_second: Option<u64>) -> String {
+    match bytes_per_second.filter(|rate| *rate > 0) {
+        Some(rate) => format!(
+            "{base} {percent}% · {}",
+            crate::model::clipboard_rate_label(rate)
+        ),
+        None => format!("{base} {percent}%"),
+    }
 }
 
 thread_local! {
@@ -51,18 +78,25 @@ thread_local! {
 }
 
 pub(super) struct ProgressNotice {
-    stop: Option<Sender<()>>,
+    commands: Option<Sender<NoticeCommand>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ProgressNotice {
-    pub(super) fn update(&self, _percent: u8) {}
+    pub(super) fn update(&self, percent: u8, bytes_per_second: Option<u64>) {
+        if let Some(commands) = self.commands.as_ref() {
+            let _ = commands.send(NoticeCommand::Progress {
+                percent: percent.min(100),
+                bytes_per_second,
+            });
+        }
+    }
 }
 
 impl Drop for ProgressNotice {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+        if let Some(commands) = self.commands.take() {
+            let _ = commands.send(NoticeCommand::Stop);
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -75,7 +109,7 @@ pub(super) fn spawn(
     body: &str,
     on_click: impl FnOnce() + Send + 'static,
 ) -> ProgressNotice {
-    spawn_with(title, body, on_click, None, None)
+    spawn_with(title, body, on_click, None, None, false)
 }
 
 pub(super) fn spawn_offer(
@@ -84,26 +118,104 @@ pub(super) fn spawn_offer(
     on_click: impl FnOnce() + Send + 'static,
     on_timeout: impl FnOnce() + Send + 'static,
 ) -> ProgressNotice {
-    spawn_with(title, body, on_click, Some(Box::new(on_timeout)), None)
+    spawn_with(
+        title,
+        body,
+        on_click,
+        Some(Box::new(on_timeout)),
+        None,
+        false,
+    )
 }
 
 pub(super) fn spawn_ready(title: &str, body: &str) {
+    if card_active() {
+        return;
+    }
     let _ = thread::Builder::new()
         .name("limina-clipboard-ready".to_owned())
         .spawn({
             let title = title.to_owned();
             let body = body.to_owned();
             move || {
-                let (_stop_tx, stop_rx) = mpsc::channel();
+                let (tx, rx) = mpsc::channel();
                 run_notice(
-                    stop_rx,
+                    rx,
                     &title,
                     &body,
                     Some(Box::new(|| {})),
                     None,
                     Some(Instant::now() + Duration::from_secs(6)),
+                    false,
                 );
+                drop(tx);
             }
+        });
+}
+
+fn card_marker_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|value| !value.is_empty())
+                .map(|profile| PathBuf::from(profile).join("AppData").join("Local"))
+        })?;
+    Some(base.join("limina").join("clipboard-card.active"))
+}
+
+fn card_active() -> bool {
+    let Some(path) = card_marker_path() else {
+        return false;
+    };
+    let live = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|contents| contents.trim().parse::<u32>().ok())
+        .is_some_and(process_alive);
+    if !live {
+        let _ = std::fs::remove_file(&path);
+    }
+    live
+}
+
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess queries a handle for the given PID without inheriting it.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: handle was created by OpenProcess and is closed exactly once here.
+    unsafe {
+        CloseHandle(handle);
+    }
+    true
+}
+
+pub(super) fn spawn_error(title: &str, body: &str) {
+    if card_active() {
+        return;
+    }
+    let title = title.to_owned();
+    let body = body.to_owned();
+    let _ = thread::Builder::new()
+        .name("limina-clipboard-error".to_owned())
+        .spawn(move || {
+            let (_tx, rx) = mpsc::channel();
+            run_notice(
+                rx,
+                &title,
+                &body,
+                Some(Box::new(|| {})),
+                None,
+                Some(Instant::now() + Duration::from_secs(6)),
+                false,
+            );
         });
 }
 
@@ -113,31 +225,39 @@ fn spawn_with(
     on_click: impl FnOnce() + Send + 'static,
     on_timeout: Option<Box<dyn FnOnce() + Send>>,
     deadline: Option<Instant>,
+    force: bool,
 ) -> ProgressNotice {
-    let (stop_tx, stop_rx) = mpsc::channel();
+    if !force && card_active() {
+        return ProgressNotice {
+            commands: None,
+            thread: None,
+        };
+    }
+    let (command_tx, command_rx) = mpsc::channel();
     let title = title.to_owned();
     let body = body.to_owned();
     let thread = thread::Builder::new()
         .name("limina-clipboard-notice".to_owned())
         .spawn(move || {
             run_notice(
-                stop_rx,
+                command_rx,
                 &title,
                 &body,
                 Some(Box::new(on_click)),
                 on_timeout,
                 deadline,
+                true,
             )
         })
         .ok();
     if thread.is_some() {
         ProgressNotice {
-            stop: Some(stop_tx),
+            commands: Some(command_tx),
             thread,
         }
     } else {
         ProgressNotice {
-            stop: None,
+            commands: None,
             thread: None,
         }
     }
@@ -198,19 +318,26 @@ fn copy_text(target: &mut [u16], text: &str) {
     }
 }
 
-fn notice_icon_data(hwnd: HWND, title: &str, body: &str) -> NOTIFYICONDATAW {
+fn notice_icon_data(hwnd: HWND, icon: HICON, title: &str, body: &str) -> NOTIFYICONDATAW {
     let mut data = NOTIFYICONDATAW {
         cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
         hWnd: hwnd,
         uID: NOTICE_ICON_ID,
-        uFlags: NIF_MESSAGE | NIF_INFO,
+        uFlags: NIF_MESSAGE | NIF_INFO | NIF_ICON,
         uCallbackMessage: NOTICE_CALLBACK_MESSAGE,
-        dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+        hIcon: icon,
+        dwInfoFlags: NIIF_INFO,
         ..NOTIFYICONDATAW::default()
     };
     copy_text(&mut data.szInfoTitle, title);
     copy_text(&mut data.szInfo, body);
     data
+}
+
+fn load_notice_icon() -> HICON {
+    // SAFETY: a null instance requests the shared system application icon,
+    // which Windows owns and callers must not destroy.
+    unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) }
 }
 
 unsafe extern "system" fn notice_window_proc(
@@ -221,15 +348,19 @@ unsafe extern "system" fn notice_window_proc(
 ) -> LRESULT {
     match message {
         NOTICE_CALLBACK_MESSAGE => {
-            let clicked = isize::try_from(NIN_BALLOONUSERCLICK).ok() == Some(lparam);
-            let timed_out = isize::try_from(NIN_BALLOONTIMEOUT).ok() == Some(lparam);
-            if clicked || timed_out {
+            let code = u32::try_from(lparam).unwrap_or(0);
+            let clicked = code == NIN_BALLOONUSERCLICK;
+            let timed_out = code == NIN_BALLOONTIMEOUT;
+            let hidden = code == NIN_BALLOONHIDE;
+            if clicked || timed_out || hidden {
                 let callback = NOTICE_STATE.with(|cell| {
                     cell.borrow_mut().as_mut().and_then(|state| {
                         if clicked {
                             state.on_click.take()
-                        } else {
+                        } else if timed_out {
                             state.on_timeout.take()
+                        } else {
+                            None
                         }
                     })
                 });
@@ -242,24 +373,60 @@ unsafe extern "system" fn notice_window_proc(
             0
         }
         WM_TIMER => {
-            let action = NOTICE_STATE.with(|cell| {
-                cell.borrow_mut().as_mut().and_then(|state| {
-                    if state.stop.try_recv().is_ok() {
-                        return Some(None);
+            let mut modified: Option<(HWND, HICON, String, String)> = None;
+            let mut quit = false;
+            let mut timeout_callback = None;
+            NOTICE_STATE.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some(state) = borrow.as_mut() else {
+                    return;
+                };
+                loop {
+                    match state.commands.try_recv() {
+                        Ok(NoticeCommand::Stop) | Err(TryRecvError::Disconnected) => {
+                            quit = true;
+                            break;
+                        }
+                        Ok(NoticeCommand::Progress {
+                            percent,
+                            bytes_per_second,
+                        }) => {
+                            let now = Instant::now();
+                            let rate = bytes_per_second.filter(|rate| *rate > 0);
+                            let changed =
+                                state.percent != Some(percent) || state.bytes_per_second != rate;
+                            let due =
+                                state.last_update.elapsed() >= PROGRESS_INTERVAL || percent == 100;
+                            if changed && due {
+                                state.percent = Some(percent);
+                                state.bytes_per_second = rate;
+                                state.last_update = now;
+                                let body = progress_body(&state.body, percent, rate);
+                                modified =
+                                    Some((state.hwnd, state.icon, state.title.clone(), body));
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
                     }
-                    if state
+                }
+                if !quit
+                    && state
                         .deadline
                         .is_some_and(|deadline| Instant::now() >= deadline)
-                    {
-                        return Some(state.on_timeout.take());
-                    }
-                    None
-                })
-            });
-            if let Some(callback) = action {
-                if let Some(callback) = callback {
-                    callback();
+                {
+                    timeout_callback = state.on_timeout.take();
+                    quit = true;
                 }
+            });
+            if let Some((hwnd, icon, title, body)) = modified {
+                let data = notice_icon_data(hwnd, icon, &title, &body);
+                // SAFETY: data describes the live icon for hwnd on this thread.
+                let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+            }
+            if let Some(callback) = timeout_callback {
+                callback();
+            }
+            if quit {
                 // SAFETY: PostQuitMessage posts to the current notice thread queue.
                 unsafe { PostQuitMessage(0) };
             }
@@ -276,12 +443,13 @@ unsafe extern "system" fn notice_window_proc(
 }
 
 fn run_notice(
-    stop: Receiver<()>,
+    commands: Receiver<NoticeCommand>,
     title: &str,
     body: &str,
     on_click: Option<Box<dyn FnOnce() + Send>>,
     on_timeout: Option<Box<dyn FnOnce() + Send>>,
     deadline: Option<Instant>,
+    progress: bool,
 ) {
     let Ok(class_name) = notice_class_name() else {
         return;
@@ -313,9 +481,17 @@ fn run_notice(
     if hwnd.is_null() {
         return;
     }
+    let icon = load_notice_icon();
     NOTICE_STATE.with(|cell| {
         *cell.borrow_mut() = Some(NoticeState {
-            stop,
+            hwnd,
+            icon,
+            title: title.to_owned(),
+            body: body.to_owned(),
+            commands,
+            percent: progress.then_some(0),
+            bytes_per_second: None,
+            last_update: Instant::now() - PROGRESS_INTERVAL,
             on_click,
             on_timeout,
             deadline,
@@ -330,7 +506,7 @@ fn run_notice(
         let _ = unsafe { DestroyWindow(hwnd) };
         return;
     }
-    let data = notice_icon_data(hwnd, title, body);
+    let data = notice_icon_data(hwnd, icon, title, body);
     // SAFETY: data describes a live icon for hwnd and is read during the call.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
     if added == 0 {
@@ -379,8 +555,13 @@ mod tests {
 
     #[test]
     fn notice_data_sets_balloon_fields_and_truncates_text() {
-        let data = notice_icon_data(ptr::null_mut(), "Receiving files", &"x".repeat(1024));
-        assert_eq!(data.uFlags, NIF_MESSAGE | NIF_INFO);
+        let data = notice_icon_data(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            "Receiving files",
+            &"x".repeat(1024),
+        );
+        assert_eq!(data.uFlags, NIF_MESSAGE | NIF_INFO | NIF_ICON);
         assert_eq!(data.uCallbackMessage, NOTICE_CALLBACK_MESSAGE);
         assert_ne!(data.dwInfoFlags & NIIF_INFO, 0);
         assert_eq!(data.szInfoTitle.first(), Some(&(b'R' as u16)));

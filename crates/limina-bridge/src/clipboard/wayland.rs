@@ -20,12 +20,13 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::{Context, Poll as TaskPoll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
 use limina_clipboard::file_transfer::{
-    decode_file_paths, encode_gnome_copied_files, encode_uri_list,
+    FileListRejection, classify_file_paths, encode_gnome_copied_files, encode_uri_list,
 };
 use limina_clipboard::policy::{ClipboardClassification, classify_formats};
 use limina_proto::{
@@ -33,6 +34,9 @@ use limina_proto::{
     URI_LIST_MIME,
 };
 use smithay_client_toolkit::reexports::calloop;
+use smithay_client_toolkit::reexports::calloop::{
+    EventSource, Poll, PostAction, Readiness, Token, TokenFactory,
+};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use tokio::sync::mpsc;
 use wayland_client::event_created_child;
@@ -61,7 +65,7 @@ type WlrDevice = zwlr_data_control_device_v1::ZwlrDataControlDeviceV1;
 type WlrSource = zwlr_data_control_source_v1::ZwlrDataControlSourceV1;
 type WlrOffer = zwlr_data_control_offer_v1::ZwlrDataControlOfferV1;
 
-const DEBOUNCE: Duration = Duration::from_millis(80);
+const DEBOUNCE: Duration = Duration::from_millis(35);
 const FILE_DEBOUNCE: Duration = Duration::from_millis(10);
 const MAX_FILE_LIST_READ: usize = 4 * 1024 * 1024;
 const MAX_OFFERS: usize = 32;
@@ -190,14 +194,112 @@ struct CaptureResult {
     outcome: BackendInput,
 }
 
+struct PingWaker(calloop::ping::Ping);
+
+impl Wake for PingWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.ping();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.ping();
+    }
+}
+
+/// Bridges the async backend command receiver into calloop without polling.
+pub(super) struct CommandSource<'a> {
+    receiver: &'a mut mpsc::Receiver<BackendCommand>,
+    ping_source: calloop::ping::PingSource,
+    ping: calloop::ping::Ping,
+    waker: Waker,
+    pending: VecDeque<BackendCommand>,
+}
+
+impl<'a> CommandSource<'a> {
+    pub(super) fn new(receiver: &'a mut mpsc::Receiver<BackendCommand>) -> Result<Self, String> {
+        let (ping, ping_source) =
+            calloop::ping::make_ping().map_err(|err| format!("event loop wakeup failed: {err}"))?;
+        let waker = Waker::from(Arc::new(PingWaker(ping.clone())));
+        Ok(Self {
+            receiver,
+            ping_source,
+            ping,
+            waker,
+            pending: VecDeque::new(),
+        })
+    }
+
+    fn pump(&mut self) {
+        let mut cx = Context::from_waker(&self.waker);
+        while let TaskPoll::Ready(Some(command)) = self.receiver.poll_recv(&mut cx) {
+            self.pending.push_back(command);
+        }
+    }
+}
+
+impl EventSource for CommandSource<'_> {
+    type Event = BackendCommand;
+    type Metadata = ();
+    type Ret = ();
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    fn process_events<F>(
+        &mut self,
+        readiness: Readiness,
+        token: Token,
+        mut callback: F,
+    ) -> Result<PostAction, Self::Error>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        self.ping_source
+            .process_events(readiness, token, |(), &mut ()| {})
+            .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
+        self.pump();
+        while let Some(command) = self.pending.pop_front() {
+            callback(command, &mut ());
+        }
+        Ok(PostAction::Continue)
+    }
+
+    fn register(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.ping_source.register(poll, token_factory)
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> calloop::Result<()> {
+        self.ping_source.reregister(poll, token_factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.ping_source.unregister(poll)
+    }
+
+    fn before_sleep(&mut self) -> calloop::Result<Option<(Readiness, Token)>> {
+        self.pump();
+        if !self.pending.is_empty() {
+            self.ping.ping();
+        }
+        Ok(None)
+    }
+}
+
 struct WaylandState {
     connection: Connection,
     qh: QueueHandle<WaylandState>,
     manager: ManagerHandle,
     device: DeviceHandle,
     input_tx: mpsc::Sender<BackendInput>,
-    capture_tx: std::sync::mpsc::Sender<CaptureResult>,
-    capture_rx: std::sync::mpsc::Receiver<CaptureResult>,
+    capture_tx: calloop::channel::Sender<CaptureResult>,
     offers: HashMap<wayland_client::backend::ObjectId, (OfferHandle, Vec<String>)>,
     offer_order: VecDeque<wayland_client::backend::ObjectId>,
     pending_local: Option<PendingLocal>,
@@ -246,10 +348,10 @@ pub(super) fn run(
         calloop::EventLoop::try_new().map_err(|err| format!("event loop failed: {err}"))?;
     let loop_handle = event_loop.handle();
     WaylandSource::new(connection.clone(), queue)
-        .insert(loop_handle)
+        .insert(loop_handle.clone())
         .map_err(|err| format!("Wayland source failed: {}", err.error))?;
-    let (capture_tx, capture_rx) = std::sync::mpsc::channel();
-    let connection_handle = connection.clone();
+    let (capture_tx, capture_channel) = calloop::channel::channel();
+    let command_source = CommandSource::new(command_rx)?;
     let mut state = WaylandState {
         connection,
         qh,
@@ -257,7 +359,6 @@ pub(super) fn run(
         device,
         input_tx,
         capture_tx,
-        capture_rx,
         offers: HashMap::new(),
         offer_order: VecDeque::new(),
         pending_local: None,
@@ -270,38 +371,69 @@ pub(super) fn run(
         stopping: false,
         enabled: false,
     };
-    loop {
-        if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(8)), &mut state) {
-            return Err(format!("Wayland event loop failed: {err}"));
-        }
-        while let Ok(command) = command_rx.try_recv() {
-            match command {
-                BackendCommand::Publish(payload) => {
-                    if state.enabled {
-                        state.publish(payload);
-                    }
-                }
-                BackendCommand::SetEnabled(enabled) => {
-                    state.enabled = enabled;
-                    if !enabled {
-                        state.generation = state.generation.saturating_add(1);
-                        state.cancel_pending();
-                    }
-                }
+    loop_handle
+        .insert_source(capture_channel, |event, &mut (), state| {
+            if let calloop::channel::Event::Msg(result) = event {
+                state.on_capture_result(result);
             }
-        }
-        state.poll_captures();
+        })
+        .map_err(|err| format!("Wayland capture channel failed: {err}"))?;
+    loop_handle
+        .insert_source(command_source, |command, &mut (), state| {
+            state.on_command(command);
+        })
+        .map_err(|err| format!("Wayland command channel failed: {err}"))?;
+    loop {
         state.tick(Instant::now());
         if state.stopping {
             return Ok(());
         }
-        let _ = connection_handle.flush();
+        let now = Instant::now();
+        let timeout = state
+            .next_deadline(now)
+            .map(|deadline| deadline.saturating_duration_since(now));
+        if let Err(err) = event_loop.dispatch(timeout, &mut state) {
+            return Err(format!("Wayland event loop failed: {err}"));
+        }
+        if state.stopping {
+            return Ok(());
+        }
+        let _ = state.connection.flush();
     }
 }
 
 impl WaylandState {
     fn flush(&self) {
         let _ = self.connection.flush();
+    }
+
+    fn on_command(&mut self, command: BackendCommand) {
+        match command {
+            BackendCommand::Publish(payload) => {
+                if self.enabled {
+                    self.publish(payload);
+                }
+            }
+            BackendCommand::SetEnabled(enabled) => {
+                self.enabled = enabled;
+                if !enabled {
+                    self.generation = self.generation.saturating_add(1);
+                    self.cancel_pending();
+                }
+            }
+        }
+    }
+
+    fn next_deadline(&self, _now: Instant) -> Option<Instant> {
+        let pending_local = if self.capture_offer.is_none() {
+            self.pending_local.as_ref().map(|pending| pending.deadline)
+        } else {
+            None
+        };
+        match (self.pending_clear, pending_local) {
+            (Some(clear), Some(local)) => Some(clear.min(local)),
+            (clear, local) => clear.or(local),
+        }
     }
 
     fn tick(&mut self, now: Instant) {
@@ -323,15 +455,13 @@ impl WaylandState {
         }
     }
 
-    fn poll_captures(&mut self) {
-        while let Ok(result) = self.capture_rx.try_recv() {
-            if result.generation == self.generation {
-                if let Some(offer) = self.capture_offer.take() {
-                    offer.destroy();
-                }
-                self.capture_is_files = false;
-                let _ = self.input_tx.blocking_send(result.outcome);
+    fn on_capture_result(&mut self, result: CaptureResult) {
+        if result.generation == self.generation {
+            if let Some(offer) = self.capture_offer.take() {
+                offer.destroy();
             }
+            self.capture_is_files = false;
+            let _ = self.input_tx.blocking_send(result.outcome);
         }
     }
 
@@ -560,7 +690,7 @@ impl WaylandState {
             .trim()
             .to_ascii_lowercase();
         if mime.eq_ignore_ascii_case(LIMINA_ORIGIN_MIME) {
-            write_fd(fd, remote.origin.to_vec());
+            write_fd(fd, &remote.origin);
             return;
         }
         let bytes = if base == "text/plain" || base == "utf8_string" {
@@ -580,11 +710,11 @@ impl WaylandState {
             return;
         };
         if bytes.len() <= DIRECT_WRITE_LIMIT {
-            write_fd(fd, bytes.as_slice().to_vec());
+            write_fd(fd, bytes.as_slice());
         } else {
             let _ = thread::Builder::new()
                 .name("limina-clipboard-pipe".to_owned())
-                .spawn(move || write_fd(fd, bytes.as_slice().to_vec()));
+                .spawn(move || write_fd(fd, bytes.as_slice()));
         }
     }
 
@@ -651,14 +781,26 @@ impl WaylandState {
                 return;
             }
             ClipboardClassification::FilesCandidate => {
-                match find_mime(&pending.mimes, &[GNOME_COPIED_FILES_MIME, URI_LIST_MIME]) {
-                    Some(mime) => vec![(mime, MAX_FILE_LIST_READ)],
-                    None => {
-                        pending.offer.destroy();
-                        let _ = self.input_tx.blocking_send(BackendInput::Ignored);
-                        return;
+                let Some(mime) =
+                    find_mime(&pending.mimes, &[GNOME_COPIED_FILES_MIME, URI_LIST_MIME])
+                else {
+                    pending.offer.destroy();
+                    let _ = self.input_tx.blocking_send(BackendInput::Ignored);
+                    return;
+                };
+                let mut targets = vec![(mime, MAX_FILE_LIST_READ)];
+                if let Some(plain) = find_mime(
+                    &pending.mimes,
+                    &[TEXT_PLAIN_MIME, "UTF8_STRING", "text/plain"],
+                ) {
+                    let html = find_mime(&pending.mimes, &[TEXT_HTML_MIME, "text/html"])
+                        .map(|html| (html, MAX_TEXT_READ));
+                    if let Some(html) = html {
+                        targets.push(html);
                     }
+                    targets.push((plain, MAX_TEXT_READ));
                 }
+                targets
             }
             ClipboardClassification::Ignored => {
                 pending.offer.destroy();
@@ -697,31 +839,49 @@ impl WaylandState {
     }
 }
 
-fn write_fd(fd: OwnedFd, data: Vec<u8>) {
+fn write_fd(fd: OwnedFd, data: &[u8]) {
     let mut file = File::from(fd);
-    let _ = file.write_all(&data);
+    let buffer = zeroize::Zeroizing::new(data.to_vec());
+    let _ = file.write_all(buffer.as_slice());
 }
 
 fn read_capture(streams: &[(String, usize, UnixStream)]) -> Option<BackendInput> {
+    // Resolve a real file list before reading text/image probes: a successful
+    // file list makes the remaining MIME reads redundant.
+    for (mime, limit, stream) in streams {
+        let base = super::base_mime(mime);
+        if base != URI_LIST_MIME && base != GNOME_COPIED_FILES_MIME {
+            continue;
+        }
+        let bytes = match read_pipe(stream, *limit) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("limina-bridge: clipboard read failed for {mime}: {err}");
+                continue;
+            }
+        };
+        let roots: Vec<PathBuf> = cache::default_cache_root().into_iter().collect();
+        match classify_file_paths(mime, &bytes, &roots) {
+            Ok(paths) => return Some(BackendInput::LocalFiles(paths)),
+            Err(FileListRejection::Rejected) => return Some(BackendInput::Ignored),
+            Err(FileListRejection::NotFileList) => break,
+        }
+    }
     let mut html = None;
     let mut plain = None;
     let mut image = None;
     for (mime, limit, stream) in streams {
         let base = super::base_mime(mime);
+        if base == URI_LIST_MIME || base == GNOME_COPIED_FILES_MIME {
+            continue;
+        }
         let bytes = match read_pipe(stream, *limit) {
             Ok(bytes) => bytes,
             Err(err) => {
                 eprintln!("limina-bridge: clipboard read failed for {mime}: {err}");
-                if base == "text/html" {
-                    continue;
-                }
-                return None;
+                continue;
             }
         };
-        if base == URI_LIST_MIME || base == GNOME_COPIED_FILES_MIME {
-            let roots: Vec<PathBuf> = cache::default_cache_root().into_iter().collect();
-            return decode_file_paths(mime, &bytes, &roots).map(BackendInput::LocalFiles);
-        }
         if base == "image/png"
             || base == "image/webp"
             || base == "image/jpeg"
@@ -1006,8 +1166,10 @@ impl WaylandState {
             .remote
             .as_ref()
             .is_some_and(|remote| remote.source.id() == *source_id)
+            && let Some(remote) = self.remote.take()
         {
-            self.remote = None;
+            remote.source.destroy();
+            self.flush();
             self.self_echo_until = None;
         }
     }
@@ -1015,8 +1177,54 @@ impl WaylandState {
 
 #[cfg(test)]
 mod tests {
-    use super::find_mime;
+    use super::{BackendInput, URI_LIST_MIME, find_mime, read_capture};
     use limina_proto::{TEXT_HTML_MIME, TEXT_PLAIN_MIME};
+    use std::io::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    fn capture_stream(mime: &str, bytes: &[u8]) -> (String, usize, UnixStream) {
+        let (read_end, write_end) = UnixStream::pair().expect("socketpair");
+        let fd: OwnedFd = write_end.into();
+        let mut file = std::fs::File::from(fd);
+        file.write_all(bytes).expect("write fixture");
+        drop(file);
+        (mime.to_owned(), 1024 * 1024, read_end)
+    }
+
+    #[test]
+    fn non_file_uri_candidate_falls_back_to_plain_text() {
+        let streams = vec![
+            capture_stream(URI_LIST_MIME, b"https://example.com/path\r\n"),
+            capture_stream(TEXT_PLAIN_MIME, b"https://example.com/path"),
+        ];
+        match read_capture(&streams) {
+            Some(BackendInput::Local(capture)) => {
+                assert_eq!(
+                    capture.plain.as_deref(),
+                    Some(b"https://example.com/path".as_slice())
+                );
+                assert!(capture.image.is_none());
+            }
+            _ => panic!("expected plain-text fallback"),
+        }
+    }
+
+    #[test]
+    fn local_file_uri_list_still_wins_over_plain_fallback() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("note.txt");
+        std::fs::write(&file, b"x").expect("write");
+        let uri = format!("file://{}\r\n", file.display());
+        let streams = vec![
+            capture_stream(URI_LIST_MIME, uri.as_bytes()),
+            capture_stream(TEXT_PLAIN_MIME, uri.as_bytes()),
+        ];
+        match read_capture(&streams) {
+            Some(BackendInput::LocalFiles(paths)) => assert_eq!(paths, vec![file]),
+            _ => panic!("expected local file list"),
+        }
+    }
 
     #[test]
     fn find_mime_matches_parameterized_html_and_text_with_spaces() {

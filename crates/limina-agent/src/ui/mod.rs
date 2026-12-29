@@ -76,21 +76,6 @@ pub struct AgentApp {
     last_edge_suppress_notice: Option<u64>,
 }
 
-fn format_size(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * 1024 * 1024;
-    if bytes >= GIB {
-        format!("{:.1} GB", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.1} MB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1} KB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
 pub(crate) fn canvas_clear_color() -> [f32; 4] {
     let color = theme::canvas();
     [
@@ -99,6 +84,13 @@ pub(crate) fn canvas_clear_color() -> [f32; 4] {
         f32::from(color.b()) / 255.0,
         1.0,
     ]
+}
+
+fn content_metrics(width: f32) -> (f32, f32) {
+    let horizontal_pad = if width >= 600.0 { 28.0 } else { 16.0 };
+    let content_width = (width - horizontal_pad * 2.0).clamp(200.0, CONTENT_MAX_WIDTH);
+    let left = ((width - content_width) / 2.0).max(horizontal_pad);
+    (left, content_width)
 }
 
 impl AgentApp {
@@ -208,43 +200,68 @@ impl AgentApp {
             .show(ctx, |ui| {
                 ui.set_max_width(max_width);
                 for (index, toast) in self.toasts.iter().enumerate() {
-                    let stroke = match toast.kind {
-                        ToastKind::Success => theme::success(),
-                        ToastKind::Error => theme::error_tone(),
-                        ToastKind::Hint => theme::muted_tone(),
-                    };
-                    let fill = match toast.kind {
-                        ToastKind::Hint => {
-                            let color = theme::card_bg();
-                            egui::Color32::from_rgba_unmultiplied(
-                                color.r(),
-                                color.g(),
-                                color.b(),
-                                210,
-                            )
-                        }
-                        ToastKind::Success | ToastKind::Error => theme::card_bg(),
+                    let (glyph, tone, fill, stroke) = match toast.kind {
+                        ToastKind::Success => (
+                            icons::Glyph::Check,
+                            theme::success(),
+                            theme::success_soft(),
+                            theme::success(),
+                        ),
+                        ToastKind::Error => (
+                            icons::Glyph::Warning,
+                            theme::error_tone(),
+                            theme::error_soft(),
+                            theme::error_tone(),
+                        ),
+                        ToastKind::Hint => (
+                            icons::Glyph::Info,
+                            theme::muted_tone(),
+                            theme::card_bg(),
+                            theme::border(),
+                        ),
                     };
                     egui::Frame::new()
                         .fill(fill)
-                        .stroke(egui::Stroke::new(1.0_f32, stroke))
+                        .stroke(egui::Stroke::new(theme::HAIRLINE, stroke))
                         .corner_radius(theme::CORNER_RADIUS)
-                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .inner_margin(egui::Margin::symmetric(
+                            theme::SPACE_3 as i8,
+                            theme::SPACE_2 as i8,
+                        ))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.set_max_width((max_width - 44.0).max(120.0));
-                                ui.label(type_text(theme::TypeRole::Body, &toast.text));
+                            ui.horizontal_top(|ui| {
+                                ui.label(
+                                    egui::RichText::new(glyph.ch())
+                                        .family(icons::family())
+                                        .size(icons::SIZE)
+                                        .color(tone),
+                                );
+                                let text_width = (max_width - 88.0).max(120.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(text_width, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.set_width(text_width);
+                                        ui.add(
+                                            egui::Label::new(type_text(
+                                                theme::TypeRole::Body,
+                                                &toast.text,
+                                            ))
+                                            .wrap(),
+                                        );
+                                    },
+                                );
                                 let close = AgentApp::icon_button(
                                     ui,
                                     icons::Glyph::Close,
-                                    t(Key::CommonCancel),
+                                    t(Key::CommonClose),
                                 );
                                 if close.clicked() {
                                     dismiss = Some(index);
                                 }
                             });
                         });
-                    ui.add_space(6.0);
+                    ui.add_space(theme::SPACE_2);
                 }
             });
         if let Some(index) = dismiss {
@@ -919,83 +936,81 @@ impl AgentApp {
                 });
         }
         if let Some(offer) = model.server.status.clipboard_pending_offer.clone() {
+            let (left, content_width) = content_metrics(ctx.screen_rect().width());
+            let mut action = None;
             egui::TopBottomPanel::top("limina-clipboard-offer")
                 .frame(
                     egui::Frame::NONE
-                        .fill(theme::topbar())
-                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                        .fill(theme::canvas())
+                        .inner_margin(egui::Margin::symmetric(0, theme::SPACE_2 as i8)),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(type_text(
-                            theme::TypeRole::BodyMuted,
-                            crate::i18n::format(
-                                Key::SettingsClipboardOffer,
-                                &[
-                                    ("peer", &offer.peer_name),
-                                    ("entries", &offer.entries.to_string()),
-                                    ("size", &format_size(offer.total_bytes)),
-                                ],
-                            ),
-                        ));
-                        if AgentApp::compact_button(ui, t(Key::SettingsClipboardAccept)).clicked() {
-                            let _ = self
-                                .actions
-                                .send(Action::ClipboardAcceptOffer(offer.offer_id));
-                        }
-                        if AgentApp::compact_button(ui, t(Key::SettingsClipboardDecline)).clicked()
-                        {
-                            let _ = self
-                                .actions
-                                .send(Action::ClipboardDeclineOffer(offer.offer_id));
-                        }
+                    ui.horizontal(|ui| {
+                        ui.add_space(left);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(content_width, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_width(content_width);
+                                action = views::clipboard_card::clipboard_offer_banner(ui, &offer);
+                            },
+                        );
                     });
                 });
+            match action {
+                Some(views::clipboard_card::NoticeAction::Accept) => {
+                    let _ = self
+                        .actions
+                        .send(Action::ClipboardAcceptOffer(offer.offer_id));
+                }
+                Some(views::clipboard_card::NoticeAction::Decline) => {
+                    let _ = self
+                        .actions
+                        .send(Action::ClipboardDeclineOffer(offer.offer_id));
+                }
+                _ => {}
+            }
         }
-        if let Some(transfer) = model.server.status.clipboard_transfer.clone() {
+        if let Some(transfer) = model
+            .server
+            .status
+            .clipboard_transfer
+            .clone()
+            .filter(|transfer| transfer.error.is_none() && !transfer.completed)
+        {
+            let (left, content_width) = content_metrics(ctx.screen_rect().width());
+            let mut action = None;
             egui::TopBottomPanel::top("limina-clipboard-transfer")
                 .frame(
                     egui::Frame::NONE
-                        .fill(theme::topbar())
-                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                        .fill(theme::canvas())
+                        .inner_margin(egui::Margin::symmetric(0, theme::SPACE_2 as i8)),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(type_text(
-                            theme::TypeRole::BodyMuted,
-                            crate::i18n::format(
-                                Key::SettingsClipboardTransfer,
-                                &[("percent", &transfer.percent.to_string())],
-                            ),
-                        ));
-                        ui.add(
-                            egui::ProgressBar::new(f32::from(transfer.percent) / 100.0)
-                                .desired_width(160.0)
-                                .show_percentage(),
+                    ui.horizontal(|ui| {
+                        ui.add_space(left);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(content_width, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_width(content_width);
+                                action =
+                                    views::clipboard_card::clipboard_transfer_banner(ui, &transfer);
+                            },
                         );
-                        if transfer.cancellable
-                            && AgentApp::compact_button(ui, t(Key::SettingsClipboardCancelTransfer))
-                                .clicked()
-                        {
-                            let _ = self
-                                .actions
-                                .send(Action::ClipboardCancelTransfer(transfer.transfer_id));
-                        }
                     });
                 });
+            if action == Some(views::clipboard_card::NoticeAction::Cancel) {
+                let _ = self
+                    .actions
+                    .send(Action::ClipboardCancelTransfer(transfer.transfer_id));
+            }
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(canvas()))
             .show(ctx, |ui| {
                 let body_rect = ui.max_rect();
-                let horizontal_pad = if body_rect.width() >= 600.0 {
-                    28.0
-                } else {
-                    16.0
-                };
-                let content_width =
-                    (body_rect.width() - horizontal_pad * 2.0).clamp(200.0, CONTENT_MAX_WIDTH);
-                let left = ((body_rect.width() - content_width) / 2.0).max(horizontal_pad);
+                let (left, content_width) = content_metrics(body_rect.width());
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)

@@ -32,8 +32,8 @@ pub const CLIPBOARD_IMAGE_DECODE_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const CLIPBOARD_IMAGE_MAX_EDGE: u32 = 8192;
 pub const CLIPBOARD_IMAGE_MAX_PIXELS: u64 = 16 * 1024 * 1024;
 /// Bounds for the user-configured automatic file threshold.
-pub const CLIPBOARD_AUTO_FILE_MIB_DEFAULT: u32 = 64;
-pub const CLIPBOARD_AUTO_FILE_MIB_MAX: u32 = 256;
+pub const CLIPBOARD_AUTO_FILE_MIB_DEFAULT: u32 = 128;
+pub const CLIPBOARD_AUTO_FILE_MIB_MAX: u32 = 512;
 /// Bounds for the user-configured single-transfer file limit.
 pub const CLIPBOARD_MAX_FILE_MIB_MIN: u32 = 16;
 pub const CLIPBOARD_MAX_FILE_MIB_DEFAULT: u32 = 2048;
@@ -44,6 +44,10 @@ pub const CLIPBOARD_MAX_FORMATS: usize = 64;
 pub const CLIPBOARD_MAX_FORMAT_LEN: usize = 128;
 /// Maximum number of entries in a file offer summary.
 pub const CLIPBOARD_MAX_FILE_ENTRIES: u32 = 10_000;
+/// Maximum number of top-level names advertised for the offer preview.
+pub const FILE_OFFER_PREVIEW_NAMES_MAX: usize = 4;
+/// Maximum UTF-8 byte length of one advertised preview name.
+pub const FILE_OFFER_PREVIEW_NAME_MAX_BYTES: usize = 120;
 /// Maximum age of a file announcement eligible for automatic fetch.
 pub const CLIPBOARD_FILE_FRESHNESS_MS: u64 = 5 * 60 * 1000;
 
@@ -86,12 +90,47 @@ pub enum ClipboardRevokeReason {
 }
 
 /// Bounded metadata summary for a file or folder offer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct FileOfferSummary {
     pub entries: u32,
     pub total_bytes: u64,
     #[serde(default)]
     pub skipped_symlinks: u32,
+    /// Bounded top-level display names so the recipient can identify the offer
+    /// before accepting it. Empty when supplied by an older peer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_names: Vec<String>,
+}
+
+fn valid_preview_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= FILE_OFFER_PREVIEW_NAME_MAX_BYTES
+        && !name.chars().any(char::is_control)
+}
+
+/// Bound and trim display names for inclusion in a file offer announcement.
+pub fn sanitize_file_preview_names<I>(names: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return None;
+            }
+            let mut bounded = String::new();
+            for ch in trimmed.chars() {
+                if bounded.len() + ch.len_utf8() > FILE_OFFER_PREVIEW_NAME_MAX_BYTES {
+                    break;
+                }
+                bounded.push(ch);
+            }
+            (!bounded.is_empty()).then_some(bounded)
+        })
+        .take(FILE_OFFER_PREVIEW_NAMES_MAX)
+        .collect()
 }
 
 impl FileOfferSummary {
@@ -100,6 +139,12 @@ impl FileOfferSummary {
             && self.entries <= CLIPBOARD_MAX_FILE_ENTRIES
             && self.skipped_symlinks <= CLIPBOARD_MAX_FILE_ENTRIES
             && self.total_bytes <= u64::from(CLIPBOARD_MAX_FILE_MIB_LIMIT) * 1024 * 1024
+            && self.preview_names.len() <= FILE_OFFER_PREVIEW_NAMES_MAX
+            && self.preview_names.len() <= self.entries as usize
+            && self
+                .preview_names
+                .iter()
+                .all(|name| valid_preview_name(name))
     }
 }
 
@@ -154,7 +199,7 @@ impl ClipboardAnnounce {
             return false;
         }
         let canon = |mime: &str| self.formats.iter().any(|f| f == mime);
-        match (self.kind_flags, self.file_summary) {
+        match (self.kind_flags, self.file_summary.as_ref()) {
             (CLIPBOARD_HAS_TEXT, None) => {
                 self.formats.len() == 1
                     && canon(TEXT_PLAIN_MIME)
@@ -393,11 +438,46 @@ mod tests {
             entries: 4,
             total_bytes: 2048,
             skipped_symlinks: 1,
+            preview_names: vec!["a.bin".to_owned(), "b.bin".to_owned()],
         });
         assert!(files.validate());
+        let mut too_many_names = files.clone();
+        if let Some(summary) = too_many_names.file_summary.as_mut() {
+            summary.preview_names = vec!["a".to_owned(); FILE_OFFER_PREVIEW_NAMES_MAX + 1];
+            summary.entries = u32::try_from(FILE_OFFER_PREVIEW_NAMES_MAX + 1).unwrap_or(u32::MAX);
+        }
+        assert!(!too_many_names.validate());
+        let mut empty_name = files.clone();
+        if let Some(summary) = empty_name.file_summary.as_mut() {
+            summary.preview_names = vec!["  ".to_owned()];
+        }
+        assert!(!empty_name.validate());
+        let mut control_name = files.clone();
+        if let Some(summary) = control_name.file_summary.as_mut() {
+            summary.preview_names = vec!["bad\nname".to_owned()];
+        }
+        assert!(!control_name.validate());
+        assert_eq!(
+            sanitize_file_preview_names(vec![
+                "  first.bin  ".to_owned(),
+                "bad\nname".to_owned(),
+                "x".repeat(FILE_OFFER_PREVIEW_NAME_MAX_BYTES + 10),
+                "second.bin".to_owned(),
+                "third.bin".to_owned(),
+                "fourth.bin".to_owned(),
+                "fifth.bin".to_owned(),
+            ]),
+            vec![
+                "first.bin".to_owned(),
+                "x".repeat(FILE_OFFER_PREVIEW_NAME_MAX_BYTES),
+                "second.bin".to_owned(),
+                "third.bin".to_owned(),
+            ]
+        );
         files.total_bytes = 2047;
         assert!(!files.validate());
         files.total_bytes = 2048;
+        assert!(files.validate());
         assert_eq!(files.visible_in_mode(ClipboardMode::Off), None);
         assert_eq!(files.visible_in_mode(ClipboardMode::TextAndImage), None);
         assert_eq!(
@@ -409,6 +489,15 @@ mod tests {
             text.visible_in_mode(ClipboardMode::TextAndImage),
             Some(text.clone())
         );
+    }
+
+    #[test]
+    fn legacy_file_summary_without_preview_names_decodes() {
+        let summary: FileOfferSummary =
+            serde_json::from_str(r#"{"entries":1,"total_bytes":5,"skipped_symlinks":0}"#)
+                .expect("legacy summary");
+        assert!(summary.preview_names.is_empty());
+        assert!(summary.validate());
     }
 
     #[test]

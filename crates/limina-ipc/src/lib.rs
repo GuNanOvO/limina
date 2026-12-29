@@ -134,6 +134,16 @@ pub struct ClipboardTransferView {
     pub receiving: bool,
     pub percent: u8,
     pub cancellable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub completed: bool,
+    /// Smoothed recent transfer rate in bytes per second, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_second: Option<u64>,
+    /// Bounded top-level names of the files being transferred.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
 }
 
 /// Pending large-file/folder offer reported by the local clipboard worker.
@@ -145,6 +155,9 @@ pub struct ClipboardPendingOfferView {
     pub entries: u32,
     pub total_bytes: u64,
     pub skipped_symlinks: u32,
+    /// Bounded top-level display names for identifying the offer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
 }
 
 /// A clipboard event streamed to a subscribed clipboard worker connection.
@@ -162,6 +175,8 @@ pub enum ClipboardEvent {
         offer_id: [u8; 16],
         lane: u8,
         meta_cbor: Vec<u8>,
+        #[serde(default)]
+        lz4_allowed: bool,
     },
     /// The daemon accepted a pending large-file offer for transfer.
     OfferAccepted { offer_id: [u8; 16] },
@@ -1384,7 +1399,7 @@ mod tests {
                 port_fallback_from: None,
                 clipboard_mode: ClipboardMode::All,
                 clipboard_enabled: true,
-                clipboard_auto_file_mib: 64,
+                clipboard_auto_file_mib: 128,
                 clipboard_max_file_mib: 2048,
                 clipboard_hard_disabled: false,
                 clipboard_pending_offer: None,
@@ -1483,7 +1498,7 @@ mod tests {
         let defaults = Status::default();
         assert_eq!(defaults.clipboard_mode, ClipboardMode::All);
         assert!(defaults.clipboard_enabled);
-        assert_eq!(defaults.clipboard_auto_file_mib, 64);
+        assert_eq!(defaults.clipboard_auto_file_mib, 128);
         assert_eq!(defaults.clipboard_max_file_mib, 2048);
         assert!(!defaults.clipboard_hard_disabled);
         let status = Status {
@@ -1497,6 +1512,7 @@ mod tests {
                 entries: 3,
                 total_bytes: 4096,
                 skipped_symlinks: 1,
+                names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
             }),
             clipboard_transfer: Some(ClipboardTransferView {
                 transfer_id: [6; 16],
@@ -1505,18 +1521,69 @@ mod tests {
                 receiving: true,
                 percent: 42,
                 cancellable: true,
+                error: None,
+                completed: false,
+                bytes_per_second: Some(10 * 1024 * 1024),
+                names: vec!["first.bin".to_owned(), "second.bin".to_owned()],
             }),
             ..Status::default()
         };
         let json = serde_json::to_string(&status).expect("encode");
         assert!(json.contains(r#""clipboard_mode":"off""#), "{json}");
         assert!(json.contains(r#""clipboard_hard_disabled":true"#), "{json}");
+        assert!(json.contains(r#""bytes_per_second":10485760"#), "{json}");
         let decoded: Status = serde_json::from_str(&json).expect("decode");
         assert_eq!(
             decoded.clipboard_pending_offer,
             status.clipboard_pending_offer
         );
         assert_eq!(decoded.clipboard_transfer, status.clipboard_transfer);
+    }
+
+    #[test]
+    fn status_clipboard_views_accept_legacy_payloads_without_names() {
+        let legacy = Status {
+            clipboard_pending_offer: Some(ClipboardPendingOfferView {
+                offer_id: [4; 16],
+                peer_id: PeerId([5; 16]),
+                peer_name: "desk".to_owned(),
+                entries: 1,
+                total_bytes: 10,
+                skipped_symlinks: 0,
+                names: Vec::new(),
+            }),
+            clipboard_transfer: Some(ClipboardTransferView {
+                transfer_id: [6; 16],
+                peer_id: PeerId([5; 16]),
+                offer_id: [4; 16],
+                receiving: true,
+                percent: 1,
+                cancellable: true,
+                error: None,
+                completed: false,
+                bytes_per_second: None,
+                names: Vec::new(),
+            }),
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&legacy).expect("encode legacy");
+        assert!(!json.contains("\"names\""));
+        assert!(!json.contains("\"bytes_per_second\""));
+        let status: Status = serde_json::from_str(&json).expect("legacy status");
+        assert!(
+            status
+                .clipboard_pending_offer
+                .expect("offer")
+                .names
+                .is_empty()
+        );
+        assert!(
+            status
+                .clipboard_transfer
+                .expect("transfer")
+                .names
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1653,7 +1720,7 @@ mod tests {
             concat!(
                 r#"{"ok":true,"message":"running","status":{"local_peer_id":"","#,
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"listen_port":0,"#,
-                r#""clipboard_mode":"all","clipboard_enabled":true,"clipboard_auto_file_mib":64,"clipboard_max_file_mib":2048,"#,
+                r#""clipboard_mode":"all","clipboard_enabled":true,"clipboard_auto_file_mib":128,"clipboard_max_file_mib":2048,"#,
                 r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","#,
                 r#""peers":[],"networks":[],"peer_outputs":[],"pairing_active":false,"#,
                 r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"edge_push_px":0,"#,
@@ -1847,6 +1914,7 @@ mod tests {
             offer_id: [2; 16],
             lane: 4,
             meta_cbor: vec![0xaa, 0xbb],
+            lz4_allowed: true,
         };
         let encoded = serde_json::to_value(&request).expect("encode bulk serve notice");
         assert_eq!(

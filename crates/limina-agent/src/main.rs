@@ -37,6 +37,10 @@ use crate::model::{Action, Model, View};
 use crate::settings::Settings;
 use crate::ui::AgentApp;
 use crate::ui::views::calibration_overlay::{self, CalibrationOutputOverlay, OverlayFingerprint};
+use crate::ui::views::clipboard_card::{
+    CARD_WIDTH, CARD_WIDTH_U32, CardContent, CardEvent, ClipboardCardTracker, card_height_u32,
+    clipboard_card_ui,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "limina-agent", version = env!("LIMINA_VERSION_DISPLAY"), about = "Limina tray and pairing UI")]
@@ -115,6 +119,10 @@ const WINDOW_SIZE_SAVE_DELAY: Duration = Duration::from_millis(250);
 enum ShellEvent {
     Repaint(Instant),
     AccessKit(egui_winit::accesskit_winit::Event),
+    #[cfg(target_os = "linux")]
+    ClipboardCardEvent(CardEvent),
+    #[cfg(target_os = "linux")]
+    ClipboardCardAvailable(bool),
 }
 
 impl From<egui_winit::accesskit_winit::Event> for ShellEvent {
@@ -443,6 +451,60 @@ impl ShortcutWindow {
     }
 }
 
+struct ClipboardCardWindow {
+    window: Arc<Window>,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    surface: glutin::surface::Surface<WindowSurface>,
+    painter: egui_glow::Painter,
+    shown: bool,
+}
+
+impl ClipboardCardWindow {
+    fn render(
+        &mut self,
+        gl: &GlState,
+        content: &CardContent,
+        theme: crate::settings::ThemePreference,
+        system_dark: bool,
+    ) -> Result<Option<CardEvent>, String> {
+        crate::ui::apply_theme_for_context(&self.egui_ctx, theme, system_dark);
+        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let content = content.clone();
+        let mut event = None;
+        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            event = clipboard_card_ui(ctx, &content);
+        });
+        self.egui_state
+            .handle_platform_output(&self.window, full_output.platform_output);
+        let primitives = self
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        let size: [u32; 2] = self.window.inner_size().into();
+        if size[0] == 0 || size[1] == 0 {
+            return Ok(event);
+        }
+        gl.context
+            .make_current(&self.surface)
+            .map_err(|err| format!("clipboard card context: {err}"))?;
+        self.painter.clear(size, [0.0, 0.0, 0.0, 0.0]);
+        self.painter.paint_and_update_textures(
+            size,
+            full_output.pixels_per_point,
+            &primitives,
+            &full_output.textures_delta,
+        );
+        self.surface
+            .swap_buffers(&gl.context)
+            .map_err(|err| format!("clipboard card swap: {err}"))?;
+        if !self.shown {
+            self.shown = true;
+            self.window.set_visible(true);
+        }
+        Ok(event)
+    }
+}
+
 fn shortcut_window_dimensions(monitor_width: f64, monitor_height: f64) -> Option<(f32, f32)> {
     if monitor_width < 900.0 || monitor_height < 540.0 {
         return None;
@@ -468,6 +530,13 @@ struct WinitApp {
     overlay_frame_pending: bool,
     shortcut_window: Option<ShortcutWindow>,
     shortcut_window_failed: bool,
+    clipboard_card: Option<ClipboardCardWindow>,
+    clipboard_card_tracker: ClipboardCardTracker,
+    clipboard_card_content: Option<CardContent>,
+    clipboard_card_retry_at: Option<Instant>,
+    clipboard_card_marker: platform::ClipboardCardMarker,
+    #[cfg(target_os = "linux")]
+    wayland_card: Option<platform::WaylandCard>,
     viewport_info: egui::ViewportInfo,
     proxy: EventLoopProxy<ShellEvent>,
     modifiers: u8,
@@ -488,6 +557,57 @@ struct WinitApp {
 #[cfg(any(windows, test))]
 fn hidden_window_should_show(model_visible: bool, window_visible: Option<bool>) -> bool {
     model_visible && window_visible == Some(false)
+}
+
+fn main_window_should_redraw(
+    window_visible: Option<bool>,
+    model_visible: bool,
+    pending_show: bool,
+) -> bool {
+    window_visible != Some(false) || model_visible || pending_show
+}
+
+fn clipboard_card_retry_due(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_some_and(|deadline| now >= deadline)
+}
+
+fn clipboard_card_position(
+    area_origin: (i32, i32),
+    area_size: (i32, i32),
+    scale: f64,
+    card_height: u32,
+) -> (i32, i32) {
+    let card_width = (f64::from(CARD_WIDTH_U32) * scale).round() as i32;
+    let card_height = (f64::from(card_height) * scale).round() as i32;
+    let margin = (16.0 * scale).round() as i32;
+    (
+        area_origin.0 + area_size.0 - card_width - margin,
+        area_origin.1 + area_size.1 - card_height - margin,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct ClipboardCardArea {
+    origin: (i32, i32),
+    size: (i32, i32),
+    scale: f64,
+}
+
+#[cfg(windows)]
+fn primary_work_area() -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW};
+
+    let mut rect = RECT::default();
+    // SAFETY: SPI_GETWORKAREA writes one RECT through pvparam and retains no
+    // pointer after returning.
+    let ok =
+        unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rect as *mut RECT).cast(), 0) };
+    if ok != 0 {
+        Some((rect.left, rect.top, rect.right, rect.bottom))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,6 +822,13 @@ impl WinitApp {
             overlay_frame_pending: false,
             shortcut_window: None,
             shortcut_window_failed: false,
+            clipboard_card: None,
+            clipboard_card_tracker: ClipboardCardTracker::default(),
+            clipboard_card_content: None,
+            clipboard_card_retry_at: None,
+            clipboard_card_marker: platform::ClipboardCardMarker::new(),
+            #[cfg(target_os = "linux")]
+            wayland_card: None,
             viewport_info: egui::ViewportInfo::default(),
             proxy,
             modifiers: 0,
@@ -739,6 +866,37 @@ impl WinitApp {
             .lock()
             .map(|model| model.calibration_active())
             .unwrap_or(false)
+    }
+
+    fn clipboard_card_area(&self, event_loop: &ActiveEventLoop) -> Option<ClipboardCardArea> {
+        let monitor = event_loop
+            .primary_monitor()
+            .or_else(|| self.window.as_ref().and_then(|main| main.current_monitor()))?;
+        let scale = monitor.scale_factor().max(0.01);
+        let position = monitor.position();
+        let size = monitor.size();
+        let monitor_origin = (position.x, position.y);
+        let monitor_size = (
+            i32::try_from(size.width).unwrap_or(i32::MAX),
+            i32::try_from(size.height).unwrap_or(i32::MAX),
+        );
+        #[cfg(windows)]
+        let bounds = primary_work_area().map_or(
+            (monitor_origin, monitor_size),
+            |(left, top, right, bottom)| {
+                (
+                    (left, top),
+                    (right.saturating_sub(left), bottom.saturating_sub(top)),
+                )
+            },
+        );
+        #[cfg(not(windows))]
+        let bounds = (monitor_origin, monitor_size);
+        Some(ClipboardCardArea {
+            origin: bounds.0,
+            size: bounds.1,
+            scale,
+        })
     }
 
     fn hide_main_window(&mut self) {
@@ -780,6 +938,258 @@ impl WinitApp {
         for mut overlay in self.overlays.drain(..) {
             overlay.painter.destroy();
             overlay.window.set_visible(false);
+        }
+    }
+
+    fn teardown_clipboard_card(&mut self) {
+        let Some(mut card) = self.clipboard_card.take() else {
+            return;
+        };
+        if let Some(gl) = self.gl.as_ref() {
+            let _ = gl.context.make_current(&card.surface);
+        }
+        card.painter.destroy();
+        card.window.set_visible(false);
+        if let Some(gl) = self.gl.as_ref() {
+            let _ = gl.context.make_current(&gl.surface);
+        }
+    }
+
+    fn create_clipboard_card(
+        &self,
+        event_loop: &ActiveEventLoop,
+        content: &CardContent,
+    ) -> Result<ClipboardCardWindow, String> {
+        let gl = self.gl.as_ref().ok_or("OpenGL state is not initialized")?;
+        let card_height = card_height_u32(content);
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Limina")
+            .with_inner_size([CARD_WIDTH, card_height as f32])
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_active(false)
+            .with_taskbar(false)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop);
+        let egui_ctx = egui::Context::default();
+        AgentApp::install_style(&egui_ctx);
+        crate::ui::apply_theme_for_context(&egui_ctx, self.settings.theme, self.system_dark);
+        let attributes = egui_winit::create_winit_window_attributes(&egui_ctx, builder.clone());
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let attributes = if !self.native_wayland {
+            use winit::platform::x11::{WindowAttributesExtX11 as _, WindowType};
+            attributes
+                .with_override_redirect(true)
+                .with_x11_window_type(vec![WindowType::Notification])
+        } else {
+            attributes
+        };
+        let window = event_loop
+            .create_window(attributes)
+            .map_err(|err| format!("clipboard card window: {err}"))?;
+        let window = Arc::new(window);
+        egui_winit::apply_viewport_builder_to_window(&egui_ctx, &window, &builder);
+        if let Some(area) = self.clipboard_card_area(event_loop) {
+            let (x, y) = clipboard_card_position(area.origin, area.size, area.scale, card_height);
+            window.set_outer_position(PhysicalPosition::new(x, y));
+        }
+        #[cfg(windows)]
+        {
+            platform::set_dwm_transparent(&window, true);
+            platform::set_no_activate(&window);
+        }
+        let raw_window_handle = window
+            .window_handle()
+            .map_err(|err| format!("clipboard card raw handle: {err}"))?
+            .as_raw();
+        let size = window.inner_size();
+        let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
+        let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
+        let surface_attributes = SurfaceAttributesBuilder::<WindowSurface>::new().build(
+            raw_window_handle,
+            width,
+            height,
+        );
+        // SAFETY: raw_window_handle belongs to the live card window and the
+        // surface is created on the same GUI thread as that window.
+        let surface = unsafe {
+            gl.config
+                .display()
+                .create_window_surface(&gl.config, &surface_attributes)
+        }
+        .map_err(|err| format!("clipboard card surface: {err}"))?;
+        if let Err(err) = surface.set_swap_interval(&gl.context, SwapInterval::DontWait) {
+            tracing::debug!(%err, "could not set clipboard card swap interval");
+        }
+        gl.context
+            .make_current(&surface)
+            .map_err(|err| format!("clipboard card make-current: {err}"))?;
+        let display = gl.config.display();
+        // SAFETY: the surface's context is current on this thread and the
+        // loader queries the live GL display that created it.
+        let glow_context = Arc::new(unsafe {
+            glow::Context::from_loader_function_cstr(move |symbol| {
+                display.get_proc_address(symbol) as *const _
+            })
+        });
+        let painter = match egui_glow::Painter::new(glow_context, "", None, true) {
+            Ok(painter) => painter,
+            Err(err) => {
+                let _ = gl.context.make_current(&gl.surface);
+                return Err(format!("clipboard card painter: {err}"));
+            }
+        };
+        let proxy = self.proxy.clone();
+        egui_ctx.set_request_repaint_callback(move |info| {
+            let _ = proxy.send_event(ShellEvent::Repaint(Instant::now() + info.delay));
+        });
+        let max_texture_side = painter.max_texture_side();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            event_loop,
+            Some(window.scale_factor() as f32),
+            event_loop.system_theme(),
+            Some(max_texture_side),
+        );
+        let _ = gl.context.make_current(&gl.surface);
+        Ok(ClipboardCardWindow {
+            window,
+            egui_ctx,
+            egui_state,
+            surface,
+            painter,
+            shown: false,
+        })
+    }
+
+    fn fit_clipboard_card(&self, event_loop: &ActiveEventLoop, content: &CardContent) {
+        let Some(card) = self.clipboard_card.as_ref() else {
+            return;
+        };
+        let height = card_height_u32(content);
+        let scale = card.window.scale_factor();
+        let current = card.window.inner_size().to_logical::<f64>(scale);
+        if (current.height - f64::from(height)).abs() <= 0.5 {
+            return;
+        }
+        let _ = card.window.request_inner_size(winit::dpi::LogicalSize::new(
+            f64::from(CARD_WIDTH),
+            f64::from(height),
+        ));
+        if let Some(area) = self.clipboard_card_area(event_loop) {
+            let (x, y) = clipboard_card_position(area.origin, area.size, area.scale, height);
+            card.window.set_outer_position(PhysicalPosition::new(x, y));
+        }
+    }
+
+    fn render_clipboard_card(&mut self, content: &CardContent) -> Option<CardEvent> {
+        let gl = self.gl.as_ref()?;
+        let theme = self.settings.theme;
+        let system_dark = self.system_dark;
+        let result = self
+            .clipboard_card
+            .as_mut()
+            .map(|card| card.render(gl, content, theme, system_dark));
+        match result {
+            Some(Ok(event)) => event,
+            Some(Err(err)) => {
+                tracing::warn!(%err, "clipboard card frame failed");
+                self.teardown_clipboard_card();
+                self.clipboard_card_marker.set(false);
+                self.clipboard_card_retry_at =
+                    Some(Instant::now() + std::time::Duration::from_secs(1));
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn handle_clipboard_card_event(&mut self, event: CardEvent) {
+        let Some(content) = self.clipboard_card_content.clone() else {
+            return;
+        };
+        let status = self
+            .model
+            .lock()
+            .map(|model| model.server.status.clone())
+            .unwrap_or_default();
+        if let Some(action) =
+            self.clipboard_card_tracker
+                .handle_event(&content, event, &status, Instant::now())
+        {
+            let _ = self.actions.send(action);
+        }
+        self.request_repaint();
+    }
+
+    fn sync_clipboard_card(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let status = self
+            .model
+            .lock()
+            .map(|model| model.server.status.clone())
+            .unwrap_or_default();
+        let content = self.clipboard_card_tracker.update(&status, now);
+        let changed = content != self.clipboard_card_content;
+        if changed {
+            self.clipboard_card_content = content.clone();
+            self.clipboard_card_retry_at = None;
+            if self.native_wayland {
+                #[cfg(target_os = "linux")]
+                if let Some(card) = self.wayland_card.as_ref() {
+                    match content.as_ref() {
+                        Some(content) => {
+                            card.show(content.clone(), self.settings.theme, self.system_dark)
+                        }
+                        None => card.hide(),
+                    }
+                }
+            } else if let Some(content) = content.as_ref() {
+                self.fit_clipboard_card(event_loop, content);
+            } else {
+                self.teardown_clipboard_card();
+            }
+        }
+        if !self.native_wayland
+            && let Some(content) = self.clipboard_card_content.clone()
+        {
+            let retry_due = clipboard_card_retry_due(self.clipboard_card_retry_at, now);
+            let due = changed || retry_due;
+            if due && self.clipboard_card.is_none() {
+                match self.create_clipboard_card(event_loop, &content) {
+                    Ok(card) => {
+                        self.clipboard_card = Some(card);
+                        self.clipboard_card_retry_at = None;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "clipboard card window failed");
+                        self.clipboard_card_marker.set(false);
+                        self.clipboard_card_retry_at =
+                            Some(now + std::time::Duration::from_secs(1));
+                    }
+                }
+            }
+            if due && self.clipboard_card.is_some() {
+                let event = self.render_clipboard_card(&content);
+                if self.clipboard_card.is_some() {
+                    self.clipboard_card_marker.set(true);
+                }
+                if let Some(event) = event {
+                    self.handle_clipboard_card_event(event);
+                }
+            }
+        }
+        let next = match (
+            self.clipboard_card_tracker.next_deadline(),
+            self.clipboard_card_retry_at,
+        ) {
+            (Some(tracker), Some(retry)) => Some(tracker.min(retry)),
+            (tracker, retry) => tracker.or(retry),
+        };
+        if let Some(deadline) = next {
+            self.schedule_repaint(deadline);
         }
     }
 
@@ -1831,6 +2241,13 @@ impl WinitApp {
             surface,
             painter,
         });
+        #[cfg(target_os = "linux")]
+        if self.native_wayland && self.wayland_card.is_none() {
+            self.wayland_card = Some(platform::WaylandCard::spawn(self.proxy.clone()));
+        }
+        if !self.native_wayland {
+            self.clipboard_card_marker.set(true);
+        }
         self.request_repaint();
         Ok(())
     }
@@ -2193,6 +2610,17 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
         match event {
             ShellEvent::Repaint(when) => self.schedule_repaint(when),
             ShellEvent::AccessKit(event) => self.handle_accesskit(event),
+            #[cfg(target_os = "linux")]
+            ShellEvent::ClipboardCardEvent(event) => self.handle_clipboard_card_event(event),
+            #[cfg(target_os = "linux")]
+            ShellEvent::ClipboardCardAvailable(available) => {
+                self.clipboard_card_marker.set(available);
+                if !available {
+                    tracing::warn!(
+                        "clipboard card surface unavailable; using desktop notifications"
+                    );
+                }
+            }
         }
     }
 
@@ -2202,6 +2630,30 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
         window_id: WindowId,
         mut event: WindowEvent,
     ) {
+        let card_window = self.clipboard_card.as_ref().map(|card| card.window.clone());
+        if card_window
+            .as_ref()
+            .is_some_and(|window| window.id() == window_id)
+        {
+            if matches!(event, WindowEvent::RedrawRequested) {
+                if let Some(content) = self.clipboard_card_content.clone()
+                    && let Some(event) = self.render_clipboard_card(&content)
+                {
+                    self.handle_clipboard_card_event(event);
+                }
+            } else {
+                if let WindowEvent::ThemeChanged(theme) = &event {
+                    self.system_dark = matches!(theme, winit::window::Theme::Dark);
+                }
+                if let Some(card) = self.clipboard_card.as_mut() {
+                    let response = card.egui_state.on_window_event(&card.window, &event);
+                    if response.repaint {
+                        self.request_repaint();
+                    }
+                }
+            }
+            return;
+        }
         if self
             .shortcut_window
             .as_ref()
@@ -2335,6 +2787,7 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.sync_shortcut_window(event_loop);
+        self.sync_clipboard_card(event_loop);
         self.sync_calibration_entry();
         #[cfg(windows)]
         if self.overlays.is_empty() {
@@ -2350,12 +2803,34 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
         let mut control_flow = ControlFlow::Wait;
         if let Some(when) = self.pending_repaint {
             if when <= now {
+                let mut redraw_requested = false;
                 if let Some(child) = self.shortcut_window.as_ref() {
                     child.window.request_redraw();
+                    redraw_requested = true;
+                }
+                if let Some(card) = self.clipboard_card.as_ref() {
+                    card.window.request_redraw();
+                    redraw_requested = true;
+                }
+                #[cfg(target_os = "linux")]
+                if self.clipboard_card_content.is_some()
+                    && let Some(card) = self.wayland_card.as_ref()
+                {
+                    card.wake();
+                    redraw_requested = true;
                 }
                 if self.overlays.is_empty() {
                     if let Some(window) = self.window.as_ref() {
-                        window.request_redraw();
+                        let model_visible =
+                            self.model.lock().map(|model| model.visible).unwrap_or(true);
+                        if main_window_should_redraw(
+                            window.is_visible(),
+                            model_visible,
+                            self.pending_show,
+                        ) {
+                            window.request_redraw();
+                            redraw_requested = true;
+                        }
                     }
                 } else {
                     for overlay in &mut self.overlays {
@@ -2365,10 +2840,13 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
                         // Painting one window renders every dirty overlay
                         // surface, so one redraw request covers the frame.
                         overlay.window.request_redraw();
+                        redraw_requested = true;
                     }
                 }
                 self.pending_repaint = None;
-                control_flow = ControlFlow::Poll;
+                if redraw_requested {
+                    control_flow = ControlFlow::Poll;
+                }
             } else {
                 control_flow = ControlFlow::WaitUntil(when);
             }
@@ -2401,6 +2879,7 @@ impl Drop for WinitApp {
         self.shortcuts.release();
         self.flush_pending_size_save();
         self.teardown_shortcut_window();
+        self.teardown_clipboard_card();
         self.teardown_overlays();
         if let Some(gl) = self.gl.as_mut() {
             gl.painter.destroy();
@@ -2651,7 +3130,8 @@ mod tests {
     use super::{
         Args, BackendSelection, LINE_SCROLL_SPEED, MonitorRect, MouseScrollDelta, PhysicalPosition,
         ScrollNormalizer, ScrollPlatform, TouchPhase, WINDOWS_DEFAULT_WHEEL_LINES,
-        effective_wheel_lines, hidden_window_should_show, monitor_for_output,
+        clipboard_card_position, clipboard_card_retry_due, effective_wheel_lines,
+        hidden_window_should_show, main_window_should_redraw, monitor_for_output,
         scroll_delta_logical_points, select_backend, shortcut_window_dimensions,
         should_render_overlay,
     };
@@ -2819,6 +3299,46 @@ mod tests {
         assert!(!hidden_window_should_show(false, Some(false)));
         assert!(!hidden_window_should_show(true, Some(true)));
         assert!(!hidden_window_should_show(true, None));
+    }
+
+    #[test]
+    fn hidden_main_window_skips_redraw_until_shown_or_changed() {
+        assert!(!main_window_should_redraw(Some(false), false, false));
+        assert!(main_window_should_redraw(Some(true), false, false));
+        assert!(main_window_should_redraw(Some(false), true, false));
+        assert!(main_window_should_redraw(Some(false), false, true));
+        assert!(main_window_should_redraw(None, false, false));
+    }
+
+    #[test]
+    fn clipboard_card_retry_waits_for_an_explicit_deadline() {
+        let now = Instant::now();
+        assert!(!clipboard_card_retry_due(None, now));
+        assert!(!clipboard_card_retry_due(
+            Some(now + Duration::from_secs(1)),
+            now
+        ));
+        assert!(clipboard_card_retry_due(Some(now), now));
+        assert!(!clipboard_card_retry_due(
+            None,
+            now + Duration::from_secs(30)
+        ));
+    }
+
+    #[test]
+    fn clipboard_card_anchors_to_the_bottom_right_of_its_area() {
+        assert_eq!(
+            clipboard_card_position((0, 0), (1920, 1040), 1.0, 184),
+            (1920 - 380 - 16, 1040 - 184 - 16)
+        );
+        assert_eq!(
+            clipboard_card_position((0, 0), (3840, 2080), 2.0, 184),
+            (3840 - 760 - 32, 2080 - 368 - 32)
+        );
+        assert_eq!(
+            clipboard_card_position((0, 0), (1920, 1040), 1.0, 320),
+            (1920 - 380 - 16, 1040 - 320 - 16)
+        );
     }
 
     #[test]

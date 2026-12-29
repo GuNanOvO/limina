@@ -544,6 +544,21 @@ impl AgentApp {
         )
     }
 
+    pub(crate) fn compact_primary_button(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+    ) -> egui::Response {
+        Self::control_button(
+            ui,
+            text,
+            ControlSize::Compact,
+            ControlTone::Primary,
+            None,
+            0.0,
+            true,
+        )
+    }
+
     pub(crate) fn standard_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
         Self::standard_button_enabled(ui, text, true)
     }

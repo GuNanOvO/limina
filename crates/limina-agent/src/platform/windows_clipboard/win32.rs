@@ -58,6 +58,8 @@ const CF_DIB_STANDARD: u32 = 8;
 const CF_UNICODETEXT_STANDARD: u32 = 13;
 const CF_HDROP_STANDARD: u32 = 15;
 const CF_DIBV5_STANDARD: u32 = 17;
+const DROPEFFECT_COPY: u32 = 1;
+const DROPEFFECT_MOVE: u32 = 2;
 const MAX_ENUM_FORMATS: usize = 512;
 const FORMAT_NAME_LEN: usize = 128;
 const TIMER_ID: usize = 1;
@@ -180,6 +182,15 @@ fn format_present(format: u32) -> bool {
     format != 0 && unsafe { IsClipboardFormatAvailable(format) } != 0
 }
 
+fn drop_effect_is_cut(value: Option<u32>) -> bool {
+    value.is_some_and(|effect| (effect & DROPEFFECT_COPY) == 0 && (effect & DROPEFFECT_MOVE) != 0)
+}
+
+fn cut_drop_effect(formats: &Formats) -> bool {
+    format_present(formats.preferred_drop_effect)
+        && drop_effect_is_cut(read_property_dword(formats.preferred_drop_effect))
+}
+
 fn sensitive_formats_present(formats: &Formats) -> bool {
     if format_present(formats.exclude_monitor) || format_present(formats.viewer_ignore) {
         return true;
@@ -270,13 +281,16 @@ fn read_format_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
     if bytes.is_empty() { None } else { Some(bytes) }
 }
 
-fn decode_text_format(max_bytes: usize) -> Option<Vec<u8>> {
-    let bytes = read_format_bytes(CF_UNICODETEXT_STANDARD, max_bytes)?;
-    let text = decode_utf16_text(&bytes).ok()?;
+fn read_text_bytes(max_bytes: usize) -> Option<Zeroizing<Vec<u8>>> {
+    read_format_bytes(CF_UNICODETEXT_STANDARD, max_bytes).map(Zeroizing::new)
+}
+
+fn decode_text_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut text = Zeroizing::new(decode_utf16_text(bytes).ok()?);
     if text.is_empty() || text.len() > CLIPBOARD_TEXT_MAX_BYTES {
         return None;
     }
-    Some(text.into_bytes())
+    Some(std::mem::take(&mut *text).into_bytes())
 }
 
 fn le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -395,37 +409,108 @@ fn write_motw_path(path: &std::path::Path) {
     }
 }
 
-fn read_open_clipboard(formats: &Formats) -> BackendInput {
+enum ClipboardSnapshot {
+    Sensitive,
+    Image {
+        png: Option<Zeroizing<Vec<u8>>>,
+        dibs: Vec<Zeroizing<Vec<u8>>>,
+    },
+    RichText {
+        html: Option<Zeroizing<Vec<u8>>>,
+        plain: Option<Zeroizing<Vec<u8>>>,
+    },
+    Text(Option<Zeroizing<Vec<u8>>>),
+    Files(Option<Zeroizing<Vec<u8>>>),
+    Ignored,
+}
+
+fn snapshot_open_clipboard(formats: &Formats) -> ClipboardSnapshot {
     if sensitive_formats_present(formats) {
-        return BackendInput::Sensitive;
+        return ClipboardSnapshot::Sensitive;
     }
     let names = enumerate_formats();
     if clipboard_formats_are_sensitive(&names) {
-        return BackendInput::Sensitive;
+        return ClipboardSnapshot::Sensitive;
     }
     let class = classify_formats(&names, None);
+    if class == ClipboardClassification::Sensitive {
+        return ClipboardSnapshot::Sensitive;
+    }
+    if cut_drop_effect(formats) {
+        return ClipboardSnapshot::Ignored;
+    }
     match class {
-        ClipboardClassification::Sensitive => BackendInput::Sensitive,
+        ClipboardClassification::Sensitive => ClipboardSnapshot::Sensitive,
         ClipboardClassification::Image => {
-            let image = if format_present(formats.png) {
-                read_format_bytes(formats.png, CLIPBOARD_CONTENT_MAX_BYTES)
-                    .map(|bytes| ("image/png".to_owned(), bytes))
+            let png = if format_present(formats.png) {
+                read_format_bytes(formats.png, CLIPBOARD_CONTENT_MAX_BYTES).map(Zeroizing::new)
             } else {
                 None
             };
-            let image = image.or_else(|| {
+            let mut dibs = Vec::new();
+            if png.is_none() {
                 for format in [CF_DIBV5_STANDARD, CF_DIB_STANDARD] {
                     if format_present(format)
                         && let Some(bytes) =
                             read_format_bytes(format, CLIPBOARD_IMAGE_DECODE_MAX_BYTES)
-                        && let Ok(png) = dib_to_png(&bytes)
-                        && png.len() <= CLIPBOARD_CONTENT_MAX_BYTES
                     {
-                        return Some(("image/png".to_owned(), png));
+                        dibs.push(Zeroizing::new(bytes));
                     }
                 }
+            }
+            ClipboardSnapshot::Image { png, dibs }
+        }
+        ClipboardClassification::RichText => {
+            let html = if format_present(formats.html) {
+                read_format_bytes(
+                    formats.html,
+                    CLIPBOARD_TEXT_MAX_BYTES.saturating_add(64 * 1024),
+                )
+                .map(Zeroizing::new)
+            } else {
                 None
-            });
+            };
+            let plain = read_text_bytes(CLIPBOARD_TEXT_MAX_BYTES.saturating_mul(2));
+            ClipboardSnapshot::RichText { html, plain }
+        }
+        ClipboardClassification::Text => {
+            ClipboardSnapshot::Text(read_text_bytes(CLIPBOARD_TEXT_MAX_BYTES.saturating_mul(2)))
+        }
+        ClipboardClassification::FilesCandidate | ClipboardClassification::Ignored => {
+            let hdrop = if format_present(CF_HDROP_STANDARD) {
+                read_format_bytes(CF_HDROP_STANDARD, 8 * 1024 * 1024).map(Zeroizing::new)
+            } else {
+                None
+            };
+            ClipboardSnapshot::Files(hdrop)
+        }
+    }
+}
+
+fn take_zeroizing(mut buffer: Zeroizing<Vec<u8>>) -> Vec<u8> {
+    std::mem::take(&mut *buffer)
+}
+
+fn resolve_snapshot(snapshot: ClipboardSnapshot) -> BackendInput {
+    match snapshot {
+        ClipboardSnapshot::Sensitive => BackendInput::Sensitive,
+        ClipboardSnapshot::Image { png, dibs } => {
+            let image = match png {
+                Some(png) => Some(("image/png".to_owned(), take_zeroizing(png))),
+                None => {
+                    let mut resolved = None;
+                    for bytes in dibs {
+                        if let Ok(png) = dib_to_png(&bytes) {
+                            let png = Zeroizing::new(png);
+                            if png.len() <= CLIPBOARD_CONTENT_MAX_BYTES {
+                                resolved = Some(("image/png".to_owned(), take_zeroizing(png)));
+                                break;
+                            }
+                        }
+                    }
+                    resolved
+                }
+            };
             match image {
                 Some(image) => BackendInput::Local(LocalCapture {
                     html: None,
@@ -435,19 +520,11 @@ fn read_open_clipboard(formats: &Formats) -> BackendInput {
                 None => BackendInput::Ignored,
             }
         }
-        ClipboardClassification::RichText => {
-            let html = if format_present(formats.html) {
-                read_format_bytes(
-                    formats.html,
-                    CLIPBOARD_TEXT_MAX_BYTES.saturating_add(64 * 1024),
-                )
-            } else {
-                None
-            };
-            let plain = decode_text_format(CLIPBOARD_TEXT_MAX_BYTES.saturating_mul(2));
+        ClipboardSnapshot::RichText { html, plain } => {
+            let plain = plain.and_then(|bytes| decode_text_bytes(&bytes));
             match (html, plain) {
                 (Some(html), Some(plain)) => BackendInput::Local(LocalCapture {
-                    html: Some(html),
+                    html: Some(take_zeroizing(html)),
                     plain: Some(plain),
                     image: None,
                 }),
@@ -459,19 +536,16 @@ fn read_open_clipboard(formats: &Formats) -> BackendInput {
                 _ => BackendInput::Ignored,
             }
         }
-        ClipboardClassification::Text => {
-            match decode_text_format(CLIPBOARD_TEXT_MAX_BYTES.saturating_mul(2)) {
-                Some(plain) => BackendInput::Local(LocalCapture {
-                    html: None,
-                    plain: Some(plain),
-                    image: None,
-                }),
-                None => BackendInput::Ignored,
-            }
-        }
-        ClipboardClassification::FilesCandidate | ClipboardClassification::Ignored => {
-            if format_present(CF_HDROP_STANDARD)
-                && let Some(bytes) = read_format_bytes(CF_HDROP_STANDARD, 8 * 1024 * 1024)
+        ClipboardSnapshot::Text(bytes) => match bytes.and_then(|bytes| decode_text_bytes(&bytes)) {
+            Some(plain) => BackendInput::Local(LocalCapture {
+                html: None,
+                plain: Some(plain),
+                image: None,
+            }),
+            None => BackendInput::Ignored,
+        },
+        ClipboardSnapshot::Files(bytes) => {
+            if let Some(bytes) = bytes
                 && let Some(paths) = decode_hdrop(&bytes)
             {
                 let roots: Vec<PathBuf> = cache::default_cache_root().into_iter().collect();
@@ -484,12 +558,26 @@ fn read_open_clipboard(formats: &Formats) -> BackendInput {
             }
             BackendInput::Ignored
         }
+        ClipboardSnapshot::Ignored => BackendInput::Ignored,
     }
 }
 
 fn to_crlf(text: &str) -> String {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    normalized.replace('\n', "\r\n")
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\r\n");
+            }
+            '\n' => out.push_str("\r\n"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 struct Win32State {
@@ -583,9 +671,10 @@ impl Win32State {
             self.debounce_deadline = Some(Instant::now() + OPEN_RETRY_DELAY);
             return;
         }
-        let outcome = read_open_clipboard(&self.formats);
+        let snapshot = snapshot_open_clipboard(&self.formats);
         // SAFETY: Win32 clipboard/window API called with valid handles and bounded buffers.
         let _ = unsafe { CloseClipboard() };
+        let outcome = resolve_snapshot(snapshot);
         let _ = self.input_tx.blocking_send(outcome);
     }
 
@@ -597,25 +686,33 @@ impl Win32State {
         let mut large_image = false;
         if let Some(plain) = payload.plain
             && let Ok(text) = std::str::from_utf8(&plain)
-            && let Ok(encoded) = encode_utf16_text(&to_crlf(text))
         {
-            buffers.push((CF_UNICODETEXT_STANDARD, Zeroizing::new(encoded)));
+            let normalized = Zeroizing::new(to_crlf(text));
+            if let Ok(encoded) = encode_utf16_text(&normalized) {
+                let encoded = Zeroizing::new(encoded);
+                buffers.push((CF_UNICODETEXT_STANDARD, encoded));
+            }
         }
         if let Some(html) = payload.html
             && let Ok(fragment) = std::str::from_utf8(&html)
         {
-            let encoded = encode_cf_html(fragment, None);
+            let encoded = Zeroizing::new(encode_cf_html(fragment, None));
             if !encoded.is_empty() {
-                buffers.push((self.formats.html, Zeroizing::new(encoded)));
+                buffers.push((self.formats.html, encoded));
             }
         }
         if let Some(png) = payload.png
             && let Ok(decoded) = decode_png_rgba(&png)
-            && let Ok(dib) = encode_dib_from_rgba(decoded.width, decoded.height, &decoded.rgba)
         {
-            large_image = png.len() > LARGE_IMAGE_BYTES;
-            buffers.push((self.formats.png, png));
-            buffers.push((CF_DIB_STANDARD, Zeroizing::new(dib)));
+            let width = decoded.width;
+            let height = decoded.height;
+            let rgba = Zeroizing::new(decoded.rgba);
+            if let Ok(dib) = encode_dib_from_rgba(width, height, &rgba) {
+                let dib = Zeroizing::new(dib);
+                large_image = png.len() > LARGE_IMAGE_BYTES;
+                buffers.push((self.formats.png, png));
+                buffers.push((CF_DIB_STANDARD, dib));
+            }
         }
         let mut motw_paths = Vec::new();
         if !payload.files.is_empty()
@@ -623,7 +720,8 @@ impl Win32State {
         {
             large_image = true;
             motw_paths = payload.files;
-            buffers.push((CF_HDROP_STANDARD, Zeroizing::new(hdrop)));
+            let hdrop = Zeroizing::new(hdrop);
+            buffers.push((CF_HDROP_STANDARD, hdrop));
             buffers.push((
                 self.formats.preferred_drop_effect,
                 Zeroizing::new(1u32.to_le_bytes().to_vec()),
@@ -825,5 +923,16 @@ mod tests {
         assert_eq!(format_name(CF_DIB_STANDARD).as_deref(), Some("CF_DIB"));
         assert_eq!(format_name(CF_DIBV5_STANDARD).as_deref(), Some("CF_DIBV5"));
         assert_eq!(format_name(CF_HDROP_STANDARD).as_deref(), Some("CF_HDROP"));
+    }
+
+    #[test]
+    fn drop_effect_cut_requires_move_without_copy() {
+        assert!(!drop_effect_is_cut(None));
+        assert!(!drop_effect_is_cut(Some(0)));
+        assert!(!drop_effect_is_cut(Some(DROPEFFECT_COPY)));
+        assert!(drop_effect_is_cut(Some(DROPEFFECT_MOVE)));
+        assert!(!drop_effect_is_cut(Some(DROPEFFECT_COPY | DROPEFFECT_MOVE)));
+        assert!(drop_effect_is_cut(Some(DROPEFFECT_MOVE | 4)));
+        assert!(!drop_effect_is_cut(Some(DROPEFFECT_COPY | 4)));
     }
 }

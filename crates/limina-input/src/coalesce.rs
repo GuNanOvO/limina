@@ -18,6 +18,12 @@ pub const RATE_MAX_PPS: f64 = 1000.0;
 const RTTVAR_WEIGHT: f64 = 0.05;
 const LOSS_WEIGHT: f64 = 50.0;
 const BUCKET_CAPACITY: f64 = 1.0;
+/// Windows at or below this are paced at (or near) 1000 Hz, where the Tokio
+/// 1 ms timer wheel quantizes deadlines unless early phase tolerance is
+/// allowed and the phase grid is preserved across frames.
+const TIGHT_WINDOW_MS: f64 = 1.05;
+/// Maximum early/late tolerance for tight-window phase-locked stepping.
+const PHASE_TOLERANCE_MS: f64 = 0.15;
 
 /// Compute the link-adaptive coalescing window in milliseconds.
 pub fn adaptive_window_ms(rttvar_ms: f64, loss_rate: f64) -> f64 {
@@ -215,14 +221,27 @@ impl PointerCoalescer {
             return None;
         }
         let now_ms = self.now_ms(now);
-        if self.deadline_ms.is_some_and(|deadline| now_ms < deadline) {
+        let tolerance_ms = if self.window_ms <= TIGHT_WINDOW_MS {
+            PHASE_TOLERANCE_MS
+        } else {
+            0.0
+        };
+        if self
+            .deadline_ms
+            .is_some_and(|deadline| now_ms + tolerance_ms < deadline)
+        {
             return None;
         }
         self.refill(now_ms);
+        // A 1000 Hz stream arrives within a fraction of a millisecond of the
+        // phase grid. Allowing 0.15 ms of slack on both the phase window and
+        // token budget keeps a 1 ms timer-wheel wake from halving the rate,
+        // while stepping `last_sent_ms` by whole windows stops phase drift.
         let in_phase_window = self
             .last_sent_ms
-            .is_some_and(|last| now_ms < last + self.window_ms);
-        if self.tokens < 1.0 || in_phase_window {
+            .is_some_and(|last| now_ms + tolerance_ms < last + self.window_ms);
+        let token_tolerance = tolerance_ms * self.rate_pps / 1000.0;
+        if self.tokens + token_tolerance < 1.0 || in_phase_window {
             let wait_ms = ((1.0 - self.tokens) / self.rate_pps * 1000.0).max(0.05);
             let phase_deadline = self
                 .last_sent_ms
@@ -231,7 +250,18 @@ impl PointerCoalescer {
             return None;
         }
         self.tokens -= 1.0;
-        self.last_sent_ms = Some(now_ms);
+        self.last_sent_ms = Some(if tolerance_ms > 0.0 {
+            self.last_sent_ms.map_or(now_ms, |last| {
+                let phase = last + self.window_ms;
+                if now_ms <= phase + tolerance_ms {
+                    phase
+                } else {
+                    now_ms
+                }
+            })
+        } else {
+            now_ms
+        });
         self.take_events()
     }
 
@@ -284,6 +314,7 @@ mod tests {
         jitter_ms: f64,
         events: usize,
         stats: Option<(f64, f64)>,
+        timer_wheel_ms: Option<f64>,
     ) -> (usize, i64, Vec<f64>) {
         let origin = Instant::now();
         let mut coalescer = PointerCoalescer::at(origin);
@@ -317,7 +348,15 @@ mod tests {
             let t_ms = (index as f64 * interval_ms + jitter).max(0.0);
             let at = origin + Duration::from_secs_f64(t_ms / 1000.0);
             while let Some(deadline) = coalescer.deadline() {
-                let wake = deadline + Duration::from_nanos(1);
+                let wake = match timer_wheel_ms {
+                    Some(wheel) => {
+                        let deadline_ms =
+                            deadline.saturating_duration_since(origin).as_secs_f64() * 1000.0;
+                        let quantized_ms = (deadline_ms / wheel).ceil() * wheel;
+                        origin + Duration::from_secs_f64(quantized_ms.max(deadline_ms) / 1000.0)
+                    }
+                    None => deadline + Duration::from_nanos(1),
+                };
                 if wake > at || wake >= window_end {
                     break;
                 }
@@ -346,7 +385,7 @@ mod tests {
 
     #[test]
     fn thousand_hertz_jittered_stream_stays_phase_locked_on_clean_link() {
-        let (frames, total, _times) = simulate(1.0, 0.1, 1000, Some((0.0, 0.0)));
+        let (frames, total, _times) = simulate(1.0, 0.1, 1000, Some((0.0, 0.0)), None);
         assert_eq!(total, 1000, "coalescing must preserve total motion");
         assert!(
             (900..=1000).contains(&frames),
@@ -356,7 +395,7 @@ mod tests {
 
     #[test]
     fn eight_kilohertz_stream_bursts_never_double_on_clean_link() {
-        let (frames, total, times) = simulate(0.125, 0.0, 8000, Some((0.0, 0.0)));
+        let (frames, total, times) = simulate(0.125, 0.0, 8000, Some((0.0, 0.0)), None);
         assert_eq!(total, 8000, "coalescing must preserve total motion");
         assert!(
             (950..=1000).contains(&frames),
@@ -373,7 +412,7 @@ mod tests {
 
     #[test]
     fn link_jitter_and_loss_smoothly_reduce_packet_rate() {
-        let (frames, total, _times) = simulate(0.125, 0.0, 8000, Some((40.0, 0.03)));
+        let (frames, total, _times) = simulate(0.125, 0.0, 8000, Some((40.0, 0.03)), None);
         assert_eq!(total, 8000, "coalescing must preserve total motion");
         assert!(
             (125..=250).contains(&frames),
@@ -407,5 +446,44 @@ mod tests {
             .expect("key boundary must flush motion");
         assert_eq!(flushed[0].value, 5);
         assert!(!coalescer.has_pending());
+    }
+
+    #[test]
+    fn thousand_hertz_stream_stays_near_native_rate_through_one_millisecond_timer_wheel() {
+        let (frames, total, times) = simulate(1.0, 0.1, 1000, Some((0.0, 0.0)), Some(1.0));
+        assert_eq!(total, 1000, "coalescing must preserve total motion");
+        assert!(
+            (900..=1000).contains(&frames),
+            "1 ms timer-wheel quantization must not halve a 1000 Hz stream, got {frames} frames"
+        );
+        for pair in times.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                gap >= 0.85,
+                "timer-wheel pacing emitted a burst after {gap} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn tight_window_tolerates_fifteenth_millisecond_phase_jitter() {
+        let origin = Instant::now();
+        let mut coalescer = PointerCoalescer::at(origin);
+        coalescer.set_link_stats(0.0, 0.0);
+        coalescer.push(&motion(1), origin);
+        assert!(coalescer.due(origin).is_some());
+        let early = origin + Duration::from_micros(860);
+        coalescer.push(&motion(2), early);
+        let emitted = coalescer
+            .due(early)
+            .expect("0.14 ms before the phase grid must still send at 1000 Hz");
+        assert_eq!(delta_x(&emitted), 2);
+        coalescer.push(&motion(3), early);
+        let deadline = coalescer.deadline().expect("next phase deadline");
+        let offset = deadline.saturating_duration_since(origin);
+        assert!(
+            offset >= Duration::from_micros(1_999) && offset <= Duration::from_micros(2_001),
+            "phase stepping must keep the next 1 ms grid, got {offset:?}"
+        );
     }
 }

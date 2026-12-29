@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use limina_proto::{PeerId, Side};
+use limina_proto::{ClipboardMode, PeerId, Side};
 
 const HELP_GROUP_ORDER: [&str; 4] = [
     "STATUS & DIAGNOSTICS",
@@ -330,7 +330,7 @@ pub(crate) enum CommandLine {
         #[command(subcommand)]
         action: SuppressShortcutCommand,
     },
-    /// Accept or decline a pending large clipboard file offer.
+    /// Inspect or configure clipboard sharing, pending offers, and limits.
     #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
     Clipboard {
         #[command(subcommand)]
@@ -394,6 +394,47 @@ pub(crate) enum ClipboardCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Show clipboard sharing mode, file limits, and active offer state.
+    Status {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update clipboard sharing settings; omitted fields are unchanged.
+    Set {
+        /// Clipboard mode: `all`, `text-and-image`, or `off`.
+        #[arg(long, value_enum)]
+        mode: Option<ClipboardModeArg>,
+        /// Automatically pull file offers up to this size in MiB (0–512).
+        #[arg(long, value_name = "MIB")]
+        auto_file_mib: Option<u32>,
+        /// Maximum single transfer size in MiB (16–16384).
+        #[arg(long, value_name = "MIB")]
+        max_file_mib: Option<u32>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ClipboardModeArg {
+    /// Share all clipboard content.
+    All,
+    /// Share text and images only.
+    TextAndImage,
+    /// Disable clipboard sharing.
+    Off,
+}
+
+impl ClipboardModeArg {
+    pub(crate) fn proto(self) -> ClipboardMode {
+        match self {
+            Self::All => ClipboardMode::All,
+            Self::TextAndImage => ClipboardMode::TextAndImage,
+            Self::Off => ClipboardMode::Off,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -893,9 +934,10 @@ impl CommandLine {
             | Self::Shutdown { json, .. }
             | Self::Discover { json, .. } => *json,
             Self::Clipboard { action } => match action {
-                ClipboardCommand::Accept { json, .. } | ClipboardCommand::Decline { json, .. } => {
-                    *json
-                }
+                ClipboardCommand::Accept { json, .. }
+                | ClipboardCommand::Decline { json, .. }
+                | ClipboardCommand::Status { json }
+                | ClipboardCommand::Set { json, .. } => *json,
             },
             Self::Topology { action } => match action {
                 TopologyCommand::Show { json }
@@ -1225,6 +1267,59 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }
+    }
+
+    #[test]
+    fn parses_clipboard_commands_and_leaves_range_checks_to_daemon() {
+        assert!(matches!(
+            parse_cli(&["limina", "clipboard", "status", "--json"]),
+            CommandLine::Clipboard {
+                action: ClipboardCommand::Status { json: true }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&[
+                "limina",
+                "clipboard",
+                "set",
+                "--mode",
+                "text-and-image",
+                "--auto-file-mib",
+                "512",
+                "--max-file-mib",
+                "1024",
+                "--json"
+            ]),
+            CommandLine::Clipboard {
+                action: ClipboardCommand::Set {
+                    mode: Some(ClipboardModeArg::TextAndImage),
+                    auto_file_mib: Some(512),
+                    max_file_mib: Some(1024),
+                    json: true,
+                }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "clipboard", "set", "--mode", "off"]),
+            CommandLine::Clipboard {
+                action: ClipboardCommand::Set {
+                    mode: Some(ClipboardModeArg::Off),
+                    auto_file_mib: None,
+                    max_file_mib: None,
+                    json: false,
+                }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "clipboard", "set", "--auto-file-mib", "513"]),
+            CommandLine::Clipboard {
+                action: ClipboardCommand::Set {
+                    auto_file_mib: Some(513),
+                    ..
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["limina", "clipboard", "set", "--mode", "bogus"]).is_err());
     }
 
     #[test]
@@ -1574,6 +1669,10 @@ mod tests {
             &["limina", "block", "remove", "Super+L", "--json"],
             &["limina", "suppress", "on", "--json"],
             &["limina", "suppress", "off", "--json"],
+            &["limina", "clipboard", "status", "--json"],
+            &["limina", "clipboard", "set", "--mode", "all", "--json"],
+            &["limina", "clipboard", "accept", "--json"],
+            &["limina", "clipboard", "decline", "--json"],
             &["limina", "shutdown", "--yes", "--json"],
         ];
         for args in cases {

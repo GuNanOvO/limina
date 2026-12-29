@@ -2264,6 +2264,75 @@ pub fn tray_status_text(model: &Model) -> String {
     }
 }
 
+pub fn clipboard_rate_label(bytes_per_second: u64) -> String {
+    format!("{}/s", clipboard_size_label(bytes_per_second))
+}
+
+pub fn clipboard_transfer_label(transfer: &limina_ipc::ClipboardTransferView) -> String {
+    let percent = transfer.percent.to_string();
+    match transfer.bytes_per_second.filter(|rate| *rate > 0) {
+        Some(rate) => {
+            let rate = clipboard_rate_label(rate);
+            i18n::format(
+                Key::TrayClipboardTransferRate,
+                &[("percent", &percent), ("rate", &rate)],
+            )
+        }
+        None => i18n::format(Key::TrayClipboardTransfer, &[("percent", &percent)]),
+    }
+}
+
+pub fn clipboard_size_label(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn tray_attention(model: &Model) -> bool {
+    let status = &model.server.status;
+    status.clipboard_pending_offer.is_some()
+        || status
+            .clipboard_transfer
+            .as_ref()
+            .is_some_and(|transfer| transfer.error.is_none() && !transfer.completed)
+}
+
+pub fn tray_tooltip_text(model: &Model) -> String {
+    let base = tray_status_text(model);
+    let status = &model.server.status;
+    if let Some(offer) = status.clipboard_pending_offer.as_ref() {
+        let size = clipboard_size_label(offer.total_bytes);
+        return format!(
+            "{base}\n{}",
+            i18n::format(
+                Key::TrayClipboardOffer,
+                &[
+                    ("peer", &offer.peer_name),
+                    ("size", &size),
+                    ("entries", &offer.entries.to_string()),
+                ],
+            )
+        );
+    }
+    if let Some(transfer) = status
+        .clipboard_transfer
+        .as_ref()
+        .filter(|transfer| transfer.error.is_none() && !transfer.completed)
+    {
+        return format!("{base}\n{}", clipboard_transfer_label(transfer));
+    }
+    base
+}
+
 pub fn device_name_error(raw: &str) -> Option<String> {
     let name = raw.trim();
     if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
