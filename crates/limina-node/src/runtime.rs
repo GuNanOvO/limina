@@ -11787,6 +11787,17 @@ mod runtime_event_tests {
         runtime.focus_state.focus = target;
         dispatch::on_control_event(runtime, Event::HelperConnected).await;
         assert!(
+            matches!(
+                critical.try_recv(),
+                Ok(HelperCommand::SetInjectionPolicy(false))
+            ),
+            "HelperConnected must apply injection policy before capture"
+        );
+        assert!(
+            matches!(critical.try_recv(), Ok(HelperCommand::SetIdleInhibit(_))),
+            "HelperConnected must apply idle inhibition state"
+        );
+        assert!(
             matches!(critical.try_recv(), Ok(HelperCommand::GrabLocal)),
             "HelperConnected must re-apply desired capture"
         );
