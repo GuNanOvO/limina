@@ -383,6 +383,36 @@ fn merge_changed<T: PartialEq + Clone>(target: &mut T, before: &T, after: &T) {
     }
 }
 
+fn merge_btree_map_changes<K, V>(
+    target: &mut std::collections::BTreeMap<K, V>,
+    before: &std::collections::BTreeMap<K, V>,
+    after: &std::collections::BTreeMap<K, V>,
+) where
+    K: Ord + Clone,
+    V: PartialEq + Clone,
+{
+    let keys: std::collections::BTreeSet<&K> = before.keys().chain(after.keys()).collect();
+    for key in keys {
+        let before_value = before.get(key);
+        let after_value = after.get(key);
+        if before_value == after_value {
+            continue;
+        }
+        let target_value = target.get(key);
+        if target_value != before_value {
+            continue;
+        }
+        match after_value {
+            Some(value) => {
+                target.insert(key.clone(), value.clone());
+            }
+            None => {
+                target.remove(key);
+            }
+        }
+    }
+}
+
 fn merge_receiver_changes(
     real: &mut ReceiverSettings,
     before: &ReceiverSettings,
@@ -392,6 +422,11 @@ fn merge_receiver_changes(
         &mut real.blocked_shortcuts,
         &before.blocked_shortcuts,
         &after.blocked_shortcuts,
+    );
+    merge_changed(
+        &mut real.action_hotkeys,
+        &before.action_hotkeys,
+        &after.action_hotkeys,
     );
     merge_changed(
         &mut real.emergency_shortcut,
@@ -504,6 +539,11 @@ fn merge_receiver_changes(
         &after.remote_unlock,
     );
     merge_changed(
+        &mut real.clipboard_mode,
+        &before.clipboard_mode,
+        &after.clipboard_mode,
+    );
+    merge_changed(
         &mut real.conflict_mode,
         &before.conflict_mode,
         &after.conflict_mode,
@@ -558,6 +598,11 @@ pub(crate) fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) 
         &mut real.draft.device_name_draft,
         &before.draft.device_name_draft,
         &after.draft.device_name_draft,
+    );
+    merge_btree_map_changes(
+        &mut real.draft.peer_pinned_address_drafts,
+        &before.draft.peer_pinned_address_drafts,
+        &after.draft.peer_pinned_address_drafts,
     );
     let network_name_unchanged = real.draft.network_name_draft == before.draft.network_name_draft
         && real.draft.network_name_target == before.draft.network_name_target;
@@ -2471,5 +2516,462 @@ mod tests {
             }
         }
         assert_eq!(declined, Some((offer_id, false)));
+    }
+    fn ui_collect_text_centers(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((
+                icons::strip_label(text.galley.text()).to_owned(),
+                text.pos + text.galley.size() / 2.0,
+            )),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    ui_collect_text_centers(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ui_frame(
+        ctx: &egui::Context,
+        app: &mut AgentApp,
+        settings: &mut Settings,
+        screen: egui::Rect,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) -> egui::FullOutput {
+        *time += 0.05;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.update_with_focus(ctx, settings, 0, true, false),
+        )
+    }
+
+    fn ui_click_at(
+        ctx: &egui::Context,
+        app: &mut AgentApp,
+        settings: &mut Settings,
+        screen: egui::Rect,
+        pos: egui::Pos2,
+        time: &mut f64,
+    ) {
+        let modifiers = egui::Modifiers::default();
+        let _ = ui_frame(
+            ctx,
+            app,
+            settings,
+            screen,
+            vec![egui::Event::PointerMoved(pos)],
+            time,
+        );
+        let _ = ui_frame(
+            ctx,
+            app,
+            settings,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            time,
+        );
+        let _ = ui_frame(
+            ctx,
+            app,
+            settings,
+            screen,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            time,
+        );
+    }
+
+    fn ui_centers(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            ui_collect_text_centers(&clipped.shape, &mut centers);
+        }
+        centers
+    }
+
+    #[test]
+    fn actions_page_edit_persists_across_frame_merge() {
+        let model = Arc::new(Mutex::new(Model {
+            visible: true,
+            view: View::Settings,
+            shortcuts_window_open: true,
+            shortcut_window_available: false,
+            shortcuts_tab: crate::model::ShortcutSettingsTab::Actions,
+            shortcut_snapshot: Some(ReceiverSettings::default()),
+            ..Default::default()
+        }));
+        let (actions, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = AgentApp::new(
+            Arc::clone(&model),
+            actions,
+            std::path::PathBuf::from("limina-test.log"),
+            true,
+            false,
+        );
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut settings = Settings::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 900.0));
+        let mut time = 1.0;
+        let _ = ui_frame(&ctx, &mut app, &mut settings, screen, Vec::new(), &mut time);
+        let output = ui_frame(&ctx, &mut app, &mut settings, screen, Vec::new(), &mut time);
+        let labels = [
+            crate::i18n::text(crate::i18n::Lang::En, Key::SettingsShortcutsAddAction).to_owned(),
+            crate::i18n::text(crate::i18n::Lang::Zh, Key::SettingsShortcutsAddAction).to_owned(),
+        ];
+        let add_pos = ui_centers(&output)
+            .into_iter()
+            .find(|(text, _)| labels.iter().any(|label| text.trim() == label))
+            .map(|(_, pos)| pos)
+            .expect("add action button");
+        ui_click_at(&ctx, &mut app, &mut settings, screen, add_pos, &mut time);
+        assert_eq!(
+            model
+                .lock()
+                .expect("model")
+                .draft
+                .receiver
+                .action_hotkeys
+                .len(),
+            1,
+            "adding an action hotkey must survive the frame merge"
+        );
+        for _ in 0..2 {
+            let _ = ui_frame(&ctx, &mut app, &mut settings, screen, Vec::new(), &mut time);
+        }
+        assert_eq!(
+            model
+                .lock()
+                .expect("model")
+                .draft
+                .receiver
+                .action_hotkeys
+                .len(),
+            1,
+            "action hotkey edit must not be reset by a later frame clone"
+        );
+    }
+
+    fn pinned_layout_model(initial_pin: Option<&str>) -> Arc<Mutex<Model>> {
+        let local = limina_proto::PeerId([1; 16]);
+        let remote = limina_proto::PeerId([2; 16]);
+        let mut topology = limina_layout::Topology::empty(local, "Studio");
+        topology.upsert_node(remote, "Desk").expect("remote node");
+        let mut announce = topology
+            .set_edge(local, local, limina_proto::Side::Right, remote)
+            .expect("edge");
+        announce.revision = 2;
+        let status = limina_ipc::Status {
+            local_peer_id: "01".repeat(16),
+            local_name: Some("Studio".to_owned()),
+            presence: "active".to_owned(),
+            connected: true,
+            active_network: Some("net-1".to_owned()),
+            networks: vec![limina_ipc::NetworkView {
+                id: "net-1".to_owned(),
+                name: "Home".to_owned(),
+                active: true,
+                closed: false,
+                membership_epoch: 1,
+                members: Vec::new(),
+                topology: Some(announce.clone()),
+            }],
+            topology: Some(announce),
+            peers: vec![limina_ipc::PeerView {
+                peer_id: "02".repeat(16),
+                name: "Desk".to_owned(),
+                address: None,
+                pinned_address: initial_pin.map(str::to_owned),
+                connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
+            }],
+            ..limina_ipc::Status::default()
+        };
+        Arc::new(Mutex::new(Model {
+            visible: true,
+            view: View::Layout,
+            server: crate::model::ServerState { status },
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn pinned_address_draft_persists_and_set_submits_current_value() {
+        let model = pinned_layout_model(None);
+        let peer_id = "02".repeat(16);
+        let (actions, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = AgentApp::new(
+            Arc::clone(&model),
+            actions,
+            std::path::PathBuf::from("limina-test.log"),
+            true,
+            false,
+        );
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut settings = Settings::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1800.0));
+        let mut time = 1.0;
+        let _ = ui_frame(&ctx, &mut app, &mut settings, screen, Vec::new(), &mut time);
+        let output = ui_frame(&ctx, &mut app, &mut settings, screen, Vec::new(), &mut time);
+        let details_labels = [
+            crate::i18n::text(crate::i18n::Lang::En, Key::LayoutConnectionDetails).to_owned(),
+            crate::i18n::text(crate::i18n::Lang::Zh, Key::LayoutConnectionDetails).to_owned(),
+        ];
+        let details_pos = ui_centers(&output)
+            .into_iter()
+            .find(|(text, _)| details_labels.iter().any(|label| text.trim() == label))
+            .map(|(_, pos)| pos)
+            .expect("connection details header");
+        ui_click_at(
+            &ctx,
+            &mut app,
+            &mut settings,
+            screen,
+            details_pos,
+            &mut time,
+        );
+        let mut input_rect = None;
+        for _ in 0..4 {
+            let _ = ui_frame(&ctx, &mut app, &mut settings, screen, Vec::new(), &mut time);
+            if let Some(response) =
+                ctx.read_response(egui::Id::new(("peer-pinned-address", peer_id.as_str())))
+            {
+                input_rect = Some(response.rect);
+                break;
+            }
+        }
+        let input_rect = input_rect.expect("pinned address input");
+        ui_click_at(
+            &ctx,
+            &mut app,
+            &mut settings,
+            screen,
+            input_rect.center(),
+            &mut time,
+        );
+        let value = "203.0.113.20:29381";
+        let _ = ui_frame(
+            &ctx,
+            &mut app,
+            &mut settings,
+            screen,
+            vec![egui::Event::Text(value.to_owned())],
+            &mut time,
+        );
+        assert_eq!(
+            model
+                .lock()
+                .expect("model")
+                .draft
+                .peer_pinned_address_drafts
+                .get(&peer_id)
+                .map(String::as_str),
+            Some(value),
+            "typed pinned address must persist across the frame merge"
+        );
+        let output = ui_frame(&ctx, &mut app, &mut settings, screen, Vec::new(), &mut time);
+        assert_eq!(
+            model
+                .lock()
+                .expect("model")
+                .draft
+                .peer_pinned_address_drafts
+                .get(&peer_id)
+                .map(String::as_str),
+            Some(value),
+            "pinned address draft must not reset on the next frame"
+        );
+        let set_labels = [
+            crate::i18n::text(crate::i18n::Lang::En, Key::LayoutPinnedAddressSet).to_owned(),
+            crate::i18n::text(crate::i18n::Lang::Zh, Key::LayoutPinnedAddressSet).to_owned(),
+        ];
+        let set_pos = ui_centers(&output)
+            .into_iter()
+            .find(|(text, _)| set_labels.iter().any(|label| text.trim() == label))
+            .map(|(_, pos)| pos)
+            .expect("set pinned address button");
+        ui_click_at(&ctx, &mut app, &mut settings, screen, set_pos, &mut time);
+        let mut submitted = None;
+        while let Ok(action) = receiver.try_recv() {
+            if let Action::SetPeerPinnedAddress {
+                peer_id: id,
+                address,
+            } = action
+            {
+                submitted = Some((id, address));
+            }
+        }
+        assert_eq!(
+            submitted,
+            Some((peer_id, Some(value.to_owned()))),
+            "Set must submit the typed pinned address"
+        );
+    }
+
+    #[test]
+    fn pinned_address_daemon_status_syncs_when_not_edited() {
+        let model = pinned_layout_model(Some("203.0.113.10:29381"));
+        let peer_id = "02".repeat(16);
+        {
+            let mut guard = model.lock().expect("model");
+            guard
+                .draft
+                .peer_pinned_address_drafts
+                .insert(peer_id.clone(), "203.0.113.10:29381".to_owned());
+        }
+        let before = model.lock().expect("model").clone();
+        let after = before.clone();
+        let mut real = before.clone();
+        let old_status = real.server.status.clone();
+        if let Some(peer) = real.server.status.peers.first_mut() {
+            peer.pinned_address = Some("203.0.113.30:29381".to_owned());
+        }
+        real.draft
+            .sync_peer_pinned_addresses(&old_status, &real.server.status);
+        merge_ui_changes(&mut real, &before, &after);
+        assert_eq!(
+            real.draft
+                .peer_pinned_address_drafts
+                .get(&peer_id)
+                .map(String::as_str),
+            Some("203.0.113.30:29381"),
+            "uninteracted draft must follow the daemon pinned address"
+        );
+        let (actions, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = AgentApp::new(
+            Arc::clone(&model),
+            actions,
+            std::path::PathBuf::from("limina-test.log"),
+            true,
+            false,
+        );
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut settings = Settings::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1800.0));
+        let mut time = 1.0;
+        *model.lock().expect("model") = real;
+        let _ = ui_frame(&ctx, &mut app, &mut settings, screen, Vec::new(), &mut time);
+        let _ = ui_frame(&ctx, &mut app, &mut settings, screen, Vec::new(), &mut time);
+        assert_eq!(
+            model
+                .lock()
+                .expect("model")
+                .draft
+                .peer_pinned_address_drafts
+                .get(&peer_id)
+                .map(String::as_str),
+            Some("203.0.113.30:29381")
+        );
+        // `after` intentionally stays stale above; the daemon value must win.
+    }
+
+    #[test]
+    fn merge_persists_action_hotkeys_and_clipboard_mode_and_merges_pinned_map_per_peer() {
+        let before = Model::default();
+        let mut after = before.clone();
+        after
+            .draft
+            .receiver
+            .action_hotkeys
+            .push(crate::model::ActionHotkeyRow {
+                shortcut: crate::model::ShortcutRow::from_chord("Ctrl+Alt+F9"),
+                action: limina_proto::HotkeyAction::ToggleCapture,
+            });
+        after.draft.receiver.clipboard_mode = limina_proto::ClipboardMode::Off;
+        after
+            .draft
+            .receiver
+            .peer_scroll_scales
+            .insert("22222222222222222222222222222222".to_owned(), 1500);
+        after
+            .draft
+            .receiver
+            .peer_natural_scroll
+            .insert("22222222222222222222222222222222".to_owned(), true);
+        after.draft.peer_pinned_address_drafts.insert(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "203.0.113.20:29381".to_owned(),
+        );
+        let mut real = before.clone();
+        real.draft.peer_pinned_address_drafts.insert(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            "203.0.113.21:29381".to_owned(),
+        );
+        merge_ui_changes(&mut real, &before, &after);
+        assert_eq!(real.draft.receiver.action_hotkeys.len(), 1);
+        assert_eq!(
+            real.draft.receiver.clipboard_mode,
+            limina_proto::ClipboardMode::Off
+        );
+        assert_eq!(
+            real.draft
+                .receiver
+                .peer_scroll_scales
+                .get("22222222222222222222222222222222"),
+            Some(&1500)
+        );
+        assert_eq!(
+            real.draft
+                .receiver
+                .peer_natural_scroll
+                .get("22222222222222222222222222222222"),
+            Some(&true)
+        );
+        assert_eq!(
+            real.draft
+                .peer_pinned_address_drafts
+                .get("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .map(String::as_str),
+            Some("203.0.113.20:29381")
+        );
+        assert_eq!(
+            real.draft
+                .peer_pinned_address_drafts
+                .get("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                .map(String::as_str),
+            Some("203.0.113.21:29381"),
+            "worker-synced draft for another peer must be preserved"
+        );
+
+        let before = real.clone();
+        let mut after = before.clone();
+        after.draft.peer_pinned_address_drafts.insert(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "203.0.113.22:29381".to_owned(),
+        );
+        let mut real = before.clone();
+        real.draft.peer_pinned_address_drafts.insert(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "203.0.113.23:29381".to_owned(),
+        );
+        merge_ui_changes(&mut real, &before, &after);
+        assert_eq!(
+            real.draft
+                .peer_pinned_address_drafts
+                .get("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .map(String::as_str),
+            Some("203.0.113.23:29381"),
+            "same-key worker update must win over stale UI edit"
+        );
     }
 }
