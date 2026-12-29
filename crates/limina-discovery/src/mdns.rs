@@ -31,10 +31,11 @@ use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
+#[cfg(unix)]
+use crate::is_loopback_interface_name;
 use crate::{
     Announcement, DEFAULT_PAIR_PORT, Discovered, DiscoveryIndex, InterfaceFilter,
     MAX_DISCOVERED_RESULTS, PROTOCOL_VERSION, QUERY, ScanReceiveLimiter,
-    is_loopback_interface_name,
 };
 
 /// Standard multicast DNS port.
