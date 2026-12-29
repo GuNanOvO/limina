@@ -130,6 +130,10 @@ pub struct TouchpadTranslator {
     y_info: AbsInfo,
     config: TouchpadConfig,
     typing_ms: Arc<AtomicU64>,
+    /// Traditional touchpads expose dedicated physical right/middle buttons and
+    /// pass physical button events through unchanged; clickpads report only
+    /// `BTN_LEFT` and map it by finger count.
+    physical_buttons: bool,
     contacts: BTreeMap<u8, Contact>,
     current_slot: u8,
     physical_button: Option<u16>,
@@ -157,12 +161,14 @@ impl TouchpadTranslator {
         y_info: AbsInfo,
         config: TouchpadConfig,
         typing_ms: Arc<AtomicU64>,
+        physical_buttons: bool,
     ) -> Self {
         Self {
             x_info,
             y_info,
             config,
             typing_ms,
+            physical_buttons,
             contacts: BTreeMap::new(),
             current_slot: 0,
             physical_button: None,
@@ -378,7 +384,7 @@ impl TouchpadTranslator {
 
     fn process_key(&mut self, event: &InputEvent, out: &mut Vec<InputEvent>) {
         match event.code {
-            BTN_LEFT => {
+            BTN_LEFT if !self.physical_buttons => {
                 if event.value == 1 {
                     if self.physical_button.is_none() {
                         let button = clickpad_button(self.click_finger_count());
@@ -396,7 +402,19 @@ impl TouchpadTranslator {
             BTN_TOOL_FINGER => self.tool_finger = event.value != 0,
             BTN_TOOL_DOUBLETAP => self.tool_doubletap = event.value != 0,
             BTN_TOOL_TRIPLETAP => self.tool_tripletap = event.value != 0,
-            _ => {}
+            code => {
+                if event.value != 0 {
+                    self.tap_cancelled = true;
+                }
+                if code == BTN_LEFT {
+                    if event.value == 1 && self.physical_button.is_none() {
+                        self.physical_button = Some(BTN_LEFT);
+                    } else if event.value == 0 && self.physical_button == Some(BTN_LEFT) {
+                        self.physical_button = None;
+                    }
+                }
+                self.emit_key(code, event.value, out);
+            }
         }
     }
 
@@ -755,16 +773,29 @@ mod tests {
     }
 
     fn new_translator(config: TouchpadConfig, typing: Arc<AtomicU64>) -> TouchpadTranslator {
+        new_translator_with_buttons(config, typing, false)
+    }
+
+    fn new_translator_with_buttons(
+        config: TouchpadConfig,
+        typing: Arc<AtomicU64>,
+        physical_buttons: bool,
+    ) -> TouchpadTranslator {
         TouchpadTranslator::new(
             AbsInfo::new(0, 4000, 40),
             AbsInfo::new(0, 3000, 40),
             config,
             typing,
+            physical_buttons,
         )
     }
 
     fn plain() -> TouchpadTranslator {
         new_translator(TouchpadConfig::default(), Arc::new(AtomicU64::new(0)))
+    }
+
+    fn traditional() -> TouchpadTranslator {
+        new_translator_with_buttons(TouchpadConfig::default(), Arc::new(AtomicU64::new(0)), true)
     }
 
     fn pairs(events: &[InputEvent]) -> Vec<(u16, u16, i32)> {
@@ -944,6 +975,39 @@ mod tests {
         assert_eq!(only_rel(&drag_move), vec![(REL_X, 40)]);
         let release = translator.translate(400, &lift(0));
         assert_eq!(only_key(&release), vec![(BTN_LEFT, 0)]);
+    }
+
+    #[test]
+    fn traditional_touchpad_forwards_physical_buttons_unchanged() {
+        const BTN_SIDE: u16 = 0x113;
+        const BTN_EXTRA: u16 = 0x114;
+        let mut translator = traditional();
+        for (code, value) in [
+            (BTN_RIGHT, 1),
+            (BTN_RIGHT, 0),
+            (BTN_MIDDLE, 1),
+            (BTN_MIDDLE, 0),
+            (BTN_SIDE, 1),
+            (BTN_SIDE, 0),
+            (BTN_EXTRA, 1),
+            (BTN_EXTRA, 0),
+        ] {
+            let out = translator.translate(10, &[key(code, value), syn()]);
+            assert_eq!(only_key(&out), vec![(code, value)]);
+        }
+    }
+
+    #[test]
+    fn traditional_touchpad_physical_left_ignores_finger_count() {
+        let mut translator = traditional();
+        let mut frame = contact(0, 1, 1000, 1000);
+        frame.pop();
+        frame.extend(contact(1, 2, 2000, 1000));
+        let _ = translator.translate(0, &frame);
+        let down = translator.translate(20, &[key(BTN_LEFT, 1), syn()]);
+        assert_eq!(only_key(&down), vec![(BTN_LEFT, 1)]);
+        let up = translator.translate(40, &[key(BTN_LEFT, 0), syn()]);
+        assert_eq!(only_key(&up), vec![(BTN_LEFT, 0)]);
     }
 
     #[test]

@@ -441,13 +441,18 @@ impl HelperSession {
                         match self.client.query_cursor_position().await {
                             Ok(position) => {
                                 let _ = reply.send(Some(position));
+                                Flow::Continue
                             }
                             Err(err) => {
                                 let _ = reply.send(None);
                                 tracing::debug!(%err, "helper cursor position unavailable");
+                                if self.client.is_poisoned() {
+                                    Flow::Reconnect
+                                } else {
+                                    Flow::Continue
+                                }
                             }
                         }
-                        Flow::Continue
                     }
                     HelperCommand::SetIdleInhibit(enabled) => {
                         if let Err(err) = self.client.set_idle_inhibit(enabled).await {
@@ -1359,5 +1364,68 @@ mod tests {
             Flow::Continue
         );
         assert_eq!(session.release_deadline, Some(first_deadline));
+    }
+
+    #[tokio::test]
+    async fn cursor_position_failure_without_poison_continues_connection() {
+        let (mut session, _fake) = connected_session(
+            spawn_fake_helper(|request| match request {
+                Request::QueryCursorPosition => (false, "cursor position unavailable".to_owned()),
+                _ => (true, String::new()),
+            })
+            .await,
+            false,
+        )
+        .await;
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        let (_commands_tx, mut commands_rx) = mpsc::channel(1);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let flow = session
+            .handle_command(
+                HelperCommand::QueryCursorPosition(reply_tx),
+                false,
+                &mut commands_rx,
+                &node_tx,
+            )
+            .await;
+        assert_eq!(flow, Flow::Continue);
+        assert_eq!(reply_rx.await.expect("cursor reply"), None);
+        assert!(!session.client.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn cursor_position_failure_on_poisoned_connection_reconnects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("helper.sock");
+        let listener = UnixListener::bind(&path).expect("bind fake helper socket");
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read, write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let _ = lines.next_line().await;
+            drop(lines);
+            drop(write);
+        });
+        let client = HelperClient::connect(path.as_path())
+            .await
+            .expect("connect fake helper");
+        let mut session = HelperSession::new(client, false);
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        let (_commands_tx, mut commands_rx) = mpsc::channel(1);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let flow = session
+            .handle_command(
+                HelperCommand::QueryCursorPosition(reply_tx),
+                false,
+                &mut commands_rx,
+                &node_tx,
+            )
+            .await;
+        assert_eq!(flow, Flow::Reconnect);
+        assert_eq!(reply_rx.await.expect("cursor reply"), None);
+        assert!(session.client.is_poisoned());
+        server.abort();
     }
 }

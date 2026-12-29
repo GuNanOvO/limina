@@ -111,13 +111,15 @@ impl TouchpadLiveOptions {
 struct TouchpadCalibration {
     x: TouchpadAbsInfo,
     y: TouchpadAbsInfo,
+    physical_buttons: bool,
 }
 
 impl TouchpadCalibration {
-    const fn fallback() -> Self {
+    const fn fallback(physical_buttons: bool) -> Self {
         Self {
             x: TouchpadAbsInfo::new(0, 4095, 0),
             y: TouchpadAbsInfo::new(0, 4095, 0),
+            physical_buttons,
         }
     }
 }
@@ -292,7 +294,11 @@ fn select_capture_infos(infos: &[DeviceInfo], options: CaptureTouchpadOptions) -
         .collect()
 }
 
-fn calibration_from_absinfo<I>(infos: I) -> TouchpadCalibration
+fn touchpad_has_physical_buttons(keys: Option<&AttributeSetRef<KeyCode>>) -> bool {
+    keys.is_some_and(|keys| keys.contains(KeyCode::BTN_RIGHT) || keys.contains(KeyCode::BTN_MIDDLE))
+}
+
+fn calibration_from_absinfo<I>(infos: I, physical_buttons: bool) -> TouchpadCalibration
 where
     I: Iterator<Item = (AbsoluteAxisCode, AbsInfo)>,
 {
@@ -313,20 +319,23 @@ where
     TouchpadCalibration {
         x: x.unwrap_or(TouchpadAbsInfo::new(0, 4095, 0)),
         y: y.unwrap_or(TouchpadAbsInfo::new(0, 4095, 0)),
+        physical_buttons,
     }
 }
 
 fn query_touchpad_calibration_raw(device: &RawDevice) -> TouchpadCalibration {
+    let physical_buttons = touchpad_has_physical_buttons(device.supported_keys());
     match device.get_absinfo() {
-        Ok(infos) => calibration_from_absinfo(infos),
-        Err(_) => TouchpadCalibration::fallback(),
+        Ok(infos) => calibration_from_absinfo(infos, physical_buttons),
+        Err(_) => TouchpadCalibration::fallback(physical_buttons),
     }
 }
 
 fn query_touchpad_calibration_device(device: &Device) -> TouchpadCalibration {
+    let physical_buttons = touchpad_has_physical_buttons(device.supported_keys());
     match device.get_absinfo() {
-        Ok(infos) => calibration_from_absinfo(infos),
-        Err(_) => TouchpadCalibration::fallback(),
+        Ok(infos) => calibration_from_absinfo(infos, physical_buttons),
+        Err(_) => TouchpadCalibration::fallback(physical_buttons),
     }
 }
 
@@ -1032,6 +1041,7 @@ fn spawn_local_touchpad_monitor_stream(
                 natural_scroll: false,
             },
             Arc::clone(&shared.typing_ms),
+            calibration.physical_buttons,
         );
         let mut frame: Vec<WireEvent> = Vec::new();
         let mut dropped = false;
@@ -1787,6 +1797,7 @@ fn spawn_capture_reader(
                 calibration.y,
                 shared.touchpad.config(),
                 Arc::clone(&shared.physical_key_ms),
+                calibration.physical_buttons,
             )),
             CaptureDeviceKind::Keyboard | CaptureDeviceKind::Pointer => None,
         };
@@ -3525,7 +3536,23 @@ mod tests {
         TouchpadCalibration {
             x: TouchpadAbsInfo::new(0, 4000, 40),
             y: TouchpadAbsInfo::new(0, 3000, 40),
+            physical_buttons: false,
         }
+    }
+
+    #[test]
+    fn touchpad_physical_button_capability_uses_right_or_middle_buttons() {
+        let mut left_only = AttributeSet::<KeyCode>::new();
+        left_only.insert(KeyCode::BTN_LEFT);
+        assert!(!touchpad_has_physical_buttons(Some(&left_only)));
+        assert!(!touchpad_has_physical_buttons(None));
+
+        left_only.insert(KeyCode::BTN_RIGHT);
+        assert!(touchpad_has_physical_buttons(Some(&left_only)));
+
+        let mut middle = AttributeSet::<KeyCode>::new();
+        middle.insert(KeyCode::BTN_MIDDLE);
+        assert!(touchpad_has_physical_buttons(Some(&middle)));
     }
 
     fn touchpad_frame(events: &[WireEvent]) -> Vec<WireEvent> {
@@ -3541,6 +3568,7 @@ mod tests {
             calibration.y,
             TouchpadConfig::default(),
             Arc::new(AtomicU64::new(0)),
+            calibration.physical_buttons,
         );
         let mut press = touchpad_frame(&[event(EV_KEY, BTN_LEFT, 1)]);
         let _ = translate_touchpad_frame(&mut translator, &mut press, 10);
@@ -3556,6 +3584,7 @@ mod tests {
             calibration.y,
             TouchpadConfig::default(),
             Arc::clone(&typing),
+            calibration.physical_buttons,
         );
         let mut down = touchpad_frame(&[
             event(EV_ABS, 0x2f, 0),
@@ -3580,6 +3609,64 @@ mod tests {
     }
 
     #[test]
+    fn touchpad_capture_frame_replay_forwards_traditional_physical_buttons() {
+        let calibration = TouchpadCalibration {
+            x: TouchpadAbsInfo::new(0, 4000, 40),
+            y: TouchpadAbsInfo::new(0, 3000, 40),
+            physical_buttons: true,
+        };
+        let typing = Arc::new(AtomicU64::new(0));
+        let mut translator = TouchpadTranslator::new(
+            calibration.x,
+            calibration.y,
+            TouchpadConfig::default(),
+            Arc::clone(&typing),
+            calibration.physical_buttons,
+        );
+        let mut frame = touchpad_frame(&[
+            event(EV_KEY, KeyCode::BTN_RIGHT.0, 1),
+            event(EV_KEY, KeyCode::BTN_MIDDLE.0, 1),
+            event(EV_KEY, KeyCode::BTN_SIDE.0, 1),
+        ]);
+        let output = translate_touchpad_frame(&mut translator, &mut frame, 10);
+        let keys: Vec<(u16, i32)> = output
+            .iter()
+            .filter(|out| out.kind == EV_KEY)
+            .map(|out| (out.code, out.value))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (KeyCode::BTN_RIGHT.0, 1),
+                (KeyCode::BTN_MIDDLE.0, 1),
+                (KeyCode::BTN_SIDE.0, 1),
+            ]
+        );
+
+        let mut contacts = touchpad_frame(&[
+            event(EV_ABS, 0x2f, 0),
+            event(EV_ABS, 0x39, 1),
+            event(EV_ABS, 0x35, 1000),
+            event(EV_ABS, 0x36, 1000),
+            event(EV_ABS, 0x2f, 1),
+            event(EV_ABS, 0x39, 2),
+            event(EV_ABS, 0x35, 2000),
+            event(EV_ABS, 0x36, 1000),
+        ]);
+        assert!(translate_touchpad_frame(&mut translator, &mut contacts, 0).is_empty());
+        let mut left = touchpad_frame(&[event(EV_KEY, BTN_LEFT, 1)]);
+        let output = translate_touchpad_frame(&mut translator, &mut left, 20);
+        assert_eq!(
+            output
+                .iter()
+                .filter(|out| out.kind == EV_KEY)
+                .map(|out| (out.code, out.value))
+                .collect::<Vec<_>>(),
+            vec![(BTN_LEFT, 1)]
+        );
+    }
+
+    #[test]
     fn touchpad_capture_frame_replay_respects_typing_suppression() {
         let calibration = touchpad_translation_test_calibration();
         let typing = Arc::new(AtomicU64::new(1000));
@@ -3588,6 +3675,7 @@ mod tests {
             calibration.y,
             TouchpadConfig::default(),
             Arc::clone(&typing),
+            calibration.physical_buttons,
         );
         let mut tap_down = touchpad_frame(&[
             event(EV_ABS, 0x2f, 0),
@@ -3635,6 +3723,7 @@ mod tests {
             calibration.y,
             TouchpadConfig::default(),
             Arc::clone(&typing),
+            calibration.physical_buttons,
         );
         let mut press = touchpad_frame(&[event(EV_KEY, BTN_LEFT, 1)]);
         let pressed = translate_touchpad_frame(&mut translator, &mut press, 10);
@@ -3851,6 +3940,7 @@ mod tests {
             calibration.y,
             TouchpadConfig::default(),
             Arc::clone(&typing),
+            calibration.physical_buttons,
         );
         let mut press = touchpad_frame(&[event(EV_KEY, BTN_LEFT, 1)]);
         let _ = translate_touchpad_frame(&mut translator, &mut press, 10);
@@ -4942,6 +5032,7 @@ mod tests {
         let calibration = TouchpadCalibration {
             x: TouchpadAbsInfo::new(0, 4000, 40),
             y: TouchpadAbsInfo::new(0, 3000, 40),
+            physical_buttons: false,
         };
         let path = PathBuf::from("/dev/input/event1");
         let token = monitor_stream_added(
@@ -4971,6 +5062,7 @@ mod tests {
                 natural_scroll: false,
             },
             Arc::clone(&shared.typing_ms),
+            calibration.physical_buttons,
         );
         let mut frame = vec![
             event(EV_ABS, 0x2f, 0),

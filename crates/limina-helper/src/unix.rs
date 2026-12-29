@@ -968,8 +968,15 @@ fn wayland_session_type(value: Option<&str>) -> bool {
     value.is_some_and(|value| value.eq_ignore_ascii_case("wayland"))
 }
 
+fn session_runs_on_wayland(session_type: Option<&str>, wayland_display: Option<&str>) -> bool {
+    wayland_session_type(session_type) || wayland_display.is_some_and(|value| !value.is_empty())
+}
+
 fn runs_on_wayland() -> bool {
-    wayland_session_type(std::env::var("XDG_SESSION_TYPE").ok().as_deref())
+    session_runs_on_wayland(
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+    )
 }
 
 async fn cursor_position_bounded() -> io::Result<(i32, i32)> {
@@ -1904,6 +1911,15 @@ mod tests {
         assert!(wayland_session_type(Some("Wayland")));
         assert!(!wayland_session_type(Some("x11")));
         assert!(!wayland_session_type(None));
+
+        assert!(session_runs_on_wayland(None, Some("wayland-0")));
+        assert!(
+            session_runs_on_wayland(Some("x11"), Some("wayland-0")),
+            "WAYLAND_DISPLAY must win over stale XDG_SESSION_TYPE so DISPLAY is not queried"
+        );
+        assert!(!session_runs_on_wayland(Some("x11"), Some("")));
+        assert!(!session_runs_on_wayland(Some("x11"), None));
+        assert!(!session_runs_on_wayland(None, None));
     }
 
     #[tokio::test]

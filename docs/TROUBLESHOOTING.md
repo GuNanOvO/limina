@@ -51,10 +51,15 @@ capture, or toggle game mode.
   applications.
 - **Windows local focus.** Side buttons configured as action shortcuts are
   reported to the helper hook: while Limina is forwarding input they are
-  consumed locally, and while focus is local configured side buttons are also
-  swallowed by the paused hook. Other side-button presses remain ordinary
-  application input. Live Windows behavior should be verified on the target
-  desktop.
+  consumed locally, and while focus is local configured standalone side buttons
+  are also swallowed by the paused hook. The paused hook only covers the
+  single-button bindings `MouseBack` and `MouseForward`; a side button used only
+  inside a chord (for example `Ctrl+MouseBack`) still triggers its local action,
+  but the side-button event is not swallowed and can reach the foreground
+  application. Bind the side button by itself when local-focus swallowing
+  matters, or accept that chord boundary. Other side-button presses remain
+  ordinary application input. Live Windows behavior should be verified on the
+  target desktop.
 - **Emergency shortcut priority.** The emergency pull-input-back gesture is
   always evaluated first. Settings reject any action shortcut that conflicts
   with the emergency shortcut or the edge-pause shortcut, and action shortcuts
@@ -65,6 +70,24 @@ capture, or toggle game mode.
   speed and natural-scroll inversion apply to that target on the source side;
   reserve the configured emergency key as the reliable way out if an unexpected
   edge behavior occurs.
+
+## Visual cues and cursor location
+
+- **The locate-cue ring appears at a cached position or the primary display
+  center on Linux.** The installed system-level `limina-helper` runs inside the
+  systemd sandbox (`PrivateTmp`, `ProtectHome`, and no desktop session
+  `DISPLAY`), so it normally cannot connect to the X server to query the global
+  cursor. Locate-cue positioning then uses the local cached/last-known cursor or
+  the primary-display center fallback. Precise X11 cursor query is mainly
+  available in a portable/non-sandboxed helper session that inherits X11 access;
+  this fallback is expected and the helper sandbox is intentionally not
+  weakened for cursor lookup. On Wayland, there is no global cursor query at
+  all: a non-empty `WAYLAND_DISPLAY` is treated as Wayland, the helper rejects
+  X11 queries even when `DISPLAY` is set, and the cue uses the fallback instead
+  of stale XWayland coordinates.
+- **Cursor cues do not appear.** Confirm visual cues are enabled and the
+  `shake_to_locate` setting is on, and verify the target peer advertises the
+  visual-cue capability. The 700 ms ring is passive and never intercepts input.
 
 ## Connection and firewall
 
@@ -97,14 +120,16 @@ internet.
 ## Manual verification checklist
 - [ ] Touchpad on Linux: enable/disable `capture_linux_touchpad`; verify
       one-finger motion, two-finger scrolling and natural-scroll preference,
-      taps, physical clickpad presses, tap-and-drag, palm rejection, brief
-      suppression after typing, and that `PropType::DIRECT` touchscreens are
-      not grabbed.
+      taps, clickpad finger-count press mapping, traditional-touchpad dedicated
+      physical left/right/middle/side buttons (forwarded unchanged even with
+      fingers resting), tap-and-drag, palm rejection, brief suppression after
+      typing, and that `PropType::DIRECT` touchscreens are not grabbed.
 - [ ] Action shortcuts and mouse side buttons: verify device switching skips
       offline/Away devices, emergency key wins, edge-pause/capture/game-mode
       toggles work, matched chords do not leak to the target, and Windows
-      configured side buttons are swallowed in both captured and local-focus
-      states.
+      configured standalone side buttons are swallowed in both captured and
+      local-focus states; confirm a chord-bound side button still triggers its
+      local action while reaching the local application as documented.
 - [ ] Per-device scroll speed and natural-scroll inversion: verify high-res and
       legacy wheel frames scale once without double notches, settings persist
       and match the target peer, and lease changes do not carry residual scroll.
@@ -112,8 +137,9 @@ internet.
       return on the target; test emergency, lock, sleep, Away, disconnect, and
       edge handoff while active.
 - [ ] Shake-to-locate: verify the 700 ms ring appears at the local/target cursor
-      (or primary-center fallback on Wayland), respects `visual_cues` and
-      `shake_to_locate`, and is skipped by peers without the capability.
+      (or cached/primary-center fallback on Wayland and sandboxed Linux X11
+      helpers), respects `visual_cues` and `shake_to_locate`, and is skipped by
+      peers without the capability.
 - [ ] Discovery: verify `limina discover` and pairing candidates merge UDP
       29383 and mDNS records on allowed interfaces without leaking to excluded
       interfaces; confirm mDNS works with UDP 5353 open and fails cleanly when

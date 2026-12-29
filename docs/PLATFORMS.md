@@ -29,10 +29,17 @@ on`) are passive edge flashes, screen identification, cross-in entry rings, and
 the 700 ms shake-to-find-cursor ring. The ring follows the `shake_to_locate`
 setting (default on) and still requires visual cues to be enabled. Targets
 resolve their own cursor position through the helper where the desktop exposes
-it and otherwise fall back to a last-known or primary-display point; Wayland
-has no global cursor query and uses that fallback instead of trusting XWayland
-coordinates. All cue rendering is unit/integration-tested; live compositor and
-Windows desktop rendering remain unverified.
+it and otherwise fall back to a cached/last-known or primary-display center
+point. Wayland has no global cursor query; a non-empty `WAYLAND_DISPLAY` is
+treated as Wayland and the helper rejects the X11 query instead of trusting
+stale XWayland coordinates even when `DISPLAY` is set. On Linux X11, the
+installed system-level helper runs in its systemd sandbox (`PrivateTmp`,
+`ProtectHome`, and no desktop session `DISPLAY`), so it normally cannot query
+the X server and the locate cue uses the same cached/primary-center fallback;
+precise X11 cursor queries are mainly available in a portable/non-sandboxed
+helper session that has X11 access. All cue rendering is
+unit/integration-tested; live compositor and Windows desktop rendering remain
+unverified.
 
 Physical-hardware verification remains pending; QEMU lifecycle or
 secure-desktop smoke results are not physical-hardware verification.
@@ -103,7 +110,12 @@ be remotely unlocked on every Linux desktop.
   leaves the machine, and game mode is a transient relative-pointer mode that
   suppresses target edge return. Linux local focus uses a read-only input
   monitor, so bare side buttons cannot be swallowed there; bind a chord such as
-  `Alt+MouseBack` when local focus swallowing matters. Game mode always exits
+  `Alt+MouseBack` when local focus swallowing matters. On Windows local focus,
+  the paused hook swallows only standalone `MouseBack`/`MouseForward` action
+  bindings; a side button bound only inside a chord (for example
+  `Ctrl+MouseBack`) still triggers its local action but can also reach the
+  foreground application. Bind the side button by itself when local-focus
+  swallowing matters, or accept that chord boundary. Game mode always exits
   on emergency/TakeFocus, disconnect, lock/sleep, Away, and helper loss. Live
   desktop input feel remains unverified.
 - mDNS/DNS-SD discovery advertises and queries `_limina._udp.local.` on
@@ -148,11 +160,15 @@ hardware verification pending.
   (no periodic polling) and new devices join monitoring/capture. Linux
   multitouch touchpads are captured through a translated relative-motion path
   when `capture_linux_touchpad` is enabled (default on): one-finger motion,
-  two-finger scrolling with natural-scroll preference, taps, clickpad presses,
-  tap-and-drag, palm rejection, and 250 ms typing suppression; touchscreens
-  marked `PropType::DIRECT`, stylus/tablet devices, and single-axis absolute
-  devices remain excluded. Desktop touchpad preferences are read from KDE
-  `kcminputrc` or GNOME `gsettings` by the bridge and reported to the helper.
+  two-finger scrolling with natural-scroll preference, taps, tap-and-drag,
+  palm rejection, and 250 ms typing suppression. Clickpads without dedicated
+  right/middle buttons map physical left presses by finger count; traditional
+  touchpads that advertise dedicated right/middle buttons forward physical
+  left/right/middle/side buttons unchanged instead of rewriting them by finger
+  count. Touchscreens marked `PropType::DIRECT`, stylus/tablet devices, and
+  single-axis absolute devices remain excluded. Desktop touchpad preferences
+  are read from KDE `kcminputrc` or GNOME `gsettings` by the bridge and reported
+  to the helper.
   Touchpad-only laptops also provide the push barrier for edge crossing.
   uinput advertises side/forward/back/task buttons and extended media/function
   keys, and `SYN_DROPPED` resynchronises key releases. KWin bridge writes a
@@ -213,6 +229,14 @@ Status: implemented XRandR/XCB bridge; physical hardware verification pending.
   XFixes input region, and skip drawing when no compositing manager, 32-bit
   TrueColor ARGB visual, or XFixes 2.0 is available. Live X11 compositor
   rendering and click-through remain unverified.
+- Locate-cue cursor lookup uses the X11 global pointer query only when the
+  helper process can reach the X server. The installed systemd-sandboxed
+  `limina-helper` (`PrivateTmp`, `ProtectHome`, no session `DISPLAY`) normally
+  cannot, so the cue falls back to the cached/last-known cursor or
+  primary-display center; precise X11 cursor queries are mainly available in a
+  portable/non-sandboxed helper session with X11 access. A Wayland session
+  (including a non-empty `WAYLAND_DISPLAY`) always uses the fallback and does
+  not query X11 even when `DISPLAY` is set.
 - Lock-screen behavior and traditional screensavers remain unverified.
 - Root-screen and nested/multi-monitor geometry need field acceptance before
   being called verified.
@@ -304,8 +328,12 @@ verification pending.
   the user Downloads/Limina folder with MOTW marking and open-folder
   notification; clipboard state and content are not modified. Windows
   action-side-button swallowing in local focus is implemented through the
-  helper hook and passes compile/unit checks; live Windows behavior remains
-  unverified.
+  helper hook and passes compile/unit checks; it swallows only standalone
+  `MouseBack`/`MouseForward` action bindings. A side button bound only inside a
+  chord such as `Ctrl+MouseBack` triggers its local action, but the paused hook
+  does not swallow that side-button event, so the foreground application may
+  still receive it. Bind the side button by itself when local-focus swallowing
+  matters, or accept that boundary; live Windows behavior remains unverified.
 - Clipboard-worker behavior with external Windows clipboard managers remains a
   real-desktop validation boundary for clipboard synchronization. Direct-send
   worker notifications, acceptance/decline interaction, and Downloads export
