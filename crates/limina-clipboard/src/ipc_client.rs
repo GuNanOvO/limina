@@ -113,7 +113,17 @@ pub struct ClipboardClient {
     inner: Arc<ClientInner>,
 }
 
-async fn open_handshaken(socket: &Path, app_version: &str) -> io::Result<ControlClient> {
+/// Client-side access to one daemon bulk-stream connection.
+pub trait BulkStreamClient {
+    fn open_bulk_stream(
+        &self,
+        transfer_id: [u8; 16],
+        role: BulkStreamRole,
+        max_bytes: u64,
+    ) -> impl std::future::Future<Output = io::Result<(ControlReadHalf, ControlWriteHalf)>> + Send;
+}
+
+pub(crate) async fn open_handshaken(socket: &Path, app_version: &str) -> io::Result<ControlClient> {
     let mut client = limina_ipc::connect(socket).await?;
     let reply = tokio::time::timeout(COMMAND_TIMEOUT, client.handshake(app_version))
         .await
@@ -127,7 +137,7 @@ async fn open_handshaken(socket: &Path, app_version: &str) -> io::Result<Control
     Ok(client)
 }
 
-async fn read_reply(client: &mut ControlClient) -> io::Result<Reply> {
+pub(crate) async fn read_reply(client: &mut ControlClient) -> io::Result<Reply> {
     let mut line = String::new();
     let count = client.read_line(&mut line).await?;
     if count == 0 {
@@ -144,10 +154,47 @@ async fn read_reply(client: &mut ControlClient) -> io::Result<Reply> {
     })
 }
 
-fn random_transfer_id() -> io::Result<[u8; 16]> {
+pub(crate) fn random_transfer_id() -> io::Result<[u8; 16]> {
     let mut id = [0u8; 16];
     getrandom::getrandom(&mut id).map_err(|_| io::Error::other("random source unavailable"))?;
     Ok(id)
+}
+
+pub fn random_offer_id() -> io::Result<[u8; 16]> {
+    for _ in 0..8 {
+        let id = random_transfer_id()?;
+        if id != [0u8; 16] {
+            return Ok(id);
+        }
+    }
+    Err(io::Error::other("random offer id was zero"))
+}
+
+pub(crate) async fn open_bulk_connection(
+    socket: &Path,
+    app_version: &str,
+    transfer_id: [u8; 16],
+    role: BulkStreamRole,
+    max_bytes: u64,
+) -> io::Result<(ControlReadHalf, ControlWriteHalf)> {
+    let mut client = open_handshaken(socket, app_version).await?;
+    client
+        .write_json_line(&Command::OpenBulkStream {
+            transfer_id,
+            role,
+            max_bytes,
+        })
+        .await?;
+    let reply = tokio::time::timeout(BULK_IO_TIMEOUT, read_reply(&mut client))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bulk open reply timed out"))??;
+    if !reply.ok {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("bulk stream rejected: {}", reply.message),
+        ));
+    }
+    Ok(client.into_split())
 }
 
 fn spawn_subscription(
@@ -365,24 +412,14 @@ impl ClipboardClient {
         role: BulkStreamRole,
         max_bytes: u64,
     ) -> io::Result<(ControlReadHalf, ControlWriteHalf)> {
-        let mut client = open_handshaken(&self.inner.socket, &self.inner.app_version).await?;
-        client
-            .write_json_line(&Command::OpenBulkStream {
-                transfer_id,
-                role,
-                max_bytes,
-            })
-            .await?;
-        let reply = tokio::time::timeout(BULK_IO_TIMEOUT, read_reply(&mut client))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bulk open reply timed out"))??;
-        if !reply.ok {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("bulk stream rejected: {}", reply.message),
-            ));
-        }
-        Ok(client.into_split())
+        open_bulk_connection(
+            &self.inner.socket,
+            &self.inner.app_version,
+            transfer_id,
+            role,
+            max_bytes,
+        )
+        .await
     }
 
     /// Fetch one representation from a remote peer through Lane 3.
@@ -466,62 +503,7 @@ impl ClipboardClient {
         mode: lw::BulkFetchMode,
         max_bytes: u64,
     ) -> Result<Lane4Fetch, FetchError> {
-        let header = lw::BulkFetchHeader { offer_id, mode };
-        let meta = header
-            .encode_meta()
-            .map_err(|_| FetchError::Protocol("invalid bulk fetch header"))?;
-        let (mut read, _write) = self
-            .open_bulk(
-                transfer_id,
-                BulkStreamRole::FetchFromPeer {
-                    peer_id,
-                    offer_id,
-                    lane: 4,
-                    meta_cbor: meta,
-                },
-                max_bytes,
-            )
-            .await?;
-        let frame = tokio::time::timeout(BULK_IO_TIMEOUT, read_binary_reply_frame(&mut read))
-            .await
-            .map_err(|_| FetchError::Protocol("bulk fetch reply timed out"))??;
-        let (reply, rest) = lw::decode_bulk_reply(&frame, &header)
-            .map_err(|_| FetchError::Protocol("invalid bulk fetch reply"))?;
-        if !rest.is_empty() {
-            return Err(FetchError::Protocol("trailing bulk reply bytes"));
-        }
-        let total_bytes = match reply {
-            lw::BulkFetchReply::Rejected { code, detail } => {
-                return Err(FetchError::Rejected(format!("{code:?}: {detail}")));
-            }
-            lw::BulkFetchReply::Ok { total_bytes } => total_bytes,
-        };
-        match mode {
-            lw::BulkFetchMode::ManifestOnly => {
-                if total_bytes == 0 {
-                    return Err(FetchError::Protocol("empty manifest"));
-                }
-                if total_bytes > u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES) {
-                    return Err(FetchError::Protocol("manifest exceeds limit"));
-                }
-                if max_bytes != 0 && total_bytes > max_bytes {
-                    return Err(FetchError::Protocol("manifest exceeds requested limit"));
-                }
-            }
-            lw::BulkFetchMode::FileRange { start_offset, .. } => {
-                let remaining = total_bytes
-                    .checked_sub(start_offset)
-                    .ok_or(FetchError::Protocol("file size is below start offset"))?;
-                if max_bytes != 0 && remaining > max_bytes {
-                    return Err(FetchError::Protocol("file range exceeds requested limit"));
-                }
-            }
-        }
-        Ok(Lane4Fetch {
-            read,
-            header,
-            total_bytes,
-        })
+        open_lane4_fetch_with(self, peer_id, offer_id, transfer_id, mode, max_bytes).await
     }
 
     /// Open the IPC side of an inbound Lane 4 serve response for a local file
@@ -615,6 +597,83 @@ impl ClipboardClient {
             )),
         }
     }
+}
+
+impl BulkStreamClient for ClipboardClient {
+    async fn open_bulk_stream(
+        &self,
+        transfer_id: [u8; 16],
+        role: BulkStreamRole,
+        max_bytes: u64,
+    ) -> io::Result<(ControlReadHalf, ControlWriteHalf)> {
+        self.open_bulk(transfer_id, role, max_bytes).await
+    }
+}
+
+pub(crate) async fn open_lane4_fetch_with<C: BulkStreamClient + ?Sized>(
+    client: &C,
+    peer_id: PeerId,
+    offer_id: [u8; 16],
+    transfer_id: [u8; 16],
+    mode: lw::BulkFetchMode,
+    max_bytes: u64,
+) -> Result<Lane4Fetch, FetchError> {
+    let header = lw::BulkFetchHeader { offer_id, mode };
+    let meta = header
+        .encode_meta()
+        .map_err(|_| FetchError::Protocol("invalid bulk fetch header"))?;
+    let (mut read, _write) = client
+        .open_bulk_stream(
+            transfer_id,
+            BulkStreamRole::FetchFromPeer {
+                peer_id,
+                offer_id,
+                lane: 4,
+                meta_cbor: meta,
+            },
+            max_bytes,
+        )
+        .await?;
+    let frame = tokio::time::timeout(BULK_IO_TIMEOUT, read_binary_reply_frame(&mut read))
+        .await
+        .map_err(|_| FetchError::Protocol("bulk fetch reply timed out"))??;
+    let (reply, rest) = lw::decode_bulk_reply(&frame, &header)
+        .map_err(|_| FetchError::Protocol("invalid bulk fetch reply"))?;
+    if !rest.is_empty() {
+        return Err(FetchError::Protocol("trailing bulk reply bytes"));
+    }
+    let total_bytes = match reply {
+        lw::BulkFetchReply::Rejected { code, detail } => {
+            return Err(FetchError::Rejected(format!("{code:?}: {detail}")));
+        }
+        lw::BulkFetchReply::Ok { total_bytes } => total_bytes,
+    };
+    match mode {
+        lw::BulkFetchMode::ManifestOnly => {
+            if total_bytes == 0 {
+                return Err(FetchError::Protocol("empty manifest"));
+            }
+            if total_bytes > u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES) {
+                return Err(FetchError::Protocol("manifest exceeds limit"));
+            }
+            if max_bytes != 0 && total_bytes > max_bytes {
+                return Err(FetchError::Protocol("manifest exceeds requested limit"));
+            }
+        }
+        lw::BulkFetchMode::FileRange { start_offset, .. } => {
+            let remaining = total_bytes
+                .checked_sub(start_offset)
+                .ok_or(FetchError::Protocol("file size is below start offset"))?;
+            if max_bytes != 0 && remaining > max_bytes {
+                return Err(FetchError::Protocol("file range exceeds requested limit"));
+            }
+        }
+    }
+    Ok(Lane4Fetch {
+        read,
+        header,
+        total_bytes,
+    })
 }
 
 /// Lane 4 response stream after the reply header has been validated.

@@ -705,6 +705,34 @@ pub(crate) fn clipboard_offer_banner(
     action
 }
 
+pub(crate) fn direct_offer_banner(
+    ui: &mut egui::Ui,
+    offer: &limina_ipc::PendingDirectOffer,
+) -> Option<NoticeAction> {
+    let mut action = None;
+    let peer = if offer.peer_name.trim().is_empty() {
+        crate::i18n::t(Key::CommonUnnamedDevice)
+    } else {
+        offer.peer_name.trim()
+    };
+    theme::card_frame()
+        .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_3 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            action = offer_notice_ui(
+                ui,
+                peer,
+                offer.entries,
+                offer.total_bytes,
+                &offer.names,
+                false,
+                false,
+            );
+        });
+    action
+}
+
 pub(crate) fn clipboard_transfer_banner(
     ui: &mut egui::Ui,
     transfer: &limina_ipc::ClipboardTransferView,

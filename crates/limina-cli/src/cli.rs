@@ -25,7 +25,8 @@ const HELP_EXAMPLES: &str = "EXAMPLES
   limina capture off
   limina game-mode on
   limina peer pin desk 203.0.113.10:29381
-  limina peer unpin desk";
+  limina peer unpin desk
+  limina send desk ./report.pdf";
 
 const HELP_TEMPLATE: &str = "{about-with-newline}\n{usage-heading} {usage}\n\n{before-help}Options:\n{options}{after-help}\n";
 
@@ -362,6 +363,18 @@ pub(crate) enum CommandLine {
     SuppressShortcut {
         #[command(subcommand)]
         action: SuppressShortcutCommand,
+    },
+    /// Send files or folders directly to another device.
+    #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
+    Send {
+        /// Device name, full ID, or unique ID prefix.
+        peer: String,
+        /// Files or folders to send.
+        #[arg(value_name = "PATH", required = true)]
+        paths: Vec<PathBuf>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect or configure clipboard sharing, pending offers, and limits.
     #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
@@ -991,7 +1004,8 @@ impl CommandLine {
             | Self::Suppress { json, .. }
             | Self::Diag { json }
             | Self::Shutdown { json, .. }
-            | Self::Discover { json, .. } => *json,
+            | Self::Discover { json, .. }
+            | Self::Send { json, .. } => *json,
             Self::Clipboard { action } => match action {
                 ClipboardCommand::Accept { json, .. }
                 | ClipboardCommand::Decline { json, .. }

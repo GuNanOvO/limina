@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
@@ -197,6 +199,42 @@ fn single_device_card(
 
 fn parse_peer_id(text: &str) -> Option<limina_proto::PeerId> {
     limina_proto::parse_peer_id_hex(text)
+}
+
+struct CardDropState {
+    highlight: bool,
+    paths: Vec<PathBuf>,
+}
+
+fn card_drop_state(ctx: &egui::Context, rect: egui::Rect) -> CardDropState {
+    ctx.input(|input| {
+        let Some(pointer) = input
+            .pointer
+            .latest_pos()
+            .or_else(|| input.pointer.hover_pos())
+        else {
+            return CardDropState {
+                highlight: false,
+                paths: Vec::new(),
+            };
+        };
+        if !rect.contains(pointer) {
+            return CardDropState {
+                highlight: false,
+                paths: Vec::new(),
+            };
+        }
+        let paths: Vec<PathBuf> = input
+            .raw
+            .dropped_files
+            .iter()
+            .filter_map(|file| file.path.clone())
+            .collect();
+        CardDropState {
+            highlight: !input.raw.hovered_files.is_empty() || !paths.is_empty(),
+            paths,
+        }
+    })
 }
 
 fn pinned_address_control(
@@ -777,7 +815,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                     if is_local { accent() } else { border() },
                 ))
                 .inner_margin(egui::Margin::same(SPACE_4 as i8));
-            frame.show(ui, |ui| {
+            let card_response = frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 AgentApp::aligned_row(ui, ControlSize::Standard.height(), |ui| {
                     let name = names.label(&full_id);
@@ -982,6 +1020,25 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                     }
                 }
             });
+            if connected && !is_local {
+                let drop = card_drop_state(ui.ctx(), card_response.response.rect);
+                if drop.highlight {
+                    ui.painter().rect_stroke(
+                        card_response.response.rect,
+                        CORNER_RADIUS,
+                        egui::Stroke::new(1.5_f32, accent()),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.add_space(SPACE_1);
+                    ui.label(secondary(t(Key::LayoutDropFiles)).color(accent_dark()));
+                }
+                if !drop.paths.is_empty() {
+                    let _ = actions.send(Action::SendDirectFiles {
+                        peer_id: full_id.clone(),
+                        paths: drop.paths,
+                    });
+                }
+            }
             ui.add_space(SPACE_2);
         }
     }
@@ -2645,5 +2702,152 @@ mod tests {
             }
         }
         assert!(retried, "retry after an error should dispatch again");
+    }
+
+    #[test]
+    fn device_card_drop_sends_files_only_to_connected_remote_device() {
+        let mut model = multi_device_model();
+        model.server.status.peers.push(limina_ipc::PeerView {
+            peer_id: "02".repeat(16),
+            name: "desk".to_owned(),
+            address: None,
+            pinned_address: None,
+            connected: true,
+            app_version: None,
+            rtt_ms: None,
+            rttvar_ms: None,
+        });
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1800.0));
+        let run = |ctx: &egui::Context,
+                   model: &mut Model,
+                   events: Vec<egui::Event>,
+                   hovered_files: Vec<egui::HoveredFile>,
+                   dropped_files: Vec<egui::DroppedFile>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    hovered_files,
+                    dropped_files,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            layout_view(ui, model, &actions);
+                        });
+                    });
+                },
+            )
+        };
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = run(&ctx, &mut model, Vec::new(), Vec::new(), Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let remote_center = centers
+            .iter()
+            .filter(|(text, _)| text.eq_ignore_ascii_case("desk"))
+            .map(|(_, center)| *center)
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("remote device card label");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dropped = temp.path().join("drop.txt");
+        std::fs::write(&dropped, b"drop").expect("write");
+        while received.try_recv().is_ok() {}
+
+        let hover_output = run(
+            &ctx,
+            &mut model,
+            vec![egui::Event::PointerMoved(remote_center)],
+            vec![egui::HoveredFile {
+                path: Some(dropped.clone()),
+                ..Default::default()
+            }],
+            Vec::new(),
+        );
+        let mut texts = Vec::new();
+        for clipped in &hover_output.shapes {
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        let drop_labels = [
+            i18n::text(i18n::Lang::En, Key::LayoutDropFiles).to_owned(),
+            i18n::text(i18n::Lang::Zh, Key::LayoutDropFiles).to_owned(),
+        ];
+        assert!(
+            texts.iter().any(|text| drop_labels.contains(text)),
+            "connected remote card must show the drop hint: {texts:?}"
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "hovering files must not start a transfer"
+        );
+
+        let _ = run(
+            &ctx,
+            &mut model,
+            vec![egui::Event::PointerMoved(remote_center)],
+            Vec::new(),
+            vec![egui::DroppedFile {
+                path: Some(dropped.clone()),
+                ..Default::default()
+            }],
+        );
+        match received.try_recv() {
+            Ok(Action::SendDirectFiles { peer_id, paths }) => {
+                assert_eq!(peer_id, "02".repeat(16));
+                assert_eq!(paths, vec![dropped.clone()]);
+            }
+            other => panic!("expected direct send action, got {other:?}"),
+        }
+
+        for peer in &mut model.server.status.peers {
+            if peer.peer_id == "02".repeat(16) {
+                peer.connected = false;
+            }
+        }
+        let _ = run(&ctx, &mut model, Vec::new(), Vec::new(), Vec::new());
+        let _ = run(
+            &ctx,
+            &mut model,
+            vec![egui::Event::PointerMoved(remote_center)],
+            Vec::new(),
+            vec![egui::DroppedFile {
+                path: Some(dropped.clone()),
+                ..Default::default()
+            }],
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "offline device must not receive dropped files"
+        );
+
+        let local_center = centers
+            .iter()
+            .filter(|(text, _)| {
+                let local = i18n::text(i18n::Lang::En, Key::CommonThisNode);
+                let zh_local = i18n::text(i18n::Lang::Zh, Key::CommonThisNode);
+                text == local || text == zh_local
+            })
+            .map(|(_, center)| *center)
+            .next()
+            .expect("local device card marker");
+        let _ = run(
+            &ctx,
+            &mut model,
+            vec![egui::Event::PointerMoved(local_center)],
+            Vec::new(),
+            vec![egui::DroppedFile {
+                path: Some(dropped),
+                ..Default::default()
+            }],
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "local device must not receive dropped files"
+        );
     }
 }

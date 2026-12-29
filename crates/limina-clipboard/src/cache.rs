@@ -241,6 +241,19 @@ pub fn remove_offer_parts_in(root: &Path, offer_id: &[u8; 16]) -> io::Result<usi
     remove_partial_tree(&partial_offer_dir(root, offer_id))
 }
 
+pub fn remove_offer_dir_in(root: &Path, offer_id: &[u8; 16]) -> io::Result<()> {
+    let dir = offer_dir(root, offer_id);
+    let metadata = match fs::symlink_metadata(&dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Ok(());
+    }
+    remove_tree(&dir)
+}
+
 pub fn remove_all_parts_in(root: &Path) -> io::Result<usize> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,

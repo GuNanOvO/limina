@@ -444,6 +444,12 @@ pub(crate) fn resolve_operate_target(status: &Status, target: &str) -> Result<St
     })
 }
 
+pub(crate) fn resolve_send_target(status: &Status, target: &str) -> Result<String, String> {
+    resolve_device_target(status, target, |label| {
+        format!("cannot send to this device ({label}); choose another device")
+    })
+}
+
 pub(crate) fn resolve_peer_target(status: &Status, target: &str) -> Result<String, String> {
     resolve_device_target(status, target, |label| {
         format!("cannot pin this device ({label}); choose another device")

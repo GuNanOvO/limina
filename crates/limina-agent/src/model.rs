@@ -1680,6 +1680,14 @@ pub enum Action {
     ClipboardAcceptOffer([u8; 16]),
     ClipboardDeclineOffer([u8; 16]),
     ClipboardCancelTransfer([u8; 16]),
+    RespondDirectFileOffer {
+        offer_id: [u8; 16],
+        accepted: bool,
+    },
+    SendDirectFiles {
+        peer_id: String,
+        paths: Vec<PathBuf>,
+    },
     Operate(String),
     ReleaseTarget,
     TakeFocus,
@@ -2590,6 +2598,7 @@ pub fn clipboard_size_label(bytes: u64) -> String {
 pub fn tray_attention(model: &Model) -> bool {
     let status = &model.server.status;
     status.clipboard_pending_offer.is_some()
+        || !status.pending_direct_offers.is_empty()
         || status
             .clipboard_transfer
             .as_ref()
@@ -2607,6 +2616,25 @@ pub fn tray_tooltip_text(model: &Model) -> String {
                 Key::TrayClipboardOffer,
                 &[
                     ("peer", &offer.peer_name),
+                    ("size", &size),
+                    ("entries", &offer.entries.to_string()),
+                ],
+            )
+        );
+    }
+    if let Some(offer) = status.pending_direct_offers.first() {
+        let size = clipboard_size_label(offer.total_bytes);
+        let peer = if offer.peer_name.trim().is_empty() {
+            t(Key::CommonUnnamedDevice)
+        } else {
+            offer.peer_name.trim()
+        };
+        return format!(
+            "{base}\n{}",
+            i18n::format(
+                Key::TrayClipboardOffer,
+                &[
+                    ("peer", peer),
                     ("size", &size),
                     ("entries", &offer.entries.to_string()),
                 ],

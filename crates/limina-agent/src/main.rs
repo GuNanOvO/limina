@@ -2712,6 +2712,11 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
                 self.system_dark = matches!(theme, winit::window::Theme::Dark);
                 self.request_repaint();
             }
+            WindowEvent::HoveredFile(_)
+            | WindowEvent::HoveredFileCancelled
+            | WindowEvent::DroppedFile(_) => {
+                self.request_repaint();
+            }
             WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. }
             | WindowEvent::Touch(_) => {}

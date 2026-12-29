@@ -1032,6 +1032,56 @@ impl AgentApp {
                 _ => {}
             }
         }
+        if !model.server.status.pending_direct_offers.is_empty() {
+            let offers = model.server.status.pending_direct_offers.clone();
+            let (left, content_width) = content_metrics(ctx.screen_rect().width());
+            let mut responses = Vec::<([u8; 16], views::clipboard_card::NoticeAction)>::new();
+            egui::TopBottomPanel::top("limina-direct-file-offers")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::canvas())
+                        .inner_margin(egui::Margin::symmetric(0, theme::SPACE_2 as i8)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(left);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(content_width, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_width(content_width);
+                                for (index, offer) in offers.iter().enumerate() {
+                                    if let Some(action) =
+                                        views::clipboard_card::direct_offer_banner(ui, offer)
+                                    {
+                                        responses.push((offer.offer_id, action));
+                                    }
+                                    if index + 1 < offers.len() {
+                                        ui.add_space(theme::SPACE_2);
+                                    }
+                                }
+                            },
+                        );
+                    });
+                });
+            for (offer_id, action) in responses {
+                match action {
+                    views::clipboard_card::NoticeAction::Accept => {
+                        let _ = self.actions.send(Action::RespondDirectFileOffer {
+                            offer_id,
+                            accepted: true,
+                        });
+                    }
+                    views::clipboard_card::NoticeAction::Decline => {
+                        let _ = self.actions.send(Action::RespondDirectFileOffer {
+                            offer_id,
+                            accepted: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
         if let Some(transfer) = model
             .server
             .status
@@ -2285,5 +2335,141 @@ mod tests {
             },
         );
         assert_eq!(app.toasts.len(), 1);
+    }
+
+    #[test]
+    fn pending_direct_offer_banner_accept_and_decline_send_actions() {
+        fn collect_text_centers(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    crate::ui::icons::strip_label(text.galley.text()).to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_text_centers(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let offer_id = [0x55u8; 16];
+        let model = Arc::new(Mutex::new(Model {
+            visible: true,
+            view: View::Status,
+            ..Default::default()
+        }));
+        {
+            let mut guard = model.lock().expect("model");
+            guard.server.status.local_peer_id = "11".repeat(16);
+            guard.server.status.pending_direct_offers = vec![limina_ipc::PendingDirectOffer {
+                offer_id,
+                peer_id: limina_proto::PeerId([0x22; 16]),
+                peer_name: "Desk".to_owned(),
+                entries: 1,
+                total_bytes: 1024,
+                skipped_symlinks: 0,
+                names: vec!["report.pdf".to_owned()],
+            }];
+        }
+        let (actions, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = AgentApp::new(
+            Arc::clone(&model),
+            actions,
+            std::path::PathBuf::from("limina-test.log"),
+            true,
+            false,
+        );
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut settings = Settings::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 900.0));
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(1.0),
+                    ..Default::default()
+                },
+                |ctx| app.update_with_focus(ctx, &mut settings, 0, true, false),
+            );
+            centers.clear();
+            for clipped in &output.shapes {
+                collect_text_centers(&clipped.shape, &mut centers);
+            }
+        }
+        while receiver.try_recv().is_ok() {}
+        let accept_text = [
+            crate::i18n::text(crate::i18n::Lang::En, Key::CardAccept).to_owned(),
+            crate::i18n::text(crate::i18n::Lang::Zh, Key::CardAccept).to_owned(),
+        ];
+        let decline_text = [
+            crate::i18n::text(crate::i18n::Lang::En, Key::CardDecline).to_owned(),
+            crate::i18n::text(crate::i18n::Lang::Zh, Key::CardDecline).to_owned(),
+        ];
+        let accept_pos = centers
+            .iter()
+            .find(|(text, _)| accept_text.contains(text))
+            .map(|(_, pos)| *pos)
+            .expect("accept button");
+        let decline_pos = centers
+            .iter()
+            .find(|(text, _)| decline_text.contains(text))
+            .map(|(_, pos)| *pos)
+            .expect("decline button");
+        let click =
+            |ctx: &egui::Context, app: &mut AgentApp, settings: &mut Settings, pos: egui::Pos2| {
+                let modifiers = egui::Modifiers::default();
+                for events in [
+                    vec![egui::Event::PointerMoved(pos)],
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers,
+                    }],
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers,
+                    }],
+                ] {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(2.0),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| app.update_with_focus(ctx, settings, 0, true, false),
+                    );
+                }
+            };
+        click(&ctx, &mut app, &mut settings, accept_pos);
+        let mut accepted = None;
+        while let Ok(action) = receiver.try_recv() {
+            if let Action::RespondDirectFileOffer {
+                offer_id: id,
+                accepted: value,
+            } = action
+            {
+                accepted = Some((id, value));
+            }
+        }
+        assert_eq!(accepted, Some((offer_id, true)));
+        click(&ctx, &mut app, &mut settings, decline_pos);
+        let mut declined = None;
+        while let Ok(action) = receiver.try_recv() {
+            if let Action::RespondDirectFileOffer {
+                offer_id: id,
+                accepted: value,
+            } = action
+            {
+                declined = Some((id, value));
+            }
+        }
+        assert_eq!(declined, Some((offer_id, false)));
     }
 }

@@ -13,7 +13,7 @@ use limina_ipc::Command;
 
 use cli::{Cli, CommandLine, FocusCommand, ToggleAction};
 use commands::{
-    clipboard, diag, discover, focus, network, pair, peer, reset, settings, setup, status,
+    clipboard, diag, discover, focus, network, pair, peer, reset, send, settings, setup, status,
     topology, watch,
 };
 use support::{fail_for, resolve_socket, send_reply};
@@ -148,6 +148,9 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
             settings::suppress_shortcut_command(&socket, action)
         }
         CommandLine::Clipboard { action } => clipboard::clipboard_command(&socket, action),
+        CommandLine::Send { peer, paths, json } => {
+            send::send_command(&socket, peer, paths, json).await
+        }
         CommandLine::Diag { json } => diag::diag_command(Some(&socket), json),
         CommandLine::Shutdown { .. }
         | CommandLine::Discover { .. }

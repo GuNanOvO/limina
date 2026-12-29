@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 
 use crate::cache;
 use crate::fs_safe::{self, ScannedOffer, ScannedSource};
-use crate::ipc_client::{ClipboardClient, FetchError};
+use crate::ipc_client::{BulkStreamClient, FetchError, open_lane4_fetch_with};
 
 const STREAM_TIMEOUT: Duration = Duration::from_secs(20);
 const FILE_PIPELINE_BLOCKS: usize = 16;
@@ -210,8 +210,8 @@ async fn finish_timed(write: &mut limina_ipc::ControlWriteHalf) -> Result<(), St
 }
 
 /// Serve one inbound Lane 4 request from a captured local file offer.
-pub async fn serve_lane4_request(
-    client: &ClipboardClient,
+pub async fn serve_lane4_request<C: BulkStreamClient + ?Sized>(
+    client: &C,
     transfer_id: [u8; 16],
     meta_cbor: &[u8],
     offer: &LocalFileOffer,
@@ -222,8 +222,8 @@ pub async fn serve_lane4_request(
 }
 
 /// Serve one inbound Lane 4 request and report per-chunk progress to `on_progress`.
-pub async fn serve_lane4_request_with_progress<F>(
-    client: &ClipboardClient,
+pub async fn serve_lane4_request_with_progress<C: BulkStreamClient + ?Sized, F>(
+    client: &C,
     transfer_id: [u8; 16],
     meta_cbor: &[u8],
     offer: &LocalFileOffer,
@@ -264,8 +264,8 @@ where
     }
 }
 
-async fn send_rejection(
-    client: &ClipboardClient,
+async fn send_rejection<C: BulkStreamClient + ?Sized>(
+    client: &C,
     transfer_id: [u8; 16],
     header: &BulkFetchHeader,
     code: BulkRejectCode,
@@ -273,15 +273,21 @@ async fn send_rejection(
 ) -> Result<(), String> {
     let frame = encode_reply(&reject(code, detail), header)?;
     let (_read, mut write) = client
-        .open_lane4_serve(transfer_id, header.offer_id, 0)
+        .open_bulk_stream(
+            transfer_id,
+            limina_ipc::BulkStreamRole::ServeOffer {
+                offer_id: header.offer_id,
+            },
+            0,
+        )
         .await
         .map_err(|err| err.to_string())?;
     write_all_timed(&mut write, &frame).await?;
     finish_timed(&mut write).await
 }
 
-async fn serve_manifest<F>(
-    client: &ClipboardClient,
+async fn serve_manifest<C: BulkStreamClient + ?Sized, F>(
+    client: &C,
     transfer_id: [u8; 16],
     header: &BulkFetchHeader,
     offer: &LocalFileOffer,
@@ -307,9 +313,11 @@ where
     let total_bytes = u64::from(encoded.uncompressed_len);
     let reply = encode_reply(&BulkFetchReply::Ok { total_bytes }, header)?;
     let (_read, mut write) = client
-        .open_lane4_serve(
+        .open_bulk_stream(
             transfer_id,
-            header.offer_id,
+            limina_ipc::BulkStreamRole::ServeOffer {
+                offer_id: header.offer_id,
+            },
             u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES),
         )
         .await
@@ -326,8 +334,8 @@ where
     Ok(())
 }
 
-async fn serve_file_range<F>(
-    client: &ClipboardClient,
+async fn serve_file_range<C: BulkStreamClient + ?Sized, F>(
+    client: &C,
     transfer_id: [u8; 16],
     header: &BulkFetchHeader,
     offer: &LocalFileOffer,
@@ -436,7 +444,13 @@ where
         header,
     )?;
     let (_read, mut write) = client
-        .open_lane4_serve(transfer_id, header.offer_id, remaining)
+        .open_bulk_stream(
+            transfer_id,
+            limina_ipc::BulkStreamRole::ServeOffer {
+                offer_id: header.offer_id,
+            },
+            remaining,
+        )
         .await
         .map_err(|err| err.to_string())?;
     write_all_timed(&mut write, &reply).await?;
@@ -1009,8 +1023,8 @@ fn finish_part_file(
     }
 }
 
-struct DownloadContext<'a> {
-    client: &'a ClipboardClient,
+struct DownloadContext<'a, C: BulkStreamClient + ?Sized> {
+    client: &'a C,
     peer_id: limina_proto::PeerId,
     offer_id: [u8; 16],
     partial_root: &'a Path,
@@ -1018,27 +1032,26 @@ struct DownloadContext<'a> {
     total_bytes: u64,
 }
 
-async fn fetch_file_digest(
-    ctx: &DownloadContext<'_>,
+async fn fetch_file_digest<C: BulkStreamClient + ?Sized>(
+    ctx: &DownloadContext<'_, C>,
     file_index: usize,
     entry: &lw::BulkEntry,
 ) -> Result<[u8; 32], ReceiveError> {
     let file_index_u32 =
         u32::try_from(file_index).map_err(|_| ReceiveError::Protocol("file index overflow"))?;
     let transfer_id = new_transfer_id()?;
-    let mut fetch = ctx
-        .client
-        .open_lane4_fetch(
-            ctx.peer_id,
-            ctx.offer_id,
-            transfer_id,
-            lw::BulkFetchMode::FileRange {
-                file_index: file_index_u32,
-                start_offset: entry.size,
-            },
-            0,
-        )
-        .await?;
+    let mut fetch = open_lane4_fetch_with(
+        ctx.client,
+        ctx.peer_id,
+        ctx.offer_id,
+        transfer_id,
+        lw::BulkFetchMode::FileRange {
+            file_index: file_index_u32,
+            start_offset: entry.size,
+        },
+        0,
+    )
+    .await?;
     if fetch.total_bytes() != entry.size {
         return Err(ReceiveError::Protocol("file size mismatch"));
     }
@@ -1054,8 +1067,8 @@ async fn fetch_file_digest(
         .ok_or(ReceiveError::Protocol("missing file digest"))
 }
 
-async fn existing_final_matches(
-    ctx: &DownloadContext<'_>,
+async fn existing_final_matches<C: BulkStreamClient + ?Sized>(
+    ctx: &DownloadContext<'_, C>,
     file_index: usize,
     entry: &lw::BulkEntry,
 ) -> Result<Option<[u8; 32]>, ReceiveError> {
@@ -1091,8 +1104,8 @@ async fn existing_final_matches(
     Ok(Some(digest))
 }
 
-async fn download_file<F>(
-    ctx: &DownloadContext<'_>,
+async fn download_file<C: BulkStreamClient + ?Sized, F>(
+    ctx: &DownloadContext<'_, C>,
     file_index: usize,
     entry: &lw::BulkEntry,
     base_done: u64,
@@ -1118,19 +1131,18 @@ where
         u32::try_from(file_index).map_err(|_| ReceiveError::Protocol("file index overflow"))?;
     let transfer_id = new_transfer_id()?;
     let max_bytes = entry.size.saturating_sub(offset);
-    let mut fetch = ctx
-        .client
-        .open_lane4_fetch(
-            ctx.peer_id,
-            ctx.offer_id,
-            transfer_id,
-            lw::BulkFetchMode::FileRange {
-                file_index: file_index_u32,
-                start_offset: offset,
-            },
-            max_bytes,
-        )
-        .await?;
+    let mut fetch = open_lane4_fetch_with(
+        ctx.client,
+        ctx.peer_id,
+        ctx.offer_id,
+        transfer_id,
+        lw::BulkFetchMode::FileRange {
+            file_index: file_index_u32,
+            start_offset: offset,
+        },
+        max_bytes,
+    )
+    .await?;
     if fetch.total_bytes() != entry.size {
         return Err(ReceiveError::Protocol("file size mismatch"));
     }
@@ -1299,8 +1311,8 @@ where
 /// Fetch, validate, and materialize a remote file offer into the managed
 /// receive cache. Returns the real local paths that should be placed on the
 /// system clipboard.
-pub async fn receive_offer(
-    client: &ClipboardClient,
+pub async fn receive_offer<C: BulkStreamClient + ?Sized>(
+    client: &C,
     cache_root: &Path,
     peer_id: limina_proto::PeerId,
     offer_id: [u8; 16],
@@ -1319,8 +1331,8 @@ pub async fn receive_offer(
     .await
 }
 
-pub async fn receive_offer_with_progress<F>(
-    client: &ClipboardClient,
+pub async fn receive_offer_with_progress<C: BulkStreamClient + ?Sized, F>(
+    client: &C,
     cache_root: &Path,
     peer_id: limina_proto::PeerId,
     offer_id: [u8; 16],
@@ -1356,8 +1368,8 @@ where
     }
 }
 
-async fn receive_offer_inner<F>(
-    client: &ClipboardClient,
+async fn receive_offer_inner<C: BulkStreamClient + ?Sized, F>(
+    client: &C,
     cache_root: &Path,
     peer_id: limina_proto::PeerId,
     offer_id: [u8; 16],
@@ -1370,15 +1382,15 @@ where
 {
     cache::prepare_root(cache_root)?;
     let manifest_transfer = new_transfer_id()?;
-    let mut manifest_fetch = client
-        .open_lane4_fetch(
-            peer_id,
-            offer_id,
-            manifest_transfer,
-            lw::BulkFetchMode::ManifestOnly,
-            u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES),
-        )
-        .await?;
+    let mut manifest_fetch = open_lane4_fetch_with(
+        client,
+        peer_id,
+        offer_id,
+        manifest_transfer,
+        lw::BulkFetchMode::ManifestOnly,
+        u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES),
+    )
+    .await?;
     let manifest = manifest_fetch.read_manifest().await?;
     if manifest.offer_id != offer_id || manifest.entries.is_empty() {
         return Err(ReceiveError::InvalidManifest(
@@ -1464,6 +1476,7 @@ pub fn available_space(path: &std::path::Path) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc_client::ClipboardClient;
     use limina_ipc::{BulkStreamRole, Command, ControlConnection, Reply};
     use limina_proto::PeerId;
     use std::sync::{Arc, Mutex};

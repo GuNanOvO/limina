@@ -265,6 +265,7 @@ pinned_address = "Fixed connection address (optional)"
 pinned_address_placeholder = "host:port"
 pinned_address_set = "Set"
 pinned_address_clear = "Clear"
+drop_files = "Drop files to send"
 
 [pairing]
 title = "Add a device"
@@ -602,6 +603,10 @@ reconnected = "Reconnected"
 now_controlling = "Using {device}"
 returned_local = "Back on this device"
 screen_cue_sent = "Screen cue sent"
+sending_files = "Sending files {percent}%"
+files_sent = "Files sent to {device}"
+files_declined = "{device} declined the files"
+files_send_failed = "Could not send files: {error}"
 
 [error]
 firewall_pairing_hint = "If another device cannot connect, check that this device’s firewall allows Limina."

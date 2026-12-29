@@ -19,6 +19,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
+use limina_clipboard::direct_export::ExportReport;
+use limina_clipboard::direct_file::{
+    DirectFileClient, default_direct_downloads_root, max_bytes_for_mib, receive_and_export_direct,
+};
 use limina_clipboard::file_transfer::{
     FileTransferProgress, LocalFileOffer, TransferRate, capture_files, is_file_path_list_text,
     plain_text_matches_file_names, plain_text_matches_files, progress_percent,
@@ -35,7 +39,10 @@ use limina_clipboard::sync_engine::{
     FocusTick, OfferContext, OfferTier, SyncActionKind, SyncEngine, files_require_confirmation,
     local_holds_focus,
 };
-use limina_ipc::{ClipboardEvent, ClipboardTransferView, Status};
+use limina_ipc::{
+    ClipboardEvent, ClipboardTransferView, Command, DirectFileReceiveEvent, PendingDirectOffer,
+    Status,
+};
 use limina_proto::wire as lw;
 use limina_proto::{
     CLIPBOARD_HAS_HTML, CLIPBOARD_HAS_TEXT, CLIPBOARD_TEXT_MAX_BYTES, ClipboardAnnounce,
@@ -100,6 +107,30 @@ enum MainEvent {
         offer_id: [u8; 16],
         progress: FileTransferProgress,
     },
+    DirectReceive {
+        generation: u64,
+        event: DirectFileReceiveEvent,
+    },
+    DirectDisconnected {
+        generation: u64,
+    },
+    DirectProgress {
+        generation: u64,
+        offer_id: [u8; 16],
+        progress: FileTransferProgress,
+    },
+    DirectDone {
+        generation: u64,
+        offer_id: [u8; 16],
+        result: Result<ExportReport, String>,
+    },
+    DirectAccept([u8; 16]),
+    DirectDecline([u8; 16]),
+    DirectCancel([u8; 16]),
+    DirectRespondFailed {
+        offer_id: [u8; 16],
+        message: String,
+    },
     Clipboard(ClipboardEvent),
     Status(Box<Status>),
     CancelOffer([u8; 16]),
@@ -111,6 +142,23 @@ struct PendingOffer {
     announce: ClipboardAnnounce,
     _notice: Option<notify::ProgressNotice>,
     acknowledged: bool,
+}
+
+struct DirectPending {
+    _offer: PendingDirectOffer,
+    _notice: Option<notify::ProgressNotice>,
+}
+
+struct DirectInFlight {
+    handle: JoinHandle<()>,
+    peer_name: String,
+    entries: u32,
+    downloads_root: PathBuf,
+    transfer_id: Option<[u8; 16]>,
+    percent: u8,
+    bytes_per_second: Option<u64>,
+    rate: TransferRate,
+    notice: Option<notify::ProgressNotice>,
 }
 
 struct Connected {
@@ -174,6 +222,32 @@ struct ActiveFileClipboard {
     origin: PeerId,
     offer_id: Option<[u8; 16]>,
     files: Vec<PathBuf>,
+}
+
+fn direct_peer_label(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        "Device".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn direct_offer_body(offer: &PendingDirectOffer) -> String {
+    let counts = format!(
+        "{} entries, {}",
+        offer.entries,
+        pending::format_size(offer.total_bytes)
+    );
+    let mut body = if offer.names.is_empty() {
+        counts
+    } else {
+        format!("{}\n{counts}", offer.names.join(", "))
+    };
+    if offer.skipped_symlinks > 0 {
+        body.push_str(&format!("\n{} symlinks skipped", offer.skipped_symlinks));
+    }
+    body
 }
 
 fn remote_plain_downgrades_active_files(
@@ -253,6 +327,14 @@ struct Worker {
     ui_tx: std::sync::mpsc::Sender<UiCommand>,
     connected: Option<Connected>,
     next_connect: Instant,
+    direct_client: Option<DirectFileClient>,
+    direct_task: Option<JoinHandle<()>>,
+    direct_generation: u64,
+    next_direct_connect: Instant,
+    direct_pending: HashMap<[u8; 16], DirectPending>,
+    direct_in_flight: HashMap<[u8; 16], DirectInFlight>,
+    direct_cache_root: Option<PathBuf>,
+    direct_downloads_root: Option<PathBuf>,
     prev_status: Option<Arc<Status>>,
     status: Option<Arc<Status>>,
     local_peer: Option<PeerId>,
@@ -304,6 +386,14 @@ pub(super) async fn run(
         ui_tx,
         connected: None,
         next_connect: Instant::now(),
+        direct_client: None,
+        direct_task: None,
+        direct_generation: 0,
+        next_direct_connect: Instant::now(),
+        direct_pending: HashMap::new(),
+        direct_in_flight: HashMap::new(),
+        direct_cache_root: None,
+        direct_downloads_root: None,
         prev_status: None,
         status: None,
         local_peer: None,
@@ -347,6 +437,7 @@ pub(super) async fn run(
             _ = wait_until(deadline) => {}
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
+                    worker.shutdown_direct();
                     break;
                 }
             }
@@ -364,6 +455,28 @@ pub(super) async fn run(
                     MainEvent::CancelOffer(offer_id) => worker.on_cancel_offer(offer_id).await,
                     MainEvent::AcceptOffer(offer_id) => {
                         worker.request_accept_offer(offer_id).await
+                    }
+                    MainEvent::DirectReceive { generation, event } => {
+                        worker.on_direct_event(generation, event).await
+                    }
+                    MainEvent::DirectDisconnected { generation } => {
+                        worker.on_direct_disconnected(generation)
+                    }
+                    MainEvent::DirectProgress {
+                        generation,
+                        offer_id,
+                        progress,
+                    } => worker.on_direct_progress(generation, offer_id, progress),
+                    MainEvent::DirectDone {
+                        generation,
+                        offer_id,
+                        result,
+                    } => worker.on_direct_done(generation, offer_id, result),
+                    MainEvent::DirectAccept(offer_id) => worker.respond_direct(offer_id, true),
+                    MainEvent::DirectDecline(offer_id) => worker.respond_direct(offer_id, false),
+                    MainEvent::DirectCancel(offer_id) => worker.on_direct_cancel(offer_id),
+                    MainEvent::DirectRespondFailed { offer_id, message } => {
+                        worker.on_direct_respond_failed(offer_id, message)
                     }
                     MainEvent::Disconnected => worker.on_disconnected(),
                 }
@@ -419,6 +532,9 @@ impl Worker {
         let mut deadline = self.next_part_cleanup;
         if self.connected.is_none() {
             deadline = deadline.min(self.next_connect);
+        }
+        if self.direct_task.is_none() {
+            deadline = deadline.min(self.next_direct_connect);
         }
         if let Some((_, until)) = self.transfer_status_until {
             deadline = deadline.min(until);
@@ -1064,6 +1180,10 @@ impl Worker {
             self.next_connect = now + RECONNECT_DELAY;
             self.try_connect().await;
         }
+        if self.direct_task.is_none() && now >= self.next_direct_connect {
+            self.next_direct_connect = now + RECONNECT_DELAY;
+            self.try_connect_direct().await;
+        }
         if let Some(status) = self.status.as_ref() {
             let polled = self.sync.poll(status, now);
             if polled == FocusTick::Cancelled {
@@ -1311,6 +1431,356 @@ impl Worker {
             status_task,
         });
         self.on_status(initial).await;
+    }
+
+    fn direct_cache_root(&self) -> Option<PathBuf> {
+        self.direct_cache_root
+            .clone()
+            .or_else(cache::default_cache_root)
+    }
+
+    fn direct_downloads_root(&self) -> Option<PathBuf> {
+        self.direct_downloads_root
+            .clone()
+            .or_else(default_direct_downloads_root)
+    }
+
+    async fn try_connect_direct(&mut self) {
+        let socket = self.socket.clone();
+        let client = DirectFileClient::connect(&socket, env!("CARGO_PKG_VERSION"));
+        let result = tokio::time::timeout(Duration::from_millis(800), async {
+            let stream = client
+                .subscribe_receive()
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok::<_, String>(stream)
+        })
+        .await;
+        let Ok(Ok(mut stream)) = result else {
+            return;
+        };
+        self.direct_generation = self.direct_generation.wrapping_add(1);
+        let generation = self.direct_generation;
+        let tx = self.main_tx.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                match stream.next_event().await {
+                    Ok(Some(event)) => {
+                        if tx
+                            .send(MainEvent::DirectReceive { generation, event })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        let _ = tx.send(MainEvent::DirectDisconnected { generation }).await;
+                        break;
+                    }
+                }
+            }
+        });
+        if let Some(old) = self.direct_task.take() {
+            old.abort();
+        }
+        self.direct_client = Some(client);
+        self.direct_task = Some(task);
+    }
+
+    fn on_direct_disconnected(&mut self, generation: u64) {
+        if generation != self.direct_generation {
+            return;
+        }
+        if let Some(task) = self.direct_task.take() {
+            task.abort();
+        }
+        self.direct_client = None;
+        self.direct_pending.clear();
+        self.abort_all_direct_fetches();
+        self.next_direct_connect = Instant::now() + RECONNECT_DELAY;
+    }
+
+    fn shutdown_direct(&mut self) {
+        if let Some(task) = self.direct_task.take() {
+            task.abort();
+        }
+        self.direct_client = None;
+        self.direct_pending.clear();
+        self.abort_all_direct_fetches();
+    }
+
+    fn abort_all_direct_fetches(&mut self) {
+        let cache_root = self.direct_cache_root();
+        for (offer_id, inflight) in self.direct_in_flight.drain() {
+            inflight.handle.abort();
+            if let Some(root) = cache_root.as_deref() {
+                let _ = cache::remove_offer_parts_in(root, &offer_id);
+                let _ = cache::remove_offer_dir_in(root, &offer_id);
+            }
+        }
+    }
+
+    async fn on_direct_event(&mut self, generation: u64, event: DirectFileReceiveEvent) {
+        if generation != self.direct_generation {
+            return;
+        }
+        match event {
+            DirectFileReceiveEvent::Offer { offer } => self.on_direct_offer(offer),
+            DirectFileReceiveEvent::Revoke { offer_id } => {
+                self.direct_pending.remove(&offer_id);
+                self.on_direct_cancel(offer_id);
+            }
+            DirectFileReceiveEvent::DownloadGranted { offer } => {
+                self.start_direct_download(generation, offer);
+            }
+            DirectFileReceiveEvent::Shutdown => self.on_direct_disconnected(generation),
+        }
+    }
+
+    fn on_direct_offer(&mut self, offer: PendingDirectOffer) {
+        let offer_id = offer.offer_id;
+        if self.direct_in_flight.contains_key(&offer_id) {
+            return;
+        }
+        let tx = self.main_tx.clone();
+        let accept_tx = tx.clone();
+        let title = format!("Files from {}", direct_peer_label(&offer.peer_name));
+        let body = direct_offer_body(&offer);
+        let notice = notify::spawn_direct_offer(
+            &title,
+            &body,
+            move || {
+                let _ = accept_tx.try_send(MainEvent::DirectAccept(offer_id));
+            },
+            || {},
+        );
+        self.direct_pending.insert(
+            offer_id,
+            DirectPending {
+                _offer: offer,
+                _notice: Some(notice),
+            },
+        );
+    }
+
+    fn respond_direct(&mut self, offer_id: [u8; 16], accepted: bool) {
+        self.direct_pending.remove(&offer_id);
+        let Some(client) = self.direct_client.clone() else {
+            return;
+        };
+        let tx = self.main_tx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = client.respond_offer(offer_id, accepted, None).await {
+                let _ = tx
+                    .send(MainEvent::DirectRespondFailed {
+                        offer_id,
+                        message: err.to_string(),
+                    })
+                    .await;
+            }
+        });
+    }
+
+    fn on_direct_respond_failed(&mut self, _offer_id: [u8; 16], message: String) {
+        notify::spawn_direct_error("Could not answer file offer", &message);
+    }
+
+    fn start_direct_download(&mut self, generation: u64, offer: PendingDirectOffer) {
+        let offer_id = offer.offer_id;
+        self.direct_pending.remove(&offer_id);
+        if self.direct_in_flight.contains_key(&offer_id) {
+            return;
+        }
+        let Some(client) = self.direct_client.clone() else {
+            notify::spawn_direct_error("File receive failed", "the file connection is unavailable");
+            return;
+        };
+        let Some(downloads_root) = self.direct_downloads_root() else {
+            notify::spawn_direct_error(
+                "File receive failed",
+                "the downloads folder is unavailable",
+            );
+            return;
+        };
+        let Some(cache_root) = self.direct_cache_root() else {
+            notify::spawn_direct_error("File receive failed", "the receive cache is unavailable");
+            return;
+        };
+        let max_bytes = max_bytes_for_mib(self.max_file_mib);
+        if offer.total_bytes > max_bytes {
+            notify::spawn_direct_error(
+                "File receive failed",
+                &pending::file_too_large_message(offer.total_bytes, self.max_file_mib),
+            );
+            return;
+        }
+        let peer_name = direct_peer_label(&offer.peer_name);
+        let entries = offer.entries;
+        let tx = self.main_tx.clone();
+        let progress_tx = self.main_tx.clone();
+        let downloads_for_task = downloads_root.clone();
+        let offer_for_task = offer;
+        let mut last_progress_at: Option<Instant> = None;
+        let mut last_progress_key: Option<(u8, [u8; 16])> = None;
+        let handle = tokio::spawn(async move {
+            let result = receive_and_export_direct(
+                &client,
+                &cache_root,
+                &downloads_for_task,
+                &offer_for_task,
+                max_bytes,
+                |progress| {
+                    let now = Instant::now();
+                    let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
+                    let key = (percent, progress.transfer_id);
+                    let transfer_changed = last_progress_key
+                        .is_some_and(|(_, previous)| previous != progress.transfer_id);
+                    let due = transfer_changed
+                        || last_progress_at.is_none_or(|last| {
+                            now.saturating_duration_since(last) >= PROGRESS_INTERVAL
+                        })
+                        || percent == 100;
+                    if due {
+                        last_progress_at = Some(now);
+                        last_progress_key = Some(key);
+                        let _ = progress_tx.try_send(MainEvent::DirectProgress {
+                            generation,
+                            offer_id,
+                            progress,
+                        });
+                    }
+                },
+            )
+            .await;
+            let _ = tx
+                .send(MainEvent::DirectDone {
+                    generation,
+                    offer_id,
+                    result,
+                })
+                .await;
+        });
+        self.direct_in_flight.insert(
+            offer_id,
+            DirectInFlight {
+                handle,
+                peer_name,
+                entries,
+                downloads_root,
+                transfer_id: None,
+                percent: 0,
+                bytes_per_second: None,
+                rate: TransferRate::default(),
+                notice: None,
+            },
+        );
+    }
+
+    fn on_direct_progress(
+        &mut self,
+        generation: u64,
+        offer_id: [u8; 16],
+        progress: FileTransferProgress,
+    ) {
+        if generation != self.direct_generation {
+            return;
+        }
+        let now = Instant::now();
+        let (percent, bytes_per_second, needs_notice, peer_name) = {
+            let Some(inflight) = self.direct_in_flight.get_mut(&offer_id) else {
+                return;
+            };
+            let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
+            let bytes_per_second =
+                inflight
+                    .rate
+                    .observe(progress.transfer_id, progress.completed_bytes, now);
+            inflight.transfer_id = Some(progress.transfer_id);
+            inflight.percent = percent;
+            inflight.bytes_per_second = bytes_per_second;
+            (
+                percent,
+                bytes_per_second,
+                inflight.notice.is_none(),
+                inflight.peer_name.clone(),
+            )
+        };
+        if needs_notice {
+            let cancel_tx = self.main_tx.clone();
+            let notice = notify::spawn_direct(
+                "Receiving files",
+                &format!("Receiving files from {peer_name}"),
+                move || {
+                    let _ = cancel_tx.try_send(MainEvent::DirectCancel(offer_id));
+                },
+            );
+            if let Some(inflight) = self.direct_in_flight.get_mut(&offer_id) {
+                notice.update(percent, bytes_per_second);
+                inflight.notice = Some(notice);
+            }
+        } else if let Some(inflight) = self.direct_in_flight.get_mut(&offer_id)
+            && let Some(notice) = inflight.notice.as_ref()
+        {
+            notice.update(percent, bytes_per_second);
+        }
+    }
+
+    fn on_direct_done(
+        &mut self,
+        generation: u64,
+        offer_id: [u8; 16],
+        result: Result<ExportReport, String>,
+    ) {
+        if generation != self.direct_generation {
+            return;
+        }
+        let Some(inflight) = self.direct_in_flight.remove(&offer_id) else {
+            return;
+        };
+        drop(inflight.notice);
+        match result {
+            Ok(report) => {
+                let folder_name = inflight
+                    .downloads_root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("Downloads");
+                let body = format!(
+                    "Saved {} entries ({}) to {folder_name}",
+                    inflight.entries,
+                    pending::format_size(report.total_bytes)
+                );
+                let folder = inflight.downloads_root;
+                notify::spawn_saved("Files received", &body, move || {
+                    if let Err(err) = crate::platform::diagnostics::open_path(&folder) {
+                        tracing::warn!(%err, "open folder failed");
+                    }
+                });
+            }
+            Err(err) => notify::spawn_direct_error("File receive failed", &err),
+        }
+    }
+
+    fn on_direct_cancel(&mut self, offer_id: [u8; 16]) {
+        let Some(inflight) = self.direct_in_flight.remove(&offer_id) else {
+            return;
+        };
+        let transfer_id = inflight.transfer_id;
+        inflight.handle.abort();
+        drop(inflight);
+        if let Some(root) = self.direct_cache_root() {
+            let _ = cache::remove_offer_parts_in(&root, &offer_id);
+            let _ = cache::remove_offer_dir_in(&root, &offer_id);
+        }
+        if let (Some(client), Some(transfer_id)) = (self.direct_client.clone(), transfer_id) {
+            tokio::spawn(async move {
+                let _ = client
+                    .send_command(&Command::CancelTransfer { transfer_id })
+                    .await;
+            });
+        }
     }
 
     async fn on_backend_input(&mut self, input: BackendInput) {
@@ -2406,6 +2876,25 @@ mod tests {
         assert!(!fetch_survives_local_capture(OfferTier::AutoFiles));
         assert!(!fetch_requires_focus_to_publish(OfferTier::ConfirmedFiles));
         assert!(fetch_requires_focus_to_publish(OfferTier::AutoFiles));
+    }
+
+    #[test]
+    fn direct_offer_notification_copy_lists_entries_and_skipped_links() {
+        assert_eq!(direct_peer_label("  Desk  "), "Desk");
+        assert_eq!(direct_peer_label("   "), "Device");
+        let offer = PendingDirectOffer {
+            offer_id: [0xf1; 16],
+            peer_id: PeerId([0x22; 16]),
+            peer_name: "Desk".to_owned(),
+            entries: 2,
+            total_bytes: 2048,
+            skipped_symlinks: 1,
+            names: vec!["a.txt".to_owned(), "b.txt".to_owned()],
+        };
+        let body = direct_offer_body(&offer);
+        assert!(body.contains("a.txt, b.txt"));
+        assert!(body.contains("2 entries"));
+        assert!(body.contains("1 symlinks skipped"));
     }
 
     #[test]

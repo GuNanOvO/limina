@@ -27,6 +27,7 @@ limina-config = { path = "../limina-config" }
 limina-layout = { path = "../limina-layout" }
 limina-input = { path = "../limina-input" }
 limina-proto = { path = "../limina-proto", features = ["wire"] }
+limina-clipboard = { path = "../limina-clipboard" }
 limina-discovery = { path = "../limina-discovery" }
 serde.workspace = true
 serde_json.workspace = true
@@ -52,7 +53,6 @@ smithay-client-toolkit.workspace = true
 wayland-protocols-wlr = { version = "=0.3.9", default-features = false, features = ["client"] }
 
 [target.'cfg(windows)'.dependencies]
-limina-clipboard = { path = "../limina-clipboard" }
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",

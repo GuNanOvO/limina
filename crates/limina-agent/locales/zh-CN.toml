@@ -265,6 +265,7 @@ pinned_address = "固定连接地址（可选）"
 pinned_address_placeholder = "主机:端口"
 pinned_address_set = "设置"
 pinned_address_clear = "清除"
+drop_files = "松开即可发送文件"
 
 [pairing]
 title = "添加设备"
@@ -602,6 +603,10 @@ reconnected = "已重新连接"
 now_controlling = "正在使用 {device}"
 returned_local = "已回到本机"
 screen_cue_sent = "已发送屏幕提示"
+sending_files = "正在发送文件 {percent}%"
+files_sent = "文件已发送至 {device}"
+files_declined = "{device} 拒绝了文件"
+files_send_failed = "文件发送失败：{error}"
 
 [error]
 firewall_pairing_hint = "若另一台设备无法连接，请检查本机防火墙是否已放行 Limina。"
