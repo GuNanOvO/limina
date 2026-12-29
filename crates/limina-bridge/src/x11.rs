@@ -132,6 +132,7 @@ impl EdgeGate {
 }
 
 /// One event from the daemon status subscription.
+#[derive(Clone)]
 pub(crate) enum StatusEvent {
     Status(Box<Status>),
     Disconnected,

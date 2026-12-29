@@ -8,6 +8,7 @@ mod backend;
 mod clipboard;
 mod control;
 mod gnome;
+mod idle_inhibit;
 mod kwin;
 mod layer_shell;
 mod none;
@@ -181,6 +182,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(socket) = socket.as_ref() {
         clipboard::start(socket.clone());
     }
+    let _idle_inhibit = socket
+        .as_ref()
+        .map(|socket| idle_inhibit::start(socket.clone()));
     if resolution.backend == EffectiveBackend::None {
         log_none_backend(
             resolution,
