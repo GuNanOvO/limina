@@ -87,6 +87,7 @@ impl Runtime {
         self.leases.clear_leases();
         self.input_telemetry.clear_lease_activity();
         self.input_telemetry.reset_scroll_scaler();
+        self.input_telemetry.reset_shake();
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
         self.input_telemetry.lock_armed.clear();
@@ -108,6 +109,7 @@ impl Runtime {
         self.input_telemetry.pointer.clear();
         self.input_telemetry.pointer_owner = None;
         self.input_telemetry.reset_scroll_scaler();
+        self.input_telemetry.reset_shake();
         self.input_telemetry.sync_high_res_timer(false);
         if let Some(lease) = self.leases.clear_outbound() {
             self.mesh
@@ -152,6 +154,7 @@ impl Runtime {
         let had_inbound = !inbounds.is_empty();
         self.input_telemetry.clear_lease_activity();
         self.input_telemetry.reset_scroll_scaler();
+        self.input_telemetry.reset_shake();
         self.inbound_held.clear();
         self.input_telemetry.sas_armed.clear();
         self.input_telemetry.lock_armed.clear();
@@ -223,6 +226,7 @@ impl Runtime {
     async fn commit_pending_lease(&mut self, pending: PendingLease, elapsed: Duration) {
         super::input::exit_game_mode(self).await;
         self.input_telemetry.reset_scroll_scaler();
+        self.input_telemetry.reset_shake();
         self.edge_state.pending_edge = None;
         self.edge_state.clear_warp_state();
         self.shortcut_filter.reset();
@@ -1086,6 +1090,7 @@ impl Runtime {
             return;
         }
         super::input::start_input_reorder(self, source, epoch);
+        self.input_telemetry.reset_shake();
         self.edge_state.set_inbound_policy(source, epoch, policy);
         self.clear_rejection();
         if self.session_state.local_capture || self.session_state.helper_release_grace {
@@ -1335,6 +1340,7 @@ impl Runtime {
             let Some(lease) = self.leases.clear_inbound_if(source, epoch) else {
                 return;
             };
+            self.input_telemetry.reset_shake();
             super::input::invalidate_input_reorder(self, source);
             self.cancel_remote_edge_pending_for(source, epoch, "inbound lease released");
             if self.edge_state.warp_source == Some(source) {
@@ -1452,6 +1458,7 @@ impl Runtime {
                 return;
             }
             self.input_telemetry.reset_scroll_scaler();
+            self.input_telemetry.reset_shake();
             suppress::clear(self);
             self.edge_state.clear_warp_state();
             self.edge_state.early_pointer.clear();

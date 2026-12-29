@@ -112,6 +112,10 @@ pub struct LocalSettings {
     /// must not allocate windows or surfaces while this is false.
     #[serde(default)]
     pub visual_cues: bool,
+    /// Shake the local pointer to locate it on the active screen. Enabled by
+    /// default; on-screen cue rendering still requires `visual_cues`.
+    #[serde(default = "default_shake_to_locate")]
+    pub shake_to_locate: bool,
     /// Let a remote Ctrl+Alt+Del chord invoke the Windows service's SendSAS.
     /// Local-only, enterprise policy gated, and off by default.
     #[serde(default)]
@@ -351,6 +355,10 @@ fn default_capture_linux_touchpad() -> bool {
     true
 }
 
+fn default_shake_to_locate() -> bool {
+    true
+}
+
 fn default_clipboard_max_file_mib() -> u32 {
     CLIPBOARD_MAX_FILE_MIB_DEFAULT
 }
@@ -372,6 +380,7 @@ impl Default for LocalSettings {
             remote_unlock: false,
             allow_admin_windows: false,
             visual_cues: false,
+            shake_to_locate: true,
             remote_sas: false,
             emergency_shortcut: String::new(),
             emergency_single_key: false,
@@ -872,6 +881,25 @@ mod tests {
             ..LocalSettings::default()
         };
         assert!(aliases.validate().is_err());
+    }
+
+    #[test]
+    fn shake_to_locate_defaults_true_migrates_and_persists_false() {
+        assert!(LocalSettings::default().shake_to_locate);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "schema_version = 2\n").expect("write old settings");
+        let migrated = LocalSettings::load(&path).expect("load old settings");
+        assert!(migrated.shake_to_locate);
+        let disabled = LocalSettings {
+            shake_to_locate: false,
+            ..LocalSettings::default()
+        };
+        disabled.save(&path).expect("save disabled");
+        let loaded = LocalSettings::load(&path).expect("load disabled");
+        assert!(!loaded.shake_to_locate);
+        let saved = std::fs::read_to_string(&path).expect("saved text");
+        assert!(saved.contains("shake_to_locate = false"));
     }
 
     #[test]

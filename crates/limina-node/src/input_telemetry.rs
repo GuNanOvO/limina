@@ -12,6 +12,12 @@ use limina_ipc::Status;
 use limina_node::input_state::RttEstimator;
 use limina_proto::{InputEvent, PeerId};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShakeMotionSource {
+    CapturedFrame,
+    LocalDelta,
+}
+
 #[derive(Default)]
 pub(crate) struct InputTelemetry {
     pub(crate) last_applied: Option<(PeerId, u64, u64)>,
@@ -44,6 +50,10 @@ pub(crate) struct InputTelemetry {
     pub(crate) input_conflict_warning: Option<String>,
     pub(crate) action_hotkeys: crate::action_hotkeys::ActionHotkeyDetector,
     pub(crate) game_mode: crate::game_mode::GameModeState,
+    pub(crate) shake_detector: limina_input::shake::ShakeDetector,
+    pub(crate) shake_frame: (i32, i32),
+    pub(crate) shake_last_feed: Option<(u64, i32, i32, ShakeMotionSource)>,
+    pub(crate) last_local_cursor: Option<crate::locate_cursor::CursorPoint>,
 }
 
 impl InputTelemetry {
@@ -51,6 +61,58 @@ impl InputTelemetry {
 
     pub(crate) fn mark_activity(&mut self, now_ms: u64) {
         self.last_lease_activity_ms = Some(now_ms);
+    }
+
+    pub(crate) fn reset_shake(&mut self) {
+        self.shake_detector.reset();
+        self.shake_frame = (0, 0);
+        self.shake_last_feed = None;
+    }
+
+    pub(crate) fn clear_local_cursor(&mut self) {
+        self.last_local_cursor = None;
+    }
+
+    pub(crate) fn observe_shake_event(&mut self, event: &InputEvent, now_ms: u64) -> bool {
+        if event.kind == EV_REL {
+            match event.code {
+                0 => self.shake_frame.0 = self.shake_frame.0.saturating_add(event.value),
+                1 => self.shake_frame.1 = self.shake_frame.1.saturating_add(event.value),
+                _ => {}
+            }
+            return false;
+        }
+        if event.kind == 0 && event.code == 0 {
+            let (dx, dy) = std::mem::take(&mut self.shake_frame);
+            return self.push_shake_motion(now_ms, dx, dy, ShakeMotionSource::CapturedFrame);
+        }
+        false
+    }
+
+    pub(crate) fn observe_local_pointer_delta(&mut self, now_ms: u64, dx: i32, dy: i32) -> bool {
+        self.push_shake_motion(now_ms, dx, dy, ShakeMotionSource::LocalDelta)
+    }
+
+    fn push_shake_motion(
+        &mut self,
+        now_ms: u64,
+        dx: i32,
+        dy: i32,
+        source: ShakeMotionSource,
+    ) -> bool {
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        if let Some((last_ms, last_dx, last_dy, last_source)) = self.shake_last_feed
+            && last_source != source
+            && now_ms.saturating_sub(last_ms) <= 2
+            && last_dx == dx
+            && last_dy == dy
+        {
+            return false;
+        }
+        self.shake_last_feed = Some((now_ms, dx, dy, source));
+        self.shake_detector.push(now_ms, dx, dy)
     }
 
     pub(crate) fn note_activity(&mut self, event: &InputEvent, now_ms: u64) {
@@ -197,6 +259,65 @@ pub(crate) fn percentile(sorted: &[u32], percentile: u32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shake_frames_and_local_deltas_trigger_once() {
+        let mut telemetry = InputTelemetry::default();
+        let rel_x = |value| InputEvent {
+            kind: EV_REL,
+            code: 0,
+            value,
+        };
+        let sys = || InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        };
+        let mut triggered = false;
+        for (index, dx) in [40, -40, 40, -40, 40].into_iter().enumerate() {
+            let now = u64::try_from(index).unwrap_or(0) * 100;
+            assert!(!telemetry.observe_shake_event(&rel_x(dx), now));
+            triggered |= telemetry.observe_shake_event(&sys(), now);
+        }
+        assert!(triggered);
+
+        telemetry.reset_shake();
+        let mut local = false;
+        for (index, dx) in [40, -40, 40, -40, 40].into_iter().enumerate() {
+            let now = 2_000 + u64::try_from(index).unwrap_or(0) * 100;
+            local |= telemetry.observe_local_pointer_delta(now, dx, 0);
+        }
+        assert!(local);
+    }
+
+    #[test]
+    fn duplicate_captured_and_local_observations_do_not_double_trigger() {
+        let mut telemetry = InputTelemetry::default();
+        let mut triggered = false;
+        for (index, dx) in [40, -40, 40, -40].into_iter().enumerate() {
+            let now = u64::try_from(index).unwrap_or(0) * 100;
+            triggered |= telemetry.observe_local_pointer_delta(now, dx, 0);
+            triggered |= telemetry.observe_shake_event(
+                &InputEvent {
+                    kind: EV_REL,
+                    code: 0,
+                    value: dx,
+                },
+                now,
+            );
+            triggered |= telemetry.observe_shake_event(
+                &InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                },
+                now,
+            );
+        }
+        assert!(!triggered);
+        triggered |= telemetry.observe_local_pointer_delta(500, 40, 0);
+        assert!(triggered);
+    }
 
     #[test]
     fn idle_inhibit_requires_recent_input_and_open_gate() {

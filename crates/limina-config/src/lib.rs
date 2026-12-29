@@ -1469,6 +1469,7 @@ mod tests {
             remote_unlock: true,
             allow_admin_windows: true,
             visual_cues: false,
+            shake_to_locate: true,
             remote_sas: true,
             emergency_shortcut: "LCtrl+LAlt+LShift+F12".to_owned(),
             emergency_single_key: false,

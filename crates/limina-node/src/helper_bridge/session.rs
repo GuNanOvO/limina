@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use limina_helper::{HelperClient, HelperEvent};
 use limina_proto::{InputBatch, InputEvent, Side};
@@ -20,6 +20,8 @@ use super::{
     CAPTURE_RELEASE_GRACE, HelperCommand, capture_update_applies, coalesce_pointer_events,
     helper_has_no_devices, helper_is_prewarming, helper_warp,
 };
+
+const CURSOR_REQUEST_TIMEOUT: Duration = Duration::from_millis(120);
 
 fn helper_is_blocked(err: &io::Error) -> bool {
     err.to_string()
@@ -427,6 +429,42 @@ impl HelperSession {
                             tracing::debug!(%err, "helper push tracking update failed");
                         }
                         Flow::Continue
+                    }
+                    HelperCommand::SetShakeTracking(enabled) => {
+                        if let Err(err) = self.client.set_shake_tracking(enabled).await {
+                            tracing::debug!(%err, enabled, "helper shake tracking update failed");
+                            if self.client.is_poisoned() {
+                                return Flow::Reconnect;
+                            }
+                        }
+                        Flow::Continue
+                    }
+                    HelperCommand::QueryCursorPosition(reply) => {
+                        match tokio::time::timeout(
+                            CURSOR_REQUEST_TIMEOUT,
+                            self.client.query_cursor_position(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(position)) => {
+                                let _ = reply.send(Some(position));
+                                Flow::Continue
+                            }
+                            Ok(Err(err)) => {
+                                let _ = reply.send(None);
+                                tracing::debug!(%err, "helper cursor position unavailable");
+                                if self.client.is_poisoned() {
+                                    Flow::Reconnect
+                                } else {
+                                    Flow::Continue
+                                }
+                            }
+                            Err(_) => {
+                                let _ = reply.send(None);
+                                tracing::warn!("helper cursor query timed out");
+                                Flow::Reconnect
+                            }
+                        }
                     }
                     HelperCommand::SetIdleInhibit(enabled) => {
                         if let Err(err) = self.client.set_idle_inhibit(enabled).await {

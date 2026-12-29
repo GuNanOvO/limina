@@ -107,6 +107,8 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         }
         Event::HelperConnected => {
             suppress::clear(runtime);
+            runtime.input_telemetry.reset_shake();
+            runtime.input_telemetry.clear_local_cursor();
             // A new helper restarts block generations at 1; never treat
             // its first frame as stale from the previous connection.
             set_local_input_presence(runtime, None);
@@ -141,6 +143,11 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .map(|status| status.inhibit_idle_active)
                 .unwrap_or(false);
             let _ = send_helper(&runtime.helper, HelperCommand::SetIdleInhibit(idle)).await;
+            let _ = send_helper(
+                &runtime.helper,
+                HelperCommand::SetShakeTracking(runtime.settings.shake_to_locate),
+            )
+            .await;
             sync_action_side_buttons(&runtime.helper, &runtime.settings.action_hotkeys).await;
             let desired = runtime
                 .session_state
@@ -152,6 +159,8 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         Event::HelperDisconnected => {
             input::exit_game_mode(runtime).await;
             suppress::clear(runtime);
+            runtime.input_telemetry.reset_shake();
+            runtime.input_telemetry.clear_local_cursor();
             // The old helper can no longer report ready for a blocked
             // generation. Drop the high-water mark and re-derive the
             // session instead of staying blocked forever.

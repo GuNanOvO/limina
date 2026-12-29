@@ -494,6 +494,11 @@ fn merge_receiver_changes(
         &after.visual_cues,
     );
     merge_changed(
+        &mut real.shake_to_locate,
+        &before.shake_to_locate,
+        &after.shake_to_locate,
+    );
+    merge_changed(
         &mut real.remote_unlock,
         &before.remote_unlock,
         &after.remote_unlock,
@@ -1295,6 +1300,16 @@ mod tests {
             !real.draft.receiver.capture_linux_touchpad,
             "daemon-started false must render false"
         );
+    }
+
+    #[test]
+    fn merge_commits_shake_to_locate_toggle() {
+        let before = Model::default();
+        let mut after = before.clone();
+        after.draft.receiver.shake_to_locate = false;
+        let mut real = before.clone();
+        merge_ui_changes(&mut real, &before, &after);
+        assert!(!real.draft.receiver.shake_to_locate);
     }
 
     #[test]

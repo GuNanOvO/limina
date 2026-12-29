@@ -30,6 +30,7 @@ mod pairing;
 mod platform;
 mod runtime;
 mod runtime_support;
+mod settings_apply;
 mod status_feed;
 mod status_view;
 mod touchpad_prefs;

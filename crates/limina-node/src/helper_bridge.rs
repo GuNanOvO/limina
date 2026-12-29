@@ -86,6 +86,10 @@ pub(crate) enum HelperCommand {
     GrabLocal,
     /// Arm or disarm the helper's post-edge relative displacement stream.
     PushTrack(bool),
+    /// Arm or disarm the helper's shake-detection relative motion stream.
+    SetShakeTracking(bool),
+    /// Ask the helper for the current logical desktop cursor position.
+    QueryCursorPosition(oneshot::Sender<Option<(i32, i32)>>),
     SetIdleInhibit(bool),
     SetInjectionPolicy(bool),
     ConfigureTouchpad {
@@ -1408,6 +1412,18 @@ async fn send_critical(helper: &HelperHandle, command: HelperCommand) -> bool {
     helper.try_critical(command)
 }
 
+pub(crate) async fn query_cursor_position(helper: &Option<HelperHandle>) -> Option<(i32, i32)> {
+    let (reply, response) = oneshot::channel();
+    if !send_helper(helper, HelperCommand::QueryCursorPosition(reply)).await {
+        return None;
+    }
+    tokio::time::timeout(Duration::from_millis(150), response)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+}
+
 pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) -> bool {
     let Some(helper) = helper else {
         return false;
@@ -2265,6 +2281,8 @@ mod helper_loop_ordering_tests {
                     }
                     let message = if kind == "version" {
                         wire_version()
+                    } else if kind == "query_cursor_position" {
+                        r#"{"x":123,"y":-45}"#.to_owned()
                     } else {
                         String::new()
                     };
@@ -2442,6 +2460,38 @@ mod helper_loop_ordering_tests {
             .expect("fake helper did not exit")
             .expect("fake helper task");
         std::iter::from_fn(|| fixture.observed.try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    async fn shake_tracking_and_cursor_query_reach_helper() {
+        let mut fixture = start().await;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        fixture
+            .critical
+            .send(HelperCommand::SetShakeTracking(true))
+            .await
+            .expect("queue shake tracking");
+        fixture
+            .critical
+            .send(HelperCommand::QueryCursorPosition(reply))
+            .await
+            .expect("queue cursor query");
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "set_shake_tracking"
+        );
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "query_cursor_position"
+        );
+        assert_eq!(
+            tokio::time::timeout(WAIT, response)
+                .await
+                .expect("cursor query response timed out")
+                .expect("cursor query channel closed"),
+            Some((123, -45))
+        );
+        shutdown(fixture).await;
     }
 
     #[tokio::test]

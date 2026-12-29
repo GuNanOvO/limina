@@ -114,6 +114,7 @@ impl Runtime {
             self.clipboard
                 .project_status_fields(&mut status, &self.settings);
             status.visual_cues = self.settings.visual_cues;
+            status.shake_to_locate = self.settings.shake_to_locate;
             status.edge_suppressed = self.edge_state.suppress.active();
             status.edge_suppress_shortcut = self.settings.effective_edge_suppress_shortcut();
             status.edge_suppress_notice = self.edge_state.suppress.notice(Instant::now());

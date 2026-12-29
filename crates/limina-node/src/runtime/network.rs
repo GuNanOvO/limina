@@ -3511,13 +3511,13 @@ impl Runtime {
             MeshMessage::ClipboardRevoke { revoke } => {
                 crate::clipboard_runtime::on_mesh_revoke(self, peer, revoke).await;
             }
+            MeshMessage::LocateCursor => super::visual::locate_cursor(self).await,
             MeshMessage::Ping { .. }
             | MeshMessage::Pong { .. }
             | MeshMessage::Hello { .. }
             | MeshMessage::Reject { .. }
             | MeshMessage::DirectFileOffer { .. }
-            | MeshMessage::DirectFileDecision { .. }
-            | MeshMessage::LocateCursor => {}
+            | MeshMessage::DirectFileDecision { .. } => {}
         }
         crate::clipboard_runtime::enforce_clipboard_gate(self).await;
     }

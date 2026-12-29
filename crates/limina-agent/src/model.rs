@@ -800,6 +800,7 @@ pub struct ReceiverSettings {
     pub peer_natural_scroll: std::collections::BTreeMap<String, bool>,
     pub allow_admin_windows: bool,
     pub visual_cues: bool,
+    pub shake_to_locate: bool,
     pub remote_unlock: bool,
     pub clipboard_mode: ClipboardMode,
     pub conflict_mode: String,
@@ -880,6 +881,7 @@ impl Default for ReceiverSettings {
             peer_natural_scroll: std::collections::BTreeMap::new(),
             allow_admin_windows: false,
             visual_cues: false,
+            shake_to_locate: true,
             remote_unlock: false,
             clipboard_mode: ClipboardMode::All,
             conflict_mode: "exclusive".to_owned(),
@@ -932,6 +934,7 @@ impl ReceiverSettings {
             peer_natural_scroll: status.peer_natural_scroll.clone(),
             allow_admin_windows: status.allow_admin_windows,
             visual_cues: status.visual_cues,
+            shake_to_locate: status.shake_to_locate,
             remote_unlock: status.remote_unlock,
             clipboard_mode: status.clipboard_mode,
             conflict_mode: effective_conflict_mode(status).to_owned(),
@@ -1349,6 +1352,12 @@ impl ReceiverSettings {
             self.visual_cues = fresh.visual_cues;
         }
         if patch
+            .shake_to_locate
+            .is_some_and(|value| self.shake_to_locate == value)
+        {
+            self.shake_to_locate = fresh.shake_to_locate;
+        }
+        if patch
             .remote_unlock
             .is_some_and(|value| self.remote_unlock == value)
         {
@@ -1444,6 +1453,7 @@ impl ReceiverSettings {
         sync!(peer_natural_scroll);
         sync!(allow_admin_windows);
         sync!(visual_cues);
+        sync!(shake_to_locate);
         sync!(remote_unlock);
         sync!(clipboard_mode);
         sync!(conflict_mode);
@@ -5106,6 +5116,41 @@ mod tests {
         newer.allow_admin_windows = false;
         newer.sync_after_patch(&updated, &patch);
         assert!(!newer.allow_admin_windows, "newer local edit is preserved");
+    }
+
+    #[test]
+    fn shake_to_locate_defaults_true_and_syncs_from_status_and_patch() {
+        assert!(ReceiverSettings::default().shake_to_locate);
+        let status = Status {
+            shake_to_locate: false,
+            ..Status::default()
+        };
+        assert!(!ReceiverSettings::from_status(&status).shake_to_locate);
+
+        let mut receiver = ReceiverSettings::from_status(&Status::default());
+        let patch = SettingsPatch {
+            shake_to_locate: Some(false),
+            ..SettingsPatch::default()
+        };
+        let updated = Status {
+            shake_to_locate: false,
+            ..Status::default()
+        };
+        receiver.shake_to_locate = false;
+        receiver.sync_after_patch(&updated, &patch);
+        assert!(!receiver.shake_to_locate);
+
+        let mut newer = ReceiverSettings::from_status(&Status::default());
+        newer.shake_to_locate = true;
+        newer.sync_after_patch(&updated, &patch);
+        assert!(newer.shake_to_locate);
+
+        let previous = ReceiverSettings::from_status(&Status::default());
+        let fresh = ReceiverSettings::from_status(&updated);
+        let mut edited = ReceiverSettings::from_status(&Status::default());
+        edited.shake_to_locate = false;
+        assert!(!edited.sync_from_server(&previous, &fresh));
+        assert!(!edited.shake_to_locate);
     }
 
     #[test]

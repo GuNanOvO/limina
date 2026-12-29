@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use limina_config::{Identity, LocalSettings, NetworkStore, Paths, PeerRecord, PeerStore};
 use limina_input::HeldInput;
 use limina_input::pointer::PointerScaler;
-use limina_input::shortcuts::{Shortcut, is_safe_single_key, parse_shortcut, shortcuts_conflict};
+use limina_input::shortcuts::{Shortcut, parse_shortcut, shortcuts_conflict};
 use limina_ipc::{LeaseView, RejectView, Reply, ReplyCode, SettingsPatch, Status};
 use limina_layout::{Layout, map_overlap_position};
 use limina_mesh::{LeaseExit, MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
@@ -69,7 +69,7 @@ use network_state::{
 mod session_state;
 mod settings;
 mod status;
-mod suppress;
+pub(crate) mod suppress;
 mod visual;
 
 pub(crate) use crate::runtime_support::{
@@ -1535,6 +1535,7 @@ mod local_settings_tests {
             remote_unlock: Some(true),
             allow_admin_windows: Some(true),
             visual_cues: None,
+            shake_to_locate: None,
             remote_sas: None,
             emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
             emergency_single_key: Some(false),
@@ -11814,6 +11815,13 @@ mod runtime_event_tests {
         assert!(
             matches!(
                 critical.try_recv(),
+                Ok(HelperCommand::SetShakeTracking(true))
+            ),
+            "HelperConnected must apply shake tracking from settings"
+        );
+        assert!(
+            matches!(
+                critical.try_recv(),
                 Ok(HelperCommand::SetActionSideButtons {
                     mouse_back: false,
                     mouse_forward: false,
@@ -16967,6 +16975,253 @@ mod runtime_event_tests {
                 .is_some_and(crate::game_mode::edges_suppressed_for_target),
             "suppression policy must survive pending-handoff cancellation"
         );
+    }
+
+    fn locate_output(id: u16, x: i32, y: i32, width: u16, height: u16) -> OutputAnnounce {
+        OutputAnnounce {
+            id,
+            x,
+            y,
+            width,
+            height,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn locate_cursor_target_uses_helper_position_and_matching_expiry() {
+        let FakeHelper {
+            handle,
+            mut critical,
+            ..
+        } = fake_helper();
+        let responder = tokio::spawn(async move {
+            let Some(HelperCommand::QueryCursorPosition(reply)) = critical.recv().await else {
+                panic!("expected cursor position query");
+            };
+            let _ = reply.send(Some((350, 250)));
+        });
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.visual_cues = true;
+        runtime
+            .network
+            .layout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set(vec![locate_output(7, 100, 50, 1000, 800)], Vec::new())
+            .expect("layout outputs");
+        let network = create_active_network(runtime, "locate");
+        let source = PeerId([0x77; 16]);
+        runtime.network.connected.insert(source);
+        runtime
+            .on_mesh_message(source, network, limina_mesh::MeshMessage::LocateCursor)
+            .await;
+        responder.await.expect("cursor responder");
+        let sequence = {
+            let status = runtime.shared_status.lock().expect("status");
+            let cue = status.visual_cue.as_ref().expect("locate cue");
+            assert_eq!(cue.kind, limina_ipc::VisualCueKind::LocateCursor);
+            assert_eq!(cue.output, 7);
+            assert_eq!(cue.x, Some(250));
+            assert_eq!(cue.y, Some(200));
+            cue.sequence
+        };
+        assert_eq!(
+            runtime
+                .input_telemetry
+                .last_local_cursor
+                .map(|point| (point.output, point.x, point.y)),
+            Some((7, 250, 200))
+        );
+        dispatch::on_control_event(
+            runtime,
+            Event::ExpireVisualCue {
+                sequence: sequence + 1,
+            },
+        )
+        .await;
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .is_some()
+        );
+        dispatch::on_control_event(runtime, Event::ExpireVisualCue { sequence }).await;
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn locate_cursor_falls_back_to_last_known_then_primary_center() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.visual_cues = true;
+        runtime
+            .network
+            .layout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set(vec![locate_output(4, -20, 10, 800, 600)], Vec::new())
+            .expect("layout outputs");
+        visual::locate_cursor(runtime).await;
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            let cue = status.visual_cue.as_ref().expect("center fallback cue");
+            assert_eq!(cue.output, 4);
+            assert_eq!(cue.x, Some(400));
+            assert_eq!(cue.y, Some(300));
+        }
+        runtime.input_telemetry.last_local_cursor = Some(crate::locate_cursor::CursorPoint {
+            output: 4,
+            x: 12,
+            y: 34,
+        });
+        visual::locate_cursor(runtime).await;
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            let cue = status.visual_cue.as_ref().expect("last cursor cue");
+            assert_eq!(cue.x, Some(12));
+            assert_eq!(cue.y, Some(34));
+        }
+        runtime.settings.visual_cues = false;
+        runtime.shared_status.lock().expect("status").visual_cue = None;
+        visual::locate_cursor(runtime).await;
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn shake_to_locate_triggers_local_after_frames_and_local_deltas() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.visual_cues = true;
+        runtime
+            .network
+            .layout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set(vec![locate_output(3, 0, 0, 800, 600)], Vec::new())
+            .expect("layout outputs");
+        for dx in [60, -60, 60, -60, 60] {
+            runtime
+                .on_input_event(InputEvent {
+                    kind: 2,
+                    code: 0,
+                    value: dx,
+                })
+                .await;
+            runtime
+                .on_input_event(InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                })
+                .await;
+        }
+        assert_eq!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .as_ref()
+                .map(|cue| (cue.kind, cue.output)),
+            Some((limina_ipc::VisualCueKind::LocateCursor, 3))
+        );
+
+        runtime.shared_status.lock().expect("status").visual_cue = None;
+        runtime.input_telemetry.reset_shake();
+        runtime.settings.shake_to_locate = false;
+        for dx in [60, -60, 60, -60, 60] {
+            runtime
+                .on_input_event(InputEvent {
+                    kind: 2,
+                    code: 0,
+                    value: dx,
+                })
+                .await;
+            runtime
+                .on_input_event(InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                })
+                .await;
+        }
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .is_none()
+        );
+
+        runtime.settings.shake_to_locate = true;
+        runtime.input_telemetry.reset_shake();
+        for dx in [60, -60, 60, -60, 60] {
+            runtime.on_local_pointer_delta(dx, 0).await;
+        }
+        assert_eq!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .as_ref()
+                .map(|cue| (cue.kind, cue.output)),
+            Some((limina_ipc::VisualCueKind::LocateCursor, 3))
+        );
+    }
+
+    #[tokio::test]
+    async fn shake_setting_change_disables_helper_tracking_and_status() {
+        let FakeHelper {
+            handle,
+            mut critical,
+            ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_update_settings(
+                SettingsPatch {
+                    shake_to_locate: Some(false),
+                    ..SettingsPatch::default()
+                },
+                reply_tx,
+            )
+            .await;
+        assert!(reply_rx.await.expect("settings reply").ok);
+        assert!(!runtime.settings.shake_to_locate);
+        assert!(
+            !runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .shake_to_locate
+        );
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::SetShakeTracking(false))
+        ));
     }
 
     #[tokio::test]

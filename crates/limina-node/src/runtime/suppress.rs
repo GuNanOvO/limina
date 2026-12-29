@@ -212,7 +212,7 @@ pub(super) fn clear(runtime: &mut Runtime) {
 
 /// Parse and validate the configured suppress shortcut. Single unsafe keys are
 /// rejected; the cross-role conflict checks live in settings application.
-pub(super) fn parse_shortcut_setting(settings: &LocalSettings) -> Result<Shortcut, String> {
+pub(crate) fn parse_shortcut_setting(settings: &LocalSettings) -> Result<Shortcut, String> {
     let text = settings.effective_edge_suppress_shortcut();
     let shortcut =
         parse_shortcut(&text).map_err(|err| format!("edge suppress shortcut is invalid: {err}"))?;

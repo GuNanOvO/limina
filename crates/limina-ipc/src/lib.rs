@@ -497,6 +497,9 @@ pub struct SettingsPatch {
     /// Enable passive visual edge/entry cues. Local-only and off by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_cues: Option<bool>,
+    /// Shake the local pointer to locate it on the active screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shake_to_locate: Option<bool>,
     /// Let a remote Ctrl+Alt+Del chord invoke SendSAS. Local-only and gated by
     /// the enterprise SoftwareSASGeneration policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -911,6 +914,9 @@ pub struct Status {
     /// Whether local passive visual cues are enabled.
     #[serde(default, skip_serializing_if = "is_false")]
     pub visual_cues: bool,
+    /// Whether shaking the local pointer locates it on screen.
+    #[serde(default = "default_true")]
+    pub shake_to_locate: bool,
     /// Most recent passive visual cue for local overlay renderers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_cue: Option<VisualCue>,
@@ -1090,6 +1096,7 @@ impl Default for Status {
             last_peer_error: None,
             network_sync_error: None,
             visual_cues: false,
+            shake_to_locate: true,
             visual_cue: None,
             calibration_session: None,
             calibration_error: None,
@@ -1533,6 +1540,7 @@ mod tests {
                 remote_unlock: true,
                 allow_admin_windows: true,
                 visual_cues: true,
+                shake_to_locate: false,
                 seat: "seat0".to_owned(),
                 local_input_present: Some(false),
                 peers: vec![PeerView {
@@ -1625,6 +1633,37 @@ mod tests {
         let json = serde_json::to_string(&reply).expect("encode");
         let decoded: Reply = serde_json::from_str(&json).expect("decode");
         assert_eq!(decoded, reply);
+    }
+
+    #[test]
+    fn shake_to_locate_defaults_true_and_persists_false() {
+        assert!(Status::default().shake_to_locate);
+        let mut legacy = serde_json::to_value(Status::default()).expect("default status");
+        legacy
+            .as_object_mut()
+            .expect("status object")
+            .remove("shake_to_locate");
+        let decoded: Status =
+            serde_json::from_value(legacy).expect("decode legacy status without shake toggle");
+        assert!(decoded.shake_to_locate);
+
+        let off = Status {
+            shake_to_locate: false,
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&off).expect("encode disabled shake");
+        assert!(json.contains(r#""shake_to_locate":false"#), "{json}");
+        let decoded: Status = serde_json::from_str(&json).expect("decode disabled shake");
+        assert!(!decoded.shake_to_locate);
+
+        let patch = SettingsPatch {
+            shake_to_locate: Some(false),
+            ..SettingsPatch::default()
+        };
+        let json = serde_json::to_string(&patch).expect("encode shake patch");
+        assert_eq!(json, r#"{"shake_to_locate":false}"#);
+        let decoded: SettingsPatch = serde_json::from_str(&json).expect("decode shake patch");
+        assert_eq!(decoded.shake_to_locate, Some(false));
     }
 
     #[test]
@@ -1859,8 +1898,8 @@ mod tests {
                 r#"{"ok":true,"message":"running","status":{"local_peer_id":"","#,
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"listen_port":0,"#,
                 r#""clipboard_mode":"all","clipboard_enabled":true,"clipboard_auto_file_mib":128,"clipboard_max_file_mib":2048,"#,
-                r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","#,
-                r#""peers":[],"networks":[],"peer_outputs":[],"pairing_active":false,"#,
+                r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","peers":[],"#,
+                r#""shake_to_locate":true,"networks":[],"peer_outputs":[],"pairing_active":false,"#,
                 r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"edge_push_px":0,"#,
                 r#""pointer_scale_milli":1000,"edge_suppress_shortcut":"","capture_linux_touchpad":true,"presence":"","#,
                 r#""capture":"","capture_effective":false,"session":"","outbound":null,"#,
@@ -1892,6 +1931,7 @@ mod tests {
                 remote_unlock: Some(true),
                 allow_admin_windows: Some(false),
                 visual_cues: None,
+                shake_to_locate: Some(false),
                 remote_sas: None,
                 emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
                 emergency_single_key: Some(false),
@@ -1917,7 +1957,7 @@ mod tests {
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"edge_push_px":120,"pointer_scale_milli":1250,"edge_suppress_shortcut":"Ctrl+Alt+Shift+F11","remote_unlock":true,"allow_admin_windows":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend","capture_linux_touchpad":false}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"edge_push_px":120,"pointer_scale_milli":1250,"edge_suppress_shortcut":"Ctrl+Alt+Shift+F11","remote_unlock":true,"allow_admin_windows":false,"shake_to_locate":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend","capture_linux_touchpad":false}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");

@@ -817,6 +817,13 @@ impl Runtime {
     }
 
     pub(super) async fn on_local_pointer_delta(&mut self, dx: i32, dy: i32) {
+        let shake_triggered = self.settings.shake_to_locate
+            && self
+                .input_telemetry
+                .observe_local_pointer_delta(Self::now_ms(), dx, dy);
+        if shake_triggered {
+            super::visual::shake_locate(self).await;
+        }
         if self.edge_state.local_buttons != 0
             || self
                 .edge_state
