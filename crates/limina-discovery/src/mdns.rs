@@ -1211,7 +1211,7 @@ pub async fn serve_broadcast_dynamic(
                 if packet != QUERY {
                     continue;
                 }
-                if !limiter.allow(started.elapsed(), source.ip(), true) {
+                if !limiter.allow(started.elapsed(), source.ip(), false) {
                     continue;
                 }
                 let current = announcement
@@ -1279,10 +1279,12 @@ pub fn query_may_match_service(message: &DnsMessage) -> bool {
         let name = name_key(&question.name);
         name == service
             || name.ends_with(&service_suffix)
-            || name
-                .strip_suffix(".local")
-                .is_some_and(|prefix| !prefix.is_empty() && !prefix.contains('.'))
+            || name.strip_suffix(".local").is_some_and(is_short_peer_label)
     })
+}
+
+fn is_short_peer_label(label: &str) -> bool {
+    label.len() == 8 && label.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Whether a query asks for the service type, advertised instance, or host
@@ -2419,6 +2421,44 @@ mod tests {
     }
 
     #[test]
+    fn response_limiter_allows_retry_after_750ms_and_more_than_four_sources() {
+        let mut limiter = ResponseLimiter::new();
+        let first = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        assert!(limiter.allow(Duration::ZERO, first, false));
+        for octet in 2..=5u8 {
+            let peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, octet));
+            assert!(limiter.allow(Duration::ZERO, peer, false));
+        }
+        assert!(limiter.allow(Duration::from_millis(750), first, false));
+    }
+
+    #[test]
+    fn query_prefilter_requires_limina_short_peer_for_host_targets() {
+        let printer = DnsMessage {
+            id: 0,
+            flags: 0,
+            questions: vec![DnsQuestion {
+                name: "printer.local.".to_owned(),
+                qtype: RecordType::A,
+                qclass: DNS_CLASS_IN,
+            }],
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        };
+        assert!(!query_may_match_service(&printer));
+        let limina_host = DnsMessage {
+            questions: vec![DnsQuestion {
+                name: format!("{SHORT_PEER}.local."),
+                qtype: RecordType::A,
+                qclass: DNS_CLASS_IN,
+            }],
+            ..printer
+        };
+        assert!(query_may_match_service(&limina_host));
+    }
+
+    #[test]
     fn response_limiter_bounds_legacy_and_global_amplification() {
         let source = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
         let mut limiter = ResponseLimiter::new();
@@ -2520,6 +2560,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn broadcast_responder_allows_retry_after_750ms() {
+        let responder = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind responder");
+        let responder_addr = responder.local_addr().expect("responder address");
+        let shared = Arc::new(Mutex::new(active_announcement()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(serve_broadcast_dynamic(responder, shared, shutdown.clone()));
+        let client = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind client");
+        let mut buffer = [0u8; 1024];
+        for attempt in 0..2 {
+            client
+                .send_to(QUERY, responder_addr)
+                .await
+                .expect("send query");
+            let _ = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buffer))
+                .await
+                .expect("reply timeout")
+                .expect("reply");
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+            }
+        }
+        shutdown.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("shutdown timeout")
+            .expect("join responder")
+            .expect("responder result");
+    }
+
+    #[tokio::test]
     async fn broadcast_responder_drops_over_limit_same_source_queries() {
         let responder = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
@@ -2531,19 +2605,21 @@ mod tests {
         let client = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
             .expect("bind client");
-        client
-            .send_to(QUERY, responder_addr)
-            .await
-            .expect("first query");
         let mut buffer = [0u8; 1024];
-        let _ = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buffer))
-            .await
-            .expect("first reply timeout")
-            .expect("first reply");
+        for _ in 0..MAX_RESPONSES_PER_SOURCE {
+            client
+                .send_to(QUERY, responder_addr)
+                .await
+                .expect("query within budget");
+            let _ = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buffer))
+                .await
+                .expect("reply timeout")
+                .expect("reply");
+        }
         client
             .send_to(QUERY, responder_addr)
             .await
-            .expect("second query");
+            .expect("over-limit query");
         assert!(
             tokio::time::timeout(Duration::from_millis(200), client.recv_from(&mut buffer))
                 .await

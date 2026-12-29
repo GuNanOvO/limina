@@ -433,6 +433,19 @@ mod tests {
             additionals: Vec::new(),
         })
         .expect("unrelated query");
+        let printer_query = mdns::encode_message_uncompressed(&DnsMessage {
+            id: 0,
+            flags: 0,
+            questions: vec![mdns::DnsQuestion {
+                name: "printer.local.".to_owned(),
+                qtype: mdns::RecordType::A,
+                qclass: 1,
+            }],
+            answers: Vec::new(),
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+        })
+        .expect("unrelated host query");
         let current = snapshot(&shared).expect("snapshot");
         let response_packet = response_for_query(&query, source, &current, &test_addresses())
             .expect("response packet")
@@ -502,6 +515,15 @@ mod tests {
                 mdns::build_advertisement(announcement, addresses)
             },
         );
+        for _ in 0..8 {
+            assert!(
+                allowed
+                    .handle(&printer_query, source, Duration::ZERO)
+                    .is_none()
+            );
+        }
+        assert_eq!(resolve_calls.get(), 0);
+        assert_eq!(build_calls.get(), 0);
         assert!(allowed.handle(&query, source, Duration::ZERO).is_some());
         assert_eq!(resolve_calls.get(), 1);
         assert_eq!(build_calls.get(), 1);
