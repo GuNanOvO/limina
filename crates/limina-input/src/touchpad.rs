@@ -52,9 +52,17 @@ const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
+const BTN_SIDE: u16 = 0x113;
+const BTN_EXTRA: u16 = 0x114;
+const BTN_FORWARD: u16 = 0x115;
+const BTN_BACK: u16 = 0x116;
+const BTN_TASK: u16 = 0x117;
 const BTN_TOOL_FINGER: u16 = 0x145;
 const BTN_TOOL_DOUBLETAP: u16 = 0x14d;
 const BTN_TOOL_TRIPLETAP: u16 = 0x14e;
+const BTN_TOOL_QUINTTAP: u16 = 0x148;
+const BTN_TOUCH: u16 = 0x14a;
+const BTN_TOOL_QUADTAP: u16 = 0x14f;
 const MAX_SLOT: i32 = 31;
 const MICRO: i128 = 1_000_000;
 const SPEED_BASE_UM_PER_MS: i64 = 200;
@@ -402,7 +410,18 @@ impl TouchpadTranslator {
             BTN_TOOL_FINGER => self.tool_finger = event.value != 0,
             BTN_TOOL_DOUBLETAP => self.tool_doubletap = event.value != 0,
             BTN_TOOL_TRIPLETAP => self.tool_tripletap = event.value != 0,
-            code => {
+            code if self.physical_buttons && code == BTN_LEFT
+                || matches!(
+                    code,
+                    BTN_RIGHT
+                        | BTN_MIDDLE
+                        | BTN_SIDE
+                        | BTN_EXTRA
+                        | BTN_FORWARD
+                        | BTN_BACK
+                        | BTN_TASK
+                ) =>
+            {
                 if event.value != 0 {
                     self.tap_cancelled = true;
                 }
@@ -415,6 +434,8 @@ impl TouchpadTranslator {
                 }
                 self.emit_key(code, event.value, out);
             }
+            BTN_TOOL_QUADTAP | BTN_TOOL_QUINTTAP | BTN_TOUCH => {}
+            _ => {}
         }
     }
 
@@ -979,8 +1000,6 @@ mod tests {
 
     #[test]
     fn traditional_touchpad_forwards_physical_buttons_unchanged() {
-        const BTN_SIDE: u16 = 0x113;
-        const BTN_EXTRA: u16 = 0x114;
         let mut translator = traditional();
         for (code, value) in [
             (BTN_RIGHT, 1),
@@ -994,6 +1013,26 @@ mod tests {
         ] {
             let out = translator.translate(10, &[key(code, value), syn()]);
             assert_eq!(only_key(&out), vec![(code, value)]);
+        }
+    }
+
+    #[test]
+    fn touchpad_tool_and_touch_codes_are_not_forwarded_or_tap_cancelling() {
+        for mut translator in [plain(), traditional()] {
+            let _ = translator.translate(0, &contact(0, 1, 1000, 1000));
+            for code in [BTN_TOOL_QUINTTAP, BTN_TOUCH, BTN_TOOL_QUADTAP] {
+                let out = translator.translate(10, &[key(code, 1), syn()]);
+                assert!(
+                    only_key(&out).is_empty(),
+                    "tool/touch code {code:#x} must not be forwarded"
+                );
+            }
+            let tap = translator.translate(100, &lift(0));
+            assert_eq!(
+                only_key(&tap),
+                vec![(BTN_LEFT, 1), (BTN_LEFT, 0)],
+                "tool/touch codes must not cancel a pending tap"
+            );
         }
     }
 

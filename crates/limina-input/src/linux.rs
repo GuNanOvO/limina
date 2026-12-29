@@ -3667,6 +3667,32 @@ mod tests {
     }
 
     #[test]
+    fn touchpad_capture_frame_replay_ignores_tool_and_touch_codes() {
+        let calibration = touchpad_translation_test_calibration();
+        let typing = Arc::new(AtomicU64::new(0));
+        let mut translator = TouchpadTranslator::new(
+            calibration.x,
+            calibration.y,
+            TouchpadConfig::default(),
+            Arc::clone(&typing),
+            calibration.physical_buttons,
+        );
+        let mut frame = touchpad_frame(&[
+            event(EV_KEY, 0x14f, 1), // BTN_TOOL_QUADTAP
+            event(EV_KEY, 0x148, 1), // BTN_TOOL_QUINTTAP
+            event(EV_KEY, KeyCode::BTN_TOUCH.0, 1),
+            event(EV_KEY, KeyCode::BTN_RIGHT.0, 1),
+        ]);
+        let output = translate_touchpad_frame(&mut translator, &mut frame, 10);
+        let keys: Vec<(u16, i32)> = output
+            .iter()
+            .filter(|out| out.kind == EV_KEY)
+            .map(|out| (out.code, out.value))
+            .collect();
+        assert_eq!(keys, vec![(KeyCode::BTN_RIGHT.0, 1)]);
+    }
+
+    #[test]
     fn touchpad_capture_frame_replay_respects_typing_suppression() {
         let calibration = touchpad_translation_test_calibration();
         let typing = Arc::new(AtomicU64::new(1000));
