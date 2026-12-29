@@ -1037,11 +1037,6 @@ async fn relay_bulk<S: BulkSource, T: BulkSink>(
                     return Err(CLOSE_QUOTA_OR_SPACE);
                 }
                 let mut received = 0u64;
-                let mut hasher = if start_offset == 0 {
-                    Some(lw::StreamHasher::new(total_bytes))
-                } else {
-                    None
-                };
                 loop {
                     let mut head = [0u8; 9];
                     read_exact_bytes(source, &mut head, cancel).await?;
@@ -1068,32 +1063,18 @@ async fn relay_bulk<S: BulkSource, T: BulkSink>(
                     head_slot.copy_from_slice(&head);
                     let body = chunk_frame.get_mut(9..).ok_or(CLOSE_PROTOCOL_VIOLATION)?;
                     read_exact_bytes(source, body, cancel).await?;
+                    // Frame, length, and compression-header checks stay in the
+                    // relay; the receiving worker verifies the payload digest.
                     let chunk = lw::decode_file_range_chunk(&chunk_frame)
                         .map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
-                    if let Some(hasher) = hasher.as_mut() {
-                        let payload = chunk
-                            .decoded_payload()
-                            .map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
-                        hasher
-                            .update(&payload)
-                            .map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
-                    }
                     let next_received = received
                         .checked_add(u64::from(chunk.uncompressed_len))
                         .ok_or(CLOSE_PROTOCOL_VIOLATION)?;
                     if next_received > expected {
                         return Err(CLOSE_PROTOCOL_VIOLATION);
                     }
-                    if chunk.final_chunk {
-                        if next_received != expected {
-                            return Err(CLOSE_PROTOCOL_VIOLATION);
-                        }
-                        if let Some(hasher) = hasher.take() {
-                            let digest = chunk.digest.ok_or(CLOSE_PROTOCOL_VIOLATION)?;
-                            hasher
-                                .verify(&digest)
-                                .map_err(|_| CLOSE_PROTOCOL_VIOLATION)?;
-                        }
+                    if chunk.final_chunk && next_received != expected {
+                        return Err(CLOSE_PROTOCOL_VIOLATION);
                     }
                     write_bytes(sink, &chunk_frame, cancel).await?;
                     received = next_received;
@@ -1809,7 +1790,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_range_full_digest_is_verified_and_tamper_rejected() {
+    async fn file_range_relay_forwards_valid_frames_and_rejects_truncated_stream() {
         let data: Vec<u8> = (0..200_000u32)
             .map(|index| u8::try_from(index % 251).unwrap_or(0))
             .collect();
@@ -1846,7 +1827,7 @@ mod tests {
         assert_eq!(sink.total, u64::try_from(stream.len()).expect("len"));
 
         let mut corrupted = stream.clone();
-        let corrupted_len = corrupted.len();
+        let corrupted_len = u64::try_from(corrupted.len()).expect("len");
         let last = corrupted.len().saturating_sub(1);
         if let Some(slot) = corrupted.get_mut(last) {
             *slot ^= 0x80;
@@ -1859,13 +1840,12 @@ mod tests {
             total: 0,
             max_write: 0,
         };
-        let error = relay_bulk(&mut source, &mut sink, &meta, 0, false, &mut cancel)
+        relay_bulk(&mut source, &mut sink, &meta, 0, false, &mut cancel)
             .await
-            .expect_err("tampered digest must fail");
-        assert_eq!(error, CLOSE_PROTOCOL_VIOLATION);
-        assert!(
-            sink.total < u64::try_from(corrupted_len).expect("len"),
-            "tampered final chunk must not be forwarded"
+            .expect("structurally valid final chunk is forwarded");
+        assert_eq!(
+            sink.total, corrupted_len,
+            "digest verification belongs to the receiving worker"
         );
 
         let mut truncated = stream;
@@ -1882,6 +1862,51 @@ mod tests {
             .await
             .expect_err("truncated final chunk must fail");
         assert_eq!(error, CLOSE_PROTOCOL_VIOLATION);
+    }
+
+    #[tokio::test]
+    async fn malformed_compression_chunk_is_rejected_before_forwarding() {
+        let offer_id = [0x95; 16];
+        let header = lw::BulkFetchHeader {
+            offer_id,
+            mode: lw::BulkFetchMode::FileRange {
+                file_index: 0,
+                start_offset: 0,
+            },
+        };
+        let meta = header.encode_meta().expect("meta");
+        let reply = lw::encode_bulk_reply(&lw::BulkFetchReply::Ok { total_bytes: 4096 }, &header)
+            .expect("reply");
+        let reply_len = u64::try_from(reply.len()).expect("reply len");
+        let mut stream = reply;
+        let payload = [0u8; 8];
+        // Flags mark compressed+final, declared payload smaller than
+        // uncompressed length, but the LZ4 block header is invalid.
+        stream.extend_from_slice(&(u32::try_from(payload.len()).expect("len")).to_be_bytes());
+        stream.push(0x03);
+        stream.extend_from_slice(&4096u32.to_be_bytes());
+        stream.extend_from_slice(&payload);
+        stream.extend_from_slice(&[0u8; 32]);
+        let (_cancel_tx, cancel_rx) = watch::channel(None);
+        let (_gate_tx, gate_rx) = watch::channel(ClipboardGateState::opened());
+        let mut cancel = RelayCancel {
+            cancel: cancel_rx,
+            gate: gate_rx,
+            gate_epoch: 0,
+        };
+        let mut source = BytesSource {
+            bytes: stream,
+            pos: 0,
+        };
+        let mut sink = CountingSink {
+            total: 0,
+            max_write: 0,
+        };
+        let error = relay_bulk(&mut source, &mut sink, &meta, 0, true, &mut cancel)
+            .await
+            .expect_err("malformed compression header must fail");
+        assert_eq!(error, CLOSE_PROTOCOL_VIOLATION);
+        assert_eq!(sink.total, reply_len);
     }
 
     #[tokio::test]

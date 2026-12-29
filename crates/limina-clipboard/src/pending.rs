@@ -85,6 +85,15 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+pub fn file_too_large_message(total_bytes: u64, max_file_mib: u32) -> String {
+    let limit = u64::from(max_file_mib).saturating_mul(1024 * 1024);
+    format!(
+        "File is too large to receive: {} exceeds the {} limit",
+        format_size(total_bytes),
+        format_size(limit)
+    )
+}
+
 pub fn notice_body(offer: &ClipboardPendingOfferView) -> String {
     let counts = format!(
         "{} items, {}",

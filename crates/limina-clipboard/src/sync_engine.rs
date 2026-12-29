@@ -26,6 +26,7 @@ pub const FOCUS_DWELL: Duration = Duration::from_millis(250);
 pub const FILE_AUTO_FRESHNESS: Duration = Duration::from_secs(5 * 60);
 pub const TIER1A_SINGLE_BYTES: u64 = 2 * 1024 * 1024;
 pub const TIER1A_DUAL_BYTES: u64 = 4 * 1024 * 1024;
+const AUTO_SMALL_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SEEN_OFFERS: usize = 128;
 const MIB: u64 = 1024 * 1024;
 
@@ -188,6 +189,10 @@ impl SyncEngine {
         &self.consumed
     }
 
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.dwell_deadline
+    }
+
     pub fn mark_declined(&mut self, offer_id: [u8; 16]) {
         self.consumed.record(offer_id);
     }
@@ -251,6 +256,13 @@ impl SyncEngine {
             } else {
                 FocusTick::Idle
             };
+        }
+        if !arrived
+            && self.arrived_ready
+            && prev.is_some_and(|previous| active_inbounds(previous).next().is_some())
+            && active_inbounds(curr).next().is_none()
+        {
+            self.arrived_ready = false;
         }
         if arrived {
             self.dwell_deadline = Some(now + FOCUS_DWELL);
@@ -344,7 +356,8 @@ impl SyncEngine {
             } else {
                 self.note_seen(announce.offer_id, now);
             }
-            if !(self.ready && local_holds_focus(status)) {
+            let small_fast_lane = announce.total_bytes <= AUTO_SMALL_FILE_BYTES;
+            if !((self.ready || small_fast_lane) && local_holds_focus(status)) {
                 return None;
             }
             return Some(SyncAction {
@@ -870,6 +883,71 @@ mod tests {
             )
             .expect("confirm after dwell");
         assert_eq!(action.kind, SyncActionKind::Confirm);
+    }
+
+    #[test]
+    fn small_auto_file_uses_fast_lane_without_dwell() {
+        let local = status(None, Vec::new());
+        let mut engine = SyncEngine::new();
+        let t0 = Instant::now();
+        let guard = LoopGuard::new();
+        let small = file_announce(1024);
+        let action = engine
+            .consider_offer(
+                &small,
+                &OfferContext {
+                    now: t0,
+                    status: &local,
+                    connected_peers: 1,
+                    mode: ClipboardMode::All,
+                    auto_file_mib: 64,
+                },
+                &guard,
+                None,
+            )
+            .expect("small auto file fetches immediately");
+        assert_eq!(action.tier, OfferTier::AutoFiles);
+        assert_eq!(action.kind, SyncActionKind::Fetch);
+        let large = file_announce(8 * MIB);
+        assert!(
+            engine
+                .consider_offer(
+                    &large,
+                    &OfferContext {
+                        now: t0,
+                        status: &local,
+                        connected_peers: 1,
+                        mode: ClipboardMode::All,
+                        auto_file_mib: 64,
+                    },
+                    &guard,
+                    None,
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn inbound_lease_end_resets_confirmed_arrival_state() {
+        let local = status(None, Vec::new());
+        let inbound = status(None, vec![lease("02", 1, "active")]);
+        let mut engine = SyncEngine::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            engine.update_status(Some(&local), &inbound, t0),
+            FocusTick::Armed
+        );
+        assert_eq!(engine.poll(&inbound, t0 + FOCUS_DWELL), FocusTick::Ready);
+        assert!(engine.confirm_ready());
+        assert_eq!(
+            engine.update_status(
+                Some(&inbound),
+                &local,
+                t0 + FOCUS_DWELL + Duration::from_millis(1)
+            ),
+            FocusTick::Ready
+        );
+        assert!(!engine.confirm_ready());
     }
 
     #[test]

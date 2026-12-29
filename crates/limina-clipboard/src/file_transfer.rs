@@ -26,12 +26,15 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
 
 use crate::cache;
 use crate::fs_safe::{self, ScannedOffer, ScannedSource};
 use crate::ipc_client::{ClipboardClient, FetchError};
 
 const STREAM_TIMEOUT: Duration = Duration::from_secs(20);
+const FILE_PIPELINE_BLOCKS: usize = 16;
+const FILE_IO_BUFFER_BYTES: usize = 64 * 1024;
 
 const MIN_RATE_SAMPLE: Duration = Duration::from_millis(200);
 
@@ -361,33 +364,6 @@ async fn serve_file_range(
         .await;
     }
     let file_size = entry.size;
-    let mut hasher = lw::StreamHasher::new(file_size);
-    let mut file = file;
-    if start_offset > 0 {
-        let prefix = start_offset;
-        let (file_back, hasher_back) =
-            tokio::task::spawn_blocking(move || -> Result<(File, lw::StreamHasher), String> {
-                let mut buffer = vec![0u8; 64 * 1024];
-                let mut remaining_prefix = prefix;
-                while remaining_prefix > 0 {
-                    let take =
-                        usize::try_from(remaining_prefix.min(buffer.len() as u64)).unwrap_or(0);
-                    let Some(slice) = buffer.get_mut(..take) else {
-                        return Err("file buffer overflow".to_owned());
-                    };
-                    file.read_exact(slice).map_err(|err| err.to_string())?;
-                    hasher
-                        .update(slice)
-                        .map_err(|_| "file size overflow".to_owned())?;
-                    remaining_prefix = remaining_prefix.saturating_sub(take as u64);
-                }
-                Ok((file, hasher))
-            })
-            .await
-            .map_err(|_| "file prefix task failed".to_owned())??;
-        file = file_back;
-        hasher = hasher_back;
-    }
     let remaining = file_size.saturating_sub(start_offset);
     let reply = encode_reply(
         &BulkFetchReply::Ok {
@@ -401,40 +377,64 @@ async fn serve_file_range(
         .map_err(|err| err.to_string())?;
     write_all_timed(&mut write, &reply).await?;
 
-    if file_size == start_offset {
-        let digest = hasher.finalize();
-        let chunk = FileRangeChunk::from_data(&[], true, Some(digest), lz4_allowed)
-            .map_err(|_| "cannot encode final chunk".to_owned())?;
-        let encoded = lw::encode_file_range_chunk(&chunk).map_err(|err| err.to_string())?;
-        write_all_timed(&mut write, &encoded).await?;
-    } else {
+    // Hashing a long resume prefix can exceed the rendezvous timeout, so the
+    // service stream is already open before the blocking worker starts.
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(FILE_PIPELINE_BLOCKS);
+    let worker = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut file = file;
+        let mut hasher = lw::StreamHasher::new(file_size);
+        let mut buffer = vec![0u8; FILE_IO_BUFFER_BYTES];
+        let mut prefix_remaining = start_offset;
+        while prefix_remaining > 0 {
+            let take = usize::try_from(prefix_remaining.min(buffer.len() as u64)).unwrap_or(0);
+            let Some(slice) = buffer.get_mut(..take) else {
+                return Err("file buffer overflow".to_owned());
+            };
+            file.read_exact(slice).map_err(|err| err.to_string())?;
+            hasher
+                .update(slice)
+                .map_err(|_| "file size overflow".to_owned())?;
+            prefix_remaining = prefix_remaining.saturating_sub(take as u64);
+        }
         let mut offset = start_offset;
-        while offset < file_size {
+        loop {
             let take =
                 usize::try_from((file_size - offset).min(MAX_FILE_CHUNK_BYTES as u64)).unwrap_or(0);
             let final_chunk = offset.saturating_add(take as u64) >= file_size;
-            let (file_back, hasher_back, chunk) = tokio::task::spawn_blocking(
-                move || -> Result<(File, lw::StreamHasher, FileRangeChunk), String> {
-                    let mut slice = vec![0u8; take];
-                    file.read_exact(&mut slice).map_err(|err| err.to_string())?;
-                    hasher
-                        .update(&slice)
-                        .map_err(|_| "file size overflow".to_owned())?;
-                    let digest = final_chunk.then(|| hasher.clone().finalize());
-                    let chunk = FileRangeChunk::from_data(&slice, final_chunk, digest, lz4_allowed)
-                        .map_err(|_| "cannot encode file chunk".to_owned())?;
-                    Ok((file, hasher, chunk))
-                },
-            )
-            .await
-            .map_err(|_| "file chunk task failed".to_owned())??;
-            file = file_back;
-            hasher = hasher_back;
-            offset = offset.saturating_add(take as u64);
+            let mut slice = vec![0u8; take];
+            if take > 0 {
+                file.read_exact(&mut slice).map_err(|err| err.to_string())?;
+                hasher
+                    .update(&slice)
+                    .map_err(|_| "file size overflow".to_owned())?;
+            }
+            let digest = final_chunk.then(|| hasher.clone().finalize());
+            let chunk = FileRangeChunk::from_data(&slice, final_chunk, digest, lz4_allowed)
+                .map_err(|_| "cannot encode file chunk".to_owned())?;
             let encoded = lw::encode_file_range_chunk(&chunk).map_err(|err| err.to_string())?;
-            write_all_timed(&mut write, &encoded).await?;
+            if frame_tx.blocking_send(encoded).is_err() {
+                return Ok(());
+            }
+            if final_chunk {
+                return Ok(());
+            }
+            offset = offset.saturating_add(take as u64);
+        }
+    });
+
+    let mut write_result = Ok(());
+    while let Some(frame) = frame_rx.recv().await {
+        if let Err(err) = write_all_timed(&mut write, &frame).await {
+            write_result = Err(err);
+            break;
         }
     }
+    drop(frame_rx);
+    let worker_result = worker
+        .await
+        .map_err(|_| "file chunk task failed".to_owned())?;
+    write_result?;
+    worker_result?;
     finish_timed(&mut write).await
 }
 
@@ -479,7 +479,26 @@ pub fn classify_file_paths(
         {
             return Err(FileListRejection::NotFileList);
         }
-        crate::policy::local_file_paths(&uris).ok_or(FileListRejection::Rejected)?
+        let mut paths = Vec::new();
+        let mut fallback_to_text = false;
+        for uri in &uris {
+            let Some(path) = crate::policy::file_uri_to_path(uri) else {
+                fallback_to_text = true;
+                continue;
+            };
+            if !path.exists() {
+                fallback_to_text = true;
+                continue;
+            }
+            if crate::loop_guard::is_under_received_roots(&path, received_roots) {
+                return Err(FileListRejection::Rejected);
+            }
+            paths.push(path);
+        }
+        if fallback_to_text || paths.is_empty() {
+            return Err(FileListRejection::NotFileList);
+        }
+        paths
     } else if base == limina_proto::GNOME_COPIED_FILES_MIME {
         let text = std::str::from_utf8(bytes).map_err(|_| FileListRejection::Rejected)?;
         let mut lines = text.lines();
@@ -491,6 +510,7 @@ pub fn classify_file_paths(
             return Err(FileListRejection::Rejected);
         }
         let mut paths = Vec::new();
+        let mut fallback_to_text = false;
         for raw in lines {
             let line = raw.trim();
             if line.is_empty() {
@@ -505,9 +525,16 @@ pub fn classify_file_paths(
             }
             .ok_or(FileListRejection::Rejected)?;
             if !path.exists() {
+                fallback_to_text = true;
+                continue;
+            }
+            if crate::loop_guard::is_under_received_roots(&path, received_roots) {
                 return Err(FileListRejection::Rejected);
             }
             paths.push(path);
+        }
+        if fallback_to_text {
+            return Err(FileListRejection::NotFileList);
         }
         if paths.is_empty() {
             return Err(FileListRejection::Rejected);
@@ -516,12 +543,6 @@ pub fn classify_file_paths(
     } else {
         return Err(FileListRejection::NotFileList);
     };
-    if paths
-        .iter()
-        .any(|path| crate::loop_guard::is_under_received_roots(path, received_roots))
-    {
-        return Err(FileListRejection::Rejected);
-    }
     Ok(paths)
 }
 
@@ -1017,35 +1038,6 @@ where
             "partial file exceeds entry size",
         ));
     }
-    let mut hasher = lw::StreamHasher::new(entry.size);
-    let mut file = file;
-    if offset > 0 {
-        let resume_offset = offset;
-        let (file_back, hasher_back) = tokio::task::spawn_blocking(
-            move || -> Result<(File, lw::StreamHasher), ReceiveError> {
-                file.seek(SeekFrom::Start(0))?;
-                let mut remaining = resume_offset;
-                let mut buffer = vec![0u8; 64 * 1024];
-                while remaining > 0 {
-                    let take = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(0);
-                    let Some(slice) = buffer.get_mut(..take) else {
-                        return Err(ReceiveError::Protocol("hash buffer overflow"));
-                    };
-                    file.read_exact(slice)?;
-                    hasher
-                        .update(slice)
-                        .map_err(|_| ReceiveError::Protocol("file hash overflow"))?;
-                    remaining = remaining.saturating_sub(take as u64);
-                }
-                file.seek(SeekFrom::Start(resume_offset))?;
-                Ok((file, hasher))
-            },
-        )
-        .await
-        .map_err(|_| ReceiveError::Io(io::Error::other("file prefix task failed")))??;
-        file = file_back;
-        hasher = hasher_back;
-    }
     let file_index_u32 =
         u32::try_from(file_index).map_err(|_| ReceiveError::Protocol("file index overflow"))?;
     let transfer_id = new_transfer_id()?;
@@ -1071,69 +1063,159 @@ where
         completed_bytes: base_done.saturating_add(offset),
         total_bytes,
     });
-    loop {
-        let chunk = fetch.read_chunk().await?;
-        let payload = chunk
-            .decoded_payload()
-            .map_err(|_| ReceiveError::Protocol("invalid chunk payload"))?;
-        let len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-        let next = offset
-            .checked_add(len)
-            .ok_or(ReceiveError::Protocol("file length overflow"))?;
-        if next > entry.size {
-            return Err(ReceiveError::Protocol("file chunk exceeds entry size"));
-        }
-        let (file_back, hasher_back) = tokio::task::spawn_blocking(
-            move || -> Result<(File, lw::StreamHasher), ReceiveError> {
-                if !payload.is_empty() {
-                    file.write_all(&payload)?;
-                }
+
+    let (chunk_tx, chunk_rx) = mpsc::channel::<lw::FileRangeChunk>(FILE_PIPELINE_BLOCKS);
+    let (progress_tx, mut progress_rx) = mpsc::channel::<u64>(FILE_PIPELINE_BLOCKS * 4);
+    let entry_size = entry.size;
+    let partial_root_owned = partial_root.to_path_buf();
+    let final_root_owned = final_root.to_path_buf();
+    let part_relative_owned = part_relative.clone();
+    let entry_owned = entry.clone();
+    let resume_offset = offset;
+    let mut worker = tokio::task::spawn_blocking(move || -> Result<(), ReceiveError> {
+        let mut file = file;
+        let mut chunk_rx = chunk_rx;
+        let mut hasher = lw::StreamHasher::new(entry_size);
+        if resume_offset > 0 {
+            file.seek(SeekFrom::Start(0))?;
+            let mut remaining = resume_offset;
+            let mut buffer = vec![0u8; FILE_IO_BUFFER_BYTES];
+            while remaining > 0 {
+                let take = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(0);
+                let Some(slice) = buffer.get_mut(..take) else {
+                    return Err(ReceiveError::Protocol("hash buffer overflow"));
+                };
+                file.read_exact(slice)?;
                 hasher
-                    .update(&payload)
+                    .update(slice)
                     .map_err(|_| ReceiveError::Protocol("file hash overflow"))?;
-                Ok((file, hasher))
-            },
-        )
-        .await
-        .map_err(|_| ReceiveError::Io(io::Error::other("file chunk task failed")))??;
-        file = file_back;
-        hasher = hasher_back;
-        offset = next;
-        on_progress(FileTransferProgress {
-            transfer_id,
-            completed_bytes: base_done.saturating_add(offset),
-            total_bytes,
-        });
-        if chunk.final_chunk {
-            let digest = chunk
-                .digest
-                .ok_or(ReceiveError::Protocol("missing file digest"))?;
-            if offset != entry.size {
-                return Err(ReceiveError::Protocol("file length mismatch"));
+                remaining = remaining.saturating_sub(take as u64);
             }
-            if hasher.hashed_bytes() != entry.size || hasher.finalize() != digest {
-                return Err(ReceiveError::Protocol("file digest mismatch"));
+            file.seek(SeekFrom::Start(resume_offset))?;
+        }
+        let mut written = resume_offset;
+        while let Some(chunk) = chunk_rx.blocking_recv() {
+            let payload = chunk
+                .decoded_payload()
+                .map_err(|_| ReceiveError::Protocol("invalid chunk payload"))?;
+            let len = u64::try_from(payload.len())
+                .map_err(|_| ReceiveError::Protocol("file chunk length overflow"))?;
+            let next = written
+                .checked_add(len)
+                .ok_or(ReceiveError::Protocol("file length overflow"))?;
+            if next > entry_size {
+                return Err(ReceiveError::Protocol("file chunk exceeds entry size"));
             }
-            drop(file);
-            let partial_root = partial_root.to_path_buf();
-            let final_root = final_root.to_path_buf();
-            let part_relative = part_relative.clone();
-            let entry = entry.clone();
-            tokio::task::spawn_blocking(move || {
+            if !payload.is_empty() {
+                file.write_all(&payload)?;
+            }
+            hasher
+                .update(&payload)
+                .map_err(|_| ReceiveError::Protocol("file hash overflow"))?;
+            written = next;
+            let _ = progress_tx.try_send(written);
+            if chunk.final_chunk {
+                let digest = chunk
+                    .digest
+                    .ok_or(ReceiveError::Protocol("missing file digest"))?;
+                if written != entry_size {
+                    return Err(ReceiveError::Protocol("file length mismatch"));
+                }
+                if hasher.hashed_bytes() != entry_size || hasher.finalize() != digest {
+                    return Err(ReceiveError::Protocol("file digest mismatch"));
+                }
+                drop(file);
                 finish_part_file(
-                    &partial_root,
-                    &part_relative,
-                    &final_root,
-                    &entry.rel_path,
-                    &entry,
+                    &partial_root_owned,
+                    &part_relative_owned,
+                    &final_root_owned,
+                    &entry_owned.rel_path,
+                    &entry_owned,
                     &digest,
-                )
-            })
-            .await
-            .map_err(|_| ReceiveError::Io(io::Error::other("file finalize task failed")))??;
-            return Ok(());
+                )?;
+                return Ok(());
+            }
+        }
+        Ok(())
+    });
+
+    let mut stream_error: Option<ReceiveError> = None;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            result = &mut worker => {
+                while let Ok(completed) = progress_rx.try_recv() {
+                    on_progress(FileTransferProgress {
+                        transfer_id,
+                        completed_bytes: base_done.saturating_add(completed),
+                        total_bytes,
+                    });
+                }
+                return match result {
+                    Ok(Err(err)) => Err(err),
+                    Ok(Ok(())) => Err(ReceiveError::Protocol("file worker exited before final chunk")),
+                    Err(_) => Err(ReceiveError::Io(io::Error::other("file chunk task failed"))),
+                };
+            }
+            chunk = fetch.read_chunk() => match chunk {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    stream_error = Some(err.into());
+                    break;
+                }
+            },
+        };
+        let len = u64::from(chunk.uncompressed_len);
+        let Some(next) = offset.checked_add(len) else {
+            stream_error = Some(ReceiveError::Protocol("file length overflow"));
+            break;
+        };
+        if next > entry.size {
+            stream_error = Some(ReceiveError::Protocol("file chunk exceeds entry size"));
+            break;
+        }
+        if chunk.final_chunk {
+            if next != entry.size {
+                stream_error = Some(ReceiveError::Protocol("file length mismatch"));
+                break;
+            }
+            if chunk.digest.is_none() {
+                stream_error = Some(ReceiveError::Protocol("missing file digest"));
+                break;
+            }
+        }
+        let final_chunk = chunk.final_chunk;
+        if chunk_tx.send(chunk).await.is_err() {
+            stream_error = Some(ReceiveError::Io(io::Error::other("file chunk task failed")));
+            break;
+        }
+        offset = next;
+        while let Ok(completed) = progress_rx.try_recv() {
+            on_progress(FileTransferProgress {
+                transfer_id,
+                completed_bytes: base_done.saturating_add(completed),
+                total_bytes,
+            });
+        }
+        if final_chunk {
+            break;
         }
     }
+    drop(chunk_tx);
+    let worker_result = worker
+        .await
+        .map_err(|_| ReceiveError::Io(io::Error::other("file chunk task failed")))?;
+    while let Ok(completed) = progress_rx.try_recv() {
+        on_progress(FileTransferProgress {
+            transfer_id,
+            completed_bytes: base_done.saturating_add(completed),
+            total_bytes,
+        });
+    }
+    if let Some(err) = stream_error {
+        return Err(err);
+    }
+    worker_result
 }
 
 /// Fetch, validate, and materialize a remote file offer into the managed
@@ -1297,7 +1379,7 @@ mod tests {
     use limina_ipc::{BulkStreamRole, Command, ControlConnection, Reply};
     use limina_proto::PeerId;
     use std::sync::{Arc, Mutex};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn test_accept_hello(listener: &mut limina_ipc::ControlListener) -> ControlConnection {
         let mut connection = listener.accept().await.expect("accept");
@@ -1434,18 +1516,31 @@ mod tests {
                 let suffix = content.get(offset..).expect("suffix");
                 let digest = lw::blake3_digest(content);
                 match behavior {
-                    TestFetchBehavior::Full => {
-                        let chunk = FileRangeChunk::from_data(suffix, true, Some(digest), false)
-                            .expect("chunk");
-                        let bytes = lw::encode_file_range_chunk(&chunk).expect("chunk encoding");
-                        write.write_all(&bytes).await.expect("chunk write");
-                        write.flush().await.expect("flush");
-                    }
-                    TestFetchBehavior::WrongDigest => {
-                        let chunk = FileRangeChunk::from_data(suffix, true, Some([0u8; 32]), false)
-                            .expect("chunk");
-                        let bytes = lw::encode_file_range_chunk(&chunk).expect("chunk encoding");
-                        write.write_all(&bytes).await.expect("chunk write");
+                    TestFetchBehavior::Full | TestFetchBehavior::WrongDigest => {
+                        let expected_digest = if matches!(behavior, TestFetchBehavior::Full) {
+                            digest
+                        } else {
+                            [0u8; 32]
+                        };
+                        let chunk_size =
+                            usize::try_from(lw::MAX_FILE_CHUNK_BYTES).expect("chunk size");
+                        let mut chunk_start = 0usize;
+                        loop {
+                            let chunk_end =
+                                chunk_start.saturating_add(chunk_size).min(suffix.len());
+                            let part = suffix.get(chunk_start..chunk_end).expect("chunk part");
+                            let final_chunk = chunk_end >= suffix.len();
+                            let digest = final_chunk.then_some(expected_digest);
+                            let chunk = FileRangeChunk::from_data(part, final_chunk, digest, false)
+                                .expect("chunk");
+                            let bytes =
+                                lw::encode_file_range_chunk(&chunk).expect("chunk encoding");
+                            write.write_all(&bytes).await.expect("chunk write");
+                            if final_chunk {
+                                break;
+                            }
+                            chunk_start = chunk_end;
+                        }
                         write.flush().await.expect("flush");
                     }
                     TestFetchBehavior::DropAfter(count) => {
@@ -2087,5 +2182,255 @@ mod tests {
             ),
             Err(FileListRejection::Rejected)
         );
+    }
+
+    #[test]
+    fn nonexistent_file_uri_falls_back_to_text_plain() {
+        assert_eq!(
+            classify_file_paths(
+                limina_proto::URI_LIST_MIME,
+                b"file:///limina-missing/screenshot.png\r\n",
+                &[],
+            ),
+            Err(FileListRejection::NotFileList)
+        );
+        assert_eq!(
+            classify_file_paths(
+                limina_proto::URI_LIST_MIME,
+                b"file://example.com/a.txt\r\n",
+                &[],
+            ),
+            Err(FileListRejection::NotFileList)
+        );
+        assert_eq!(
+            classify_file_paths(
+                limina_proto::GNOME_COPIED_FILES_MIME,
+                b"copy\nfile:///limina-missing/a.txt\n",
+                &[],
+            ),
+            Err(FileListRejection::NotFileList)
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("a.txt");
+        std::fs::write(&file, b"x").expect("file");
+        let mixed = format!(
+            "file://{}\r\nfile:///limina-missing/b.txt\r\n",
+            percent_encode_path(&file.to_string_lossy())
+        );
+        assert_eq!(
+            classify_file_paths(limina_proto::URI_LIST_MIME, mixed.as_bytes(), &[]),
+            Err(FileListRejection::NotFileList)
+        );
+    }
+
+    async fn spawn_test_serve_worker(
+        mut listener: limina_ipc::ControlListener,
+        offer_id: [u8; 16],
+        headers: Vec<lw::BulkFetchHeader>,
+        content: Vec<u8>,
+    ) -> tokio::task::JoinHandle<Vec<Vec<u8>>> {
+        tokio::spawn(async move {
+            let _command = test_accept_hello(&mut listener).await;
+            let mut subscription = test_accept_hello(&mut listener).await;
+            assert!(matches!(
+                test_read_command(&mut subscription).await,
+                Some(Command::ClipboardSubscribe)
+            ));
+            subscription
+                .write_json_line(&Reply::ok("subscribed", None))
+                .await
+                .expect("ack");
+            let mut results = Vec::new();
+            for header in headers {
+                let mut bulk = test_accept_hello(&mut listener).await;
+                let Some(Command::OpenBulkStream {
+                    role:
+                        BulkStreamRole::ServeOffer {
+                            offer_id: got_offer,
+                        },
+                    ..
+                }) = test_read_command(&mut bulk).await
+                else {
+                    panic!("missing serve offer");
+                };
+                assert_eq!(got_offer, offer_id);
+                bulk.write_json_line(&Reply::ok("ready", None))
+                    .await
+                    .expect("ready");
+                let (mut read, _write) = bulk.into_split();
+                let mut len_bytes = [0u8; 2];
+                read.read_exact(&mut len_bytes).await.expect("reply len");
+                let len = usize::from(u16::from_be_bytes(len_bytes));
+                let mut frame = vec![0u8; len.saturating_add(2)];
+                let Some(prefix) = frame.get_mut(..2) else {
+                    panic!("reply prefix");
+                };
+                prefix.copy_from_slice(&len_bytes);
+                let Some(body) = frame.get_mut(2..) else {
+                    panic!("reply body");
+                };
+                read.read_exact(body).await.expect("reply body");
+                let (reply, rest) = lw::decode_bulk_reply(&frame, &header).expect("reply");
+                assert!(rest.is_empty());
+                assert_eq!(
+                    reply,
+                    lw::BulkFetchReply::Ok {
+                        total_bytes: u64::try_from(content.len()).expect("content len"),
+                    }
+                );
+                let lw::BulkFetchMode::FileRange { start_offset, .. } = header.mode else {
+                    panic!("expected file range");
+                };
+                let mut received = Vec::new();
+                loop {
+                    let mut head = [0u8; 9];
+                    read.read_exact(&mut head).await.expect("chunk head");
+                    let len_slice = head.get(..4).expect("chunk len bytes");
+                    let len_array: [u8; 4] = len_slice.try_into().expect("chunk len array");
+                    let payload_len =
+                        usize::try_from(u32::from_be_bytes(len_array)).expect("payload len");
+                    let final_chunk = head.get(4).is_some_and(|flags| flags & 0x02 != 0);
+                    let total = 9usize
+                        .saturating_add(payload_len)
+                        .saturating_add(if final_chunk { 32 } else { 0 });
+                    let mut chunk_frame = vec![0u8; total];
+                    let Some(prefix) = chunk_frame.get_mut(..9) else {
+                        panic!("chunk prefix");
+                    };
+                    prefix.copy_from_slice(&head);
+                    let Some(body) = chunk_frame.get_mut(9..) else {
+                        panic!("chunk body");
+                    };
+                    read.read_exact(body).await.expect("chunk body");
+                    let chunk = lw::decode_file_range_chunk(&chunk_frame).expect("chunk");
+                    let payload = chunk.decoded_payload().expect("payload");
+                    received.extend_from_slice(&payload);
+                    if chunk.final_chunk {
+                        let digest = chunk.digest.expect("digest");
+                        assert_eq!(digest, lw::blake3_digest(&content));
+                        break;
+                    }
+                }
+                let offset = usize::try_from(start_offset).expect("start offset");
+                let expected = content.get(offset..).expect("expected suffix");
+                assert_eq!(received, expected);
+                results.push(received);
+            }
+            results
+        })
+    }
+
+    #[tokio::test]
+    async fn serve_file_range_pipelines_compressed_chunks_and_resumes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let content: Vec<u8> = (0..180_000u32)
+            .map(|index| u8::try_from((index / 32) % 251).unwrap_or(0))
+            .collect();
+        let file = temp.path().join("video.bin");
+        std::fs::write(&file, &content).expect("write file");
+        let offer_id = [0x61u8; 16];
+        let offer =
+            capture_files(offer_id, std::slice::from_ref(&file), 1024 * 1024).expect("capture");
+        let resume_offset = 70_000u64;
+        let headers = vec![
+            lw::BulkFetchHeader {
+                offer_id,
+                mode: lw::BulkFetchMode::FileRange {
+                    file_index: 0,
+                    start_offset: 0,
+                },
+            },
+            lw::BulkFetchHeader {
+                offer_id,
+                mode: lw::BulkFetchMode::FileRange {
+                    file_index: 0,
+                    start_offset: resume_offset,
+                },
+            },
+        ];
+        let socket = temp.path().join("serve.sock");
+        let listener = limina_ipc::bind(&socket).await.expect("bind");
+        let server =
+            spawn_test_serve_worker(listener, offer_id, headers.clone(), content.clone()).await;
+        let client = ClipboardClient::connect(&socket, "test")
+            .await
+            .expect("connect");
+        for header in &headers {
+            let meta = header.encode_meta().expect("meta");
+            serve_lane4_request(&client, [0x62u8; 16], &meta, &offer, true)
+                .await
+                .expect("serve");
+        }
+        let results = server.await.expect("server");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results.first().expect("full"), &content);
+        let offset = usize::try_from(resume_offset).expect("offset");
+        let expected_resume = content.get(offset..).expect("resume suffix");
+        assert_eq!(results.get(1).expect("resume"), &expected_resume);
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_receive_pipeline_resumes_with_prefix_digest() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cache_root = temp.path().join("received");
+        let offer_id = [0x34u8; 16];
+        let content: Vec<u8> = (0..180_000u32)
+            .map(|index| u8::try_from((index / 32) % 251).unwrap_or(0))
+            .collect();
+        let manifest = test_manifest(
+            offer_id,
+            vec![test_file_entry(
+                "video.bin",
+                u64::try_from(content.len()).expect("size"),
+            )],
+        );
+        let partial_root =
+            cache::prepare_partial_offer_dir(&cache_root, &offer_id).expect("partial dir");
+        let resume_len = 70_000usize;
+        let prefix = content.get(..resume_len).expect("prefix");
+        std::fs::write(partial_root.join("video.bin.limina.part"), prefix).expect("partial");
+        let socket = temp.path().join("control.sock");
+        let listener = limina_ipc::bind(&socket).await.expect("bind");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server = spawn_test_lane4_server(
+            listener,
+            manifest,
+            vec![content.clone()],
+            vec![TestFetchBehavior::Full],
+            Arc::clone(&requests),
+        )
+        .await;
+        let client = ClipboardClient::connect(&socket, "test")
+            .await
+            .expect("connect");
+        let mut progress = Vec::new();
+        let received = receive_offer_with_progress(
+            &client,
+            &cache_root,
+            PeerId([6u8; 16]),
+            offer_id,
+            u64::try_from(content.len()).expect("len"),
+            8 * 1024 * 1024,
+            |event| progress.push(event),
+        )
+        .await
+        .expect("receive");
+        server.await.expect("server");
+        assert_eq!(
+            *requests.lock().expect("requests"),
+            vec![(0, u64::try_from(resume_len).expect("offset"))]
+        );
+        assert_eq!(
+            std::fs::read(received.paths.first().expect("path")).expect("read"),
+            content
+        );
+        assert!(progress.len() >= 3);
+        assert_eq!(
+            progress
+                .last()
+                .map(|event| progress_percent(event.completed_bytes, event.total_bytes)),
+            Some(100)
+        );
+        assert!(!cache::partial_offer_dir(&cache_root, &offer_id).exists());
     }
 }
