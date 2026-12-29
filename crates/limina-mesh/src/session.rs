@@ -498,6 +498,7 @@ async fn install_session(
             address: outcome.remote_addr,
             session_port: outcome.session_port,
             incoming: !outgoing,
+            app_version: outcome.peer_version.clone(),
             generation: id,
         })
         .await;

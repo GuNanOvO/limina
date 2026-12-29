@@ -885,6 +885,9 @@ mod tests {
             clipboard_mode: limina_proto::ClipboardMode::TextAndImage,
             clipboard_auto_file_mib: 32,
             clipboard_max_file_mib: 4096,
+            prevent_sleep_while_active: false,
+            pause_edge_while_modifier_held: true,
+            ignore_third_party_injected_input: true,
         };
         settings.save(&path).expect("save settings");
         assert_eq!(LocalSettings::load(&path).expect("load settings"), settings);

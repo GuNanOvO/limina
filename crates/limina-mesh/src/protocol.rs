@@ -122,6 +122,7 @@ pub enum MeshMessage {
         edge_dwell_ms: Option<u64>,
         corner_deadzone_px: Option<u16>,
         pointer_scale_milli: Option<u16>,
+        pause_edge_while_modifier_held: Option<bool>,
     },
     LeasePolicy {
         target: String,
@@ -131,6 +132,7 @@ pub enum MeshMessage {
         edge_dwell_ms: Option<u64>,
         corner_deadzone_px: Option<u16>,
         pointer_scale_milli: Option<u16>,
+        pause_edge_while_modifier_held: Option<bool>,
     },
     LeaseAck {
         target: String,
@@ -288,6 +290,8 @@ pub enum MeshEvent {
         session_port: u16,
         /// True when this node accepted the authenticated connection.
         incoming: bool,
+        /// Peer application version reported in its authenticated handshake.
+        app_version: Option<String>,
         /// Session id; stale events from replaced sessions are ignored.
         generation: u64,
     },

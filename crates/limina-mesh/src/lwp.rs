@@ -282,6 +282,7 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
             edge_dwell_ms,
             corner_deadzone_px,
             pointer_scale_milli,
+            pause_edge_while_modifier_held,
         } => Ok(lw::WireMessage::LeaseClaim(lw::LeaseClaim {
             target: parse_peer(target, "target")?,
             source: parse_peer(source, "source")?,
@@ -296,7 +297,7 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
             edge_dwell_ms: *edge_dwell_ms,
             corner_deadzone_px: *corner_deadzone_px,
             pointer_scale_milli: *pointer_scale_milli,
-            pause_edge_while_modifier_held: None,
+            pause_edge_while_modifier_held: *pause_edge_while_modifier_held,
             suppress_edges: None,
         })),
         MeshMessage::LeasePolicy {
@@ -307,6 +308,7 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
             edge_dwell_ms,
             corner_deadzone_px,
             pointer_scale_milli,
+            pause_edge_while_modifier_held,
         } => Ok(lw::WireMessage::LeasePolicy(lw::LeasePolicy {
             target: parse_peer(target, "target")?,
             source: parse_peer(source, "source")?,
@@ -315,7 +317,7 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
             edge_dwell_ms: *edge_dwell_ms,
             corner_deadzone_px: *corner_deadzone_px,
             pointer_scale_milli: *pointer_scale_milli,
-            pause_edge_while_modifier_held: None,
+            pause_edge_while_modifier_held: *pause_edge_while_modifier_held,
             suppress_edges: None,
         })),
         MeshMessage::LeaseAck {
@@ -595,6 +597,7 @@ pub(crate) fn wire_to_mesh(
             edge_dwell_ms: message.edge_dwell_ms,
             corner_deadzone_px: message.corner_deadzone_px,
             pointer_scale_milli: message.pointer_scale_milli,
+            pause_edge_while_modifier_held: message.pause_edge_while_modifier_held,
         }),
         lw::WireMessage::LeasePolicy(message) => Ok(MeshMessage::LeasePolicy {
             target: peer_hex(message.target),
@@ -604,6 +607,7 @@ pub(crate) fn wire_to_mesh(
             edge_dwell_ms: message.edge_dwell_ms,
             corner_deadzone_px: message.corner_deadzone_px,
             pointer_scale_milli: message.pointer_scale_milli,
+            pause_edge_while_modifier_held: message.pause_edge_while_modifier_held,
         }),
         lw::WireMessage::LeaseAck(message) => Ok(MeshMessage::LeaseAck {
             target: peer_hex(message.target),
@@ -1050,6 +1054,7 @@ mod tests {
                 edge_dwell_ms: Some(100),
                 corner_deadzone_px: Some(8),
                 pointer_scale_milli: Some(1000),
+                pause_edge_while_modifier_held: Some(true),
             },
             MeshMessage::LeasePolicy {
                 target: peer_hex(peer2),
@@ -1059,6 +1064,7 @@ mod tests {
                 edge_dwell_ms: Some(200),
                 corner_deadzone_px: Some(12),
                 pointer_scale_milli: Some(1250),
+                pause_edge_while_modifier_held: Some(false),
             },
             MeshMessage::LeaseAck {
                 target: peer_hex(peer2),
