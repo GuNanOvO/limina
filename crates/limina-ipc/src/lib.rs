@@ -3,9 +3,9 @@
 #![deny(unsafe_code)]
 
 use limina_proto::{
-    CLIPBOARD_AUTO_FILE_MIB_DEFAULT, CLIPBOARD_MAX_FILE_MIB_DEFAULT, ClipboardAnnounce,
-    ClipboardMode, ClipboardRevoke, LastPeerError, LayoutAnnounce, OutputAnnounce, PeerId, SeamKey,
-    Side, TopologyAnnounce,
+    ActionHotkeyBinding, CLIPBOARD_AUTO_FILE_MIB_DEFAULT, CLIPBOARD_MAX_FILE_MIB_DEFAULT,
+    ClipboardAnnounce, ClipboardMode, ClipboardRevoke, FileOfferSummary, LastPeerError,
+    LayoutAnnounce, OutputAnnounce, PeerId, SeamKey, Side, TopologyAnnounce,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Version of the daemon/client control protocol. Clients send
 /// [`Command::Hello`] before any operational command on every new connection.
-pub const IPC_PROTOCOL_VERSION: u16 = 8;
+pub const IPC_PROTOCOL_VERSION: u16 = 9;
 
 /// Human-readable message returned when an upgraded or stale client speaks a
 /// different control protocol version.
@@ -160,6 +160,22 @@ pub struct ClipboardPendingOfferView {
     pub names: Vec<String>,
 }
 
+/// A pending explicit file/folder offer awaiting local acceptance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDirectOffer {
+    pub offer_id: [u8; 16],
+    pub peer_id: PeerId,
+    pub peer_name: String,
+    #[serde(default)]
+    pub entries: u32,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub skipped_symlinks: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+}
+
 /// A clipboard event streamed to a subscribed clipboard worker connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -185,6 +201,45 @@ pub enum ClipboardEvent {
     /// The daemon cancelled one active clipboard transfer.
     TransferCancelled { transfer_id: [u8; 16] },
     /// Graceful stop notification for clipboard workers.
+    Shutdown,
+}
+
+/// Events streamed to an explicit direct-file sender subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DirectFileEvent {
+    Decision {
+        offer_id: [u8; 16],
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    ServeStream {
+        transfer_id: [u8; 16],
+        offer_id: [u8; 16],
+        lane: u8,
+        meta_cbor: Vec<u8>,
+        #[serde(default)]
+        lz4_allowed: bool,
+    },
+    StreamFinished {
+        transfer_id: [u8; 16],
+        #[serde(default)]
+        ok: bool,
+    },
+    TransferCancelled {
+        transfer_id: [u8; 16],
+    },
+    Shutdown,
+}
+
+/// Events streamed to a local receiver subscription for explicit file offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum DirectFileReceiveEvent {
+    Offer { offer: PendingDirectOffer },
+    Revoke { offer_id: [u8; 16] },
+    DownloadGranted { offer: PendingDirectOffer },
     Shutdown,
 }
 
@@ -225,6 +280,7 @@ impl PairingTarget {
 /// Commands accepted on the daemon's Unix control socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// First command on every control connection. `ipc_version` must equal
     /// [`IPC_PROTOCOL_VERSION`]; `app_version` is diagnostic only.
@@ -264,6 +320,13 @@ pub enum Command {
     SetDeviceName {
         name: String,
     },
+    /// Pin a paired device to a fixed connection address; `None` or an empty
+    /// address clears the pin. Persisted in the local peer store.
+    SetPeerPinnedAddress {
+        peer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+    },
     /// Temporarily leave the active network without dropping membership.
     Away,
     /// Return from Away to the active network.
@@ -278,6 +341,11 @@ pub enum Command {
     /// Current monitor topology reported by the compositor.
     ReportOutputs {
         outputs: Vec<OutputAnnounce>,
+    },
+    /// Desktop touchpad preferences read by the session bridge.
+    ReportTouchpadPrefs {
+        tap_to_click: bool,
+        natural_scroll: bool,
     },
     /// Cursor is within the approach zone of an outer edge. The daemon may
     /// open local device handles, but must not grab or forward input yet.
@@ -378,6 +446,23 @@ pub enum Command {
     ClipboardTransferProgress {
         progress: Option<ClipboardTransferView>,
     },
+    /// Register a sender subscription for an explicit direct file/folder
+    /// offer. The connection becomes a sender event stream after the ack.
+    DirectFileOfferSubscribe {
+        target_peer: String,
+        offer_id: [u8; 16],
+        file_summary: FileOfferSummary,
+    },
+    /// Stream explicit direct-file offers and download grants to a local
+    /// receiver worker independently of clipboard mode.
+    DirectFileReceiveSubscribe,
+    /// Accept or decline a pending explicit direct-file offer.
+    RespondDirectFileOffer {
+        offer_id: [u8; 16],
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// Upgrade this control connection into a self-delimited binary stream
     /// after the daemon acknowledges the command.
     OpenBulkStream {
@@ -444,6 +529,10 @@ pub enum Command {
     SetEdgeSuppress {
         suppressed: bool,
     },
+    /// Explicitly enter or leave transient relative/game pointer mode.
+    SetGameMode {
+        enabled: bool,
+    },
 }
 
 /// Receiver-local preference changes. This is deliberately separate from
@@ -466,8 +555,17 @@ pub struct SettingsPatch {
     /// Per-source pointer speed overrides keyed by source peer hex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_pointer_scales: Option<std::collections::BTreeMap<String, u16>>,
+    /// Per-target scroll speed overrides in thousandths (1000 = 1.0x).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_scroll_scales: Option<std::collections::BTreeMap<String, u16>>,
+    /// Per-target natural-scroll inversion keyed by target peer hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_natural_scroll: Option<std::collections::BTreeMap<String, bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_suppress_shortcut: Option<String>,
+    /// Local physical action hotkey bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_hotkeys: Option<Vec<ActionHotkeyBinding>>,
     /// Allow the current focus owner to inject input into this target user's
     /// locked session. Local-only and off by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -478,6 +576,9 @@ pub struct SettingsPatch {
     /// Enable passive visual edge/entry cues. Local-only and off by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_cues: Option<bool>,
+    /// Shake the local pointer to locate it on the active screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shake_to_locate: Option<bool>,
     /// Let a remote Ctrl+Alt+Del chord invoke SendSAS. Local-only and gated by
     /// the enterprise SoftwareSASGeneration policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -520,6 +621,9 @@ pub struct SettingsPatch {
     pub pause_edge_while_modifier_held: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore_third_party_injected_input: Option<bool>,
+    /// Enable Linux touchpad capture translation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_linux_touchpad: Option<bool>,
 }
 
 impl Command {
@@ -867,6 +971,9 @@ pub struct Status {
     /// Active clipboard transfer progress, when one is running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clipboard_transfer: Option<ClipboardTransferView>,
+    /// Pending explicit file/folder offers awaiting local acceptance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_direct_offers: Vec<PendingDirectOffer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_revision: Option<u64>,
     /// Whether this daemon permits remote unlock.
@@ -889,6 +996,9 @@ pub struct Status {
     /// Whether local passive visual cues are enabled.
     #[serde(default, skip_serializing_if = "is_false")]
     pub visual_cues: bool,
+    /// Whether shaking the local pointer locates it on screen.
+    #[serde(default = "default_true")]
+    pub shake_to_locate: bool,
     /// Most recent passive visual cue for local overlay renderers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_cue: Option<VisualCue>,
@@ -957,6 +1067,12 @@ pub struct Status {
     /// Per-source pointer speed overrides keyed by source peer hex.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub peer_pointer_scales: std::collections::BTreeMap<String, u16>,
+    /// Per-target scroll speed overrides in thousandths (1000 = 1.0x).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub peer_scroll_scales: std::collections::BTreeMap<String, u16>,
+    /// Per-target natural-scroll inversion keyed by target peer hex.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub peer_natural_scroll: std::collections::BTreeMap<String, bool>,
     /// Whether edge-triggered switching is temporarily paused on this node.
     /// Pure memory state; never persisted and cleared on recovery/reconnect.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -966,12 +1082,21 @@ pub struct Status {
     /// Short-lived notice for UI overlays after an explicit toggle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_suppress_notice: Option<EdgeSuppressNotice>,
+    /// Local physical action hotkey bindings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_hotkeys: Vec<ActionHotkeyBinding>,
+    /// Whether transient relative/game pointer mode is active.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub game_mode_active: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub pause_edge_while_modifier_held: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub inhibit_idle_active: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub ignore_third_party_injected_input: bool,
+    /// Whether Linux touchpad capture translation is enabled.
+    #[serde(default = "default_true")]
+    pub capture_linux_touchpad: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub rdp_session_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1044,6 +1169,7 @@ impl Default for Status {
             clipboard_hard_disabled: false,
             clipboard_pending_offer: None,
             clipboard_transfer: None,
+            pending_direct_offers: Vec::new(),
             layout_revision: None,
             remote_unlock: false,
             allow_admin_windows: false,
@@ -1053,6 +1179,7 @@ impl Default for Status {
             last_peer_error: None,
             network_sync_error: None,
             visual_cues: false,
+            shake_to_locate: true,
             visual_cue: None,
             calibration_session: None,
             calibration_error: None,
@@ -1080,12 +1207,17 @@ impl Default for Status {
             edge_push_px: 0,
             pointer_scale_milli: 0,
             peer_pointer_scales: BTreeMap::new(),
+            peer_scroll_scales: BTreeMap::new(),
+            peer_natural_scroll: BTreeMap::new(),
             edge_suppressed: false,
             edge_suppress_shortcut: String::new(),
             edge_suppress_notice: None,
+            action_hotkeys: Vec::new(),
+            game_mode_active: false,
             pause_edge_while_modifier_held: false,
             inhibit_idle_active: false,
             ignore_third_party_injected_input: false,
+            capture_linux_touchpad: true,
             rdp_session_active: false,
             input_conflict_warning: None,
             presence: String::new(),
@@ -1131,6 +1263,8 @@ pub struct PeerView {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_address: Option<String>,
     pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
@@ -1232,6 +1366,7 @@ mod tests {
                 y: 0,
 
                 presence: Default::default(),
+                hidden_outputs: Vec::new(),
             }],
             edges: vec![limina_proto::TopologyEdge {
                 from: limina_proto::PeerId([1; 16]),
@@ -1387,6 +1522,10 @@ mod tests {
                     seat: "seat0".to_owned(),
                 }],
             },
+            Command::ReportTouchpadPrefs {
+                tap_to_click: true,
+                natural_scroll: false,
+            },
             Command::TakeFocus,
             Command::Reconnect,
             Command::Capture { enabled: false },
@@ -1410,8 +1549,32 @@ mod tests {
             &format!(r#"{{"cmd":"operate","target":"{target}"}}"#),
         );
         round_trip_json(&Command::ReleaseTarget, r#"{"cmd":"release_target"}"#);
-
-        // The new variants are additive: earlier payloads still decode.
+        round_trip_json(
+            &Command::SetPeerPinnedAddress {
+                peer_id: target.clone(),
+                address: Some("203.0.113.10:29381".to_owned()),
+            },
+            &format!(
+                r#"{{"cmd":"set_peer_pinned_address","peer_id":"{target}","address":"203.0.113.10:29381"}}"#
+            ),
+        );
+        round_trip_json(
+            &Command::SetPeerPinnedAddress {
+                peer_id: target.clone(),
+                address: None,
+            },
+            &format!(r#"{{"cmd":"set_peer_pinned_address","peer_id":"{target}"}}"#),
+        );
+        assert_eq!(
+            serde_json::from_str::<Command>(&format!(
+                r#"{{"cmd":"set_peer_pinned_address","peer_id":"{target}","address":null}}"#
+            ))
+            .expect("clear pin with explicit null"),
+            Command::SetPeerPinnedAddress {
+                peer_id: target,
+                address: None,
+            }
+        );
         assert_eq!(
             serde_json::from_str::<Command>(r#"{"cmd":"take_focus"}"#).expect("take focus"),
             Command::TakeFocus
@@ -1438,6 +1601,7 @@ mod tests {
             peer_id: "01010101010101010101010101010101".to_owned(),
             name: "desk".to_owned(),
             address: Some("192.0.2.20:29381".to_owned()),
+            pinned_address: Some("203.0.113.10:29381".to_owned()),
             connected: true,
             app_version: Some("0.4.0".to_owned()),
             rtt_ms: Some(12),
@@ -1445,13 +1609,14 @@ mod tests {
         };
         round_trip_json(
             &peer,
-            r#"{"peer_id":"01010101010101010101010101010101","name":"desk","address":"192.0.2.20:29381","connected":true,"app_version":"0.4.0","rtt_ms":12,"rttvar_ms":4}"#,
+            r#"{"peer_id":"01010101010101010101010101010101","name":"desk","address":"192.0.2.20:29381","pinned_address":"203.0.113.10:29381","connected":true,"app_version":"0.4.0","rtt_ms":12,"rttvar_ms":4}"#,
         );
         let legacy: PeerView = serde_json::from_str(
             r#"{"peer_id":"01010101010101010101010101010101","name":"desk","connected":false}"#,
         )
         .expect("legacy peer view");
         assert_eq!(legacy.app_version, None);
+        assert_eq!(legacy.pinned_address, None);
         assert_eq!(legacy.rtt_ms, None);
         assert_eq!(legacy.rttvar_ms, None);
     }
@@ -1462,6 +1627,8 @@ mod tests {
             "running",
             Some(Status {
                 peer_pointer_scales: std::collections::BTreeMap::new(),
+                peer_scroll_scales: std::collections::BTreeMap::from([("0a".repeat(16), 1250)]),
+                peer_natural_scroll: std::collections::BTreeMap::from([("0a".repeat(16), true)]),
                 local_peer_id: "01010101010101010101010101010101".to_owned(),
                 mode: "Focus: self".to_owned(),
                 lock: "Unlocked".to_owned(),
@@ -1478,18 +1645,21 @@ mod tests {
                 clipboard_hard_disabled: false,
                 clipboard_pending_offer: None,
                 clipboard_transfer: None,
+                pending_direct_offers: Vec::new(),
                 calibration_session: None,
                 calibration_error: None,
                 layout_revision: Some(3),
                 remote_unlock: true,
                 allow_admin_windows: true,
                 visual_cues: true,
+                shake_to_locate: false,
                 seat: "seat0".to_owned(),
                 local_input_present: Some(false),
                 peers: vec![PeerView {
                     peer_id: "01010101010101010101010101010101".to_owned(),
                     name: "desk".to_owned(),
                     address: Some("192.0.2.20:29381".to_owned()),
+                    pinned_address: None,
                     connected: true,
                     app_version: Some("0.4.0".to_owned()),
                     rtt_ms: Some(12),
@@ -1537,9 +1707,12 @@ mod tests {
                     remaining_ms: 1200,
                     remote: false,
                 }),
+                action_hotkeys: Vec::new(),
+                game_mode_active: true,
                 pause_edge_while_modifier_held: true,
                 inhibit_idle_active: true,
                 ignore_third_party_injected_input: true,
+                capture_linux_touchpad: true,
                 rdp_session_active: true,
                 input_conflict_warning: Some("conflict detected".to_owned()),
                 local_name: None,
@@ -1573,6 +1746,37 @@ mod tests {
         let json = serde_json::to_string(&reply).expect("encode");
         let decoded: Reply = serde_json::from_str(&json).expect("decode");
         assert_eq!(decoded, reply);
+    }
+
+    #[test]
+    fn shake_to_locate_defaults_true_and_persists_false() {
+        assert!(Status::default().shake_to_locate);
+        let mut legacy = serde_json::to_value(Status::default()).expect("default status");
+        legacy
+            .as_object_mut()
+            .expect("status object")
+            .remove("shake_to_locate");
+        let decoded: Status =
+            serde_json::from_value(legacy).expect("decode legacy status without shake toggle");
+        assert!(decoded.shake_to_locate);
+
+        let off = Status {
+            shake_to_locate: false,
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&off).expect("encode disabled shake");
+        assert!(json.contains(r#""shake_to_locate":false"#), "{json}");
+        let decoded: Status = serde_json::from_str(&json).expect("decode disabled shake");
+        assert!(!decoded.shake_to_locate);
+
+        let patch = SettingsPatch {
+            shake_to_locate: Some(false),
+            ..SettingsPatch::default()
+        };
+        let json = serde_json::to_string(&patch).expect("encode shake patch");
+        assert_eq!(json, r#"{"shake_to_locate":false}"#);
+        let decoded: SettingsPatch = serde_json::from_str(&json).expect("decode shake patch");
+        assert_eq!(decoded.shake_to_locate, Some(false));
     }
 
     #[test]
@@ -1744,6 +1948,10 @@ mod tests {
                 r#"{"cmd":"pair_connect","connect":"peer.example:29382","code":"12345678"}"#,
             ),
             (
+                Command::SetGameMode { enabled: true },
+                r#"{"cmd":"set_game_mode","enabled":true}"#,
+            ),
+            (
                 Command::NetworkCreate { name: None },
                 r#"{"cmd":"network_create","name":null}"#,
             ),
@@ -1803,10 +2011,10 @@ mod tests {
                 r#"{"ok":true,"message":"running","status":{"local_peer_id":"","#,
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"listen_port":0,"#,
                 r#""clipboard_mode":"all","clipboard_enabled":true,"clipboard_auto_file_mib":128,"clipboard_max_file_mib":2048,"#,
-                r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","#,
-                r#""peers":[],"networks":[],"peer_outputs":[],"pairing_active":false,"#,
+                r#""remote_unlock":false,"allow_admin_windows":false,"seat":"","peers":[],"#,
+                r#""shake_to_locate":true,"networks":[],"peer_outputs":[],"pairing_active":false,"#,
                 r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"edge_push_px":0,"#,
-                r#""pointer_scale_milli":1000,"edge_suppress_shortcut":"","presence":"","#,
+                r#""pointer_scale_milli":1000,"edge_suppress_shortcut":"","capture_linux_touchpad":true,"presence":"","#,
                 r#""capture":"","capture_effective":false,"session":"","outbound":null,"#,
                 r#""inbounds":[],"reject":null,"remote_lock_allowed":false,"#,
                 r#""conflict_cooldown_ms":0,"conflict_pointer_preempts":false,"#,
@@ -1824,15 +2032,19 @@ mod tests {
         let command = Command::UpdateSettings {
             patch: SettingsPatch {
                 peer_pointer_scales: None,
+                peer_scroll_scales: None,
+                peer_natural_scroll: None,
                 blocked_shortcuts: Some(vec!["Super+L".to_owned()]),
                 corner_deadzone_px: Some(24),
                 edge_dwell_ms: Some(250),
                 edge_push_px: Some(120),
                 pointer_scale_milli: Some(1250),
                 edge_suppress_shortcut: Some("Ctrl+Alt+Shift+F11".to_owned()),
+                action_hotkeys: None,
                 remote_unlock: Some(true),
                 allow_admin_windows: Some(false),
                 visual_cues: None,
+                shake_to_locate: Some(false),
                 remote_sas: None,
                 emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
                 emergency_single_key: Some(false),
@@ -1853,11 +2065,12 @@ mod tests {
                 prevent_sleep_while_active: None,
                 pause_edge_while_modifier_held: None,
                 ignore_third_party_injected_input: None,
+                capture_linux_touchpad: Some(false),
             },
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"edge_push_px":120,"pointer_scale_milli":1250,"edge_suppress_shortcut":"Ctrl+Alt+Shift+F11","remote_unlock":true,"allow_admin_windows":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"edge_push_px":120,"pointer_scale_milli":1250,"edge_suppress_shortcut":"Ctrl+Alt+Shift+F11","remote_unlock":true,"allow_admin_windows":false,"shake_to_locate":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend","capture_linux_touchpad":false}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");
@@ -1870,8 +2083,126 @@ mod tests {
     }
 
     #[test]
+    fn peer_scroll_fields_round_trip_and_accept_legacy_payloads() {
+        let peer = "0a".repeat(16);
+        let patch = SettingsPatch {
+            peer_scroll_scales: Some(BTreeMap::from([(peer.clone(), 1250)])),
+            peer_natural_scroll: Some(BTreeMap::from([(peer.clone(), true)])),
+            ..SettingsPatch::default()
+        };
+        let json = serde_json::to_string(&patch).expect("encode scroll patch");
+        assert!(
+            json.contains(&format!(r#""peer_scroll_scales":{{"{peer}":1250}}"#)),
+            "{json}"
+        );
+        assert!(
+            json.contains(&format!(r#""peer_natural_scroll":{{"{peer}":true}}"#)),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<SettingsPatch>(&json).expect("decode scroll patch"),
+            patch
+        );
+        assert_eq!(
+            serde_json::to_string(&SettingsPatch::default()).expect("encode empty patch"),
+            "{}"
+        );
+        let legacy: SettingsPatch = serde_json::from_str("{}").expect("decode legacy empty patch");
+        assert_eq!(legacy, SettingsPatch::default());
+
+        let status = Status {
+            peer_scroll_scales: BTreeMap::from([(peer.clone(), 750)]),
+            peer_natural_scroll: BTreeMap::from([(peer.clone(), true)]),
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&status).expect("encode scroll status");
+        assert!(
+            json.contains(&format!(r#""peer_scroll_scales":{{"{peer}":750}}"#)),
+            "{json}"
+        );
+        assert!(
+            json.contains(&format!(r#""peer_natural_scroll":{{"{peer}":true}}"#)),
+            "{json}"
+        );
+        let decoded: Status = serde_json::from_str(&json).expect("decode scroll status");
+        assert_eq!(decoded.peer_scroll_scales, status.peer_scroll_scales);
+        assert_eq!(decoded.peer_natural_scroll, status.peer_natural_scroll);
+
+        let mut legacy_status = serde_json::to_value(Status::default()).expect("default status");
+        let object = legacy_status.as_object_mut().expect("status object");
+        object.remove("peer_scroll_scales");
+        object.remove("peer_natural_scroll");
+        let legacy_status: Status = serde_json::from_value(legacy_status)
+            .expect("decode legacy status without scroll fields");
+        assert!(legacy_status.peer_scroll_scales.is_empty());
+        assert!(legacy_status.peer_natural_scroll.is_empty());
+        let empty = serde_json::to_string(&Status::default()).expect("encode empty status");
+        assert!(!empty.contains("peer_scroll_scales"), "{empty}");
+        assert!(!empty.contains("peer_natural_scroll"), "{empty}");
+    }
+
+    #[test]
+    fn action_hotkeys_and_game_mode_fields_round_trip() {
+        let patch = SettingsPatch {
+            action_hotkeys: Some(vec![limina_proto::ActionHotkeyBinding {
+                shortcut: "MouseBack".to_owned(),
+                action: limina_proto::HotkeyAction::ToggleGameMode,
+            }]),
+            ..SettingsPatch::default()
+        };
+        let command = Command::UpdateSettings {
+            patch: patch.clone(),
+        };
+        let json = serde_json::to_string(&command).expect("encode settings");
+        assert!(
+            json.contains(
+                r#""action_hotkeys":[{"shortcut":"MouseBack","action":{"action":"toggle_game_mode"}}]"#
+            ),
+            "{json}"
+        );
+        let decoded: Command = serde_json::from_str(&json).expect("decode settings");
+        assert_eq!(decoded, command);
+
+        let status = Status {
+            action_hotkeys: vec![limina_proto::ActionHotkeyBinding {
+                shortcut: "MouseBack".to_owned(),
+                action: limina_proto::HotkeyAction::JumpPeer {
+                    peer_id: "02".repeat(16),
+                },
+            }],
+            game_mode_active: true,
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&status).expect("encode status");
+        assert!(json.contains(r#""action":{"action":"jump_peer""#), "{json}");
+        assert!(json.contains(r#""game_mode_active":true"#), "{json}");
+        let decoded: Status = serde_json::from_str(&json).expect("decode status");
+        assert_eq!(decoded.action_hotkeys, status.action_hotkeys);
+        assert!(decoded.game_mode_active);
+    }
+
+    #[test]
     fn edge_cancel_round_trips() {
         round_trip_json(&Command::EdgeCancel, r#"{"cmd":"edge_cancel"}"#);
+    }
+
+    #[test]
+    fn report_touchpad_prefs_round_trips_exact_json() {
+        round_trip_json(
+            &Command::ReportTouchpadPrefs {
+                tap_to_click: true,
+                natural_scroll: false,
+            },
+            r#"{"cmd":"report_touchpad_prefs","tap_to_click":true,"natural_scroll":false}"#,
+        );
+        let status = Status {
+            capture_linux_touchpad: false,
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&status).expect("encode status");
+        assert!(json.contains(r#""capture_linux_touchpad":false"#), "{json}");
+        let decoded: Status = serde_json::from_str(&json).expect("decode status");
+        assert!(!decoded.capture_linux_touchpad);
     }
 
     #[test]
@@ -1937,6 +2268,7 @@ mod tests {
             x: 1920,
             y: 0,
             presence: Default::default(),
+            hidden_outputs: Vec::new(),
         });
         let view = NetworkView {
             id: "network".to_owned(),
@@ -1948,6 +2280,7 @@ mod tests {
                 peer_id: "02020202020202020202020202020202".to_owned(),
                 name: "laptop".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -1994,7 +2327,7 @@ mod tests {
 
     #[test]
     fn ipc_v8_bulk_events_and_commands_round_trip() {
-        assert_eq!(IPC_PROTOCOL_VERSION, 8);
+        assert_eq!(IPC_PROTOCOL_VERSION, 9);
         let peer = PeerId([3; 16]);
         let request = ClipboardEvent::BulkServeRequest {
             transfer_id: [1; 16],
@@ -2062,6 +2395,177 @@ mod tests {
             )
             .expect("decode cancel"),
             cancel
+        );
+    }
+
+    #[test]
+    fn ipc_v9_direct_file_events_commands_and_status_round_trip() {
+        let peer = PeerId([3; 16]);
+        let offer = PendingDirectOffer {
+            offer_id: [1; 16],
+            peer_id: peer,
+            peer_name: "desk".to_owned(),
+            entries: 2,
+            total_bytes: 4096,
+            skipped_symlinks: 1,
+            names: vec!["first.bin".to_owned()],
+        };
+        let offer_json = serde_json::to_value(&offer).expect("encode pending direct offer");
+        assert_eq!(
+            offer_json["offer_id"],
+            serde_json::to_value([1u8; 16]).expect("offer id JSON")
+        );
+        assert_eq!(
+            offer_json["peer_id"],
+            serde_json::to_value([3u8; 16]).expect("peer id JSON")
+        );
+        assert_eq!(offer_json["names"], serde_json::json!(["first.bin"]));
+        assert_eq!(
+            serde_json::from_value::<PendingDirectOffer>(offer_json.clone())
+                .expect("decode pending offer"),
+            offer
+        );
+
+        let sender_event = DirectFileEvent::ServeStream {
+            transfer_id: [4; 16],
+            offer_id: [1; 16],
+            lane: 4,
+            meta_cbor: vec![0xaa],
+            lz4_allowed: true,
+        };
+        let sender_json = serde_json::to_value(&sender_event).expect("encode serve event");
+        assert_eq!(sender_json["event"], "serve_stream");
+        assert_eq!(
+            serde_json::from_value::<DirectFileEvent>(sender_json.clone())
+                .expect("decode serve event"),
+            sender_event
+        );
+        let finished = DirectFileEvent::StreamFinished {
+            transfer_id: [5; 16],
+            ok: true,
+        };
+        let finished_json = serde_json::to_value(&finished).expect("encode finished event");
+        assert_eq!(finished_json["event"], "stream_finished");
+        assert_eq!(finished_json["ok"], true);
+        assert_eq!(
+            serde_json::from_value::<DirectFileEvent>(finished_json).expect("decode finished"),
+            finished
+        );
+        let legacy_finished: DirectFileEvent = serde_json::from_value(serde_json::json!({
+            "event": "stream_finished",
+            "transfer_id": serde_json::to_value([5u8; 16]).expect("transfer id JSON"),
+        }))
+        .expect("decode legacy finished");
+        assert_eq!(
+            legacy_finished,
+            DirectFileEvent::StreamFinished {
+                transfer_id: [5; 16],
+                ok: false,
+            }
+        );
+        let decision = DirectFileEvent::Decision {
+            offer_id: [1; 16],
+            accepted: false,
+            reason: Some("declined".to_owned()),
+        };
+        let decision_json = serde_json::to_value(&decision).expect("encode decision event");
+        assert_eq!(decision_json["event"], "decision");
+        assert_eq!(
+            serde_json::from_value::<DirectFileEvent>(decision_json).expect("decode decision"),
+            decision
+        );
+        assert_eq!(
+            serde_json::to_value(DirectFileEvent::Shutdown).expect("shutdown"),
+            serde_json::json!({"event": "shutdown"})
+        );
+
+        let receive_events = [
+            DirectFileReceiveEvent::Offer {
+                offer: offer.clone(),
+            },
+            DirectFileReceiveEvent::Revoke { offer_id: [1; 16] },
+            DirectFileReceiveEvent::DownloadGranted {
+                offer: offer.clone(),
+            },
+            DirectFileReceiveEvent::Shutdown,
+        ];
+        let expected_events = ["offer", "revoke", "download_granted", "shutdown"];
+        for (event, expected) in receive_events.into_iter().zip(expected_events) {
+            let value = serde_json::to_value(&event).expect("encode receive event");
+            assert_eq!(value["event"], expected);
+            assert_eq!(
+                serde_json::from_value::<DirectFileReceiveEvent>(value)
+                    .expect("decode receive event"),
+                event
+            );
+        }
+
+        let subscribe = Command::DirectFileOfferSubscribe {
+            target_peer: "03030303030303030303030303030303".to_owned(),
+            offer_id: [1; 16],
+            file_summary: FileOfferSummary {
+                entries: 2,
+                total_bytes: 4096,
+                skipped_symlinks: 1,
+                preview_names: vec!["first.bin".to_owned()],
+            },
+        };
+        let value = serde_json::to_value(&subscribe).expect("encode subscribe command");
+        assert_eq!(value["cmd"], "direct_file_offer_subscribe");
+        assert_eq!(
+            value["file_summary"],
+            serde_json::json!({
+                "entries": 2,
+                "total_bytes": 4096,
+                "skipped_symlinks": 1,
+                "preview_names": ["first.bin"]
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<Command>(value).expect("decode subscribe command"),
+            subscribe
+        );
+        for (command, cmd) in [
+            (
+                Command::DirectFileReceiveSubscribe,
+                "direct_file_receive_subscribe",
+            ),
+            (
+                Command::RespondDirectFileOffer {
+                    offer_id: [1; 16],
+                    accepted: true,
+                    reason: None,
+                },
+                "respond_direct_file_offer",
+            ),
+        ] {
+            let value = serde_json::to_value(&command).expect("encode direct command");
+            assert_eq!(value["cmd"], cmd);
+            assert_eq!(
+                serde_json::from_value::<Command>(value).expect("decode direct command"),
+                command
+            );
+        }
+
+        let status = Status {
+            pending_direct_offers: vec![offer.clone()],
+            ..Status::default()
+        };
+        let value = serde_json::to_value(&status).expect("encode direct status");
+        assert_eq!(value["pending_direct_offers"][0], offer_json);
+        assert_eq!(
+            serde_json::from_value::<Status>(value)
+                .expect("decode direct status")
+                .pending_direct_offers,
+            vec![offer]
+        );
+        let empty_value = serde_json::to_value(Status::default()).expect("encode empty status");
+        assert!(empty_value.get("pending_direct_offers").is_none());
+        assert!(
+            serde_json::from_value::<Status>(empty_value)
+                .expect("decode legacy status")
+                .pending_direct_offers
+                .is_empty()
         );
     }
 }

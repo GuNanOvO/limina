@@ -102,7 +102,8 @@ function Set-LiminaFirewallRules([string]$NodePath) {
     $rules = @(
         @{ Description = "Limina QUIC mesh"; Protocol = "UDP"; Port = 29381 },
         @{ Description = "Limina pairing"; Protocol = "TCP"; Port = 29382 },
-        @{ Description = "Limina discovery"; Protocol = "UDP"; Port = 29383 }
+        @{ Description = "Limina discovery"; Protocol = "UDP"; Port = 29383 },
+        @{ Description = "Limina mDNS discovery"; Protocol = "UDP"; Port = 5353 }
     )
     foreach ($rule in $rules) {
         # Domain and Private only: the Public profile is never opened.
@@ -244,7 +245,7 @@ Write-Output "image:   $imagePath"
 Write-Output "config:  $configDir"
 Write-Output "runtime: $runtimeDir"
 Write-Output "log:     $logFile"
-Write-Output "firewall: inbound UDP 29381, TCP 29382, UDP 29383 plus limina-node.exe fallback rule on Domain + Private only"
+Write-Output "firewall: inbound UDP 29381, TCP 29382, UDP 29383, UDP 5353 plus limina-node.exe fallback rule on Domain + Private only"
 Write-Output "service ACL: console users may query/start/stop; SYSTEM and Administrators retain full control"
 Write-Output "clipboard: $(if ($NoClipboard) { 'disabled (-NoClipboard)' } else { 'enabled (default)' })"
 Write-Output "lock-screen/UAC input: opt-in via 'limina admin-windows on' and 'limina remote-unlock on' (installed service only)"

@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::events::{Event, HelperEdgeCandidate};
 use crate::runtime::valid_outputs;
+use crate::touchpad_prefs::TouchpadPrefs;
 
 use super::{
     CAPTURE_RELEASE_GRACE, HelperCommand, capture_update_applies, coalesce_pointer_events,
@@ -142,6 +143,7 @@ impl HelperSession {
     pub(crate) async fn start(
         &mut self,
         node_events: &mpsc::Sender<Event>,
+        touchpad: TouchpadPrefs,
     ) -> Result<(), StartFailure> {
         let expected_version = limina_helper::wire_version();
         match self.client.version().await {
@@ -160,6 +162,18 @@ impl HelperSession {
             }
         }
         self.control_events = self.client.take_control_events();
+        if let Err(err) = self
+            .client
+            .configure_touchpad(
+                touchpad.enabled,
+                touchpad.tap_to_click,
+                touchpad.natural_scroll,
+            )
+            .await
+        {
+            tracing::warn!(%err, "helper touchpad configuration failed; retrying");
+            return Err(StartFailure::Retry);
+        }
         if let Err(err) = self.client.warmup().await {
             tracing::warn!(%err, "helper warmup failed; retrying");
             return Err(StartFailure::Retry);
@@ -414,6 +428,32 @@ impl HelperSession {
                         }
                         Flow::Continue
                     }
+                    HelperCommand::SetShakeTracking(enabled) => {
+                        if let Err(err) = self.client.set_shake_tracking(enabled).await {
+                            tracing::debug!(%err, enabled, "helper shake tracking update failed");
+                            if self.client.is_poisoned() {
+                                return Flow::Reconnect;
+                            }
+                        }
+                        Flow::Continue
+                    }
+                    HelperCommand::QueryCursorPosition(reply) => {
+                        match self.client.query_cursor_position().await {
+                            Ok(position) => {
+                                let _ = reply.send(Some(position));
+                                Flow::Continue
+                            }
+                            Err(err) => {
+                                let _ = reply.send(None);
+                                tracing::debug!(%err, "helper cursor position unavailable");
+                                if self.client.is_poisoned() {
+                                    Flow::Reconnect
+                                } else {
+                                    Flow::Continue
+                                }
+                            }
+                        }
+                    }
                     HelperCommand::SetIdleInhibit(enabled) => {
                         if let Err(err) = self.client.set_idle_inhibit(enabled).await {
                             tracing::debug!(%err, enabled, "helper idle inhibit update failed");
@@ -426,6 +466,50 @@ impl HelperSession {
                     HelperCommand::SetInjectionPolicy(ignore) => {
                         if let Err(err) = self.client.set_injection_policy(ignore).await {
                             tracing::debug!(%err, ignore, "helper injection policy update failed");
+                            if self.client.is_poisoned() {
+                                return Flow::Reconnect;
+                            }
+                        }
+                        Flow::Continue
+                    }
+                    HelperCommand::ConfigureTouchpad {
+                        enabled,
+                        tap_to_click,
+                        natural_scroll,
+                    } => {
+                        if let Err(err) = self
+                            .client
+                            .configure_touchpad(enabled, tap_to_click, natural_scroll)
+                            .await
+                        {
+                            tracing::debug!(
+                                %err,
+                                enabled,
+                                tap_to_click,
+                                natural_scroll,
+                                "helper touchpad configuration update failed"
+                            );
+                            if self.client.is_poisoned() {
+                                return Flow::Reconnect;
+                            }
+                        }
+                        Flow::Continue
+                    }
+                    HelperCommand::SetActionSideButtons {
+                        mouse_back,
+                        mouse_forward,
+                    } => {
+                        if let Err(err) = self
+                            .client
+                            .set_action_side_buttons(mouse_back, mouse_forward)
+                            .await
+                        {
+                            tracing::debug!(
+                                %err,
+                                mouse_back,
+                                mouse_forward,
+                                "helper action side-button update failed"
+                            );
                             if self.client.is_poisoned() {
                                 return Flow::Reconnect;
                             }
@@ -946,10 +1030,73 @@ mod tests {
         )
         .await;
         let (node_tx, _node_rx) = mpsc::channel(8);
-        let result = session.start(&node_tx).await;
+        let result = session.start(&node_tx, TouchpadPrefs::default()).await;
         assert!(matches!(result, Err(StartFailure::Retry)));
         assert!(!session.captured);
         assert!(session.control_events.is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_configures_touchpad_before_warmup() {
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<Request>();
+        let (mut session, _fake) = connected_session(
+            spawn_fake_helper(move |request| {
+                let _ = observed_tx.send(request.clone());
+                match request {
+                    Request::Version => (true, wire_version()),
+                    _ => (true, String::new()),
+                }
+            })
+            .await,
+            false,
+        )
+        .await;
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        session
+            .start(
+                &node_tx,
+                TouchpadPrefs {
+                    enabled: false,
+                    tap_to_click: false,
+                    natural_scroll: true,
+                },
+            )
+            .await
+            .expect("start fake session");
+        let mut kinds = Vec::new();
+        for _ in 0..5 {
+            let request = tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+                .await
+                .expect("startup request timeout")
+                .expect("startup request channel closed");
+            match request {
+                Request::Version => kinds.push("version"),
+                Request::ConfigureTouchpad {
+                    enabled,
+                    tap_to_click,
+                    natural_scroll,
+                } => {
+                    assert!(!enabled);
+                    assert!(!tap_to_click);
+                    assert!(natural_scroll);
+                    kinds.push("configure_touchpad");
+                }
+                Request::Warmup => kinds.push("warmup"),
+                Request::MonitorLocal => kinds.push("monitor_local"),
+                Request::Release => kinds.push("release"),
+                other => panic!("unexpected startup request: {other:?}"),
+            }
+        }
+        assert_eq!(
+            kinds,
+            [
+                "version",
+                "configure_touchpad",
+                "warmup",
+                "monitor_local",
+                "release"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -965,7 +1112,7 @@ mod tests {
         )
         .await;
         let (node_tx, mut node_rx) = mpsc::channel(8);
-        let result = session.start(&node_tx).await;
+        let result = session.start(&node_tx, TouchpadPrefs::default()).await;
         assert!(matches!(result, Err(StartFailure::Retry)));
         assert!(session.capture_requested);
         assert!(!session.captured);
@@ -993,8 +1140,11 @@ mod tests {
         )
         .await;
         let (node_tx, _node_rx) = mpsc::channel(8);
-        session.start(&node_tx).await.expect("start fake session");
-        for _ in 0..4 {
+        session
+            .start(&node_tx, TouchpadPrefs::default())
+            .await
+            .expect("start fake session");
+        for _ in 0..5 {
             tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
                 .await
                 .expect("startup request timeout")
@@ -1070,8 +1220,11 @@ mod tests {
         )
         .await;
         let (node_tx, _node_rx) = mpsc::channel(8);
-        session.start(&node_tx).await.expect("start fake session");
-        for _ in 0..4 {
+        session
+            .start(&node_tx, TouchpadPrefs::default())
+            .await
+            .expect("start fake session");
+        for _ in 0..5 {
             tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
                 .await
                 .expect("startup request timeout")
@@ -1125,6 +1278,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn action_side_button_command_sends_helper_request() {
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<Request>();
+        let (mut session, _fake) = connected_session(
+            spawn_fake_helper(move |request| {
+                let _ = observed_tx.send(request.clone());
+                match request {
+                    Request::Version => (true, wire_version()),
+                    _ => (true, String::new()),
+                }
+            })
+            .await,
+            false,
+        )
+        .await;
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        session
+            .start(&node_tx, TouchpadPrefs::default())
+            .await
+            .expect("start fake session");
+        for _ in 0..5 {
+            tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+                .await
+                .expect("startup request timeout")
+                .expect("startup request channel closed");
+        }
+        let (_commands_tx, mut commands_rx) = mpsc::channel(1);
+        let flow = session
+            .handle_command(
+                HelperCommand::SetActionSideButtons {
+                    mouse_back: true,
+                    mouse_forward: false,
+                },
+                false,
+                &mut commands_rx,
+                &node_tx,
+            )
+            .await;
+        assert_eq!(flow, Flow::Continue);
+        let request = tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+            .await
+            .expect("side-button request timeout")
+            .expect("observed request channel closed");
+        assert!(matches!(
+            request,
+            Request::SetActionSideButtons {
+                mouse_back: true,
+                mouse_forward: false,
+            }
+        ));
+    }
+
+    #[tokio::test]
     async fn repeated_release_local_does_not_extend_capture_grace_deadline() {
         let (mut session, _fake) =
             connected_session(spawn_fake_helper(|_| (true, wire_version())).await, false).await;
@@ -1159,5 +1364,68 @@ mod tests {
             Flow::Continue
         );
         assert_eq!(session.release_deadline, Some(first_deadline));
+    }
+
+    #[tokio::test]
+    async fn cursor_position_failure_without_poison_continues_connection() {
+        let (mut session, _fake) = connected_session(
+            spawn_fake_helper(|request| match request {
+                Request::QueryCursorPosition => (false, "cursor position unavailable".to_owned()),
+                _ => (true, String::new()),
+            })
+            .await,
+            false,
+        )
+        .await;
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        let (_commands_tx, mut commands_rx) = mpsc::channel(1);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let flow = session
+            .handle_command(
+                HelperCommand::QueryCursorPosition(reply_tx),
+                false,
+                &mut commands_rx,
+                &node_tx,
+            )
+            .await;
+        assert_eq!(flow, Flow::Continue);
+        assert_eq!(reply_rx.await.expect("cursor reply"), None);
+        assert!(!session.client.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn cursor_position_failure_on_poisoned_connection_reconnects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("helper.sock");
+        let listener = UnixListener::bind(&path).expect("bind fake helper socket");
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read, write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let _ = lines.next_line().await;
+            drop(lines);
+            drop(write);
+        });
+        let client = HelperClient::connect(path.as_path())
+            .await
+            .expect("connect fake helper");
+        let mut session = HelperSession::new(client, false);
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        let (_commands_tx, mut commands_rx) = mpsc::channel(1);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let flow = session
+            .handle_command(
+                HelperCommand::QueryCursorPosition(reply_tx),
+                false,
+                &mut commands_rx,
+                &node_tx,
+            )
+            .await;
+        assert_eq!(flow, Flow::Reconnect);
+        assert_eq!(reply_rx.await.expect("cursor reply"), None);
+        assert!(session.client.is_poisoned());
+        server.abort();
     }
 }

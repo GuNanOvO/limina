@@ -43,6 +43,8 @@ fn control_event_enforces_clipboard_gate(event: &Event) -> bool {
             | Event::Away { .. }
             | Event::ResumeNetwork { .. }
             | Event::Capture { enabled: false, .. }
+            | Event::DirectFileOfferSubscribe { .. }
+            | Event::RespondDirectFileOffer { .. }
     )
 }
 
@@ -83,18 +85,35 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             side,
             along,
             position,
-        } => crate::edge_position::on_edge_position(
-            &mut runtime.edge_state,
-            output,
-            side,
-            along,
-            position,
-        ),
+        } => {
+            edge::record_cursor_position(runtime, output, side, along, position);
+            crate::edge_position::on_edge_position(
+                &mut runtime.edge_state,
+                output,
+                side,
+                along,
+                position,
+            );
+        }
         Event::HelperEdge { candidates } => {
             runtime.on_helper_edge(candidates).await;
         }
+        Event::TouchpadPrefsReported {
+            tap_to_click,
+            natural_scroll,
+        } => {
+            crate::touchpad_prefs::report_desktop_prefs(
+                &runtime.input_telemetry.touchpad_prefs,
+                &runtime.helper,
+                tap_to_click,
+                natural_scroll,
+            )
+            .await;
+        }
         Event::HelperConnected => {
             suppress::clear(runtime);
+            runtime.input_telemetry.reset_shake();
+            runtime.input_telemetry.clear_local_cursor();
             // A new helper restarts block generations at 1; never treat
             // its first frame as stale from the previous connection.
             set_local_input_presence(runtime, None);
@@ -129,6 +148,12 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .map(|status| status.inhibit_idle_active)
                 .unwrap_or(false);
             let _ = send_helper(&runtime.helper, HelperCommand::SetIdleInhibit(idle)).await;
+            let _ = send_helper(
+                &runtime.helper,
+                HelperCommand::SetShakeTracking(runtime.settings.shake_to_locate),
+            )
+            .await;
+            sync_action_side_buttons(&runtime.helper, &runtime.settings.action_hotkeys).await;
             let desired = runtime
                 .session_state
                 .session
@@ -137,7 +162,10 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             runtime.refresh_runtime_status();
         }
         Event::HelperDisconnected => {
+            input::exit_game_mode(runtime).await;
             suppress::clear(runtime);
+            runtime.input_telemetry.reset_shake();
+            runtime.input_telemetry.clear_local_cursor();
             // The old helper can no longer report ready for a blocked
             // generation. Drop the high-water mark and re-derive the
             // session instead of staying blocked forever.
@@ -333,6 +361,16 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             let state = if suppressed { "paused" } else { "resumed" };
             let _ = reply.send(Reply::ok(format!("edge switching {state}"), None));
         }
+        Event::SetGameMode { enabled, reply } => {
+            let response = match input::set_game_mode(runtime, enabled).await {
+                Ok(()) => {
+                    let state = if enabled { "enabled" } else { "disabled" };
+                    Reply::ok(format!("game mode {state}"), None)
+                }
+                Err(message) => Reply::coded(ReplyCode::CaptureSuspended, message),
+            };
+            let _ = reply.send(response);
+        }
         Event::ExpireVisualCue { sequence } => {
             let mut cleared = false;
             if let Ok(mut status) = runtime.shared_status.lock()
@@ -412,6 +450,11 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             reply,
         } => super::network::remove_member(runtime, network_id, peer_id, reply).await,
         Event::SetDeviceName { name, reply } => runtime.on_set_device_name(name, reply).await,
+        Event::SetPeerPinnedAddress {
+            peer_id,
+            address,
+            reply,
+        } => super::network::on_set_peer_pinned_address(runtime, peer_id, address, reply).await,
         Event::Away { reply } => runtime.on_away(reply).await,
         Event::ResumeNetwork { reply } => runtime.on_resume_network(reply).await,
         Event::SetTopology {
@@ -453,6 +496,29 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         Event::ClipboardTransferProgress { progress, reply } => {
             clip::on_transfer_progress(runtime, progress, reply)
         }
+        Event::DirectFileOfferSubscribe {
+            target_peer,
+            offer_id,
+            file_summary,
+            events,
+            reply,
+        } => {
+            crate::direct_send::on_subscribe(
+                runtime,
+                target_peer,
+                offer_id,
+                file_summary,
+                events,
+                reply,
+            )
+            .await
+        }
+        Event::RespondDirectFileOffer {
+            offer_id,
+            accepted,
+            reason,
+            reply,
+        } => crate::direct_send::on_respond(runtime, offer_id, accepted, reason, reply).await,
         Event::TakeFocus { reply } => runtime.on_take_focus(reply).await,
         Event::Operate { target, reply } => runtime.on_operate(target, reply).await,
         Event::ReleaseTarget { reply } => runtime.on_release_target(reply).await,
@@ -536,16 +602,14 @@ async fn on_outputs_reported(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.topology().is_some_and(|topology| {
-            let online = topology
-                .nodes()
-                .iter()
-                .filter(|node| {
-                    node.presence == NodePresence::Active
-                        && (node.peer == runtime.local
-                            || runtime.network.connected.contains(&node.peer))
-                })
-                .count();
-            online > 1 && graph.edges().is_empty()
+            crate::layout_projection::project(
+                topology,
+                runtime.local,
+                graph.outputs(),
+                &runtime.network.connected,
+                &runtime.network.peer_outputs,
+            )
+            .unresolved_warning
         })
     };
     if topology_mismatch {
@@ -725,6 +789,100 @@ mod tests {
                 "unrelated event {index} must not force clipboard gate churn"
             );
         }
+    }
+
+    #[test]
+    fn outputs_report_warning_respects_hidden_outputs() {
+        use std::collections::{HashMap, HashSet};
+
+        fn outputs_topology_unresolved(
+            topology: &limina_layout::Topology,
+            local: limina_proto::PeerId,
+            graph_outputs: &[limina_proto::OutputAnnounce],
+            connected: &HashSet<limina_proto::PeerId>,
+            peer_outputs: &HashMap<limina_proto::PeerId, (u64, Vec<limina_proto::OutputAnnounce>)>,
+        ) -> bool {
+            crate::layout_projection::project(
+                topology,
+                local,
+                graph_outputs,
+                connected,
+                peer_outputs,
+            )
+            .unresolved_warning
+        }
+
+        let local = limina_proto::PeerId([1; 16]);
+        let remote = limina_proto::PeerId([2; 16]);
+        let mut topology = limina_layout::Topology::empty(local, "local");
+        topology.upsert_node(remote, "remote").expect("remote");
+        let output = |id: u16| limina_proto::OutputAnnounce {
+            id,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        };
+        let connected: HashSet<_> = [remote].into_iter().collect();
+        let mut peer_outputs = HashMap::new();
+        peer_outputs.insert(remote, (1, vec![output(0)]));
+        let graph_outputs = vec![output(0)];
+
+        topology
+            .set_hidden_outputs(local, local, &[0])
+            .expect("hide local")
+            .expect("changed");
+        topology
+            .set_hidden_outputs(local, remote, &[0])
+            .expect("hide remote")
+            .expect("changed");
+        assert!(!outputs_topology_unresolved(
+            &topology,
+            local,
+            &graph_outputs,
+            &connected,
+            &peer_outputs,
+        ));
+
+        topology
+            .set_hidden_outputs(local, local, &[])
+            .expect("show local")
+            .expect("changed");
+        assert!(!outputs_topology_unresolved(
+            &topology,
+            local,
+            &graph_outputs,
+            &connected,
+            &peer_outputs,
+        ));
+
+        topology
+            .set_hidden_outputs(local, remote, &[])
+            .expect("show remote")
+            .expect("changed");
+        assert!(outputs_topology_unresolved(
+            &topology,
+            local,
+            &graph_outputs,
+            &connected,
+            &peer_outputs,
+        ));
+
+        let mut multi_outputs = HashMap::new();
+        multi_outputs.insert(remote, (1, vec![output(0)]));
+        topology
+            .set_hidden_outputs(local, local, &[0])
+            .expect("hide multi primary")
+            .expect("changed");
+        assert!(outputs_topology_unresolved(
+            &topology,
+            local,
+            &[output(0), output(1)],
+            &connected,
+            &multi_outputs,
+        ));
     }
 
     #[test]

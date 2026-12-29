@@ -164,6 +164,64 @@ pub(crate) async fn enforce_clipboard_gate(runtime: &mut Runtime) {
     } else {
         runtime.clipboard.open_gate();
     }
+    crate::direct_send::enforce_gate(runtime).await;
+}
+
+pub(crate) async fn on_peer_disconnected(runtime: &mut Runtime, peer: PeerId) {
+    runtime.clipboard.on_peer_disconnected(peer).await;
+    crate::direct_send::on_peer_disconnected(runtime, peer).await;
+}
+
+pub(crate) async fn on_incoming_bulk(
+    runtime: &mut Runtime,
+    peer: PeerId,
+    network: String,
+    lane: u8,
+    offer_id: [u8; 16],
+    meta: Vec<u8>,
+    stream: limina_mesh::BulkStream,
+) {
+    let active = runtime
+        .network
+        .network_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active()
+        .map(ToOwned::to_owned);
+    if active.as_deref() != Some(network.as_str()) || !runtime.network.connected.contains(&peer) {
+        tokio::spawn(async move {
+            stream.abort(limina_mesh::CLOSE_GATE_CLOSED).await;
+        });
+        return;
+    }
+    crate::direct_send::enforce_gate(runtime).await;
+    if runtime.clipboard.direct.is_known_offer_id(&offer_id) {
+        let direct = runtime.clipboard.direct.clone();
+        tokio::spawn(async move {
+            direct
+                .handle_incoming_stream(peer, lane, offer_id, meta, stream)
+                .await;
+        });
+        return;
+    }
+    let clipboard_enabled = runtime.clipboard.enabled;
+    let gate = runtime.clipboard.gate_receiver();
+    let bulk = runtime.clipboard.bulk.clone();
+    tokio::spawn(async move {
+        crate::bulk::handle_incoming(
+            crate::bulk::IncomingBulk {
+                peer_id: peer,
+                lane,
+                offer_id,
+                meta,
+                stream,
+            },
+            clipboard_enabled,
+            gate,
+            &bulk,
+        )
+        .await;
+    });
 }
 
 pub(crate) fn apply_initial_status(

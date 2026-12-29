@@ -52,6 +52,7 @@ pub(crate) struct ClipboardCoordinator {
     pub(crate) hard_disabled: bool,
     pub(crate) enabled: bool,
     pub(crate) bulk: Arc<BulkCoordinator>,
+    pub(crate) direct: crate::direct_send::DirectSendCoordinator,
     gate: watch::Sender<ClipboardGateState>,
     gate_closed: bool,
     local: PeerId,
@@ -83,11 +84,18 @@ impl ClipboardCoordinator {
         };
         let gate_closed = !gate.borrow().open;
         let (events, _) = broadcast::channel(128);
+        let direct = crate::direct_send::DirectSendCoordinator::new(
+            local,
+            mesh.clone(),
+            status.clone(),
+            bulk.clone(),
+        );
         Self {
             mode,
             hard_disabled,
             enabled: !mode.is_off(),
             bulk,
+            direct,
             gate,
             gate_closed,
             local,
@@ -120,6 +128,24 @@ impl ClipboardCoordinator {
         !self.gate_closed && self.gate.borrow().open
     }
 
+    pub(crate) fn offer_id_in_use(&self, offer_id: &[u8; 16]) -> bool {
+        self.local_announce
+            .as_ref()
+            .is_some_and(|announce| announce.offer_id == *offer_id)
+            || self
+                .remote_announces
+                .values()
+                .any(|announce| announce.offer_id == *offer_id)
+            || self
+                .pending_offer
+                .as_ref()
+                .is_some_and(|pending| pending.offer_id == *offer_id)
+            || self
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.offer_id == *offer_id)
+    }
+
     fn emit(&self, event: ClipboardEvent) {
         let _ = self.events.send(event);
     }
@@ -131,6 +157,7 @@ impl ClipboardCoordinator {
             status.clipboard_hard_disabled = self.hard_disabled;
             status.clipboard_pending_offer = self.pending_offer.clone();
             status.clipboard_transfer = self.transfer.clone();
+            status.pending_direct_offers = self.direct.pending_views();
         }
         self.status.mark_dirty();
     }
@@ -143,6 +170,7 @@ impl ClipboardCoordinator {
         status.clipboard_max_file_mib = settings.clipboard_max_file_mib;
         status.clipboard_pending_offer = self.pending_offer.clone();
         status.clipboard_transfer = self.transfer.clone();
+        status.pending_direct_offers = self.direct.pending_views();
     }
 
     fn clear_pending(&mut self) {
@@ -288,6 +316,9 @@ impl ClipboardCoordinator {
         if !announce.validate() {
             return Err("invalid clipboard announcement");
         }
+        if self.direct.is_known_offer_id(&announce.offer_id) {
+            return Err("clipboard offer id conflicts with a direct file offer");
+        }
         if announce.has_files() && !self.mode.allows_files() {
             return Err("clipboard files are disabled");
         }
@@ -370,6 +401,9 @@ impl ClipboardCoordinator {
     ) -> Result<(), &'static str> {
         if !announce.validate() || announce.origin != peer {
             return Err("invalid remote clipboard announcement");
+        }
+        if self.direct.is_known_offer_id(&announce.offer_id) {
+            return Err("clipboard offer id conflicts with a direct file offer");
         }
         if let Some(&last_seq) = self.last_remote_seq.get(&peer)
             && announce.seq <= last_seq
@@ -473,6 +507,11 @@ impl ClipboardCoordinator {
                 }))
         {
             return Err("invalid pending clipboard offer");
+        }
+        if let Some(view) = &pending
+            && self.direct.is_known_offer_id(&view.offer_id)
+        {
+            return Err("clipboard offer id conflicts with a direct file offer");
         }
         if pending.is_some() && (!self.enabled || !self.gate_open() || !self.mode.allows_files()) {
             return Err("clipboard files are unavailable");
@@ -722,5 +761,83 @@ mod tests {
             c.local_announce.as_ref().map(|announce| announce.seq),
             Some(6)
         );
+    }
+
+    #[tokio::test]
+    async fn clipboard_offers_cannot_collide_with_direct_offer_ids() {
+        use limina_proto::{DirectFileOffer, FileOfferSummary};
+
+        let (mut c, _, _) = coordinator(ClipboardMode::All, false);
+        c.open_gate();
+        let peer = PeerId([2; 16]);
+        let direct_id = [0x55; 16];
+        let direct_offer = DirectFileOffer {
+            offer_id: direct_id,
+            origin: peer,
+            file_summary: FileOfferSummary {
+                entries: 1,
+                total_bytes: 5,
+                skipped_symlinks: 0,
+                preview_names: vec!["a.bin".to_owned()],
+            },
+        };
+        c.direct
+            .handle_offer(peer, direct_offer.clone(), "peer".to_owned(), true, false)
+            .await;
+        assert!(c.direct.offer_id_in_use(&direct_id));
+        assert!(
+            c.on_local_announce(sample_announce(direct_id, 1))
+                .await
+                .is_err()
+        );
+        assert!(c.local_announce.is_none());
+        let mut remote = sample_announce(direct_id, 1);
+        remote.origin = peer;
+        assert!(c.on_remote_announce(peer, remote).await.is_err());
+        assert!(c.remote_announces.is_empty());
+        let pending = ClipboardPendingOfferView {
+            offer_id: direct_id,
+            peer_id: peer,
+            peer_name: "peer".to_owned(),
+            entries: 1,
+            total_bytes: 5,
+            skipped_symlinks: 0,
+            names: Vec::new(),
+        };
+        assert!(c.on_pending_offer(Some(pending)).is_err());
+        assert!(c.pending_offer.is_none());
+
+        let clipboard_id = [0x56; 16];
+        c.on_local_announce(sample_announce(clipboard_id, 1))
+            .await
+            .expect("clipboard announce");
+        assert!(c.offer_id_in_use(&clipboard_id));
+        c.direct.take_sent();
+        c.direct
+            .handle_offer(
+                peer,
+                DirectFileOffer {
+                    offer_id: clipboard_id,
+                    ..direct_offer
+                },
+                "peer".to_owned(),
+                true,
+                c.offer_id_in_use(&clipboard_id),
+            )
+            .await;
+        assert!(
+            c.direct
+                .pending_views()
+                .iter()
+                .all(|offer| offer.offer_id != clipboard_id)
+        );
+        assert!(c.direct.take_sent().iter().any(|(target, message)| {
+            *target == peer
+                && matches!(
+                    message,
+                    limina_mesh::MeshMessage::DirectFileDecision { decision }
+                        if decision.offer_id == clipboard_id && !decision.accepted
+                )
+        }));
     }
 }

@@ -1,8 +1,9 @@
 use super::*;
 use crate::identity::write_private;
 use limina_proto::{
-    CLIPBOARD_AUTO_FILE_MIB_DEFAULT, CLIPBOARD_AUTO_FILE_MIB_MAX, CLIPBOARD_MAX_FILE_MIB_DEFAULT,
-    CLIPBOARD_MAX_FILE_MIB_LIMIT, CLIPBOARD_MAX_FILE_MIB_MIN, ClipboardMode,
+    ActionHotkeyBinding, CLIPBOARD_AUTO_FILE_MIB_DEFAULT, CLIPBOARD_AUTO_FILE_MIB_MAX,
+    CLIPBOARD_MAX_FILE_MIB_DEFAULT, CLIPBOARD_MAX_FILE_MIB_LIMIT, CLIPBOARD_MAX_FILE_MIB_MIN,
+    ClipboardMode, HotkeyAction, MAX_ACTION_HOTKEYS,
 };
 use std::collections::BTreeMap;
 
@@ -82,10 +83,21 @@ pub struct LocalSettings {
     /// remote peer's hex id. Empty entries inherit `pointer_scale`.
     #[serde(default)]
     pub peer_pointer_scales: BTreeMap<String, u16>,
+    /// Per-device scroll speed overrides in thousandths, keyed by the
+    /// controlled peer's hex id. Missing entries use 1000 (1.0x).
+    #[serde(default)]
+    pub peer_scroll_scales: BTreeMap<String, u16>,
+    /// Per-device natural-scroll inversion keyed by the controlled peer's hex
+    /// id. Missing entries use false.
+    #[serde(default)]
+    pub peer_natural_scroll: BTreeMap<String, bool>,
     /// Transient edge-switching pause shortcut. The pause state itself is
     /// memory-only and is never persisted in this file.
     #[serde(default = "default_edge_suppress_shortcut")]
     pub edge_suppress_shortcut: String,
+    /// Local physical shortcuts that trigger actions on this node.
+    #[serde(default)]
+    pub action_hotkeys: Vec<ActionHotkeyBinding>,
     /// User-owned device display name. `None` derives from the host name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
@@ -100,6 +112,10 @@ pub struct LocalSettings {
     /// must not allocate windows or surfaces while this is false.
     #[serde(default)]
     pub visual_cues: bool,
+    /// Shake the local pointer to locate it on the active screen. Enabled by
+    /// default; on-screen cue rendering still requires `visual_cues`.
+    #[serde(default = "default_shake_to_locate")]
+    pub shake_to_locate: bool,
     /// Let a remote Ctrl+Alt+Del chord invoke the Windows service's SendSAS.
     /// Local-only, enterprise policy gated, and off by default.
     #[serde(default)]
@@ -141,6 +157,10 @@ pub struct LocalSettings {
     /// capturing. Off by default so remapping tools remain usable.
     #[serde(default)]
     pub ignore_third_party_injected_input: bool,
+    /// Capture and translate non-DIRECT Linux laptop touchpads. Advanced
+    /// fallback switch; enabled by default.
+    #[serde(default = "default_capture_linux_touchpad")]
+    pub capture_linux_touchpad: bool,
     /// Clipboard synchronization mode.
     #[serde(default)]
     pub clipboard_mode: ClipboardMode,
@@ -185,6 +205,20 @@ pub fn normalize_legacy_shortcut(input: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("+")
+}
+
+fn action_hotkey_key_codes(input: &str) -> Option<Vec<u16>> {
+    let mut keys = Vec::new();
+    for part in input.split('+') {
+        keys.push(limina_proto::keymap::evdev_from_name(part.trim())?);
+    }
+    Some(keys)
+}
+
+fn action_hotkey_identity(input: &str) -> Option<Vec<u16>> {
+    let mut keys = action_hotkey_key_codes(input)?;
+    keys.sort_unstable();
+    Some(keys)
 }
 
 /// Default corner deadzone. Covers the usual 24–32 px window controls and
@@ -317,6 +351,14 @@ fn default_prevent_sleep_while_active() -> bool {
     true
 }
 
+fn default_capture_linux_touchpad() -> bool {
+    true
+}
+
+fn default_shake_to_locate() -> bool {
+    true
+}
+
 fn default_clipboard_max_file_mib() -> u32 {
     CLIPBOARD_MAX_FILE_MIB_DEFAULT
 }
@@ -330,11 +372,15 @@ impl Default for LocalSettings {
             edge_push_px: DEFAULT_EDGE_PUSH_PX,
             pointer_scale: default_pointer_scale(),
             peer_pointer_scales: BTreeMap::new(),
+            peer_scroll_scales: BTreeMap::new(),
+            peer_natural_scroll: BTreeMap::new(),
             edge_suppress_shortcut: default_edge_suppress_shortcut(),
+            action_hotkeys: Vec::new(),
             device_name: None,
             remote_unlock: false,
             allow_admin_windows: false,
             visual_cues: false,
+            shake_to_locate: true,
             remote_sas: false,
             emergency_shortcut: String::new(),
             emergency_single_key: false,
@@ -351,12 +397,20 @@ impl Default for LocalSettings {
             prevent_sleep_while_active: true,
             pause_edge_while_modifier_held: false,
             ignore_third_party_injected_input: false,
+            capture_linux_touchpad: true,
             conflict_mode: ConflictMode::LocalExclusive,
             clipboard_mode: ClipboardMode::All,
             clipboard_auto_file_mib: default_clipboard_auto_file_mib(),
             clipboard_max_file_mib: default_clipboard_max_file_mib(),
         }
     }
+}
+
+fn valid_peer_key(peer: &str) -> bool {
+    peer.len() == 32
+        && peer
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl LocalSettings {
@@ -373,6 +427,44 @@ impl LocalSettings {
         migrate(&mut self.emergency_shortcut);
         for shortcut in &mut self.blocked_shortcuts {
             migrate(shortcut);
+        }
+        for binding in &mut self.action_hotkeys {
+            migrate(&mut binding.shortcut);
+        }
+        if self.normalize_peer_keys() {
+            changed = true;
+        }
+        changed
+    }
+
+    fn normalize_peer_keys(&mut self) -> bool {
+        let mut changed = false;
+        let peer_pointer_scales = self
+            .peer_pointer_scales
+            .iter()
+            .map(|(peer, milli)| (peer.to_ascii_lowercase(), *milli))
+            .collect();
+        if peer_pointer_scales != self.peer_pointer_scales {
+            self.peer_pointer_scales = peer_pointer_scales;
+            changed = true;
+        }
+        let peer_scroll_scales = self
+            .peer_scroll_scales
+            .iter()
+            .map(|(peer, milli)| (peer.to_ascii_lowercase(), *milli))
+            .collect();
+        if peer_scroll_scales != self.peer_scroll_scales {
+            self.peer_scroll_scales = peer_scroll_scales;
+            changed = true;
+        }
+        let peer_natural_scroll = self
+            .peer_natural_scroll
+            .iter()
+            .map(|(peer, invert)| (peer.to_ascii_lowercase(), *invert))
+            .collect();
+        if peer_natural_scroll != self.peer_natural_scroll {
+            self.peer_natural_scroll = peer_natural_scroll;
+            changed = true;
         }
         changed
     }
@@ -414,8 +506,10 @@ impl LocalSettings {
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
         let path = path.as_ref();
-        self.validate()?;
-        let mut text = encode_config_toml(path, self)?;
+        let mut normalized = self.clone();
+        normalized.normalize_peer_keys();
+        normalized.validate()?;
+        let mut text = encode_config_toml(path, &normalized)?;
         text = format!("schema_version = {CONFIG_SCHEMA_VERSION}\n{text}");
         let _lock = lock_config_state(path)?;
         write_private(path, text.as_bytes())?;
@@ -436,14 +530,33 @@ impl LocalSettings {
             ));
         }
         for (peer, milli) in &self.peer_pointer_scales {
-            if peer.len() != 32 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if !valid_peer_key(peer) {
                 return Err(ConfigError::InvalidSettings(
-                    "peer_pointer_scales keys must be 32 hex characters".to_owned(),
+                    "peer_pointer_scales keys must be 32 lowercase hex characters".to_owned(),
                 ));
             }
             if !(200..=5000).contains(milli) {
                 return Err(ConfigError::InvalidSettings(
                     "peer_pointer_scales values must be 200..=5000".to_owned(),
+                ));
+            }
+        }
+        for (peer, milli) in &self.peer_scroll_scales {
+            if !valid_peer_key(peer) {
+                return Err(ConfigError::InvalidSettings(
+                    "peer_scroll_scales keys must be 32 lowercase hex characters".to_owned(),
+                ));
+            }
+            if !(200..=5000).contains(milli) {
+                return Err(ConfigError::InvalidSettings(
+                    "peer_scroll_scales values must be 200..=5000".to_owned(),
+                ));
+            }
+        }
+        for peer in self.peer_natural_scroll.keys() {
+            if !valid_peer_key(peer) {
+                return Err(ConfigError::InvalidSettings(
+                    "peer_natural_scroll keys must be 32 lowercase hex characters".to_owned(),
                 ));
             }
         }
@@ -481,6 +594,56 @@ impl LocalSettings {
             return Err(ConfigError::InvalidSettings(
                 "edge_suppress_shortcut must be <= 128 visible characters".to_owned(),
             ));
+        }
+        if self.action_hotkeys.len() > MAX_ACTION_HOTKEYS {
+            return Err(ConfigError::InvalidSettings(format!(
+                "at most {MAX_ACTION_HOTKEYS} action hotkeys are allowed"
+            )));
+        }
+        let mut seen_chords: Vec<String> = Vec::with_capacity(self.action_hotkeys.len());
+        let mut seen_actions: Vec<&HotkeyAction> = Vec::with_capacity(self.action_hotkeys.len());
+        for binding in &self.action_hotkeys {
+            let shortcut = binding.shortcut.trim();
+            if shortcut.is_empty() || shortcut.len() > 128 || shortcut.chars().any(char::is_control)
+            {
+                return Err(ConfigError::InvalidSettings(
+                    "action hotkey shortcut must be 1..=128 visible characters".to_owned(),
+                ));
+            }
+            if let HotkeyAction::JumpPeer { peer_id } = &binding.action
+                && (peer_id.len() != 32 || !peer_id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                return Err(ConfigError::InvalidSettings(
+                    "action hotkey jump_peer peer_id must be 32 hex characters".to_owned(),
+                ));
+            }
+            if let Some(keys) = action_hotkey_key_codes(shortcut)
+                && keys
+                    .iter()
+                    .all(|code| matches!(*code, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126))
+            {
+                return Err(ConfigError::InvalidSettings(
+                    "action hotkey must include a non-modifier key".to_owned(),
+                ));
+            }
+            let normalized = action_hotkey_identity(shortcut)
+                .map(|keys| format!("keys:{keys:?}"))
+                .unwrap_or_else(|| format!("text:{}", shortcut.to_ascii_lowercase()));
+            if seen_chords.contains(&normalized) {
+                return Err(ConfigError::InvalidSettings(
+                    "action hotkey shortcuts must be unique".to_owned(),
+                ));
+            }
+            if seen_actions
+                .iter()
+                .any(|existing| existing.same_action(&binding.action))
+            {
+                return Err(ConfigError::InvalidSettings(
+                    "action hotkey actions must be unique".to_owned(),
+                ));
+            }
+            seen_chords.push(normalized);
+            seen_actions.push(&binding.action);
         }
         if !(300..=3000).contains(&self.emergency_hold_ms) {
             return Err(ConfigError::InvalidSettings(
@@ -618,6 +781,147 @@ mod tests {
         assert_eq!(edge_push_level_name(EDGE_PUSH_MEDIUM_PX + 1), None);
         assert_eq!(edge_push_level_px("Medium"), Some(60));
         assert_eq!(edge_push_level_px("MAX"), None);
+    }
+
+    #[test]
+    fn action_hotkeys_default_empty_and_validate_structure() {
+        let defaults = LocalSettings::default();
+        assert!(defaults.action_hotkeys.is_empty());
+        let mut settings = LocalSettings::default();
+        settings.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "MouseBack".to_owned(),
+            action: HotkeyAction::ToggleGameMode,
+        });
+        settings.validate().expect("valid binding");
+
+        let mut duplicate = settings.clone();
+        duplicate.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "mouseback".to_owned(),
+            action: HotkeyAction::NextPeer,
+        });
+        assert!(duplicate.validate().is_err());
+
+        let mut same_action = settings.clone();
+        same_action.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "MouseForward".to_owned(),
+            action: HotkeyAction::ToggleGameMode,
+        });
+        assert!(same_action.validate().is_err());
+
+        let mut bad_peer = LocalSettings::default();
+        bad_peer.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "F8".to_owned(),
+            action: HotkeyAction::JumpPeer {
+                peer_id: "not-a-peer".to_owned(),
+            },
+        });
+        assert!(bad_peer.validate().is_err());
+
+        let too_many = LocalSettings {
+            action_hotkeys: (0..=MAX_ACTION_HOTKEYS)
+                .map(|index| ActionHotkeyBinding {
+                    shortcut: format!("F{}", index + 1),
+                    action: HotkeyAction::JumpPeer {
+                        peer_id: format!("{index:032x}"),
+                    },
+                })
+                .collect(),
+            ..LocalSettings::default()
+        };
+        assert!(too_many.validate().is_err());
+
+        let mut persisted = LocalSettings::default();
+        persisted.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "MouseBack".to_owned(),
+            action: HotkeyAction::ToggleGameMode,
+        });
+        persisted.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "F8".to_owned(),
+            action: HotkeyAction::JumpPeer {
+                peer_id: "0a".repeat(16),
+            },
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        persisted.save(&path).expect("save action hotkeys");
+        assert_eq!(
+            LocalSettings::load(&path).expect("load action hotkeys"),
+            persisted
+        );
+    }
+
+    #[test]
+    fn legacy_action_hotkeys_migrate_and_reject_canonical_aliases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let settings = LocalSettings {
+            action_hotkeys: vec![ActionHotkeyBinding {
+                shortcut: "Ctrl+MouseBack".to_owned(),
+                action: HotkeyAction::ToggleGameMode,
+            }],
+            ..LocalSettings::default()
+        };
+        settings.save(&path).expect("save legacy action hotkey");
+        let migrated = LocalSettings::load(&path).expect("migrate legacy action hotkey");
+        assert_eq!(migrated.action_hotkeys[0].shortcut, "LCtrl+MouseBack");
+        let rewritten = std::fs::read_to_string(&path).expect("rewritten settings");
+        assert!(rewritten.contains("LCtrl+MouseBack"), "{rewritten}");
+
+        let aliases = LocalSettings {
+            action_hotkeys: vec![
+                ActionHotkeyBinding {
+                    shortcut: "Ctrl+MouseBack".to_owned(),
+                    action: HotkeyAction::ToggleGameMode,
+                },
+                ActionHotkeyBinding {
+                    shortcut: "MouseBack+LCtrl".to_owned(),
+                    action: HotkeyAction::NextPeer,
+                },
+            ],
+            ..LocalSettings::default()
+        };
+        assert!(aliases.validate().is_err());
+    }
+
+    #[test]
+    fn shake_to_locate_defaults_true_migrates_and_persists_false() {
+        assert!(LocalSettings::default().shake_to_locate);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "schema_version = 2\n").expect("write old settings");
+        let migrated = LocalSettings::load(&path).expect("load old settings");
+        assert!(migrated.shake_to_locate);
+        let disabled = LocalSettings {
+            shake_to_locate: false,
+            ..LocalSettings::default()
+        };
+        disabled.save(&path).expect("save disabled");
+        let loaded = LocalSettings::load(&path).expect("load disabled");
+        assert!(!loaded.shake_to_locate);
+        let saved = std::fs::read_to_string(&path).expect("saved text");
+        assert!(saved.contains("shake_to_locate = false"));
+    }
+
+    #[test]
+    fn capture_linux_touchpad_defaults_true_and_false_persists() {
+        assert!(LocalSettings::default().capture_linux_touchpad);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "schema_version = 2\n").expect("write old settings");
+        let migrated = LocalSettings::load(&path).expect("load old settings");
+        assert!(
+            migrated.capture_linux_touchpad,
+            "missing field migrates to enabled and enabled is the default"
+        );
+        let disabled = LocalSettings {
+            capture_linux_touchpad: false,
+            ..LocalSettings::default()
+        };
+        disabled.save(&path).expect("save disabled");
+        let loaded = LocalSettings::load(&path).expect("load disabled");
+        assert!(!loaded.capture_linux_touchpad);
+        let saved = std::fs::read_to_string(&path).expect("saved text");
+        assert!(saved.contains("capture_linux_touchpad = false"));
     }
 
     #[test]

@@ -4,7 +4,6 @@
 //! `EdgeCoordinator`, gates edge-triggered switching, and is cleared on every
 //! recovery, session teardown, disconnect, or reconnect path.
 
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use limina_config::DEFAULT_EDGE_SUPPRESS_SHORTCUT;
@@ -14,60 +13,11 @@ use limina_proto::InputEvent;
 use super::*;
 
 const NOTICE_MS: u64 = 2200;
-const EVENT_KEY: u16 = 1;
 
 /// Local physical shortcut detector shared by monitor events and the normal
 /// local Input batch. Only the terminal key press/release is consumed; the
 /// chord's modifiers stay with the application unless the user configured them.
-#[derive(Debug, Default)]
-struct LocalToggle {
-    held: BTreeSet<u16>,
-    blocked: BTreeSet<u16>,
-    fired: bool,
-}
-
-impl LocalToggle {
-    fn reset(&mut self) {
-        self.held.clear();
-        self.blocked.clear();
-        self.fired = false;
-    }
-
-    /// Returns `(consume, trigger)` for one physical key event.
-    fn observe(&mut self, event: &InputEvent, shortcut: &Shortcut) -> (bool, bool) {
-        if event.kind != EVENT_KEY {
-            return (false, false);
-        }
-        if event.value == 0 {
-            self.held.remove(&event.code);
-            let consumed = self.blocked.remove(&event.code);
-            if consumed && self.blocked.is_empty() {
-                self.fired = false;
-            }
-            return (consumed, false);
-        }
-        if event.value != 1 {
-            return (self.blocked.contains(&event.code), false);
-        }
-        if !self.held.insert(event.code) {
-            // A duplicated observation of an already-held key must not
-            // re-trigger the toggle or block release tracking.
-            return (self.blocked.contains(&event.code), false);
-        }
-        if self.blocked.contains(&event.code) {
-            return (true, false);
-        }
-        if !self.fired
-            && shortcut.keys.contains(&event.code)
-            && shortcut.matches_held(|code| self.held.contains(&code))
-        {
-            self.fired = true;
-            self.blocked.insert(event.code);
-            return (true, true);
-        }
-        (false, false)
-    }
-}
+use crate::action_hotkeys::LocalChordToggle as LocalToggle;
 
 #[derive(Debug)]
 struct Notice {
@@ -248,6 +198,7 @@ pub(super) fn toggle_local(runtime: &mut Runtime, remote: bool) -> bool {
 /// Fail-safe clear: edge switching is never left suppressed after a disconnect,
 /// watchdog recovery, session block, sleep/lock, reconnect, or emergency.
 pub(super) fn clear(runtime: &mut Runtime) {
+    runtime.input_telemetry.action_hotkeys.reset();
     let was_active = runtime.edge_state.suppress.clear();
     runtime.edge_state.clear_transient_input();
     if was_active {
@@ -261,7 +212,7 @@ pub(super) fn clear(runtime: &mut Runtime) {
 
 /// Parse and validate the configured suppress shortcut. Single unsafe keys are
 /// rejected; the cross-role conflict checks live in settings application.
-pub(super) fn parse_shortcut_setting(settings: &LocalSettings) -> Result<Shortcut, String> {
+pub(crate) fn parse_shortcut_setting(settings: &LocalSettings) -> Result<Shortcut, String> {
     let text = settings.effective_edge_suppress_shortcut();
     let shortcut =
         parse_shortcut(&text).map_err(|err| format!("edge suppress shortcut is invalid: {err}"))?;

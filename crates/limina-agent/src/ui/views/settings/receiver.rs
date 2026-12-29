@@ -515,6 +515,22 @@ pub(super) fn advanced_boundary_section(
                     ..Default::default()
                 }));
             }
+            if cfg!(target_os = "linux") {
+                let mut capture_touchpad = model.draft.receiver.capture_linux_touchpad;
+                if AgentApp::checkbox(
+                    ui,
+                    &mut capture_touchpad,
+                    t(Key::SettingsCaptureLinuxTouchpad),
+                )
+                .changed()
+                {
+                    model.draft.receiver.capture_linux_touchpad = capture_touchpad;
+                    let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                        capture_linux_touchpad: Some(capture_touchpad),
+                        ..Default::default()
+                    }));
+                }
+            }
             if cfg!(windows) {
                 let mut ignore_injected = model.draft.receiver.ignore_third_party_injected_input;
                 if AgentApp::checkbox(
@@ -557,11 +573,22 @@ pub(super) fn advanced_boundary_section(
                 ui.add_space(SPACE_1);
                 for peer in peers {
                     let peer_id = peer.peer_id.clone();
-                    let overridden = model
+                    let pointer_overridden = model
                         .draft
                         .receiver
                         .peer_pointer_scales
                         .contains_key(&peer_id);
+                    let scroll_overridden = model
+                        .draft
+                        .receiver
+                        .peer_scroll_scales
+                        .contains_key(&peer_id);
+                    let natural_overridden = model
+                        .draft
+                        .receiver
+                        .peer_natural_scroll
+                        .contains_key(&peer_id);
+                    let overridden = pointer_overridden || scroll_overridden || natural_overridden;
                     let mut peer_milli = model
                         .draft
                         .receiver
@@ -569,9 +596,35 @@ pub(super) fn advanced_boundary_section(
                         .get(&peer_id)
                         .copied()
                         .unwrap_or(model.draft.receiver.pointer_scale_milli);
-                    let text_color = if overridden { ink() } else { muted_tone() };
-                    let mut peer_committed = None;
+                    let mut scroll_milli = model
+                        .draft
+                        .receiver
+                        .peer_scroll_scales
+                        .get(&peer_id)
+                        .copied()
+                        .unwrap_or(1000);
+                    let pointer_color = if pointer_overridden {
+                        ink()
+                    } else {
+                        muted_tone()
+                    };
+                    let scroll_color = if scroll_overridden {
+                        ink()
+                    } else {
+                        muted_tone()
+                    };
+                    let mut pointer_committed = None;
+                    let mut scroll_committed = None;
                     let mut reset_clicked = false;
+                    let natural_label = t(Key::SettingsPeerNaturalScroll);
+                    let mut peer_natural = model
+                        .draft
+                        .receiver
+                        .peer_natural_scroll
+                        .get(&peer_id)
+                        .copied()
+                        .unwrap_or(false);
+                    let mut natural_changed = false;
                     AgentApp::setting_row(ui, &peer.name, |ui| {
                         if overridden {
                             if AgentApp::icon_button(
@@ -587,41 +640,100 @@ pub(super) fn advanced_boundary_section(
                             ui.add_space(ControlSize::Compact.height());
                         }
                         ui.add_space(SPACE_2);
-                        let response = compact_drag_value(
+                        let scroll_response = compact_drag_value(
+                            ui,
+                            ("peer-scroll-scale", peer_id.as_str()),
+                            scroll_color,
+                            |ui| ui.add(speed_drag_value(&mut scroll_milli, 5.0)),
+                        )
+                        .on_hover_text(t(Key::SettingsPeerScrollScale));
+                        if scroll_response.changed() {
+                            model
+                                .draft
+                                .receiver
+                                .peer_scroll_scales
+                                .insert(peer_id.clone(), scroll_milli);
+                        }
+                        scroll_committed =
+                            drag_value_commit(ui, &scroll_response, u64::from(scroll_milli));
+                        ui.add_space(SPACE_2);
+                        let pointer_response = compact_drag_value(
                             ui,
                             ("peer-pointer-scale", peer_id.as_str()),
-                            text_color,
+                            pointer_color,
                             |ui| ui.add(speed_drag_value(&mut peer_milli, 5.0)),
                         );
-                        if response.changed() {
+                        if pointer_response.changed() {
                             model
                                 .draft
                                 .receiver
                                 .peer_pointer_scales
                                 .insert(peer_id.clone(), peer_milli);
                         }
-                        peer_committed = drag_value_commit(ui, &response, u64::from(peer_milli));
+                        pointer_committed =
+                            drag_value_commit(ui, &pointer_response, u64::from(peer_milli));
+                        ui.add_space(SPACE_2);
+                        natural_changed =
+                            AgentApp::compact_checkbox(ui, &mut peer_natural, natural_label)
+                                .on_hover_text(natural_label)
+                                .changed();
                     });
                     if reset_clicked {
                         model.draft.receiver.peer_pointer_scales.remove(&peer_id);
+                        model.draft.receiver.peer_scroll_scales.remove(&peer_id);
+                        model.draft.receiver.peer_natural_scroll.remove(&peer_id);
                         let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                             peer_pointer_scales: Some(
                                 model.draft.receiver.peer_pointer_scales.clone(),
                             ),
-                            ..Default::default()
-                        }));
-                    } else if let Some(committed) = peer_committed {
-                        model
-                            .draft
-                            .receiver
-                            .peer_pointer_scales
-                            .insert(peer_id, committed as u16);
-                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                            peer_pointer_scales: Some(
-                                model.draft.receiver.peer_pointer_scales.clone(),
+                            peer_scroll_scales: Some(
+                                model.draft.receiver.peer_scroll_scales.clone(),
+                            ),
+                            peer_natural_scroll: Some(
+                                model.draft.receiver.peer_natural_scroll.clone(),
                             ),
                             ..Default::default()
                         }));
+                    } else {
+                        let mut patch = SettingsPatch::default();
+                        let mut changed = false;
+                        if let Some(committed) = pointer_committed {
+                            model
+                                .draft
+                                .receiver
+                                .peer_pointer_scales
+                                .insert(peer_id.clone(), committed as u16);
+                            patch.peer_pointer_scales =
+                                Some(model.draft.receiver.peer_pointer_scales.clone());
+                            changed = true;
+                        }
+                        if let Some(committed) = scroll_committed {
+                            model
+                                .draft
+                                .receiver
+                                .peer_scroll_scales
+                                .insert(peer_id.clone(), committed as u16);
+                            patch.peer_scroll_scales =
+                                Some(model.draft.receiver.peer_scroll_scales.clone());
+                            changed = true;
+                        }
+                        if natural_changed {
+                            if peer_natural {
+                                model
+                                    .draft
+                                    .receiver
+                                    .peer_natural_scroll
+                                    .insert(peer_id.clone(), true);
+                            } else {
+                                model.draft.receiver.peer_natural_scroll.remove(&peer_id);
+                            }
+                            patch.peer_natural_scroll =
+                                Some(model.draft.receiver.peer_natural_scroll.clone());
+                            changed = true;
+                        }
+                        if changed {
+                            let _ = actions.send(Action::UpdateSettings(patch));
+                        }
                     }
                     ui.add_space(SPACE_2);
                 }
@@ -726,12 +838,18 @@ pub(super) fn advanced_boundary_section(
                         model.draft.receiver.pointer_scale_milli = defaults.pointer_scale_milli;
                         model.draft.receiver.peer_pointer_scales =
                             defaults.peer_pointer_scales.clone();
+                        model.draft.receiver.peer_scroll_scales =
+                            defaults.peer_scroll_scales.clone();
+                        model.draft.receiver.peer_natural_scroll =
+                            defaults.peer_natural_scroll.clone();
                         let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                             corner_deadzone_px: Some(defaults.corner_deadzone_px),
                             edge_dwell_ms: Some(defaults.edge_dwell_ms),
                             edge_push_px: Some(defaults.edge_push_px),
                             pointer_scale_milli: Some(defaults.pointer_scale_milli),
                             peer_pointer_scales: Some(defaults.peer_pointer_scales.clone()),
+                            peer_scroll_scales: Some(defaults.peer_scroll_scales.clone()),
+                            peer_natural_scroll: Some(defaults.peer_natural_scroll.clone()),
                             ..Default::default()
                         }));
                     }
@@ -920,6 +1038,18 @@ mod tests {
         }
     }
 
+    fn collect_rects(shape: &egui::Shape, rects: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Rect(rect) => rects.push(rect.rect),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_rects(shape, rects);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
     fn per_device_speed_rows_fit_card_and_edit_without_checkbox() {
         let ctx = egui::Context::default();
@@ -933,6 +1063,7 @@ mod tests {
                 peer_id: peer_a.clone(),
                 name: "Workstation".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -942,6 +1073,7 @@ mod tests {
                 peer_id: peer_b.clone(),
                 name: "Laptop".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -983,8 +1115,18 @@ mod tests {
             .iter()
             .filter(|(text, _, _)| text == "1.00×")
             .collect();
-        speeds.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
-        assert_eq!(speeds.len(), 3, "global and two per-device speed fields");
+        speeds.sort_by(|a, b| {
+            let a_top = a.1.top().round() as i32;
+            let b_top = b.1.top().round() as i32;
+            a_top
+                .cmp(&b_top)
+                .then_with(|| a.1.left().total_cmp(&b.1.left()))
+        });
+        assert_eq!(
+            speeds.len(),
+            5,
+            "global pointer plus per-device pointer and scroll fields"
+        );
         let card_inner_right = 560.0 - SPACE_4;
         for (_, rect, _color) in &speeds {
             assert!(
@@ -994,8 +1136,13 @@ mod tests {
             assert!(rect.left() >= SPACE_4 - 1.0);
         }
         assert_eq!(speeds[0].2, ink());
-        assert_eq!(speeds[1].2, muted_tone());
-        assert_eq!(speeds[2].2, muted_tone());
+        for (_, _, color) in &speeds[1..] {
+            assert_eq!(*color, muted_tone());
+        }
+        assert!(
+            speeds[1].1.left() < speeds[2].1.left(),
+            "per-device pointer speed sits left of scroll speed"
+        );
         assert!(
             !texts
                 .iter()
@@ -1003,59 +1150,128 @@ mod tests {
             "no reset control should appear before an override exists"
         );
 
-        let peer_center = speeds[1].1.center();
         let modifiers = egui::Modifiers::default();
-        let _ = render(
-            &ctx,
-            &mut model,
-            vec![egui::Event::PointerMoved(peer_center)],
-            0.01,
-        );
-        let _ = render(
-            &ctx,
-            &mut model,
-            vec![
-                egui::Event::PointerMoved(peer_center),
-                egui::Event::PointerButton {
-                    pos: peer_center,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers,
-                },
-            ],
-            0.02,
-        );
-        for step in 1..=4 {
+        let drag = |ctx: &egui::Context, model: &mut Model, center: egui::Pos2, start: f64| {
+            let _ = render(ctx, model, vec![egui::Event::PointerMoved(center)], start);
             let _ = render(
-                &ctx,
-                &mut model,
-                vec![egui::Event::PointerMoved(
-                    peer_center + egui::vec2(step as f32 * 10.0, 0.0),
-                )],
-                0.02 + f64::from(step) * 0.01,
+                ctx,
+                model,
+                vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers,
+                    },
+                ],
+                start + 0.01,
             );
-        }
-        let _ = render(
-            &ctx,
-            &mut model,
-            vec![egui::Event::PointerButton {
-                pos: peer_center + egui::vec2(40.0, 0.0),
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers,
-            }],
-            0.07,
-        );
+            for step in 1..=4 {
+                let _ = render(
+                    ctx,
+                    model,
+                    vec![egui::Event::PointerMoved(
+                        center + egui::vec2(step as f32 * 10.0, 0.0),
+                    )],
+                    start + 0.01 + f64::from(step) * 0.01,
+                );
+            }
+            let _ = render(
+                ctx,
+                model,
+                vec![egui::Event::PointerButton {
+                    pos: center + egui::vec2(40.0, 0.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+                start + 0.06,
+            );
+        };
+        drag(&ctx, &mut model, speeds[1].1.center(), 0.01);
         assert!(
             model
                 .draft
                 .receiver
                 .peer_pointer_scales
                 .contains_key(&peer_a),
-            "dragging the field should create a per-device override without a checkbox"
+            "dragging pointer speed should create a per-device override"
+        );
+        drag(&ctx, &mut model, speeds[2].1.center(), 0.08);
+        assert!(
+            model
+                .draft
+                .receiver
+                .peer_scroll_scales
+                .contains_key(&peer_a),
+            "dragging scroll speed should create a per-device override"
         );
 
         let output = render(&ctx, &mut model, Vec::new(), 0.20);
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            collect_rects(&clipped.shape, &mut rects);
+        }
+        let peer_row_center_y = speeds[1].1.center().y;
+        let mut natural_toggles: Vec<_> = rects
+            .into_iter()
+            .filter(|rect| {
+                (rect.width() - 20.0).abs() < 1.5
+                    && (rect.height() - 20.0).abs() < 1.5
+                    && (rect.center().y - peer_row_center_y).abs() < 2.5
+                    && rect.left() < speeds[1].1.left()
+            })
+            .collect();
+        natural_toggles.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!(
+            !natural_toggles.is_empty(),
+            "natural scroll toggle should sit in the peer row left of the speed fields"
+        );
+        let natural_rect = natural_toggles[0];
+        assert!(
+            natural_rect.left() >= SPACE_4 - 1.0 && natural_rect.right() <= card_inner_right + 1.0,
+            "natural toggle is clipped by the card: {natural_rect:?}"
+        );
+        let natural_center = natural_rect.center();
+        let _ = render(
+            &ctx,
+            &mut model,
+            vec![egui::Event::PointerMoved(natural_center)],
+            0.21,
+        );
+        let _ = render(
+            &ctx,
+            &mut model,
+            vec![
+                egui::Event::PointerMoved(natural_center),
+                egui::Event::PointerButton {
+                    pos: natural_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+            0.22,
+        );
+        let _ = render(
+            &ctx,
+            &mut model,
+            vec![egui::Event::PointerButton {
+                pos: natural_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            0.23,
+        );
+        assert_eq!(
+            model.draft.receiver.peer_natural_scroll.get(&peer_a),
+            Some(&true),
+            "clicking natural scroll should override only that peer"
+        );
+
+        let output = render(&ctx, &mut model, Vec::new(), 0.30);
         let mut texts = Vec::new();
         for clipped in &output.shapes {
             collect_text_rects(&clipped.shape, &mut texts);
@@ -1069,7 +1285,7 @@ mod tests {
             &ctx,
             &mut model,
             vec![egui::Event::PointerMoved(reset)],
-            0.21,
+            0.31,
         );
         let _ = render(
             &ctx,
@@ -1083,7 +1299,7 @@ mod tests {
                     modifiers,
                 },
             ],
-            0.22,
+            0.32,
         );
         let _ = render(
             &ctx,
@@ -1094,15 +1310,25 @@ mod tests {
                 pressed: false,
                 modifiers,
             }],
-            0.23,
+            0.33,
         );
         assert!(
             !model
                 .draft
                 .receiver
                 .peer_pointer_scales
-                .contains_key(&peer_a),
-            "clicking reset should clear the per-device override"
+                .contains_key(&peer_a)
+                && !model
+                    .draft
+                    .receiver
+                    .peer_scroll_scales
+                    .contains_key(&peer_a)
+                && !model
+                    .draft
+                    .receiver
+                    .peer_natural_scroll
+                    .contains_key(&peer_a),
+            "clicking reset should clear all per-device overrides for that peer"
         );
     }
 

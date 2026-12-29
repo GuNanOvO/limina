@@ -231,6 +231,11 @@ mod tests {
         assert!(is_allowed_ioctl(
             ioc(IOC_READ, EVDEV_TYPE, 0x06) | 256 << 16
         ));
+        assert!(
+            is_allowed_ioctl(ioc(IOC_READ, EVDEV_TYPE, 0x20)),
+            "EVIOCGPROP must stay allowed for touchpad property checks"
+        );
+        assert!(is_allowed_ioctl(ioc(IOC_READ, EVDEV_TYPE, 0x40),));
         assert!(is_allowed_ioctl(ioc(IOC_READ, EVDEV_TYPE, 0x40 + 0x3f)));
         assert!(is_allowed_ioctl(ioc(IOC_WRITE, EVDEV_TYPE, 0x90)));
         assert!(is_allowed_ioctl(ioc(IOC_NONE, UINPUT_TYPE, 1)));

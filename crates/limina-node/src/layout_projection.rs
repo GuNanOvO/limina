@@ -63,15 +63,39 @@ pub(crate) fn project(
     let missing_topology_output = effective
         .iter()
         .any(|edge| edge.from == local && !output_ids.contains(&edge.from_output));
-    let online_nodes = topology
+    let online_nodes: Vec<&_> = topology
         .nodes()
         .iter()
         .filter(|node| node.presence == NodePresence::Active && online.contains(&node.peer))
-        .count();
-    let empty_seams = online_nodes > 1 && announcement.edges.is_empty();
+        .collect();
+    let local_visible = online_nodes
+        .iter()
+        .filter(|node| node.peer == local)
+        .any(|node| node_has_visible_output(node, &outputs_by_peer));
+    let remote_visible = online_nodes
+        .iter()
+        .filter(|node| node.peer != local)
+        .any(|node| node_has_visible_output(node, &outputs_by_peer));
+    let empty_seams =
+        online_nodes.len() > 1 && announcement.edges.is_empty() && local_visible && remote_visible;
     Projection {
         announcement,
         unresolved_warning: missing_topology_output || empty_seams,
+    }
+}
+
+fn node_has_visible_output(
+    node: &limina_proto::TopologyNode,
+    outputs_by_peer: &HashMap<PeerId, Vec<OutputAnnounce>>,
+) -> bool {
+    match outputs_by_peer
+        .get(&node.peer)
+        .filter(|outputs| !outputs.is_empty())
+    {
+        Some(outputs) => outputs
+            .iter()
+            .any(|output| !node.hidden_outputs.contains(&output.id)),
+        None => !node.hidden_outputs.contains(&0),
     }
 }
 
@@ -259,5 +283,43 @@ mod tests {
         ));
         assert!(topology.calibration(&valid_key).is_some());
         assert_eq!(topology.calibrations().len(), 1);
+    }
+
+    #[test]
+    fn all_hidden_outputs_do_not_raise_unresolved_layout_warning() {
+        let a = PeerId([1; 16]);
+        let b = PeerId([2; 16]);
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.set_position(a, a, 0, 0).expect("a");
+        topology.set_position(a, b, 1000, 0).expect("b");
+        let connected: HashSet<PeerId> = [b].into_iter().collect();
+        let mut peer_outputs = HashMap::new();
+        peer_outputs.insert(b, (1, vec![output()]));
+        let local_outputs = vec![output()];
+
+        let projection = project(&topology, a, &local_outputs, &connected, &peer_outputs);
+        assert!(!projection.unresolved_warning);
+        assert!(!projection.announcement.edges.is_empty());
+
+        topology
+            .set_hidden_outputs(a, a, &[0])
+            .expect("hide local")
+            .expect("changed");
+        let projection = project(&topology, a, &local_outputs, &connected, &peer_outputs);
+        assert!(!projection.unresolved_warning);
+        assert!(projection.announcement.edges.is_empty());
+
+        topology
+            .set_hidden_outputs(a, a, &[])
+            .expect("show local")
+            .expect("changed");
+        topology
+            .set_hidden_outputs(a, b, &[0])
+            .expect("hide remote")
+            .expect("changed");
+        let projection = project(&topology, a, &local_outputs, &connected, &peer_outputs);
+        assert!(!projection.unresolved_warning);
+        assert!(projection.announcement.edges.is_empty());
     }
 }

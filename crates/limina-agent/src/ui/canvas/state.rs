@@ -144,6 +144,7 @@ mod tests {
             x,
             y,
             presence: NodePresence::Active,
+            hidden_outputs: Vec::new(),
         }
     }
 

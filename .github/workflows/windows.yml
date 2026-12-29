@@ -100,7 +100,7 @@ jobs:
           -p limina-proto -p limina-pair -p limina-config -p limina-input
           -p limina-layout -p limina-discovery -p limina-mesh -p limina-node
           -p limina-ipc -p limina-helper -p limina-tls -p limina-agent -p limina-cli
-          --all-targets -- -D warnings
+          -p limina-clipboard --all-targets -- -D warnings
       - name: Build Windows binaries
         shell: pwsh
         run: >
@@ -113,6 +113,7 @@ jobs:
           -p limina-proto -p limina-pair -p limina-config -p limina-input
           -p limina-layout -p limina-discovery -p limina-mesh -p limina-node
           -p limina-ipc -p limina-helper -p limina-tls -p limina-agent -p limina-cli
+          -p limina-clipboard
       - name: Doc tests
         shell: pwsh
         run: >

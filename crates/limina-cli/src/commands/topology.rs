@@ -570,6 +570,7 @@ fn layout_error_text(err: &LayoutError) -> String {
             hex(&to.0)
         ),
         LayoutError::InvalidCalibration => "a seam calibration is invalid".to_owned(),
+        LayoutError::InvalidHiddenOutputs => "the hidden display list is invalid".to_owned(),
         LayoutError::TopologyRevisionOverflow => {
             "the topology revision is at its maximum".to_owned()
         }

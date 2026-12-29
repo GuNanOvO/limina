@@ -1,4 +1,8 @@
 use super::*;
+use crate::runtime_support::{
+    EmergencyFrame, lock_chord_held, lock_chord_trigger, observe_emergency_frame, peer_scale_key,
+    remote_lock_should_send, sas_chord_held, send_sas_after_release,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EdgePosition {
@@ -6,79 +10,7 @@ pub(super) struct EdgePosition {
     pub position: Option<i32>,
 }
 
-const SAS_LEFT_CTRL: u16 = 29;
-const SAS_RIGHT_CTRL: u16 = 97;
-const SAS_LEFT_ALT: u16 = 56;
-const SAS_RIGHT_ALT: u16 = 100;
-const SAS_DELETE: u16 = 111;
-const LOCK_LEFT_SUPER: u16 = 125;
-const LOCK_RIGHT_SUPER: u16 = 126;
-const LOCK_KEY_L: u16 = 38;
 const EDGE_PREPARE_COOLDOWN: Duration = Duration::from_secs(5);
-
-fn lock_chord_held(held: &HeldInput) -> bool {
-    (held.contains_key(LOCK_LEFT_SUPER) || held.contains_key(LOCK_RIGHT_SUPER))
-        && held.contains_key(LOCK_KEY_L)
-}
-
-/// Detect the first physical `Win+L` press in a filtered inbound batch.
-/// Auto-repeat (`value == 2`) and a held L never re-trigger.
-fn lock_chord_trigger(held: Option<&HeldInput>, events: &[InputEvent]) -> bool {
-    let mut left = held.is_some_and(|held| held.contains_key(LOCK_LEFT_SUPER));
-    let mut right = held.is_some_and(|held| held.contains_key(LOCK_RIGHT_SUPER));
-    let mut l_held = held.is_some_and(|held| held.contains_key(LOCK_KEY_L));
-    for event in events {
-        if event.kind != 1 {
-            continue;
-        }
-        let down = event.value != 0;
-        match event.code {
-            LOCK_LEFT_SUPER => left = down,
-            LOCK_RIGHT_SUPER => right = down,
-            LOCK_KEY_L => {
-                if down && event.value == 1 && (left || right) && !l_held {
-                    return true;
-                }
-                l_held = down;
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Per-source dedup for the remote lock action. Mirrors `sas_armed`: the
-/// chord must be released before another trigger can fire. A complete tap
-/// delivered in one batch has `triggered == true` while `chord_held == false`;
-/// the trigger takes precedence so the lock is not discarded.
-fn remote_lock_should_send(
-    target_is_windows: bool,
-    session_locked: bool,
-    lock_armed: &mut std::collections::HashSet<PeerId>,
-    source: PeerId,
-    triggered: bool,
-    chord_held: bool,
-) -> bool {
-    if triggered && target_is_windows && !session_locked {
-        return lock_armed.insert(source);
-    }
-    if !chord_held {
-        lock_armed.remove(&source);
-    }
-    false
-}
-
-async fn send_sas_after_release(
-    helper: &Option<HelperHandle>,
-    send: impl FnOnce() -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    if !release_all_ordered(helper).await {
-        return Err(std::io::Error::other(
-            "helper did not confirm ReleaseAll before SendSAS",
-        ));
-    }
-    send()
-}
 
 #[cfg(test)]
 thread_local! {
@@ -112,24 +44,29 @@ impl Drop for RemoteLockTestTarget {
     }
 }
 
-fn sas_chord_held(keys: impl Iterator<Item = u16>) -> bool {
-    let (mut ctrl, mut alt, mut delete) = (false, false, false);
-    for key in keys {
-        match key {
-            SAS_LEFT_CTRL | SAS_RIGHT_CTRL => ctrl = true,
-            SAS_LEFT_ALT | SAS_RIGHT_ALT => alt = true,
-            SAS_DELETE => delete = true,
-            _ => {}
-        }
-    }
-    ctrl && alt && delete
-}
-
-fn pure_pointer_batch(events: &[InputEvent]) -> bool {
-    !events.is_empty()
-        && events
-            .iter()
-            .all(|event| event.kind == 0 || (event.kind == 2 && matches!(event.code, 0 | 1)))
+pub(super) fn scale_outbound_scroll(
+    runtime: &mut Runtime,
+    target: PeerId,
+    epoch: u64,
+    events: &mut Vec<InputEvent>,
+) {
+    let mut key_buffer = [0u8; 32];
+    let key = peer_scale_key(&target.0, &mut key_buffer);
+    let scale_milli = runtime
+        .settings
+        .peer_scroll_scales
+        .get(key)
+        .copied()
+        .unwrap_or(1000);
+    let invert = runtime
+        .settings
+        .peer_natural_scroll
+        .get(key)
+        .copied()
+        .unwrap_or(false);
+    runtime
+        .input_telemetry
+        .apply_outbound_scroll(target, epoch, scale_milli, invert, events);
 }
 
 /// Global coordinate where the pointer leaves a local output through
@@ -429,13 +366,148 @@ fn absolute_warp_for(
     crate::helper_bridge::physical_absolute_warp_position(side, along, output_id, &outputs, entry)
 }
 
-fn peer_scale_key<'a>(peer: &[u8; 16], buffer: &'a mut [u8; 32]) -> &'a str {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for (index, byte) in peer.iter().enumerate() {
-        buffer[index * 2] = HEX[usize::from(byte >> 4)];
-        buffer[index * 2 + 1] = HEX[usize::from(byte & 0x0f)];
+fn peer_is_online(runtime: &Runtime, target: PeerId) -> bool {
+    if target == runtime.local || !runtime.network.connected.contains(&target) {
+        return false;
     }
-    std::str::from_utf8(&buffer[..]).unwrap_or("")
+    let state = runtime
+        .network
+        .network_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state
+        .topology()
+        .is_none_or(|topology| topology.presence(target) == Some(NodePresence::Active))
+}
+
+async fn jump_to_peer(runtime: &mut Runtime, target: PeerId) {
+    if !peer_is_online(runtime, target) || runtime.pending_lease.is_some() {
+        return;
+    }
+    if runtime
+        .outbound_active()
+        .is_some_and(|lease| lease.target == target)
+        && runtime.leases.outbound().is_some()
+    {
+        return;
+    }
+    if runtime.leases.outbound().is_some() {
+        runtime.stop_outbound().await;
+    }
+    let (reply, _drop) = oneshot::channel();
+    runtime.on_operate(hex(&target.0), reply).await;
+}
+
+pub(super) async fn enable_game_mode(runtime: &mut Runtime) -> Result<(), &'static str> {
+    let Some(lease) = runtime
+        .outbound_active()
+        .filter(|lease| runtime.network.connected.contains(&lease.target))
+    else {
+        return Err("game mode requires an active outbound target");
+    };
+    if runtime.network.network_presence != NetworkPresence::Active {
+        return Err("game mode is unavailable while away");
+    }
+    if runtime.input_telemetry.game_mode.enable(lease.target) {
+        runtime
+            .flush_outbound_pointer(true, lease.target, lease.epoch)
+            .await;
+        runtime.send_lease_policy(lease.target, lease.epoch).await;
+        runtime.refresh_runtime_status();
+        tracing::info!(
+            target: "limina_node::runtime",
+            peer = %hex(&lease.target.0),
+            "relative pointer mode enabled"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn exit_game_mode(runtime: &mut Runtime) {
+    let Some(previous) = runtime.input_telemetry.game_mode.disable() else {
+        return;
+    };
+    if let Some(lease) = runtime
+        .outbound_active()
+        .filter(|lease| lease.target == previous)
+    {
+        runtime.send_lease_policy(lease.target, lease.epoch).await;
+    }
+    runtime.refresh_runtime_status();
+    tracing::info!(
+        target: "limina_node::runtime",
+        peer = %hex(&previous.0),
+        "relative pointer mode cleared"
+    );
+}
+
+pub(super) async fn set_game_mode(
+    runtime: &mut Runtime,
+    enabled: bool,
+) -> Result<(), &'static str> {
+    if enabled {
+        enable_game_mode(runtime).await
+    } else {
+        exit_game_mode(runtime).await;
+        Ok(())
+    }
+}
+
+async fn execute_action_hotkey(runtime: &mut Runtime, action: limina_proto::HotkeyAction) {
+    match action {
+        limina_proto::HotkeyAction::JumpPeer { peer_id } => {
+            if let Some(target) = parse_peer(&peer_id) {
+                jump_to_peer(runtime, target).await;
+            }
+        }
+        limina_proto::HotkeyAction::NextPeer => {
+            let online = {
+                let state = runtime
+                    .network
+                    .network_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::action_hotkeys::online_peers(
+                    runtime.local,
+                    &runtime.network.connected,
+                    state.topology(),
+                )
+            };
+            let current = runtime.outbound_active().map(|lease| lease.target);
+            if let Some(target) = crate::action_hotkeys::next_peer(&online, current) {
+                jump_to_peer(runtime, target).await;
+            }
+        }
+        limina_proto::HotkeyAction::ReturnHome => runtime.reclaim_local_focus().await,
+        limina_proto::HotkeyAction::ToggleEdgeSuppress => {
+            if runtime.focus_state.focus == runtime.local && runtime.pending_lease.is_none() {
+                suppress::toggle_local(runtime, false);
+            } else {
+                suppress::toggle_remote_target(runtime).await;
+            }
+        }
+        limina_proto::HotkeyAction::ToggleCapture => {
+            let (reply, _drop) = oneshot::channel();
+            if runtime.session_state.session.capture_intent == CaptureIntent::On {
+                runtime.on_capture_off(reply).await;
+            } else {
+                runtime.on_capture_on(reply).await;
+            }
+        }
+        limina_proto::HotkeyAction::ToggleGameMode => {
+            if runtime.input_telemetry.game_mode.is_active() {
+                exit_game_mode(runtime).await;
+            } else {
+                let _ = enable_game_mode(runtime).await;
+            }
+        }
+    }
+}
+
+async fn execute_action_hotkeys(runtime: &mut Runtime, actions: Vec<limina_proto::HotkeyAction>) {
+    for action in actions {
+        execute_action_hotkey(runtime, action).await;
+    }
 }
 
 pub(super) fn active_inbound_modifiers(runtime: &Runtime, now_ms: u64) -> u8 {
@@ -451,6 +523,72 @@ pub(super) fn active_inbound_modifiers(runtime: &Runtime, now_ms: u64) -> u8 {
         .fold(0, |mask, (_, held)| {
             mask | limina_node::edge_policy::inbound_modifier_mask(held.keys())
         })
+}
+
+enum FrameFilter {
+    Drop,
+    Forward,
+    Requeue,
+}
+
+async fn filter_remote_frame(runtime: &mut Runtime, events: &mut Vec<InputEvent>) -> FrameFilter {
+    if suppress::filter_local_events(runtime, events) {
+        suppress::toggle_remote_target(runtime).await;
+    }
+    let now = Instant::now();
+    let lease_active = runtime.leases.has_active_inbound(Runtime::now_ms());
+    let EmergencyFrame {
+        consumed,
+        reclaimed,
+    } = observe_emergency_frame(
+        runtime.edge_state.emergency.as_mut(),
+        events,
+        now,
+        runtime.network.network_presence,
+        runtime.session_state.session.platform_session,
+        lease_active,
+    );
+    if reclaimed {
+        runtime.trigger_local_emergency().await;
+        return FrameFilter::Drop;
+    }
+    if consumed {
+        return FrameFilter::Drop;
+    }
+    let actions = filter_action_hotkeys(
+        &mut runtime.input_telemetry.action_hotkeys,
+        events,
+        emergency_gesture_pending(runtime.edge_state.emergency.as_ref(), now),
+    );
+    if actions.is_empty() {
+        return if events.is_empty() {
+            FrameFilter::Drop
+        } else {
+            FrameFilter::Forward
+        };
+    }
+    execute_action_hotkeys(runtime, actions).await;
+    if events.is_empty() {
+        FrameFilter::Drop
+    } else {
+        FrameFilter::Requeue
+    }
+}
+
+async fn filter_local_frame(runtime: &mut Runtime, events: &mut Vec<InputEvent>) -> bool {
+    if suppress::filter_local_events(runtime, events) {
+        suppress::toggle_local(runtime, false);
+    }
+    let actions = filter_action_hotkeys(
+        &mut runtime.input_telemetry.action_hotkeys,
+        events,
+        emergency_gesture_pending(runtime.edge_state.emergency.as_ref(), Instant::now()),
+    );
+    if actions.is_empty() {
+        return false;
+    }
+    execute_action_hotkeys(runtime, actions).await;
+    !events.is_empty()
 }
 
 impl Runtime {
@@ -485,13 +623,18 @@ impl Runtime {
             .copied()
             .unwrap_or(default_milli)
             .clamp(200, 5000);
-        PointerLeasePolicy {
+        let policy = PointerLeasePolicy {
             edge_push_px: Some(self.settings.edge_push_px),
             edge_dwell_ms: Some(self.settings.edge_dwell_ms),
             corner_deadzone_px: Some(self.settings.corner_deadzone_px),
             pointer_scale_milli: Some(pointer_scale_milli),
             pause_edge_while_modifier_held: self.settings.pause_edge_while_modifier_held,
-        }
+            suppress_edges: Some(false),
+        };
+        crate::game_mode::policy_for_target(
+            policy,
+            self.input_telemetry.game_mode.is_active_for(target),
+        )
     }
 
     pub(super) async fn send_lease_policy(&self, target: PeerId, epoch: u64) {
@@ -508,6 +651,7 @@ impl Runtime {
                     corner_deadzone_px: policy.corner_deadzone_px,
                     pointer_scale_milli: policy.pointer_scale_milli,
                     pause_edge_while_modifier_held: Some(policy.pause_edge_while_modifier_held),
+                    suppress_edges: policy.suppress_edges,
                 },
             )
             .await;
@@ -520,6 +664,9 @@ impl Runtime {
         let leased_milli = self
             .inbound_policy_for_lease(source)
             .map(PointerLeasePolicy::pointer_scale_milli);
+        if let Some(1000) = leased_milli {
+            return;
+        }
         if let Some(milli) = leased_milli {
             let scale = f64::from(milli) / 1000.0;
             let scaler = self.peer_pointer_scalers.entry(source).or_default();
@@ -706,6 +853,10 @@ impl Runtime {
         if queued {
             self.edge_state.warp_source = Some(source);
             self.edge_state.last_warp = Some((Instant::now(), side.to_owned(), warp_generation));
+            if let Some((x, y)) = entry {
+                self.input_telemetry
+                    .record_local_cursor(to_output, x, y, output.2, output.3);
+            }
         } else {
             tracing::warn!(target: "limina_node::runtime", "warp not queued; cursor stays on the source edge");
         }
@@ -784,6 +935,17 @@ impl Runtime {
         if queued {
             self.edge_state.warp_source = Some(target);
             self.edge_state.last_warp = Some((Instant::now(), side, warp_generation));
+            if let Some((x, y)) = entry
+                && let Some(output) = source_output.as_ref()
+            {
+                self.input_telemetry.record_local_cursor(
+                    output.id,
+                    x,
+                    y,
+                    output.width,
+                    output.height,
+                );
+            }
         } else {
             tracing::warn!(target: "limina_node::runtime", "return warp not queued; cursor stays on the source edge");
         }
@@ -900,6 +1062,10 @@ impl Runtime {
             })
             .map(|(_, _, along, position)| EdgePosition { along, position })
             .unwrap_or(edge);
+        if std::mem::take(&mut self.edge_state.handoff_probe_cancelled) {
+            reject_game_mode_edge(reply);
+            return;
+        }
         if self.edge_state.suppress.active() {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EdgeSuppressed,
@@ -954,6 +1120,10 @@ impl Runtime {
             .edge_state
             .inbound_policy(lease.source, lease.epoch)
             .unwrap_or_default();
+        if crate::game_mode::edges_suppressed_for_target(policy) {
+            reject_game_mode_edge(reply);
+            return;
+        }
         if limina_node::edge_policy::edge_paused_by_modifiers(
             policy.pause_edge_while_modifier_held(),
             self.edge_state.local_modifiers,
@@ -1313,6 +1483,7 @@ impl Runtime {
                 lease_active,
             )
         });
+        let emergency_handled = outcome.is_some_and(|outcome| outcome != EmergencyOutcome::Ignored);
         match outcome {
             Some(EmergencyOutcome::Reclaimed) => self.trigger_local_emergency().await,
             Some(EmergencyOutcome::Local) => suppress::clear(self),
@@ -1320,6 +1491,15 @@ impl Runtime {
                 tracing::info!(target: "limina_node::runtime", "emergency gesture refused while inactive or rate-limited")
             }
             _ => {}
+        }
+        if !emergency_handled
+            && let Some(action) = observe_action_hotkey(
+                &mut self.input_telemetry.action_hotkeys,
+                &event,
+                emergency_gesture_pending(self.edge_state.emergency.as_ref(), now),
+            )
+        {
+            execute_action_hotkey(self, action).await;
         }
         if self.edge_state.suppress.observe_local_monitor(&event) {
             if self.focus_state.focus == self.local && self.pending_lease.is_none() {
@@ -1422,7 +1602,11 @@ impl Runtime {
     }
 
     pub(super) async fn on_input_event(&mut self, event: InputEvent) {
-        self.input_telemetry.note_activity(&event, Self::now_ms());
+        // Helper frames lack capture timestamps; bounded batching limits clock compression.
+        let now_ms = Self::now_ms();
+        self.input_telemetry.note_activity(&event, now_ms);
+        let shake_triggered = self.settings.shake_to_locate
+            && self.input_telemetry.observe_shake_event(&event, now_ms);
         if event.kind == 2 && self.edge_state.pending_edge.is_some() {
             self.cancel_pending_edge();
         }
@@ -1436,11 +1620,21 @@ impl Runtime {
             return;
         }
         let mut events = std::mem::take(&mut self.pending);
+        if shake_triggered {
+            super::visual::shake_locate(self).await;
+        }
         if self.edge_state.handoff.pending.is_some() {
-            // Physical input during a retarget belongs to neither the old nor
-            // the new target yet. Keep it ordered and bounded; the commit or
-            // abort path replays it to whichever target wins.
-            push_handoff_events(&mut self.edge_state.handoff.buffer, events);
+            // Consume local shortcuts now; replay only residual events later.
+            let pending = match filter_remote_frame(self, &mut events).await {
+                FrameFilter::Drop => return,
+                FrameFilter::Forward => true,
+                FrameFilter::Requeue => self.edge_state.handoff.pending.is_some(),
+            };
+            if pending {
+                push_handoff_events(&mut self.edge_state.handoff.buffer, events);
+            } else if !events.is_empty() {
+                Box::pin(self.on_input_batch(events)).await;
+            }
             return;
         }
         if !self
@@ -1451,8 +1645,12 @@ impl Runtime {
             return;
         }
         if self.session_state.session.capture_intent != CaptureIntent::On {
-            if suppress::filter_local_events(self, &mut events) {
-                suppress::toggle_local(self, false);
+            if filter_local_frame(self, &mut events).await {
+                Box::pin(self.on_input_batch(events)).await;
+                return;
+            }
+            if events.is_empty() {
+                return;
             }
             send_local_helper_batch(self, events).await;
             return;
@@ -1468,36 +1666,13 @@ impl Runtime {
         if let Some(lease) = outbound {
             let target = lease.target;
             let lease_epoch = lease.epoch;
-            if suppress::filter_local_events(self, &mut events) {
-                suppress::toggle_remote_target(self).await;
-            }
-            let now = Instant::now();
-            let lease_active = self.leases.has_active_inbound(Self::now_ms());
-            let mut consumed = false;
-            let mut reclaimed = false;
-            if let Some(router) = self.edge_state.emergency.as_mut() {
-                for event in &events {
-                    consumed |= router.consumes(event);
-                    if router.observe(
-                        *event,
-                        now,
-                        self.network.network_presence,
-                        self.session_state.session.platform_session,
-                        false,
-                        lease_active,
-                    ) == EmergencyOutcome::Reclaimed
-                    {
-                        reclaimed = true;
-                        break;
-                    }
+            match filter_remote_frame(self, &mut events).await {
+                FrameFilter::Drop => return,
+                FrameFilter::Requeue => {
+                    Box::pin(self.on_input_batch(events)).await;
+                    return;
                 }
-            }
-            if reclaimed {
-                self.trigger_local_emergency().await;
-                return;
-            }
-            if consumed {
-                return;
+                FrameFilter::Forward => {}
             }
             self.leases
                 .refresh_outbound(target, lease_epoch, Self::now_ms(), LEASE_TTL_MS);
@@ -1509,10 +1684,27 @@ impl Runtime {
                 self.flush_outbound_pointer(true, target, lease_epoch).await;
             }
             if pointer_only {
+                if self.input_telemetry.game_mode.is_active_for(target) {
+                    self.input_telemetry.pointer.clear();
+                    self.input_telemetry.pointer_owner = None;
+                    let seq = next_pointer_sequence(self, lease_epoch);
+                    self.mesh
+                        .send_pointer(
+                            target,
+                            InputBatch {
+                                epoch: lease_epoch,
+                                seq,
+                                events,
+                            },
+                        )
+                        .await;
+                    return;
+                }
                 self.queue_outbound_pointer(target, lease_epoch, &events)
                     .await;
                 return;
             }
+            scale_outbound_scroll(self, target, lease_epoch, &mut events);
             let seq = next_input_sequence(self, lease_epoch);
             if !events.is_empty() {
                 self.note_outbound_input(target, lease_epoch, seq);
@@ -1533,8 +1725,12 @@ impl Runtime {
         // Local physical input is never filtered by `blocked_shortcuts`; the
         // filter is applied only when remote events are injected. The explicit
         // edge-suppress toggle is consumed locally so it never reaches a game.
-        if suppress::filter_local_events(self, &mut events) {
-            suppress::toggle_local(self, false);
+        if filter_local_frame(self, &mut events).await {
+            Box::pin(self.on_input_batch(events)).await;
+            return;
+        }
+        if events.is_empty() {
+            return;
         }
         send_local_helper_batch(self, events).await;
     }
@@ -2164,10 +2360,10 @@ mod sas_tests {
 
 #[cfg(test)]
 mod lock_tests {
-    use super::{
+    use crate::helper_bridge::{HelperCommand, HelperHandle};
+    use crate::runtime_support::{
         LOCK_KEY_L, LOCK_LEFT_SUPER, LOCK_RIGHT_SUPER, lock_chord_trigger, remote_lock_should_send,
     };
-    use crate::helper_bridge::{HelperCommand, HelperHandle};
     use limina_input::HeldInput;
     use limina_input::shortcuts::{ShortcutFilter, parse_shortcut};
     use limina_proto::{InputEvent, PeerId};

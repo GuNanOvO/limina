@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use limina_proto::is_bidi_control;
+
 pub const MAX_PATH_DEPTH: usize = 64;
 pub const MAX_COMPONENT_BYTES: usize = 255;
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -96,7 +98,10 @@ fn validate_component(component: &str) -> Result<(), PathError> {
     if component.len() > MAX_COMPONENT_BYTES {
         return Err(PathError::ComponentTooLong);
     }
-    if component.chars().any(char::is_control) {
+    if component
+        .chars()
+        .any(|character| character.is_control() || is_bidi_control(character))
+    {
         return Err(PathError::Control);
     }
     if component.bytes().any(|byte| {
@@ -119,6 +124,9 @@ fn validate_component(component: &str) -> Result<(), PathError> {
 /// Windows reserves device names by the stem before the first dot, so `CON`,
 /// `CON.txt`, and `CON.tar.gz` are all rejected.
 pub fn is_windows_reserved_device(component: &str) -> bool {
+    if component.chars().any(is_bidi_control) {
+        return true;
+    }
     let stem = component.split('.').next().unwrap_or_default().trim_end();
     if stem.eq_ignore_ascii_case("CON")
         || stem.eq_ignore_ascii_case("PRN")
@@ -198,6 +206,10 @@ mod tests {
             ("a\0b", PathError::Nul),
             ("a\tb", PathError::Control),
             ("a\u{7f}b", PathError::Control),
+            ("evil\u{202E}txt.exe", PathError::Control),
+            ("dir/invoice\u{2066}txt.exe", PathError::Control),
+            ("dir/\u{200E}name", PathError::Control),
+            ("\u{061C}name", PathError::Control),
             ("CON", PathError::ReservedDevice),
             ("con.txt", PathError::ReservedDevice),
             ("CON.tar.gz", PathError::ReservedDevice),
@@ -233,6 +245,10 @@ mod tests {
         assert!(validate_relative_path("COM10.txt").is_ok());
         assert!(validate_relative_path("lpt12").is_ok());
         assert!(validate_relative_path("console.txt").is_ok());
+        assert!(!valid_component("CON\u{202E}.txt"));
+        assert!(!valid_component("\u{202E}CON"));
+        assert!(is_windows_reserved_device("CON\u{202E}"));
+        assert!(!is_windows_reserved_device("console.txt"));
     }
 
     #[test]

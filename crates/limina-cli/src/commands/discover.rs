@@ -17,13 +17,7 @@ pub(crate) async fn discover_peers(
             exclude: exclude_interface,
         }
     };
-    let peers = limina_discovery::discover_with(limina_discovery::DiscoverOptions {
-        timeout: std::time::Duration::from_secs(timeout),
-        target,
-        filter,
-    })
-    .await
-    .map_err(|err| err.to_string())?;
+    let peers = discover_candidates(timeout, &filter, target).await?;
     if json {
         let value = discover_json_value(&peers)?;
         let text =
@@ -35,6 +29,51 @@ pub(crate) async fn discover_peers(
         }
     }
     Ok(())
+}
+
+async fn discover_candidates(
+    timeout: u64,
+    filter: &limina_discovery::InterfaceFilter,
+    target: Option<SocketAddr>,
+) -> Result<Vec<limina_discovery::Discovered>, String> {
+    let duration = std::time::Duration::from_secs(timeout);
+    if target.is_some() {
+        return limina_discovery::discover_with(limina_discovery::DiscoverOptions {
+            timeout: duration,
+            target,
+            filter: filter.clone(),
+        })
+        .await
+        .map_err(|err| err.to_string());
+    }
+    let udp = limina_discovery::discover_with(limina_discovery::DiscoverOptions {
+        timeout: duration,
+        target,
+        filter: filter.clone(),
+    });
+    let mdns = limina_discovery::mdns::discover(duration, filter);
+    let (udp_result, mdns_result) = tokio::join!(udp, mdns);
+    merge_discovery_results(
+        udp_result.map_err(|err| err.to_string()),
+        mdns_result.map_err(|err| err.to_string()),
+    )
+}
+
+fn merge_discovery_results(
+    udp: Result<Vec<limina_discovery::Discovered>, String>,
+    mdns: Result<Vec<limina_discovery::Discovered>, String>,
+) -> Result<Vec<limina_discovery::Discovered>, String> {
+    match (udp, mdns) {
+        (Ok(mut peers), Ok(mdns_peers)) => {
+            let _ = limina_discovery::mdns::merge_discovered(&mut peers, mdns_peers);
+            Ok(peers)
+        }
+        (Ok(peers), Err(_)) => Ok(peers),
+        (Err(_), Ok(peers)) => Ok(peers),
+        (Err(udp_err), Err(mdns_err)) => Err(format!(
+            "discovery failed (udp: {udp_err}; mdns: {mdns_err})"
+        )),
+    }
 }
 
 fn discover_json_value(
@@ -168,6 +207,67 @@ mod tests {
         assert_eq!(lines[0], "no Limina peers found");
         assert!(lines[1].contains("make sure Limina is running"));
         assert!(lines[1].contains("limina discover"));
+    }
+
+    #[test]
+    fn dual_discovery_merge_dedups_and_keeps_output_shape() {
+        let announcement =
+            limina_discovery::Announcement::node(peer(2), "desk", 29381).with_pair_port(29382);
+        let broadcast = limina_discovery::Discovered {
+            announcement: announcement.clone(),
+            address: "192.0.2.20:40000".parse().expect("broadcast source"),
+        };
+        let mdns_duplicate = limina_discovery::Discovered {
+            announcement: announcement.clone(),
+            address: "192.0.2.20:5353".parse().expect("mdns duplicate"),
+        };
+        let mdns_other = limina_discovery::Discovered {
+            announcement: limina_discovery::Announcement::node(peer(3), "laptop", 29381)
+                .with_pair_port(29382),
+            address: "192.0.2.21:5353".parse().expect("mdns other"),
+        };
+        let peers =
+            merge_discovery_results(Ok(vec![broadcast]), Ok(vec![mdns_duplicate, mdns_other]))
+                .expect("merged discovery");
+        assert_eq!(peers.len(), 2);
+        assert_eq!(
+            peers[0].address,
+            "192.0.2.20:40000".parse::<SocketAddr>().expect("source")
+        );
+        assert_eq!(
+            peers[1].address,
+            "192.0.2.21:5353".parse::<SocketAddr>().expect("source")
+        );
+        let value = discover_json_value(&peers).expect("discover json");
+        assert_eq!(value["peers"][0]["source"], "192.0.2.20:40000");
+        assert_eq!(value["peers"][0]["address"], "192.0.2.20:29381");
+        assert_eq!(value["peers"][1]["source"], "192.0.2.21:5353");
+        assert_eq!(value["peers"][1]["address"], "192.0.2.21:29381");
+        assert_eq!(value["peers"][1]["announcement"]["name"], "laptop");
+    }
+
+    #[test]
+    fn dual_discovery_tolerates_single_source_failure() {
+        let peer = limina_discovery::Discovered {
+            announcement: limina_discovery::Announcement::node(peer(2), "desk", 29381)
+                .with_pair_port(29382),
+            address: "192.0.2.20:5353".parse().expect("mdns source"),
+        };
+        assert_eq!(
+            merge_discovery_results(Err("udp down".to_owned()), Ok(vec![peer.clone()]))
+                .expect("mdns fallback"),
+            vec![peer.clone()]
+        );
+        assert_eq!(
+            merge_discovery_results(Ok(vec![peer.clone()]), Err("mdns down".to_owned()))
+                .expect("udp fallback"),
+            vec![peer]
+        );
+        let error =
+            merge_discovery_results(Err("udp down".to_owned()), Err("mdns down".to_owned()))
+                .expect_err("both failed");
+        assert!(error.contains("udp down"));
+        assert!(error.contains("mdns down"));
     }
 
     #[test]

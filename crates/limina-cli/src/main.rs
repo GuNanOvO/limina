@@ -13,7 +13,8 @@ use limina_ipc::Command;
 
 use cli::{Cli, CommandLine, FocusCommand, ToggleAction};
 use commands::{
-    clipboard, diag, discover, focus, network, pair, reset, settings, setup, status, topology,
+    clipboard, diag, discover, focus, network, pair, peer, reset, send, settings, setup, status,
+    topology, watch,
 };
 use support::{fail_for, resolve_socket, send_reply};
 
@@ -75,9 +76,15 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
     };
     match command {
         CommandLine::Status { json, verbose } => status::status_command(&socket, json, verbose),
+        CommandLine::Watch {
+            json,
+            raw,
+            reconnect,
+        } => watch::watch_command(&socket, json, raw, reconnect),
         CommandLine::Peers { json } => status::peers_command(&socket, json),
         CommandLine::Topology { action } => topology::topology_command(&socket, action),
         CommandLine::Network { action } => network::network_command(&socket, action),
+        CommandLine::Peer { action } => peer::peer_command(&socket, action),
         CommandLine::Pair { action } => pair::pair_command(&socket, action).await,
         CommandLine::Focus { action, json } => {
             let json = json
@@ -112,6 +119,13 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
             },
             json,
         ),
+        CommandLine::GameMode { action, json } => send_reply(
+            &socket,
+            &Command::SetGameMode {
+                enabled: matches!(action, ToggleAction::On),
+            },
+            json,
+        ),
         CommandLine::Away { json } => send_reply(&socket, &Command::Away, json),
         CommandLine::ResumeNetwork { json } => send_reply(&socket, &Command::ResumeNetwork, json),
         CommandLine::RemoteUnlock { action, json } => {
@@ -134,6 +148,9 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
             settings::suppress_shortcut_command(&socket, action)
         }
         CommandLine::Clipboard { action } => clipboard::clipboard_command(&socket, action),
+        CommandLine::Send { peer, paths, json } => {
+            send::send_command(&socket, peer, paths, json).await
+        }
         CommandLine::Diag { json } => diag::diag_command(Some(&socket), json),
         CommandLine::Shutdown { .. }
         | CommandLine::Discover { .. }

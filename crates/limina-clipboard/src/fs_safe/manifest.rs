@@ -763,6 +763,7 @@ mod tests {
             .expect("deep");
         assert!(empty_index < child_index);
         assert_eq!(scanned.total_bytes, 15);
+        #[cfg(unix)]
         assert!(
             scanned.skipped_symlinks >= 2,
             "symlink and cycle should be counted"
@@ -899,5 +900,79 @@ mod tests {
             skipped_symlinks: 0,
         };
         assert!(is_flat_hdrop_candidate(&ok));
+    }
+
+    #[test]
+    fn received_manifest_rejects_zero_offer_id_and_case_folded_ancestor_prefix() {
+        let zero_offer = BulkManifest {
+            offer_id: [0; 16],
+            entries: vec![BulkEntry {
+                rel_path: "a.txt".to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 1,
+                mtime_unix: 0,
+                executable: false,
+            }],
+            skipped_symlinks: 0,
+        };
+        assert!(validate_received_manifest(&zero_offer, 1).is_err());
+
+        let mismatched_ancestor = BulkManifest {
+            offer_id: [5; 16],
+            entries: vec![
+                BulkEntry {
+                    rel_path: "Dir".to_owned(),
+                    entry_kind: BulkEntryKind::Dir,
+                    size: 0,
+                    mtime_unix: 0,
+                    executable: false,
+                },
+                BulkEntry {
+                    rel_path: "dir/file.txt".to_owned(),
+                    entry_kind: BulkEntryKind::File,
+                    size: 1,
+                    mtime_unix: 0,
+                    executable: false,
+                },
+            ],
+            skipped_symlinks: 0,
+        };
+        assert!(validate_received_manifest(&mismatched_ancestor, 1).is_err());
+    }
+
+    #[test]
+    fn received_manifest_rejects_bidi_control_paths() {
+        for rel_path in [
+            "invoice\u{202E}txt.exe".to_owned(),
+            "dir/invoice\u{2066}txt.exe".to_owned(),
+            "dir/\u{200E}name".to_owned(),
+            "dir/\u{200F}name".to_owned(),
+            "dir/\u{061C}name".to_owned(),
+        ] {
+            let manifest = BulkManifest {
+                offer_id: [6; 16],
+                entries: vec![BulkEntry {
+                    rel_path,
+                    entry_kind: BulkEntryKind::File,
+                    size: 1,
+                    mtime_unix: 0,
+                    executable: false,
+                }],
+                skipped_symlinks: 0,
+            };
+            assert!(validate_received_manifest(&manifest, 1).is_err());
+        }
+        let legitimate = BulkManifest {
+            offer_id: [6; 16],
+            entries: vec![BulkEntry {
+                rel_path: "图像 1.png".to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 1,
+                mtime_unix: 0,
+                executable: false,
+            }],
+            skipped_symlinks: 0,
+        };
+        assert!(validate_received_manifest(&legitimate, 1).is_ok());
     }
 }

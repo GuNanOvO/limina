@@ -3,6 +3,23 @@
 
 use super::*;
 
+pub(super) fn record_cursor_position(
+    runtime: &mut Runtime,
+    output: u16,
+    side: Side,
+    along: u16,
+    position: Option<i32>,
+) {
+    let layout = runtime
+        .network
+        .layout
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    runtime
+        .input_telemetry
+        .record_edge_cursor(layout.outputs(), output, side, along, position);
+}
+
 /// Why an edge command is refused before any route is resolved. Keeping the
 /// policy separate from the stateful command path makes the latch and
 /// suppression boundaries directly testable.
@@ -77,6 +94,7 @@ pub(crate) struct EdgeCoordinator {
     pub(super) warp_deadline: Option<Instant>,
     pub(crate) handoff_probe: Option<(PeerId, u64, u16, Side)>,
     pub(crate) handoff_probe_edge: Option<(u16, Side, u16, Option<i32>)>,
+    pub(crate) handoff_probe_cancelled: bool,
     pub(super) deferred_pointer: Vec<InputEvent>,
     pub(super) early_pointer: Vec<(u64, PeerId, Instant, Vec<InputEvent>)>,
     pub(super) emergency: Option<EmergencyRouter>,
@@ -122,6 +140,7 @@ impl EdgeCoordinator {
             warp_deadline: None,
             handoff_probe: None,
             handoff_probe_edge: None,
+            handoff_probe_cancelled: false,
             deferred_pointer: Vec::new(),
             early_pointer: Vec::new(),
             emergency,
@@ -305,6 +324,36 @@ pub(super) struct ResolvedSeam {
     pub(super) mapped_coordinate: Option<f64>,
     pub(super) target_origin: Option<(i32, i32)>,
     pub(super) target_extent: Option<f64>,
+}
+
+async fn reject_corner_deadzone(runtime: &mut Runtime, reply: oneshot::Sender<Reply>) {
+    // The Windows helper latches an edge until it leaves the edge. An empty
+    // ApplyFast batch is a side-effect-free reset so the same edge can report
+    // again after sliding out of the corner deadzone.
+    send_helper(
+        &runtime.helper,
+        HelperCommand::ApplyNow(InputBatch {
+            epoch: 0,
+            seq: 0,
+            events: Vec::new(),
+        }),
+    )
+    .await;
+    let _ = reply.send(Reply::coded(
+        ReplyCode::EdgeDeadzone,
+        "edge crossing is inside a corner deadzone",
+    ));
+}
+
+fn game_mode_edge_reject(
+    helper_edge: bool,
+    edge_state: &mut EdgeCoordinator,
+    reply: oneshot::Sender<Reply>,
+) {
+    reject_game_mode_edge(reply);
+    if helper_edge {
+        edge_state.helper_edge_held = true;
+    }
 }
 
 impl Runtime {
@@ -785,6 +834,13 @@ impl Runtime {
     }
 
     pub(super) async fn on_local_pointer_delta(&mut self, dx: i32, dy: i32) {
+        let shake_triggered = self.settings.shake_to_locate
+            && self
+                .input_telemetry
+                .observe_local_pointer_delta(Self::now_ms(), dx, dy);
+        if shake_triggered {
+            super::visual::shake_locate(self).await;
+        }
         if self.edge_state.local_buttons != 0
             || self
                 .edge_state
@@ -866,6 +922,13 @@ impl Runtime {
         let mut saw_deadzone = false;
         let now = Self::now_ms();
         for candidate in candidates {
+            record_cursor_position(
+                self,
+                candidate.output,
+                candidate.side,
+                candidate.along,
+                Some(candidate.position),
+            );
             if self.corner_deadzone_hit(candidate.output, candidate.side, candidate.along) {
                 saw_deadzone = true;
                 continue;
@@ -961,6 +1024,7 @@ impl Runtime {
         push_ready: bool,
         helper_edge: bool,
     ) {
+        record_cursor_position(self, output, side, along, position);
         if let Some(rejection) =
             pre_cursor_rejection(self.calibration.dragging(), self.network.network_presence)
         {
@@ -979,22 +1043,7 @@ impl Runtime {
             return;
         }
         if self.corner_deadzone_hit(output, side, along) {
-            // The Windows helper latches an edge until it leaves the edge. An
-            // empty ApplyFast batch is a side-effect-free reset so the same
-            // edge can report again after sliding out of the corner deadzone.
-            send_helper(
-                &self.helper,
-                HelperCommand::ApplyNow(InputBatch {
-                    epoch: 0,
-                    seq: 0,
-                    events: Vec::new(),
-                }),
-            )
-            .await;
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EdgeDeadzone,
-                "edge crossing is inside a corner deadzone",
-            ));
+            reject_corner_deadzone(self, reply).await;
             return;
         }
         let Some(resolved) = self.resolve_seam(output, side, position, along) else {
@@ -1063,6 +1112,10 @@ impl Runtime {
                 .edge_state
                 .inbound_policy(lease.source, lease.epoch)
                 .unwrap_or_default();
+            if crate::game_mode::edges_suppressed_for_target(policy) {
+                game_mode_edge_reject(helper_edge, &mut self.edge_state, reply);
+                return;
+            }
             let inbound_modifiers = super::input::active_inbound_modifiers(self, now);
             if limina_node::edge_policy::edge_paused_by_modifiers(
                 policy.pause_edge_while_modifier_held(),
@@ -1169,6 +1222,7 @@ impl Runtime {
                     let key = (lease.source, lease.epoch, output, side);
                     self.edge_state.handoff_probe = Some(key);
                     self.edge_state.handoff_probe_edge = Some((output, side, along, position));
+                    self.edge_state.handoff_probe_cancelled = false;
                     // Hold the reply while the same physical motion's
                     // LocalActivity reaches the daemon, then re-check the
                     // attribution, session, target, and connectivity.
@@ -1222,7 +1276,9 @@ impl Runtime {
             return;
         }
         if let Some(expired) = self.leases.outbound().filter(|lease| lease.is_expired(now)) {
+            super::input::exit_game_mode(self).await;
             self.leases.clear_outbound_if(expired.target, expired.epoch);
+            self.input_telemetry.reset_scroll_scaler();
             self.mesh
                 .send(
                     expired.target,
@@ -1430,6 +1486,7 @@ impl Runtime {
                     corner_deadzone_px: policy.corner_deadzone_px,
                     pointer_scale_milli: policy.pointer_scale_milli,
                     pause_edge_while_modifier_held: Some(policy.pause_edge_while_modifier_held),
+                    suppress_edges: policy.suppress_edges,
                 },
             )
             .await;

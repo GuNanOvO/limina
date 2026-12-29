@@ -280,6 +280,7 @@ fn pointer_policy_for_target(target: PeerId) -> PointerLeasePolicy {
         corner_deadzone_px: Some(40),
         pointer_scale_milli: Some(if target == C { 800 } else { 1500 }),
         pause_edge_while_modifier_held: false,
+        suppress_edges: None,
     }
 }
 

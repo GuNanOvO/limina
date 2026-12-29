@@ -4,16 +4,19 @@
 
 #![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use limina_proto::PeerId;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 pub mod firewall;
+pub mod mdns;
 
 pub const DISCOVERY_PORT: u16 = 29383;
 /// Default pairing TCP port advertised in discovery announcements.
@@ -30,6 +33,7 @@ pub const ENV_TARGET: &str = "LIMINA_DISCOVERY_TARGET";
 
 const DEFAULT_EXCLUDES: &[&str] = &[
     "lo",
+    "lo0",
     "docker*",
     "br-*",
     "veth*",
@@ -74,7 +78,7 @@ pub struct Discovered {
     pub address: SocketAddr,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Announcement {
     pub protocol: u16,
     pub peer_id: PeerId,
@@ -95,6 +99,40 @@ pub struct Announcement {
     /// Human-readable active network name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_name: Option<String>,
+}
+
+impl Serialize for Announcement {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let include_pairing_session = self.pairing_active && self.pairing_session_id.is_some();
+        let field_count = 6
+            + usize::from(include_pairing_session)
+            + usize::from(self.pairing_expires_in_secs.is_some())
+            + usize::from(self.network_id.is_some())
+            + usize::from(self.network_name.is_some());
+        let mut state = serializer.serialize_struct("Announcement", field_count)?;
+        state.serialize_field("protocol", &self.protocol)?;
+        state.serialize_field("peer_id", &self.peer_id)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("port", &self.port)?;
+        state.serialize_field("pair_port", &self.pair_port)?;
+        state.serialize_field("pairing_active", &self.pairing_active)?;
+        if include_pairing_session {
+            state.serialize_field("pairing_session_id", &self.pairing_session_id)?;
+        }
+        if let Some(expires) = &self.pairing_expires_in_secs {
+            state.serialize_field("pairing_expires_in_secs", expires)?;
+        }
+        if let Some(network_id) = &self.network_id {
+            state.serialize_field("network_id", network_id)?;
+        }
+        if let Some(network_name) = &self.network_name {
+            state.serialize_field("network_name", network_name)?;
+        }
+        state.end()
+    }
 }
 
 impl Announcement {
@@ -133,7 +171,7 @@ impl Announcement {
         self
     }
 
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         fn valid_optional(value: Option<&str>, max_len: usize) -> bool {
             value.is_none_or(|text| {
                 !text.trim().is_empty()
@@ -141,10 +179,14 @@ impl Announcement {
                     && !text.chars().any(char::is_control)
             })
         }
-        let valid_pairing = (!self.pairing_active || self.pair_port != 0)
-            && self.pairing_session_id.as_deref().is_none_or(|session| {
-                session.len() == 32 && session.bytes().all(|byte| byte.is_ascii_hexdigit())
-            });
+        let valid_pairing = if self.pairing_active {
+            self.pair_port != 0
+                && self.pairing_session_id.as_deref().is_none_or(|session| {
+                    session.len() == 32 && session.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        } else {
+            self.pairing_session_id.is_none()
+        };
         self.protocol == PROTOCOL_VERSION
             && !self.name.is_empty()
             && self.name.len() <= 128
@@ -192,11 +234,26 @@ impl InterfaceFilter {
     /// description; an alias can satisfy an include while a default-excluded
     /// name (for example `vEthernet (WSL)`) still keeps the adapter out.
     pub fn allows_any<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> bool {
-        let names: Vec<String> = names
-            .into_iter()
-            .map(|name| name.trim().to_ascii_lowercase())
-            .filter(|name| !name.is_empty())
-            .collect();
+        let names: Vec<String> = normalize_interface_names(names);
+        let loopback = names.iter().any(|name| is_loopback_interface_name(name));
+        self.allows_normalized(&names, loopback)
+    }
+
+    /// Whether discovery should use an interface with `names` and `address`.
+    /// Loopback names and loopback addresses require an explicit interface
+    /// include pattern other than a bare wildcard.
+    pub fn allows_address<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+        address: IpAddr,
+    ) -> bool {
+        let names: Vec<String> = normalize_interface_names(names);
+        let loopback =
+            address.is_loopback() || names.iter().any(|name| is_loopback_interface_name(name));
+        self.allows_normalized(&names, loopback)
+    }
+
+    fn allows_normalized(&self, names: &[String], loopback: bool) -> bool {
         if names.is_empty() {
             return false;
         }
@@ -207,7 +264,7 @@ impl InterfaceFilter {
         }) {
             return false;
         }
-        if names.iter().any(|name| name == "lo") {
+        if loopback {
             return names.iter().any(|name| {
                 self.include
                     .iter()
@@ -220,6 +277,18 @@ impl InterfaceFilter {
                 .any(|pattern| pattern_matches(pattern, name))
         }) || names.iter().all(|name| !is_default_excluded(name))
     }
+}
+
+fn normalize_interface_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    names
+        .into_iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+pub(crate) fn is_loopback_interface_name(name: &str) -> bool {
+    matches!(name.trim().to_ascii_lowercase().as_str(), "lo" | "lo0")
 }
 
 fn env_patterns(key: &str) -> Vec<String> {
@@ -300,7 +369,7 @@ pub struct InterfaceAddress {
 }
 
 impl InterfaceAddress {
-    fn names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str))
     }
 }
@@ -383,7 +452,7 @@ pub fn broadcast_targets_for(
 ) -> Vec<SocketAddr> {
     let mut targets: Vec<SocketAddr> = interfaces
         .iter()
-        .filter(|interface| filter.allows_any(interface.names()))
+        .filter(|interface| filter.allows_address(interface.names(), IpAddr::V4(interface.address)))
         .filter_map(|interface| interface.broadcast)
         .map(|broadcast| SocketAddr::from((broadcast, DISCOVERY_PORT)))
         .collect();
@@ -494,9 +563,17 @@ pub struct DiscoverOptions {
 
 /// How often a scan window repeats its discovery query.
 pub const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(750);
+/// Maximum candidates returned by one discovery scan or merge.
+pub const MAX_DISCOVERED_RESULTS: usize = 256;
+/// Maximum candidates accepted from one source IP in a scan or merge.
+pub const MAX_DISCOVERED_PER_SOURCE: usize = 32;
 /// Number of unsolicited announcement datagrams sent in a pairing pulse.
 pub const PAIRING_PULSE_COPIES: usize = 3;
 const PAIRING_PULSE_GAP: Duration = Duration::from_millis(40);
+const SCAN_RECEIVE_RATE_WINDOW: Duration = Duration::from_secs(1);
+const MAX_SCAN_RECEIVES_GLOBAL: u32 = 128;
+const MAX_SCAN_RECEIVES_PER_SOURCE: u32 = 16;
+const MAX_SCAN_RECEIVE_SOURCES: usize = 256;
 
 /// Bind the discovery responder with shared-bind semantics so multiple local
 /// clients/processes do not conflict on the fixed LAN discovery port.
@@ -525,7 +602,7 @@ async fn bind_udp(address: SocketAddr) -> std::io::Result<UdpSocket> {
 /// socket. Windows surfaces an ICMP port-unreachable for an earlier datagram
 /// as `WSAECONNRESET` (10054) on the next receive; that must never end a
 /// long-lived listener.
-fn is_transient_recv_error(error: &std::io::Error) -> bool {
+pub(crate) fn is_transient_recv_error(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted
@@ -544,6 +621,8 @@ pub async fn serve_dynamic(
     socket: UdpSocket,
     announcement: Arc<Mutex<Announcement>>,
 ) -> std::io::Result<()> {
+    let started = Instant::now();
+    let mut limiter = mdns::ResponseLimiter::new();
     let mut buffer = [0u8; 256];
     loop {
         let (len, source) = match socket.recv_from(&mut buffer).await {
@@ -552,6 +631,9 @@ pub async fn serve_dynamic(
             Err(err) => return Err(err),
         };
         if &buffer[..len] != QUERY {
+            continue;
+        }
+        if !limiter.allow(started.elapsed(), source.ip(), false) {
             continue;
         }
         let current = announcement
@@ -626,9 +708,12 @@ pub async fn discover_stream_with(
     for target in &targets {
         let _ = socket.send_to(QUERY, *target).await;
     }
-    let deadline = Instant::now() + options.timeout;
+    let started = Instant::now();
+    let deadline = started + options.timeout;
     let mut next_query = Instant::now() + DISCOVERY_RETRY_INTERVAL;
     let mut peers = Vec::new();
+    let mut index = DiscoveryIndex::default();
+    let mut receive_limiter = ScanReceiveLimiter::new();
     let mut buffer = [0u8; 1024];
     loop {
         let now = Instant::now();
@@ -644,11 +729,18 @@ pub async fn discover_stream_with(
                     Err(err) if is_transient_recv_error(&err) => continue,
                     Err(_) => break,
                 };
+                if !receive_limiter.allow(started.elapsed(), source.ip()) {
+                    continue;
+                }
                 if let Ok(announcement) = serde_json::from_slice::<Announcement>(&buffer[..len])
-                    && push_discovered(&mut peers, announcement, source)
+                    && index.push(&mut peers, announcement, source)
                 {
-                    let discovered = peers.last().expect("just pushed discovered peer");
-                    if on_peer(discovered) == DiscoveryControl::Stop {
+                    let control = peers
+                        .last()
+                        .map_or(DiscoveryControl::Continue, &mut on_peer);
+                    if control == DiscoveryControl::Stop
+                        || peers.len() >= MAX_DISCOVERED_RESULTS
+                    {
                         break;
                     }
                 }
@@ -667,27 +759,107 @@ pub async fn discover_stream_with(
     Ok(peers)
 }
 
-fn push_discovered(
-    peers: &mut Vec<Discovered>,
-    announcement: Announcement,
-    source: SocketAddr,
-) -> bool {
-    if !announcement.valid() {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DiscoveredKey {
+    peer_id: PeerId,
+    source_ip: IpAddr,
+    pair_port: u16,
+}
+
+/// Set-backed discovery result accumulator enforcing total and per-source caps.
+#[derive(Debug, Default)]
+pub(crate) struct DiscoveryIndex {
+    seen: HashSet<DiscoveredKey>,
+    per_source: HashMap<IpAddr, usize>,
+}
+
+impl DiscoveryIndex {
+    pub(crate) fn from_peers(peers: &[Discovered]) -> Self {
+        let mut index = Self::default();
+        for peer in peers {
+            index.record_existing(peer);
+        }
+        index
     }
-    let duplicate = peers.iter().any(|peer| {
-        peer.announcement.peer_id == announcement.peer_id
-            && peer.address.ip() == source.ip()
-            && peer.announcement.pair_port == announcement.pair_port
-    });
-    if duplicate {
-        return false;
+
+    fn record_existing(&mut self, peer: &Discovered) {
+        let source_ip = peer.address.ip();
+        self.seen.insert(DiscoveredKey {
+            peer_id: peer.announcement.peer_id,
+            source_ip,
+            pair_port: peer.announcement.pair_port,
+        });
+        *self.per_source.entry(source_ip).or_default() += 1;
     }
-    peers.push(Discovered {
-        announcement,
-        address: source,
-    });
-    true
+
+    pub(crate) fn push(
+        &mut self,
+        peers: &mut Vec<Discovered>,
+        announcement: Announcement,
+        source: SocketAddr,
+    ) -> bool {
+        if !announcement.valid() || peers.len() >= MAX_DISCOVERED_RESULTS {
+            return false;
+        }
+        let source_ip = source.ip();
+        let key = DiscoveredKey {
+            peer_id: announcement.peer_id,
+            source_ip,
+            pair_port: announcement.pair_port,
+        };
+        if self.seen.contains(&key) {
+            return false;
+        }
+        if self.per_source.get(&source_ip).copied().unwrap_or(0) >= MAX_DISCOVERED_PER_SOURCE {
+            return false;
+        }
+        self.seen.insert(key);
+        *self.per_source.entry(source_ip).or_default() += 1;
+        peers.push(Discovered {
+            announcement,
+            address: source,
+        });
+        true
+    }
+}
+
+/// Scan-side receive budget applied before parsing untrusted datagrams.
+#[derive(Debug)]
+pub(crate) struct ScanReceiveLimiter {
+    window_start: Duration,
+    global: u32,
+    sources: HashMap<IpAddr, u32>,
+}
+
+impl ScanReceiveLimiter {
+    pub(crate) fn new() -> Self {
+        Self {
+            window_start: Duration::ZERO,
+            global: 0,
+            sources: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn allow(&mut self, now: Duration, source: IpAddr) -> bool {
+        if now.saturating_sub(self.window_start) >= SCAN_RECEIVE_RATE_WINDOW {
+            self.window_start = now;
+            self.global = 0;
+            self.sources.clear();
+        }
+        if self.global >= MAX_SCAN_RECEIVES_GLOBAL {
+            return false;
+        }
+        if !self.sources.contains_key(&source) && self.sources.len() >= MAX_SCAN_RECEIVE_SOURCES {
+            return false;
+        }
+        let count = self.sources.entry(source).or_default();
+        if *count >= MAX_SCAN_RECEIVES_PER_SOURCE {
+            return false;
+        }
+        self.global = self.global.saturating_add(1);
+        *count = count.saturating_add(1);
+        true
+    }
 }
 
 /// Broadcast a short pulse of the current announcement when the local
@@ -1017,6 +1189,21 @@ mod tests {
         assert!(!filter(&["*"], &[]).allows("lo"));
         assert!(filter(&["lo"], &[]).allows("lo"));
         assert!(filter(&["LO*"], &[]).allows("lo"));
+        assert!(!InterfaceFilter::default().allows("lo0"));
+        assert!(!filter(&["*"], &[]).allows("lo0"));
+        assert!(filter(&["lo0"], &[]).allows("lo0"));
+        assert!(filter(&["lo*"], &[]).allows("lo0"));
+        assert!(
+            !InterfaceFilter::default().allows_address(["lo0"], IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert!(
+            !InterfaceFilter::default().allows_address(["eth0"], IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert!(
+            !InterfaceFilter::default()
+                .allows_address(["eth0"], "::1".parse().expect("v6 loopback"))
+        );
+        assert!(filter(&["eth0"], &[]).allows_address(["eth0"], IpAddr::V4(Ipv4Addr::LOCALHOST)));
         let loopback = InterfaceAddress {
             name: "lo".to_owned(),
             aliases: Vec::new(),
@@ -1029,6 +1216,28 @@ mod tests {
         assert!(broadcast_targets_for(std::slice::from_ref(&loopback), &explicit_other).is_empty());
         assert_eq!(
             broadcast_targets_for(&[loopback], &filter(&["lo"], &[])),
+            vec![SocketAddr::from(([127, 255, 255, 255], DISCOVERY_PORT))]
+        );
+        let bsd_loopback = InterfaceAddress {
+            name: "lo0".to_owned(),
+            aliases: Vec::new(),
+            address: Ipv4Addr::LOCALHOST,
+            prefix_len: 8,
+            broadcast: Some(Ipv4Addr::new(127, 255, 255, 255)),
+        };
+        assert_eq!(
+            broadcast_targets_for(
+                std::slice::from_ref(&bsd_loopback),
+                &InterfaceFilter::default()
+            ),
+            vec![SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT))]
+        );
+        assert!(
+            broadcast_targets_for(std::slice::from_ref(&bsd_loopback), &filter(&[], &["eth*"]))
+                .is_empty()
+        );
+        assert_eq!(
+            broadcast_targets_for(&[bsd_loopback], &filter(&["lo0"], &[])),
             vec![SocketAddr::from(([127, 255, 255, 255], DISCOVERY_PORT))]
         );
     }
@@ -1368,8 +1577,9 @@ mod tests {
         let malicious: SocketAddr = "192.0.2.99:29381".parse().expect("malicious source");
         let real: SocketAddr = "192.0.2.10:29381".parse().expect("real source");
         let mut peers = Vec::new();
-        push_discovered(&mut peers, announcement.clone(), malicious);
-        push_discovered(&mut peers, announcement.clone(), real);
+        let mut index = DiscoveryIndex::default();
+        assert!(index.push(&mut peers, announcement.clone(), malicious));
+        assert!(index.push(&mut peers, announcement.clone(), real));
         assert_eq!(
             peers.len(),
             2,
@@ -1378,7 +1588,7 @@ mod tests {
         assert!(peers.iter().any(|peer| peer.address == real));
 
         let duplicate: SocketAddr = "192.0.2.10:9000".parse().expect("duplicate source");
-        push_discovered(&mut peers, announcement.clone(), duplicate);
+        assert!(!index.push(&mut peers, announcement.clone(), duplicate));
         assert_eq!(
             peers.len(),
             2,
@@ -1387,8 +1597,58 @@ mod tests {
 
         let mut other_port = announcement;
         other_port.pair_port = 29384;
-        push_discovered(&mut peers, other_port, real);
+        assert!(index.push(&mut peers, other_port, real));
         assert_eq!(peers.len(), 3, "pair_port is part of the dedupe key");
+    }
+
+    #[test]
+    fn discovery_index_enforces_global_per_source_and_source_budget_caps() {
+        let mut peers = Vec::new();
+        let mut index = DiscoveryIndex::default();
+        for number in 0..(MAX_DISCOVERED_RESULTS + 16) {
+            let peer_byte = u8::try_from(number % 254).expect("peer byte");
+            let announcement = Announcement::node(
+                PeerId([
+                    peer_byte, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 1, 2, 3, 4, 5, 6, 7, 8,
+                ]),
+                "peer",
+                29381,
+            );
+            let ip = Ipv4Addr::from(
+                0x0a00_0000u32.saturating_add(u32::try_from(number).expect("number")),
+            );
+            let source = SocketAddr::from((ip, DISCOVERY_PORT));
+            let _ = index.push(&mut peers, announcement, source);
+        }
+        assert_eq!(peers.len(), MAX_DISCOVERED_RESULTS);
+        assert!(!index.push(
+            &mut peers,
+            Announcement::node(PeerId([0xaa; 16]), "extra", 29381),
+            "192.0.2.254:29383".parse().expect("source")
+        ));
+
+        let mut peers = Vec::new();
+        let mut index = DiscoveryIndex::default();
+        let source = "192.0.2.10:29383".parse().expect("source");
+        for number in 0..(MAX_DISCOVERED_PER_SOURCE + 8) {
+            let announcement = Announcement::node(PeerId([0x55; 16]), "node", 29381)
+                .with_pair_port(29382 + u16::try_from(number).expect("offset"));
+            let _ = index.push(&mut peers, announcement, source);
+        }
+        assert_eq!(peers.len(), MAX_DISCOVERED_PER_SOURCE);
+
+        let mut limiter = ScanReceiveLimiter::new();
+        let source = "192.0.2.10".parse().expect("source");
+        for _ in 0..MAX_SCAN_RECEIVES_PER_SOURCE {
+            assert!(limiter.allow(Duration::ZERO, source));
+        }
+        assert!(!limiter.allow(Duration::ZERO, source));
+        assert!(limiter.allow(Duration::from_secs(1), source));
+        for index in 0..(MAX_SCAN_RECEIVES_GLOBAL - 1) {
+            let peer = IpAddr::V4(Ipv4Addr::from(0x0a01_0000u32.saturating_add(index)));
+            assert!(limiter.allow(Duration::from_secs(1), peer));
+        }
+        assert!(!limiter.allow(Duration::from_secs(1), source));
     }
 
     #[test]
@@ -1429,11 +1689,70 @@ mod tests {
         assert!(!bad.valid());
         let mut inactive_ephemeral = announcement.clone();
         inactive_ephemeral.pairing_active = false;
+        inactive_ephemeral.pairing_session_id = None;
         inactive_ephemeral.pair_port = 0;
         assert!(inactive_ephemeral.valid());
+        let mut inactive_with_stale_token = announcement.clone();
+        inactive_with_stale_token.pairing_active = false;
+        assert!(!inactive_with_stale_token.valid());
+        let stale_value = serde_json::to_value(&inactive_with_stale_token)
+            .expect("serialize inactive stale announcement");
+        assert!(stale_value.get("pairing_session_id").is_none());
+        assert_eq!(stale_value["pairing_active"], false);
         let mut active_without_token = announcement;
         active_without_token.pairing_session_id = None;
         assert!(active_without_token.valid());
+    }
+
+    #[tokio::test]
+    async fn discovery_ignores_malformed_oversized_and_flooded_replies() {
+        let responder = UdpSocket::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind responder");
+        let address = responder.local_addr().expect("responder address");
+        let valid = Announcement::node(PeerId([0x61; 16]), "valid-peer", 29381);
+        let server = tokio::spawn(async move {
+            let mut buffer = [0u8; 64];
+            let (_, sender) = responder.recv_from(&mut buffer).await.expect("query");
+            let payload = serde_json::to_vec(&valid).expect("valid payload");
+            responder.send_to(&payload, sender).await.expect("valid");
+            responder
+                .send_to(b"not-json", sender)
+                .await
+                .expect("malformed");
+            let oversized = vec![b'{'; 2048];
+            responder
+                .send_to(&oversized, sender)
+                .await
+                .expect("oversized");
+            for number in 0..40u8 {
+                let announcement = Announcement::node(PeerId([number; 16]), "flood-peer", 29381);
+                let payload = serde_json::to_vec(&announcement).expect("flood payload");
+                let _ = responder.send_to(&payload, sender).await;
+            }
+        });
+        let peers = discover_stream_with(
+            DiscoverOptions {
+                timeout: Duration::from_millis(500),
+                target: Some(address),
+                filter: InterfaceFilter::default(),
+            },
+            |_| DiscoveryControl::Continue,
+        )
+        .await
+        .expect("flood discovery");
+        server.await.expect("server task");
+        assert!(
+            peers.len() <= usize::try_from(MAX_SCAN_RECEIVES_PER_SOURCE).expect("source cap"),
+            "scan accepted too many datagrams from one source: {}",
+            peers.len()
+        );
+        assert!(
+            peers
+                .iter()
+                .any(|peer| peer.announcement.name == "valid-peer"),
+            "valid reply after malformed traffic was dropped"
+        );
     }
 
     #[tokio::test]

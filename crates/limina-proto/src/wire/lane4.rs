@@ -161,9 +161,9 @@ fn valid_relative_path(path: &str) -> bool {
         return false;
     }
     if path.contains(':')
-        || path
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
+        || path.chars().any(|ch| {
+            crate::is_control_or_bidi(ch) || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')
+        })
     {
         return false;
     }
@@ -177,10 +177,13 @@ fn valid_relative_path(path: &str) -> bool {
 }
 
 pub fn validate_bulk_manifest(manifest: &BulkManifest) -> WireResult<()> {
+    if manifest.offer_id == [0u8; 16] {
+        return Err(WireReject::InvalidManifest("zero offer id"));
+    }
     if manifest.entries.len() > MAX_MANIFEST_ENTRIES {
         return Err(WireReject::InvalidManifest("too many entries"));
     }
-    let mut paths: BTreeMap<String, (usize, BulkEntryKind)> = BTreeMap::new();
+    let mut paths: BTreeMap<String, (usize, BulkEntryKind, String)> = BTreeMap::new();
     for (index, entry) in manifest.entries.iter().enumerate() {
         if !valid_relative_path(&entry.rel_path) {
             return Err(WireReject::InvalidManifest("invalid relative path"));
@@ -191,7 +194,10 @@ pub fn validate_bulk_manifest(manifest: &BulkManifest) -> WireResult<()> {
             ));
         }
         if paths
-            .insert(entry.rel_path.to_lowercase(), (index, entry.entry_kind))
+            .insert(
+                entry.rel_path.to_lowercase(),
+                (index, entry.entry_kind, entry.rel_path.clone()),
+            )
             .is_some()
         {
             return Err(WireReject::InvalidManifest("duplicate relative path"));
@@ -200,14 +206,21 @@ pub fn validate_bulk_manifest(manifest: &BulkManifest) -> WireResult<()> {
     for (index, entry) in manifest.entries.iter().enumerate() {
         let mut prefix = entry.rel_path.as_str();
         while let Some((parent, _)) = prefix.rsplit_once('/') {
-            let Some(&(parent_index, parent_kind)) = paths.get(&parent.to_lowercase()) else {
+            let Some((parent_index, parent_kind, canonical_parent)) =
+                paths.get(&parent.to_lowercase())
+            else {
                 return Err(WireReject::InvalidManifest(
                     "missing ancestor directory entry",
                 ));
             };
-            if parent_kind != BulkEntryKind::Dir || parent_index >= index {
+            if *parent_kind != BulkEntryKind::Dir || *parent_index >= index {
                 return Err(WireReject::InvalidManifest(
                     "ancestor directory must precede its child",
+                ));
+            }
+            if canonical_parent.as_str() != parent {
+                return Err(WireReject::InvalidManifest(
+                    "case-folded ancestor collision",
                 ));
             }
             prefix = parent;
@@ -575,4 +588,43 @@ pub fn verify_resumed_file(
     hasher.update(prefix)?;
     hasher.update(suffix)?;
     hasher.verify(expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_manifest(rel_path: &str) -> BulkManifest {
+        BulkManifest {
+            offer_id: [0x11; 16],
+            entries: vec![BulkEntry {
+                rel_path: rel_path.to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 1,
+                mtime_unix: 0,
+                executable: false,
+            }],
+            skipped_symlinks: 0,
+        }
+    }
+
+    #[test]
+    fn manifest_paths_reject_bidi_control_characters() {
+        const BIDI: [char; 12] = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        for character in BIDI {
+            let manifest = file_manifest(&format!("dir/invoice{character}txt.exe"));
+            assert!(
+                matches!(
+                    validate_bulk_manifest(&manifest),
+                    Err(WireReject::InvalidManifest("invalid relative path"))
+                ),
+                "U+{:04X} must be rejected",
+                u32::from(character)
+            );
+        }
+        assert!(validate_bulk_manifest(&file_manifest("图像 1.png")).is_ok());
+    }
 }

@@ -23,6 +23,10 @@ pub(crate) enum Command {
         meta: Vec<u8>,
         reply: oneshot::Sender<Result<BulkStream, MeshError>>,
     },
+    Capabilities {
+        peer: PeerId,
+        reply: oneshot::Sender<Option<u64>>,
+    },
 }
 
 impl Command {
@@ -35,6 +39,7 @@ impl Command {
             Self::SetNetwork(..) => "set-network",
             Self::Disconnect(..) => "disconnect",
             Self::OpenBulk { .. } => "open-bulk",
+            Self::Capabilities { .. } => "capabilities",
         }
     }
 }
@@ -69,6 +74,12 @@ impl MeshHandle {
     }
 
     pub async fn send(&self, target: PeerId, message: MeshMessage) {
+        if let MeshMessage::DirectFileOffer { offer } = &message
+            && offer.origin != self.local
+        {
+            tracing::debug!("dropping direct file offer with non-local origin");
+            return;
+        }
         let command = Command::Send(target, message);
         if self.deferred.running.load(Ordering::SeqCst) {
             let _ = self.defer_control(command);
@@ -86,6 +97,10 @@ impl MeshHandle {
     }
 
     pub async fn broadcast(&self, message: MeshMessage) {
+        if !Self::broadcast_allowed(&message) {
+            tracing::debug!("dropping unicast-only message from broadcast");
+            return;
+        }
         let command = Command::Broadcast(message);
         if self.deferred.running.load(Ordering::SeqCst) {
             let _ = self.defer_control(command);
@@ -122,6 +137,46 @@ impl MeshHandle {
 
     pub fn port_fallback_from(&self) -> Option<u16> {
         self.port_fallback_from
+    }
+
+    /// Return the negotiated capability bits for one connected peer, or `None`
+    /// when the peer is not connected.
+    pub async fn peer_capabilities(&self, peer: PeerId) -> Option<u64> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(Command::Capabilities { peer, reply })
+            .await
+            .ok()?;
+        response.await.ok().flatten()
+    }
+
+    /// Whether one connected peer negotiated all bits in `capability`.
+    pub async fn peer_supports_capability(&self, peer: PeerId, capability: u64) -> bool {
+        self.peer_capabilities(peer)
+            .await
+            .is_some_and(|bits| bits & capability == capability)
+    }
+
+    /// Whether `message` is safe to fan out to every connected peer. Direct
+    /// file offers/decisions and cursor-locate requests target one peer only.
+    pub(crate) fn broadcast_allowed(message: &MeshMessage) -> bool {
+        !matches!(
+            message,
+            MeshMessage::DirectFileOffer { .. }
+                | MeshMessage::DirectFileDecision { .. }
+                | MeshMessage::LocateCursor
+        )
+    }
+
+    /// Ask one connected peer to visually locate its cursor when it negotiated
+    /// cursor-locate support. Unsupported or disconnected peers are skipped.
+    pub async fn send_locate_cursor(&self, target: PeerId) {
+        if self
+            .peer_supports_capability(target, limina_proto::wire::CAP_LOCATE_CURSOR_V1)
+            .await
+        {
+            self.send(target, MeshMessage::LocateCursor).await;
+        }
     }
 
     pub fn reload(&self) {
@@ -348,6 +403,144 @@ mod tests {
             port_fallback_from: None,
             deferred: Arc::new(DeferredCommands::default()),
         }
+    }
+
+    #[tokio::test]
+    async fn peer_capability_query_round_trips_through_command_channel() {
+        let (commands, mut rx) = mpsc::channel(1);
+        let handle = handle_with(commands);
+        let target = PeerId([0x33; 16]);
+        let query = tokio::spawn(async move {
+            (
+                handle.peer_capabilities(target).await,
+                handle
+                    .peer_supports_capability(target, limina_proto::wire::CAP_DIRECT_SEND_V1)
+                    .await,
+            )
+        });
+        let command = rx.recv().await.expect("capability command");
+        match command {
+            Command::Capabilities { peer, reply } => {
+                assert_eq!(peer, target);
+                let _ = reply.send(Some(limina_proto::wire::CAP_DIRECT_SEND_V1));
+            }
+            _ => panic!("expected capability query"),
+        }
+        let command = rx.recv().await.expect("capability command");
+        match command {
+            Command::Capabilities { peer, reply } => {
+                assert_eq!(peer, target);
+                let _ = reply.send(Some(limina_proto::wire::CAP_DIRECT_SEND_V1));
+            }
+            _ => panic!("expected capability query"),
+        }
+        let (capabilities, supports) = query.await.expect("query task");
+        assert_eq!(capabilities, Some(limina_proto::wire::CAP_DIRECT_SEND_V1));
+        assert!(supports);
+    }
+
+    #[tokio::test]
+    async fn broadcast_rejects_unicast_only_messages() {
+        let (commands, mut rx) = mpsc::channel(4);
+        let handle = handle_with(commands);
+        let offer = MeshMessage::DirectFileOffer {
+            offer: limina_proto::DirectFileOffer {
+                offer_id: [0x61; 16],
+                origin: handle.local,
+                file_summary: limina_proto::FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 1,
+                    skipped_symlinks: 0,
+                    preview_names: Vec::new(),
+                },
+            },
+        };
+        handle.broadcast(offer).await;
+        handle
+            .broadcast(MeshMessage::DirectFileDecision {
+                decision: limina_proto::DirectFileDecision {
+                    offer_id: [0x61; 16],
+                    accepted: false,
+                    reason: Some("declined".to_owned()),
+                },
+            })
+            .await;
+        handle.broadcast(MeshMessage::LocateCursor).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "unicast-only messages must not queue"
+        );
+
+        handle.broadcast(MeshMessage::Ping { seq: 1 }).await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(Command::Broadcast(MeshMessage::Ping { seq: 1 }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_rejects_direct_offer_with_non_local_origin() {
+        let (commands, mut rx) = mpsc::channel(4);
+        let handle = handle_with(commands);
+        let target = PeerId([0x33; 16]);
+        handle
+            .send(
+                target,
+                MeshMessage::DirectFileOffer {
+                    offer: limina_proto::DirectFileOffer {
+                        offer_id: [0x62; 16],
+                        origin: target,
+                        file_summary: limina_proto::FileOfferSummary {
+                            entries: 1,
+                            total_bytes: 1,
+                            skipped_symlinks: 0,
+                            preview_names: Vec::new(),
+                        },
+                    },
+                },
+            )
+            .await;
+        assert!(rx.try_recv().is_err(), "non-local offer must not queue");
+    }
+
+    #[tokio::test]
+    async fn send_locate_cursor_gates_on_peer_capability() {
+        let target = PeerId([0x33; 16]);
+        let (commands, mut rx) = mpsc::channel(4);
+        let handle = handle_with(commands);
+        let unsupported = tokio::spawn(async move {
+            handle.send_locate_cursor(target).await;
+        });
+        match rx.recv().await.expect("capability query") {
+            Command::Capabilities { peer, reply } => {
+                assert_eq!(peer, target);
+                let _ = reply.send(Some(limina_proto::wire::CAP_INPUT_V1));
+            }
+            _ => panic!("expected capability query"),
+        }
+        unsupported.await.expect("unsupported task");
+        assert!(
+            rx.try_recv().is_err(),
+            "unsupported peer must not queue a locate cursor send"
+        );
+
+        let (commands, mut rx) = mpsc::channel(4);
+        let handle = handle_with(commands);
+        let supported = tokio::spawn(async move {
+            handle.send_locate_cursor(target).await;
+        });
+        match rx.recv().await.expect("capability query") {
+            Command::Capabilities { peer, reply } => {
+                assert_eq!(peer, target);
+                let _ = reply.send(Some(limina_proto::wire::CAP_LOCATE_CURSOR_V1));
+            }
+            _ => panic!("expected capability query"),
+        }
+        match rx.recv().await.expect("send command") {
+            Command::Send(peer, MeshMessage::LocateCursor) => assert_eq!(peer, target),
+            _ => panic!("expected locate cursor send"),
+        }
+        supported.await.expect("supported task");
     }
 
     #[tokio::test]

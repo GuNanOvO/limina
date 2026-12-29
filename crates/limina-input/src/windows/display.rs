@@ -4,7 +4,8 @@
 //! conversion, and absolute coordinate normalization without a Windows host.
 
 use crate::windows_convert::{VirtualDesktop, absolute_normalized as normalize_absolute};
-use limina_proto::OutputAnnounce;
+use limina_proto::monitor::PhysicalMonitor;
+use limina_proto::{OutputAnnounce, physical_to_logical};
 use std::path::{Path, PathBuf};
 
 /// Recovery sentinel prefixes for session-scoped temporary Windows state.
@@ -235,6 +236,19 @@ pub fn sort_monitors(monitors: &mut [DisplayMonitor]) {
     monitors.sort_by(|a, b| (a.x, a.y, &a.name).cmp(&(b.x, b.y, &b.name)));
 }
 
+fn physical_monitors(monitors: &[DisplayMonitor]) -> Vec<PhysicalMonitor> {
+    monitors
+        .iter()
+        .map(|monitor| PhysicalMonitor {
+            x: monitor.x,
+            y: monitor.y,
+            width: monitor.width,
+            height: monitor.height,
+            scale_milli: monitor.scale_milli,
+        })
+        .collect()
+}
+
 /// Convert sorted monitors to the wire output list. Win32 reports physical
 /// pixels while the mesh carries logical pixels, so each monitor's extent is
 /// scaled by its effective DPI. Logical origins are propagated across
@@ -244,16 +258,7 @@ pub fn sort_monitors(monitors: &mut [DisplayMonitor]) {
 /// keep the exact absolute physical-to-logical mapping. The index is the
 /// stable output id; invalid or oversized rectangles are skipped.
 pub fn output_announces(monitors: &[DisplayMonitor]) -> Vec<OutputAnnounce> {
-    let physical: Vec<limina_proto::monitor::PhysicalMonitor> = monitors
-        .iter()
-        .map(|monitor| limina_proto::monitor::PhysicalMonitor {
-            x: monitor.x,
-            y: monitor.y,
-            width: monitor.width,
-            height: monitor.height,
-            scale_milli: monitor.scale_milli,
-        })
-        .collect();
+    let physical = physical_monitors(monitors);
     limina_proto::monitor::logical_monitors(&physical)
         .into_iter()
         .zip(monitors)
@@ -276,6 +281,24 @@ pub fn output_announces(monitors: &[DisplayMonitor]) -> Vec<OutputAnnounce> {
             })
         })
         .collect()
+}
+
+/// Convert a physical-pixel pointer position to logical workspace coordinates
+/// matching [`output_announces`]. Returns `None` outside every reported monitor.
+pub fn logical_cursor_position(monitors: &[DisplayMonitor], x: i32, y: i32) -> Option<(i32, i32)> {
+    let index = monitor_at(monitors, x, y)?;
+    let monitor = monitors.get(index)?;
+    let logical = limina_proto::monitor::logical_monitors(&physical_monitors(monitors));
+    let origin = logical.get(index)?;
+    let logical_x = origin.x.checked_add(physical_to_logical(
+        x.checked_sub(monitor.x)?,
+        monitor.scale_milli,
+    ))?;
+    let logical_y = origin.y.checked_add(physical_to_logical(
+        y.checked_sub(monitor.y)?,
+        monitor.scale_milli,
+    ))?;
+    Some((logical_x, logical_y))
 }
 
 impl DisplayMonitor {
@@ -1255,6 +1278,25 @@ mod tests {
         assert_eq!(outputs[1].id, 1);
         assert_eq!(outputs[1].x, 1920);
         assert!(outputs.iter().all(|output| output.width == 1920));
+    }
+
+    #[test]
+    fn physical_cursor_position_maps_to_logical_workspace() {
+        let mut monitors = vec![
+            scaled_monitor("primary", 0, 0, 1920, 1080, 1000),
+            scaled_monitor("secondary", 1920, 0, 3840, 2160, 2000),
+        ];
+        sort_monitors(&mut monitors);
+        assert_eq!(
+            logical_cursor_position(&monitors, 960, 540),
+            Some((960, 540))
+        );
+        assert_eq!(
+            logical_cursor_position(&monitors, 3840, 1080),
+            Some((2880, 540))
+        );
+        assert_eq!(logical_cursor_position(&monitors, 2000, 0), Some((1960, 0)));
+        assert_eq!(logical_cursor_position(&monitors, 10_000, 500), None);
     }
 
     #[test]

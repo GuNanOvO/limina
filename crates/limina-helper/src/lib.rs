@@ -42,13 +42,15 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 }
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
-/// value rather than interpreting an incompatible request stream. Version 15
-/// adds display-sleep inhibition, session-info reporting, injection-conflict
+/// value rather than interpreting an incompatible request stream. Version 16
+/// adds Linux touchpad translation configuration, cursor position queries,
+/// shake tracking, and action side-button swallowing. Version 15 adds
+/// display-sleep inhibition, session-info reporting, injection-conflict
 /// reporting, and the third-party injection policy. Version 14 widened
 /// `InputBatch.epoch` to `u64`; version 13 added `PushTrack`, batched helper
 /// event frames, and local pointer samples; older builds fail exact version
 /// negotiation and must be upgraded with the daemon.
-pub const PROTOCOL_VERSION: &str = "15";
+pub const PROTOCOL_VERSION: &str = "16";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum JSON line accepted from either side of the helper protocol.
 pub const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
@@ -100,6 +102,18 @@ pub enum Request {
     PushTrack {
         enabled: bool,
     },
+    /// Query the global pointer position in logical desktop coordinates.
+    QueryCursorPosition,
+    /// Arm or disarm relative pointer displacement reporting for shake
+    /// detection.
+    SetShakeTracking {
+        enabled: bool,
+    },
+    /// Swallow configured mouse side buttons while input stays local.
+    SetActionSideButtons {
+        mouse_back: bool,
+        mouse_forward: bool,
+    },
     Release,
     ReleaseKeepKeys,
     Apply {
@@ -122,6 +136,12 @@ pub enum Request {
     /// Explicitly ignore third-party injected input while captured.
     SetInjectionPolicy {
         ignore_third_party_injected: bool,
+    },
+    /// Configure Linux touchpad translation and tap/scroll preferences.
+    ConfigureTouchpad {
+        enabled: bool,
+        tap_to_click: bool,
+        natural_scroll: bool,
     },
 }
 
@@ -179,8 +199,8 @@ pub enum WireMessage {
     LocalPointerButtons {
         buttons: u8,
     },
-    /// One unthrottled relative pointer displacement sample while push
-    /// tracking is armed.
+    /// One unthrottled relative pointer displacement sample while push or
+    /// shake tracking is armed.
     LocalPointerDelta {
         dx: i32,
         dy: i32,
@@ -936,6 +956,30 @@ impl HelperClient {
             .map(|_| ())
     }
 
+    pub async fn query_cursor_position(&mut self) -> io::Result<(i32, i32)> {
+        let message = self.request(Request::QueryCursorPosition).await?;
+        parse_cursor_position(&message)
+    }
+
+    pub async fn set_shake_tracking(&mut self, enabled: bool) -> io::Result<()> {
+        self.request(Request::SetShakeTracking { enabled })
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn set_action_side_buttons(
+        &mut self,
+        mouse_back: bool,
+        mouse_forward: bool,
+    ) -> io::Result<()> {
+        self.request(Request::SetActionSideButtons {
+            mouse_back,
+            mouse_forward,
+        })
+        .await
+        .map(|_| ())
+    }
+
     pub async fn stop_local_monitor(&mut self) -> io::Result<()> {
         self.request(Request::MonitorStop).await.map(|_| ())
     }
@@ -1037,6 +1081,21 @@ impl HelperClient {
         .map(|_| ())
     }
 
+    pub async fn configure_touchpad(
+        &mut self,
+        enabled: bool,
+        tap_to_click: bool,
+        natural_scroll: bool,
+    ) -> io::Result<()> {
+        self.request(Request::ConfigureTouchpad {
+            enabled,
+            tap_to_click,
+            natural_scroll,
+        })
+        .await
+        .map(|_| ())
+    }
+
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -1104,11 +1163,22 @@ impl Drop for HelperClient {
     }
 }
 
+fn parse_cursor_position(message: &str) -> io::Result<(i32, i32)> {
+    #[derive(Deserialize)]
+    struct CursorPosition {
+        x: i32,
+        y: i32,
+    }
+    let position: CursorPosition = serde_json::from_str(message)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok((position.x, position.y))
+}
+
 #[cfg(test)]
 mod protocol_version_tests {
     use super::{
         EdgeCandidate, MAX_EVENTS_PER_APPLY_LINE, MAX_HELPER_LINE_BYTES, PACKAGE_VERSION,
-        PROTOCOL_VERSION, Request, WireMessage, wire_version,
+        PROTOCOL_VERSION, Request, WireMessage, parse_cursor_position, wire_version,
     };
     use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
 
@@ -1141,15 +1211,105 @@ mod protocol_version_tests {
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=15;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=16;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_is_rejected_by_exact_comparison() {
-        let old = format!("protocol=14;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "15");
-        assert_ne!(wire_version(), old);
+        let old_14 = format!("protocol=14;package={PACKAGE_VERSION}");
+        let old_15 = format!("protocol=15;package={PACKAGE_VERSION}");
+        assert_eq!(PROTOCOL_VERSION, "16");
+        assert_ne!(wire_version(), old_14);
+        assert_ne!(wire_version(), old_15);
+    }
+
+    #[test]
+    fn configure_touchpad_request_round_trips() {
+        let line = serde_json::to_string(&Request::ConfigureTouchpad {
+            enabled: true,
+            tap_to_click: false,
+            natural_scroll: true,
+        })
+        .expect("encode configure touchpad");
+        assert_eq!(
+            line,
+            r#"{"cmd":"configure_touchpad","enabled":true,"tap_to_click":false,"natural_scroll":true}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<Request>(&line).expect("decode configure touchpad"),
+            Request::ConfigureTouchpad {
+                enabled: true,
+                tap_to_click: false,
+                natural_scroll: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn cursor_and_shake_requests_round_trip() {
+        let query = serde_json::to_string(&Request::QueryCursorPosition).unwrap();
+        assert_eq!(query, r#"{"cmd":"query_cursor_position"}"#);
+        assert!(matches!(
+            serde_json::from_str::<Request>(&query).unwrap(),
+            Request::QueryCursorPosition
+        ));
+        for enabled in [true, false] {
+            let line = serde_json::to_string(&Request::SetShakeTracking { enabled }).unwrap();
+            assert_eq!(
+                line,
+                format!(r#"{{"cmd":"set_shake_tracking","enabled":{enabled}}}"#)
+            );
+            assert!(matches!(
+                serde_json::from_str::<Request>(&line).unwrap(),
+                Request::SetShakeTracking { enabled: decoded } if decoded == enabled
+            ));
+        }
+    }
+
+    #[test]
+    fn action_side_button_request_round_trips() {
+        let line = serde_json::to_string(&Request::SetActionSideButtons {
+            mouse_back: true,
+            mouse_forward: false,
+        })
+        .expect("encode action side buttons");
+        assert_eq!(
+            line,
+            r#"{"cmd":"set_action_side_buttons","mouse_back":true,"mouse_forward":false}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<Request>(&line).expect("decode action side buttons"),
+            Request::SetActionSideButtons {
+                mouse_back: true,
+                mouse_forward: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn cursor_position_reply_parsing_is_bounded() {
+        assert_eq!(
+            parse_cursor_position(r#"{"x":12,"y":-34}"#).unwrap(),
+            (12, -34)
+        );
+        assert_eq!(
+            parse_cursor_position(r#"{"x":-2147483648,"y":2147483647}"#).unwrap(),
+            (i32::MIN, i32::MAX)
+        );
+        for invalid in [
+            "",
+            "{}",
+            r#"{"x":1}"#,
+            r#"{"x":2147483648,"y":0}"#,
+            r#"{"x":0,"y":-2147483649}"#,
+            r#"{"x":"1","y":2}"#,
+            r#"{"x":1.5,"y":2}"#,
+            "not json",
+        ] {
+            let err = parse_cursor_position(invalid).expect_err(invalid);
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]

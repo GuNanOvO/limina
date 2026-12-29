@@ -101,10 +101,23 @@ pub trait HelperBackend {
         let _ = ignore_third_party_injected;
         Reply::ok("injection policy unchanged")
     }
+
+    async fn configure_touchpad(
+        &mut self,
+        enabled: bool,
+        tap_to_click: bool,
+        natural_scroll: bool,
+    ) -> Reply;
     async fn monitor_local(&mut self) -> Reply;
     async fn monitor_stop(&mut self) -> Reply;
     /// Arm or disarm post-edge relative displacement reporting.
     async fn push_track(&mut self, enabled: bool) -> Reply;
+    /// Query the current global pointer position in logical coordinates.
+    async fn query_cursor_position(&mut self) -> Reply;
+    /// Arm or disarm relative displacement reporting for shake detection.
+    async fn set_shake_tracking(&mut self, enabled: bool) -> Reply;
+    /// Swallow configured mouse side buttons while input stays local.
+    async fn set_action_side_buttons(&mut self, mouse_back: bool, mouse_forward: bool) -> Reply;
     async fn apply(&mut self, batch: &InputBatch) -> Reply;
     async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply>;
 
@@ -140,12 +153,31 @@ pub async fn handle<B: HelperBackend>(request: Request, backend: &mut B) -> Opti
                 .set_injection_policy(ignore_third_party_injected)
                 .await,
         ),
+        Request::ConfigureTouchpad {
+            enabled,
+            tap_to_click,
+            natural_scroll,
+        } => Some(
+            backend
+                .configure_touchpad(enabled, tap_to_click, natural_scroll)
+                .await,
+        ),
         Request::Metrics => Some(Reply::ok(
             serde_json::to_string(&crate::process_metrics()).unwrap_or_default(),
         )),
         Request::MonitorLocal => Some(backend.monitor_local().await),
         Request::MonitorStop => Some(backend.monitor_stop().await),
         Request::PushTrack { enabled } => Some(backend.push_track(enabled).await),
+        Request::QueryCursorPosition => Some(backend.query_cursor_position().await),
+        Request::SetShakeTracking { enabled } => Some(backend.set_shake_tracking(enabled).await),
+        Request::SetActionSideButtons {
+            mouse_back,
+            mouse_forward,
+        } => Some(
+            backend
+                .set_action_side_buttons(mouse_back, mouse_forward)
+                .await,
+        ),
         Request::Apply { batch } => Some(backend.apply(&batch).await),
         Request::ApplyFast { batch } => {
             drop(backend.apply_fast(&batch).await);
@@ -187,6 +219,10 @@ mod tests {
         applied: Vec<InputEvent>,
         fast_applied: Vec<InputEvent>,
         lock_supported: bool,
+        touchpad: Option<(bool, bool, bool)>,
+        cursor_position: Option<(i32, i32)>,
+        shake_tracking: Option<bool>,
+        action_side_buttons: Option<(bool, bool)>,
     }
 
     impl HelperBackend for FakeBackend {
@@ -246,6 +282,30 @@ mod tests {
             Reply::ok("push tracking")
         }
 
+        async fn query_cursor_position(&mut self) -> Reply {
+            self.calls.push("query_cursor_position");
+            match self.cursor_position {
+                Some((x, y)) => Reply::ok(format!(r#"{{"x":{x},"y":{y}}}"#)),
+                None => Reply::error("cursor position unavailable"),
+            }
+        }
+
+        async fn set_shake_tracking(&mut self, enabled: bool) -> Reply {
+            self.calls.push("set_shake_tracking");
+            self.shake_tracking = Some(enabled);
+            Reply::ok("shake tracking updated")
+        }
+
+        async fn set_action_side_buttons(
+            &mut self,
+            mouse_back: bool,
+            mouse_forward: bool,
+        ) -> Reply {
+            self.calls.push("set_action_side_buttons");
+            self.action_side_buttons = Some((mouse_back, mouse_forward));
+            Reply::ok("action side buttons updated")
+        }
+
         async fn apply(&mut self, batch: &InputBatch) -> Reply {
             self.calls.push("apply");
             self.applied.extend_from_slice(&batch.events);
@@ -256,6 +316,17 @@ mod tests {
             self.calls.push("apply_fast");
             self.fast_applied.extend_from_slice(&batch.events);
             Some(Reply::ok("must not be sent"))
+        }
+
+        async fn configure_touchpad(
+            &mut self,
+            enabled: bool,
+            tap_to_click: bool,
+            natural_scroll: bool,
+        ) -> Reply {
+            self.calls.push("configure_touchpad");
+            self.touchpad = Some((enabled, tap_to_click, natural_scroll));
+            Reply::ok("touchpad configured")
         }
 
         async fn shutdown(&mut self) -> Reply {
@@ -376,6 +447,71 @@ mod tests {
             Some(Reply::ok("locked"))
         );
         assert_eq!(supported.calls, ["lock_workstation"]);
+    }
+
+    #[tokio::test]
+    async fn configure_touchpad_routes_all_flags_to_the_backend() {
+        let mut backend = FakeBackend::default();
+        assert_eq!(
+            handle(
+                Request::ConfigureTouchpad {
+                    enabled: false,
+                    tap_to_click: true,
+                    natural_scroll: true,
+                },
+                &mut backend
+            )
+            .await,
+            Some(Reply::ok("touchpad configured"))
+        );
+        assert_eq!(backend.calls, ["configure_touchpad"]);
+        assert_eq!(backend.touchpad, Some((false, true, true)));
+    }
+
+    #[tokio::test]
+    async fn action_side_buttons_route_to_the_backend() {
+        let mut backend = FakeBackend::default();
+        assert_eq!(
+            handle(
+                Request::SetActionSideButtons {
+                    mouse_back: true,
+                    mouse_forward: false,
+                },
+                &mut backend
+            )
+            .await,
+            Some(Reply::ok("action side buttons updated"))
+        );
+        assert_eq!(backend.calls, ["set_action_side_buttons"]);
+        assert_eq!(backend.action_side_buttons, Some((true, false)));
+    }
+
+    #[tokio::test]
+    async fn cursor_and_shake_requests_route_to_the_backend() {
+        let mut backend = FakeBackend {
+            cursor_position: Some((120, -40)),
+            ..FakeBackend::default()
+        };
+        assert_eq!(
+            handle(Request::QueryCursorPosition, &mut backend).await,
+            Some(Reply::ok(r#"{"x":120,"y":-40}"#))
+        );
+        assert_eq!(
+            handle(Request::SetShakeTracking { enabled: true }, &mut backend).await,
+            Some(Reply::ok("shake tracking updated"))
+        );
+        assert_eq!(
+            backend.calls,
+            ["query_cursor_position", "set_shake_tracking"]
+        );
+        assert_eq!(backend.shake_tracking, Some(true));
+
+        let mut unavailable = FakeBackend::default();
+        assert_eq!(
+            handle(Request::QueryCursorPosition, &mut unavailable).await,
+            Some(Reply::error("cursor position unavailable"))
+        );
+        assert_eq!(unavailable.calls, ["query_cursor_position"]);
     }
 
     #[tokio::test]

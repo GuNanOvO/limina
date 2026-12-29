@@ -1,12 +1,14 @@
 //! Events forwarded into the runtime event loop from control, pairing, mesh,
 //! and the helper bridge.
 
-use limina_ipc::{ClipboardPendingOfferView, ClipboardTransferView, Reply, SettingsPatch};
-use limina_proto::{
-    ClipboardAnnounce, ClipboardRevoke, InputEvent, OutputAnnounce, PeerId, SeamKey, Side,
-    TopologyAnnounce,
+use limina_ipc::{
+    ClipboardPendingOfferView, ClipboardTransferView, DirectFileEvent, Reply, SettingsPatch,
 };
-use tokio::sync::oneshot;
+use limina_proto::{
+    ClipboardAnnounce, ClipboardRevoke, FileOfferSummary, InputEvent, OutputAnnounce, PeerId,
+    SeamKey, Side, TopologyAnnounce,
+};
+use tokio::sync::{mpsc, oneshot};
 
 use limina_node::session::LogindState;
 
@@ -19,6 +21,7 @@ pub(crate) struct HelperEdgeCandidate {
 }
 
 #[cfg_attr(windows, allow(dead_code))]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Event {
     EdgePrepare,
     LocalActivity {
@@ -77,6 +80,10 @@ pub(crate) enum Event {
     /// A helper process finished its handshake. Block generations restart at
     /// 1, so the runtime drops the previous connection's high-water mark.
     HelperConnected,
+    TouchpadPrefsReported {
+        tap_to_click: bool,
+        natural_scroll: bool,
+    },
     /// The helper connection ended. The next connection starts generations
     /// at 1 and a residual integrity block is no longer authoritative.
     HelperDisconnected,
@@ -143,6 +150,11 @@ pub(crate) enum Event {
         suppressed: bool,
         reply: oneshot::Sender<Reply>,
     },
+    /// Explicit local control of transient relative/game pointer mode.
+    SetGameMode {
+        enabled: bool,
+        reply: oneshot::Sender<Reply>,
+    },
     PairDone,
     PeerPaired {
         peer: PeerId,
@@ -180,6 +192,11 @@ pub(crate) enum Event {
     },
     SetDeviceName {
         name: String,
+        reply: oneshot::Sender<Reply>,
+    },
+    SetPeerPinnedAddress {
+        peer_id: String,
+        address: Option<String>,
         reply: oneshot::Sender<Reply>,
     },
     Away {
@@ -270,6 +287,19 @@ pub(crate) enum Event {
     },
     ClipboardTransferProgress {
         progress: Option<ClipboardTransferView>,
+        reply: oneshot::Sender<Reply>,
+    },
+    DirectFileOfferSubscribe {
+        target_peer: String,
+        offer_id: [u8; 16],
+        file_summary: FileOfferSummary,
+        events: mpsc::Sender<DirectFileEvent>,
+        reply: oneshot::Sender<Reply>,
+    },
+    RespondDirectFileOffer {
+        offer_id: [u8; 16],
+        accepted: bool,
+        reason: Option<String>,
         reply: oneshot::Sender<Reply>,
     },
 }

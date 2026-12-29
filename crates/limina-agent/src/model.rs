@@ -1,14 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use limina_ipc::{Command, PairingInfo, Reply, ReplyCode, SettingsPatch, Status};
-use limina_proto::ClipboardMode;
-use limina_proto::PeerId;
+use limina_proto::{ActionHotkeyBinding, ClipboardMode, HotkeyAction, MAX_ACTION_HOTKEYS, PeerId};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use limina_input::shortcuts::{Shortcut, is_safe_single_key, parse_shortcut, shortcuts_conflict};
+use limina_input::shortcuts::{
+    Shortcut, is_modifier_key, is_safe_single_key, parse_shortcut, shortcuts_conflict,
+};
 
 use crate::i18n::{self, Key, t};
 use crate::platform::setup::SetupError;
@@ -123,6 +124,7 @@ pub struct UiDraftState {
     pub device_name_draft: Option<String>,
     pub network_name_draft: Option<String>,
     pub network_name_target: Option<String>,
+    pub peer_pinned_address_drafts: BTreeMap<String, String>,
     pub receiver_version: u64,
     pub device_name_version: u64,
     pub network_name_version: u64,
@@ -140,6 +142,39 @@ impl UiDraftState {
     pub(crate) fn touch_network_name(&mut self) {
         self.network_name_version = self.network_name_version.wrapping_add(1);
     }
+
+    pub(crate) fn sync_peer_pinned_addresses(&mut self, previous: &Status, fresh: &Status) {
+        let mut remove = Vec::new();
+        for (peer_id, draft) in &mut self.peer_pinned_address_drafts {
+            match status_peer_pinned_address(fresh, peer_id) {
+                None => remove.push(peer_id.clone()),
+                Some(new_pin) => {
+                    let old = status_peer_pinned_address(previous, peer_id)
+                        .flatten()
+                        .unwrap_or_default();
+                    if *draft == old {
+                        *draft = new_pin.unwrap_or_default();
+                    }
+                }
+            }
+        }
+        for peer_id in remove {
+            self.peer_pinned_address_drafts.remove(&peer_id);
+        }
+    }
+}
+
+fn status_peer_pinned_address(status: &Status, peer_id: &str) -> Option<Option<String>> {
+    let matches = |candidate: &str| candidate.trim().eq_ignore_ascii_case(peer_id.trim());
+    if let Some(peer) = status.peers.iter().find(|peer| matches(&peer.peer_id)) {
+        return Some(peer.pinned_address.clone());
+    }
+    status
+        .networks
+        .iter()
+        .flat_map(|network| network.members.iter())
+        .find(|peer| matches(&peer.peer_id))
+        .map(|peer| peer.pinned_address.clone())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,6 +454,7 @@ pub(crate) struct DismissedConnectionIssue {
 pub enum ShortcutSettingsTab {
     Emergency,
     Suppress,
+    Actions,
     Blocked,
 }
 
@@ -586,6 +622,8 @@ pub(crate) fn pretty_key(name: &str) -> String {
         "prevsong" | "previoustrack" => "Prev".to_owned(),
         "nextsong" | "nexttrack" => "Next".to_owned(),
         "stopcd" => "Stop".to_owned(),
+        "mouseback" => "Mouse Back".to_owned(),
+        "mouseforward" => "Mouse Forward".to_owned(),
         "102nd" | "iso102" => "<>".to_owned(),
         other if other.chars().count() == 1 => other.to_ascii_uppercase(),
         other => {
@@ -627,6 +665,20 @@ pub fn edge_suppress_shortcut_label(status: &Status) -> String {
         .map(|part| pretty_key(part.trim()))
         .collect::<Vec<_>>()
         .join(" + ")
+}
+
+pub fn action_hotkey_label(action: &HotkeyAction, names: &DeviceDirectory) -> String {
+    match action {
+        HotkeyAction::JumpPeer { peer_id } => i18n::format(
+            Key::SettingsActionJumpPeer,
+            &[("device", &names.label(peer_id))],
+        ),
+        HotkeyAction::NextPeer => t(Key::SettingsActionNextPeer).to_owned(),
+        HotkeyAction::ReturnHome => t(Key::SettingsActionReturnHome).to_owned(),
+        HotkeyAction::ToggleEdgeSuppress => t(Key::SettingsActionToggleEdgeSuppress).to_owned(),
+        HotkeyAction::ToggleCapture => t(Key::SettingsActionToggleCapture).to_owned(),
+        HotkeyAction::ToggleGameMode => t(Key::SettingsActionToggleGameMode).to_owned(),
+    }
 }
 
 pub fn emergency_shortcut_label(status: &Status) -> String {
@@ -747,6 +799,13 @@ pub fn shortcut_is_single_key(chord: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// One editable action shortcut row in the shortcut editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionHotkeyRow {
+    pub shortcut: ShortcutRow,
+    pub action: HotkeyAction,
+}
+
 /// Editable copy of the receiver-local preferences shown in Settings.
 /// The daemon's status is authoritative, but the periodic refresh must not
 /// overwrite a value while it is being edited, so the view works on this
@@ -754,6 +813,7 @@ pub fn shortcut_is_single_key(chord: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiverSettings {
     pub blocked_shortcuts: Vec<ShortcutRow>,
+    pub action_hotkeys: Vec<ActionHotkeyRow>,
     pub emergency_shortcut: ShortcutRow,
     pub edge_suppress_shortcut: ShortcutRow,
     pub emergency_single_key: bool,
@@ -767,10 +827,14 @@ pub struct ReceiverSettings {
     pub edge_push_px: u16,
     pub pause_edge_while_modifier_held: bool,
     pub ignore_third_party_injected_input: bool,
+    pub capture_linux_touchpad: bool,
     pub pointer_scale_milli: u16,
     pub peer_pointer_scales: std::collections::BTreeMap<String, u16>,
+    pub peer_scroll_scales: std::collections::BTreeMap<String, u16>,
+    pub peer_natural_scroll: std::collections::BTreeMap<String, bool>,
     pub allow_admin_windows: bool,
     pub visual_cues: bool,
+    pub shake_to_locate: bool,
     pub remote_unlock: bool,
     pub clipboard_mode: ClipboardMode,
     pub conflict_mode: String,
@@ -830,6 +894,7 @@ impl Default for ReceiverSettings {
     fn default() -> Self {
         Self {
             blocked_shortcuts: Vec::new(),
+            action_hotkeys: Vec::new(),
             emergency_shortcut: ShortcutRow::from_chord("LCtrl+LAlt+LShift+F12"),
             edge_suppress_shortcut: ShortcutRow::from_chord(DEFAULT_EDGE_SUPPRESS_SHORTCUT),
             emergency_single_key: false,
@@ -843,10 +908,14 @@ impl Default for ReceiverSettings {
             edge_push_px: limina_config::DEFAULT_EDGE_PUSH_PX,
             pause_edge_while_modifier_held: false,
             ignore_third_party_injected_input: false,
+            capture_linux_touchpad: true,
             pointer_scale_milli: 1000,
             peer_pointer_scales: std::collections::BTreeMap::new(),
+            peer_scroll_scales: std::collections::BTreeMap::new(),
+            peer_natural_scroll: std::collections::BTreeMap::new(),
             allow_admin_windows: false,
             visual_cues: false,
+            shake_to_locate: true,
             remote_unlock: false,
             clipboard_mode: ClipboardMode::All,
             conflict_mode: "exclusive".to_owned(),
@@ -867,6 +936,14 @@ impl ReceiverSettings {
                 .iter()
                 .map(|shortcut| ShortcutRow::from_chord(shortcut))
                 .collect(),
+            action_hotkeys: status
+                .action_hotkeys
+                .iter()
+                .map(|binding| ActionHotkeyRow {
+                    shortcut: ShortcutRow::from_chord(&binding.shortcut),
+                    action: binding.action.clone(),
+                })
+                .collect(),
             emergency_shortcut: ShortcutRow::from_chord(&effective_emergency_shortcut_input(
                 status,
             )),
@@ -884,10 +961,14 @@ impl ReceiverSettings {
             edge_push_px: status.edge_push_px,
             pause_edge_while_modifier_held: status.pause_edge_while_modifier_held,
             ignore_third_party_injected_input: status.ignore_third_party_injected_input,
+            capture_linux_touchpad: status.capture_linux_touchpad,
             pointer_scale_milli: status.pointer_scale_milli,
             peer_pointer_scales: status.peer_pointer_scales.clone(),
+            peer_scroll_scales: status.peer_scroll_scales.clone(),
+            peer_natural_scroll: status.peer_natural_scroll.clone(),
             allow_admin_windows: status.allow_admin_windows,
             visual_cues: status.visual_cues,
+            shake_to_locate: status.shake_to_locate,
             remote_unlock: status.remote_unlock,
             clipboard_mode: status.clipboard_mode,
             conflict_mode: effective_conflict_mode(status).to_owned(),
@@ -986,6 +1067,89 @@ impl ReceiverSettings {
         None
     }
 
+    pub fn action_hotkeys_bindings(&self) -> Vec<ActionHotkeyBinding> {
+        self.action_hotkeys
+            .iter()
+            .map(|row| ActionHotkeyBinding {
+                shortcut: row.shortcut.chord(),
+                action: row.action.clone(),
+            })
+            .collect()
+    }
+
+    pub fn action_hotkey_row_errors(&self) -> Vec<Option<String>> {
+        let emergency = parse_shortcut(&self.emergency_shortcut.chord()).ok();
+        let suppress = parse_shortcut(&self.edge_suppress_shortcut.chord()).ok();
+        let mut seen_chords: Vec<Shortcut> = Vec::new();
+        let mut seen_actions: Vec<HotkeyAction> = Vec::new();
+        let mut errors = Vec::with_capacity(self.action_hotkeys.len());
+        for row in &self.action_hotkeys {
+            let slots = row.shortcut.effective_slots();
+            if slots.is_empty() || slots.iter().any(|slot| slot.is_empty()) {
+                errors.push(Some(t(Key::SettingsShortcutIncomplete).to_owned()));
+                continue;
+            }
+            let input = slots.join("+");
+            let shortcut = match parse_shortcut(&input) {
+                Ok(shortcut) => shortcut,
+                Err(err) => {
+                    errors.push(Some(i18n::format(
+                        Key::SettingsShortcutInvalid,
+                        &[("error", &shortcut_reason_text(err.reason))],
+                    )));
+                    continue;
+                }
+            };
+            let error = if let Some(reason) = shortcut.reserved_reason() {
+                Some(i18n::format(
+                    Key::SettingsShortcutReserved,
+                    &[("reason", &shortcut_reason_text(reason))],
+                ))
+            } else if shortcut.keys.iter().all(|code| is_modifier_key(*code)) {
+                Some(t(Key::SettingsShortcutReasonNeedChord).to_owned())
+            } else if shortcut.keys.len() == 1 && !is_safe_single_key(&shortcut) {
+                Some(t(Key::SettingsShortcutsSingleKeyForbidden).to_owned())
+            } else if emergency
+                .as_ref()
+                .is_some_and(|emergency| shortcuts_conflict(&shortcut, emergency))
+            {
+                Some(t(Key::SettingsActionHotkeyEmergencyConflict).to_owned())
+            } else if suppress
+                .as_ref()
+                .is_some_and(|suppress| shortcuts_conflict(&shortcut, suppress))
+            {
+                Some(t(Key::SettingsActionHotkeySuppressConflict).to_owned())
+            } else if seen_chords
+                .iter()
+                .any(|existing| existing.same_chord(&shortcut))
+            {
+                Some(t(Key::SettingsShortcutDuplicate).to_owned())
+            } else if seen_actions
+                .iter()
+                .any(|existing| existing.same_action(&row.action))
+            {
+                Some(t(Key::SettingsActionHotkeyDuplicateAction).to_owned())
+            } else {
+                None
+            };
+            if error.is_none() {
+                seen_chords.push(shortcut);
+                seen_actions.push(row.action.clone());
+            }
+            errors.push(error);
+        }
+        errors
+    }
+
+    pub fn action_hotkeys_settings_error(&self) -> Option<String> {
+        if self.action_hotkeys.len() > MAX_ACTION_HOTKEYS {
+            return Some(t(Key::SettingsActionHotkeyLimit).to_owned());
+        }
+        self.action_hotkey_row_errors()
+            .into_iter()
+            .find_map(|error| error)
+    }
+
     pub fn emergency_patch(&self) -> Result<SettingsPatch, String> {
         if let Some(error) = self.emergency_settings_error() {
             return Err(error);
@@ -993,7 +1157,11 @@ impl ReceiverSettings {
         if let Some(error) = self.edge_suppress_settings_error() {
             return Err(error);
         }
+        if let Some(error) = self.action_hotkeys_settings_error() {
+            return Err(error);
+        }
         Ok(SettingsPatch {
+            action_hotkeys: Some(self.action_hotkeys_bindings()),
             emergency_shortcut: Some(self.emergency_shortcut.chord()),
             edge_suppress_shortcut: Some(self.edge_suppress_shortcut.chord()),
             emergency_single_key: Some(self.emergency_single_key),
@@ -1019,6 +1187,20 @@ impl ReceiverSettings {
                 || !(200..=5000).contains(milli)
         }) {
             return Some(t(Key::SettingsBoundaryPointerRange).to_owned());
+        }
+        if self.peer_scroll_scales.iter().any(|(peer, milli)| {
+            peer.len() != 32
+                || !peer.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || !(200..=5000).contains(milli)
+        }) {
+            return Some(t(Key::SettingsBoundaryScrollRange).to_owned());
+        }
+        if self
+            .peer_natural_scroll
+            .keys()
+            .any(|peer| peer.len() != 32 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Some(t(Key::SettingsBoundaryScrollRange).to_owned());
         }
         if self.edge_dwell_ms > 5000 {
             return Some(t(Key::SettingsBoundaryDwellRange).to_owned());
@@ -1127,6 +1309,11 @@ impl ReceiverSettings {
                 self.blocked_shortcuts = fresh.blocked_shortcuts;
             }
         }
+        if let Some(bindings) = &patch.action_hotkeys
+            && &self.action_hotkeys_bindings() == bindings
+        {
+            self.action_hotkeys = fresh.action_hotkeys;
+        }
         if patch
             .corner_deadzone_px
             .is_some_and(|value| self.corner_deadzone_px == value)
@@ -1158,10 +1345,26 @@ impl ReceiverSettings {
             self.ignore_third_party_injected_input = fresh.ignore_third_party_injected_input;
         }
         if patch
+            .capture_linux_touchpad
+            .is_some_and(|value| self.capture_linux_touchpad == value)
+        {
+            self.capture_linux_touchpad = fresh.capture_linux_touchpad;
+        }
+        if patch
             .pointer_scale_milli
             .is_some_and(|value| self.pointer_scale_milli == value)
         {
             self.pointer_scale_milli = fresh.pointer_scale_milli;
+        }
+        if let Some(scales) = &patch.peer_scroll_scales
+            && &self.peer_scroll_scales == scales
+        {
+            self.peer_scroll_scales = fresh.peer_scroll_scales;
+        }
+        if let Some(natural) = &patch.peer_natural_scroll
+            && &self.peer_natural_scroll == natural
+        {
+            self.peer_natural_scroll = fresh.peer_natural_scroll;
         }
         if patch
             .edge_suppress_shortcut
@@ -1181,6 +1384,12 @@ impl ReceiverSettings {
             .is_some_and(|value| self.visual_cues == value)
         {
             self.visual_cues = fresh.visual_cues;
+        }
+        if patch
+            .shake_to_locate
+            .is_some_and(|value| self.shake_to_locate == value)
+        {
+            self.shake_to_locate = fresh.shake_to_locate;
         }
         if patch
             .remote_unlock
@@ -1257,6 +1466,7 @@ impl ReceiverSettings {
             };
         }
         sync!(blocked_shortcuts);
+        sync!(action_hotkeys);
         sync!(emergency_shortcut);
         sync!(edge_suppress_shortcut);
         sync!(emergency_single_key);
@@ -1270,10 +1480,14 @@ impl ReceiverSettings {
         sync!(edge_push_px);
         sync!(pause_edge_while_modifier_held);
         sync!(ignore_third_party_injected_input);
+        sync!(capture_linux_touchpad);
         sync!(pointer_scale_milli);
         sync!(peer_pointer_scales);
+        sync!(peer_scroll_scales);
+        sync!(peer_natural_scroll);
         sync!(allow_admin_windows);
         sync!(visual_cues);
+        sync!(shake_to_locate);
         sync!(remote_unlock);
         sync!(clipboard_mode);
         sync!(conflict_mode);
@@ -1455,6 +1669,7 @@ impl Default for Model {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Action {
     Show,
     Minimize,
@@ -1465,6 +1680,14 @@ pub enum Action {
     ClipboardAcceptOffer([u8; 16]),
     ClipboardDeclineOffer([u8; 16]),
     ClipboardCancelTransfer([u8; 16]),
+    RespondDirectFileOffer {
+        offer_id: [u8; 16],
+        accepted: bool,
+    },
+    SendDirectFiles {
+        peer_id: String,
+        paths: Vec<PathBuf>,
+    },
     Operate(String),
     ReleaseTarget,
     TakeFocus,
@@ -1490,6 +1713,10 @@ pub enum Action {
     ShowSettings,
     ShowAbout,
     SetDeviceName(String),
+    SetPeerPinnedAddress {
+        peer_id: String,
+        address: Option<String>,
+    },
     UpdateSettings(SettingsPatch),
     IdentifyScreen {
         peer: String,
@@ -1520,6 +1747,7 @@ pub enum Action {
         action: String,
     },
     SetEdgeSuppress(bool),
+    SetGameMode(bool),
     SetTopology {
         topology: limina_proto::TopologyAnnounce,
         expected_network_id: String,
@@ -1913,6 +2141,18 @@ pub fn service_online(model: &Model) -> bool {
     model.link_error.is_none() && !model.server.status.local_peer_id.is_empty()
 }
 
+pub fn outbound_active(status: &Status) -> bool {
+    status
+        .outbound
+        .as_ref()
+        .is_some_and(|lease| lease.state == "active")
+}
+
+pub fn can_toggle_game_mode(model: &Model) -> bool {
+    service_online(model)
+        && (model.server.status.game_mode_active || outbound_active(&model.server.status))
+}
+
 pub fn pending_action_for(action: &Action) -> Option<PendingAction> {
     match action {
         Action::Away => Some(PendingAction::Away),
@@ -2276,7 +2516,7 @@ pub fn tray_status_label(status: &Status) -> String {
         return t(Key::TrayStatusOffline).to_owned();
     }
     let device = local_device_label(status);
-    if status.capture == "on"
+    let base = if status.capture == "on"
         && let Some(target) = status
             .outbound
             .as_ref()
@@ -2288,20 +2528,30 @@ pub fn tray_status_label(status: &Status) -> String {
             .eq_ignore_ascii_case(status.local_peer_id.trim())
     {
         let peer = DeviceDirectory::from_status(status).label(target);
-        return i18n::format(
+        i18n::format(
             Key::TrayStatusControlling,
             &[("device", &device), ("peer", &peer)],
-        );
-    }
-    let state = if status.capture == "on" {
-        t(Key::TrayStatusActive)
+        )
     } else {
-        t(Key::TrayStatusPaused)
+        let state = if status.capture == "on" {
+            t(Key::TrayStatusActive)
+        } else {
+            t(Key::TrayStatusPaused)
+        };
+        i18n::format(
+            Key::TrayStatusSummary,
+            &[("device", &device), ("state", state)],
+        )
     };
-    i18n::format(
-        Key::TrayStatusSummary,
-        &[("device", &device), ("state", state)],
-    )
+    if status.game_mode_active {
+        let shortcut = emergency_shortcut_label(status);
+        i18n::format(
+            Key::TrayStatusGameMode,
+            &[("status", &base), ("shortcut", &shortcut)],
+        )
+    } else {
+        base
+    }
 }
 
 pub fn tray_status_text(model: &Model) -> String {
@@ -2348,6 +2598,7 @@ pub fn clipboard_size_label(bytes: u64) -> String {
 pub fn tray_attention(model: &Model) -> bool {
     let status = &model.server.status;
     status.clipboard_pending_offer.is_some()
+        || !status.pending_direct_offers.is_empty()
         || status
             .clipboard_transfer
             .as_ref()
@@ -2365,6 +2616,25 @@ pub fn tray_tooltip_text(model: &Model) -> String {
                 Key::TrayClipboardOffer,
                 &[
                     ("peer", &offer.peer_name),
+                    ("size", &size),
+                    ("entries", &offer.entries.to_string()),
+                ],
+            )
+        );
+    }
+    if let Some(offer) = status.pending_direct_offers.first() {
+        let size = clipboard_size_label(offer.total_bytes);
+        let peer = if offer.peer_name.trim().is_empty() {
+            t(Key::CommonUnnamedDevice)
+        } else {
+            offer.peer_name.trim()
+        };
+        return format!(
+            "{base}\n{}",
+            i18n::format(
+                Key::TrayClipboardOffer,
+                &[
+                    ("peer", peer),
                     ("size", &size),
                     ("entries", &offer.entries.to_string()),
                 ],
@@ -2395,6 +2665,16 @@ pub fn normalized_device_name(raw: &str) -> Result<String, String> {
         Some(error) => Err(error),
         None => Ok(raw.trim().to_owned()),
     }
+}
+
+pub fn validate_pinned_address(raw: &str) -> Result<Option<String>, String> {
+    let address = raw.trim();
+    if address.is_empty() {
+        return Ok(None);
+    }
+    limina_config::normalize_peer_address(address)
+        .map(Some)
+        .map_err(|_| t(Key::ErrorPinnedAddressInvalid).to_owned())
 }
 
 pub fn network_name_error(raw: &str) -> Option<String> {
@@ -2758,6 +3038,118 @@ mod tests {
         let model = model.lock().expect("model mutex");
         assert_eq!(model.server.status.local_name.as_deref(), Some("Studio"));
         assert!(model.draft.device_name_draft.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_dispatches_set_peer_pinned_address_action() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let peer_id = "cc".repeat(16);
+        let request_peer = peer_id.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, line) = mock_accept_command(&listener).await;
+                let expected = format!(
+                    "{{\"cmd\":\"set_peer_pinned_address\",\"peer_id\":\"{request_peer}\",\"address\":\"203.0.113.10:29381\"}}\n"
+                );
+                if line == expected {
+                    let status = Status {
+                        peers: vec![limina_ipc::PeerView {
+                            peer_id: request_peer,
+                            name: "desk".to_owned(),
+                            address: Some("203.0.113.10:29381".to_owned()),
+                            pinned_address: Some("203.0.113.10:29381".to_owned()),
+                            connected: true,
+                            app_version: None,
+                            rtt_ms: None,
+                            rttvar_ms: None,
+                        }],
+                        ..Default::default()
+                    };
+                    let reply = serde_json::to_string(&Reply::ok("saved", Some(status)))
+                        .expect("serialize pin reply")
+                        + "\n";
+                    stream
+                        .write_all(reply.as_bytes())
+                        .await
+                        .expect("write pin reply");
+                    break;
+                }
+                assert_eq!(line, "{\"cmd\":\"status\"}\n");
+                stream
+                    .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
+                    .await
+                    .expect("write status reply");
+            }
+        });
+        let model = Arc::new(Mutex::new(Model {
+            server: ServerState {
+                status: Status {
+                    peers: vec![limina_ipc::PeerView {
+                        peer_id: peer_id.clone(),
+                        name: "desk".to_owned(),
+                        address: None,
+                        pinned_address: None,
+                        connected: true,
+                        app_version: None,
+                        rtt_ms: None,
+                        rttvar_ms: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+            draft: UiDraftState {
+                peer_pinned_address_drafts: [(peer_id.clone(), "unsaved".to_owned())].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::SetPeerPinnedAddress {
+                peer_id: peer_id.clone(),
+                address: Some("203.0.113.10:29381".to_owned()),
+            })
+            .expect("queue pin");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("control server completes")
+            .expect("control server");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let done = model
+                    .lock()
+                    .map(|model| {
+                        model.server.status.peers.iter().any(|peer| {
+                            peer.peer_id == peer_id
+                                && peer.pinned_address.as_deref() == Some("203.0.113.10:29381")
+                        }) && !model
+                            .draft
+                            .peer_pinned_address_drafts
+                            .contains_key(&peer_id)
+                    })
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker handles pin reply");
+        worker_handle.abort();
+        let _ = worker_handle.await;
     }
 
     #[cfg(unix)]
@@ -3368,6 +3760,7 @@ mod tests {
                 peer_id: remote.clone(),
                 name: "Desk".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -3468,6 +3861,7 @@ mod tests {
                 peer_id: "02".repeat(16),
                 name: "Desk".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -3725,6 +4119,7 @@ mod tests {
                     peer_id: studio.clone(),
                     name: "Studio".to_owned(),
                     address: None,
+                    pinned_address: None,
                     connected: true,
                     app_version: None,
                     rtt_ms: None,
@@ -3734,6 +4129,7 @@ mod tests {
                     peer_id: laptop.clone(),
                     name: "Laptop".to_owned(),
                     address: None,
+                    pinned_address: None,
                     connected: true,
                     app_version: None,
                     rtt_ms: None,
@@ -3743,6 +4139,7 @@ mod tests {
                     peer_id: unnamed.clone(),
                     name: "Unnamed device".to_owned(),
                     address: None,
+                    pinned_address: None,
                     connected: false,
                     app_version: None,
                     rtt_ms: None,
@@ -3790,6 +4187,7 @@ mod tests {
                 peer_id: remote.clone(),
                 name: String::new(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -3822,6 +4220,200 @@ mod tests {
             normalized_device_name(" Studio ").expect("valid device name"),
             "Studio"
         );
+    }
+
+    #[test]
+    fn pinned_address_validation_and_draft_sync_match_daemon_rules() {
+        set_lang(Lang::En);
+        assert_eq!(
+            validate_pinned_address(" 203.0.113.10:29381 ").expect("host port"),
+            Some("203.0.113.10:29381".to_owned())
+        );
+        assert_eq!(
+            validate_pinned_address("[2001:db8::1]:29381").expect("IPv6 host port"),
+            Some("[2001:db8::1]:29381".to_owned())
+        );
+        assert_eq!(validate_pinned_address("   ").expect("empty clears"), None);
+        for invalid in [
+            "desk".to_owned(),
+            "desk:".to_owned(),
+            "desk:0".to_owned(),
+            "desk:65536".to_owned(),
+            "desk:99999".to_owned(),
+            "2001:db8::1:29381".to_owned(),
+            "[2001:db8::1]".to_owned(),
+            "bad address:1".to_owned(),
+            "bad\taddress:1".to_owned(),
+            "bad\naddress:1".to_owned(),
+            "a".repeat(257),
+        ] {
+            assert!(
+                validate_pinned_address(&invalid).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+
+        let peer = "aa".repeat(16);
+        let status = |pinned: Option<&str>| Status {
+            peers: vec![limina_ipc::PeerView {
+                peer_id: peer.clone(),
+                name: "desk".to_owned(),
+                address: None,
+                pinned_address: pinned.map(str::to_owned),
+                connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
+            }],
+            ..Status::default()
+        };
+        let previous = status(Some("203.0.113.10:29381"));
+        let mut draft = UiDraftState::default();
+        draft
+            .peer_pinned_address_drafts
+            .insert(peer.clone(), "203.0.113.10:29381".to_owned());
+        let fresh = status(Some("203.0.113.20:29381"));
+        draft.sync_peer_pinned_addresses(&previous, &fresh);
+        assert_eq!(
+            draft
+                .peer_pinned_address_drafts
+                .get(&peer)
+                .map(String::as_str),
+            Some("203.0.113.20:29381")
+        );
+
+        draft
+            .peer_pinned_address_drafts
+            .insert(peer.clone(), "203.0.113.99:29381".to_owned());
+        let newer = status(Some("203.0.113.30:29381"));
+        draft.sync_peer_pinned_addresses(&fresh, &newer);
+        assert_eq!(
+            draft
+                .peer_pinned_address_drafts
+                .get(&peer)
+                .map(String::as_str),
+            Some("203.0.113.99:29381")
+        );
+        draft.sync_peer_pinned_addresses(&newer, &Status::default());
+        assert!(draft.peer_pinned_address_drafts.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_peer_pinned_address_updates_status_and_clears_draft() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let peer_id = "bb".repeat(16);
+        let request_peer = peer_id.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, request) = mock_accept_command(&listener).await;
+            assert_eq!(
+                request,
+                format!(
+                    "{{\"cmd\":\"set_peer_pinned_address\",\"peer_id\":\"{request_peer}\",\"address\":\"203.0.113.10:29381\"}}\n"
+                )
+            );
+            let status = Status {
+                peers: vec![limina_ipc::PeerView {
+                    peer_id: request_peer,
+                    name: "desk".to_owned(),
+                    address: Some("203.0.113.10:29381".to_owned()),
+                    pinned_address: Some("203.0.113.10:29381".to_owned()),
+                    connected: true,
+                    app_version: None,
+                    rtt_ms: None,
+                    rttvar_ms: None,
+                }],
+                ..Default::default()
+            };
+            let reply = serde_json::to_string(&Reply::ok("saved", Some(status)))
+                .expect("serialize pin reply")
+                + "\n";
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write pin reply");
+        });
+        let model = Arc::new(Mutex::new(Model {
+            server: ServerState {
+                status: Status {
+                    peers: vec![limina_ipc::PeerView {
+                        peer_id: peer_id.clone(),
+                        name: "desk".to_owned(),
+                        address: None,
+                        pinned_address: None,
+                        connected: true,
+                        app_version: None,
+                        rtt_ms: None,
+                        rttvar_ms: None,
+                    }],
+                    ..Status::default()
+                },
+            },
+            draft: UiDraftState {
+                peer_pinned_address_drafts: [(peer_id.clone(), "unsaved".to_owned())].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        set_peer_pinned_address(
+            &socket,
+            &model,
+            peer_id.clone(),
+            Some(" 203.0.113.10:29381 ".to_owned()),
+        )
+        .await;
+        server.await.expect("control server completes");
+        {
+            let model = model.lock().expect("model mutex");
+            assert_eq!(
+                model.server.status.peers[0].pinned_address.as_deref(),
+                Some("203.0.113.10:29381")
+            );
+            assert!(
+                !model
+                    .draft
+                    .peer_pinned_address_drafts
+                    .contains_key(&peer_id)
+            );
+            assert_eq!(
+                model.notice.as_deref(),
+                Some(t(Key::NoticePinnedAddressUpdated))
+            );
+            assert!(model.error.is_none());
+            assert!(!model.busy);
+        }
+
+        let invalid = Arc::new(Mutex::new(Model {
+            draft: UiDraftState {
+                peer_pinned_address_drafts: [(peer_id.clone(), "bad address:1".to_owned())].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        set_peer_pinned_address(
+            Path::new("/nonexistent/limina-agent-test.sock"),
+            &invalid,
+            peer_id.clone(),
+            Some("bad address:1".to_owned()),
+        )
+        .await;
+        let invalid = invalid.lock().expect("model mutex");
+        assert_eq!(
+            invalid.error.as_deref(),
+            Some(t(Key::ErrorPinnedAddressInvalid))
+        );
+        assert_eq!(
+            invalid
+                .draft
+                .peer_pinned_address_drafts
+                .get(&peer_id)
+                .map(String::as_str),
+            Some("bad address:1")
+        );
+        assert!(!invalid.busy);
     }
 
     #[test]
@@ -4630,6 +5222,7 @@ mod tests {
             peer_id: remote.clone(),
             name: "Laptop".to_owned(),
             address: None,
+            pinned_address: None,
             connected: true,
             app_version: None,
             rtt_ms: None,
@@ -4642,6 +5235,7 @@ mod tests {
             peer_id: local.clone(),
             name: "Studio".to_owned(),
             address: None,
+            pinned_address: None,
             connected: true,
             app_version: None,
             rtt_ms: None,
@@ -4660,6 +5254,7 @@ mod tests {
                     x: 0,
                     y: 0,
                     presence: Default::default(),
+                    hidden_outputs: Vec::new(),
                 },
                 limina_proto::TopologyNode {
                     peer: limina_proto::PeerId([2; 16]),
@@ -4667,6 +5262,7 @@ mod tests {
                     x: 100,
                     y: 0,
                     presence: Default::default(),
+                    hidden_outputs: Vec::new(),
                 },
             ],
             edges: Vec::new(),
@@ -4695,6 +5291,7 @@ mod tests {
             peer_id: "02".repeat(16),
             name: "Laptop".to_owned(),
             address: None,
+            pinned_address: None,
             connected: true,
             app_version: None,
             rtt_ms: None,
@@ -4910,6 +5507,150 @@ mod tests {
         newer.allow_admin_windows = false;
         newer.sync_after_patch(&updated, &patch);
         assert!(!newer.allow_admin_windows, "newer local edit is preserved");
+    }
+
+    #[test]
+    fn shake_to_locate_defaults_true_and_syncs_from_status_and_patch() {
+        assert!(ReceiverSettings::default().shake_to_locate);
+        let status = Status {
+            shake_to_locate: false,
+            ..Status::default()
+        };
+        assert!(!ReceiverSettings::from_status(&status).shake_to_locate);
+
+        let mut receiver = ReceiverSettings::from_status(&Status::default());
+        let patch = SettingsPatch {
+            shake_to_locate: Some(false),
+            ..SettingsPatch::default()
+        };
+        let updated = Status {
+            shake_to_locate: false,
+            ..Status::default()
+        };
+        receiver.shake_to_locate = false;
+        receiver.sync_after_patch(&updated, &patch);
+        assert!(!receiver.shake_to_locate);
+
+        let mut newer = ReceiverSettings::from_status(&Status::default());
+        newer.shake_to_locate = true;
+        newer.sync_after_patch(&updated, &patch);
+        assert!(newer.shake_to_locate);
+
+        let previous = ReceiverSettings::from_status(&Status::default());
+        let fresh = ReceiverSettings::from_status(&updated);
+        let mut edited = ReceiverSettings::from_status(&Status::default());
+        edited.shake_to_locate = false;
+        assert!(!edited.sync_from_server(&previous, &fresh));
+        assert!(!edited.shake_to_locate);
+    }
+
+    #[test]
+    fn touchpad_capture_defaults_true_and_syncs_from_status_and_patch() {
+        set_lang(Lang::En);
+        assert!(ReceiverSettings::default().capture_linux_touchpad);
+        let status = Status {
+            capture_linux_touchpad: false,
+            ..Status::default()
+        };
+        assert!(
+            !ReceiverSettings::from_status(&status).capture_linux_touchpad,
+            "status false must reach the receiver buffer"
+        );
+
+        let mut receiver = ReceiverSettings::from_status(&Status::default());
+        let patch = SettingsPatch {
+            capture_linux_touchpad: Some(false),
+            ..SettingsPatch::default()
+        };
+        let updated = Status {
+            capture_linux_touchpad: false,
+            ..Status::default()
+        };
+        receiver.capture_linux_touchpad = false;
+        receiver.sync_after_patch(&updated, &patch);
+        assert!(
+            !receiver.capture_linux_touchpad,
+            "submitted field syncs from daemon status"
+        );
+
+        let mut newer = ReceiverSettings::from_status(&Status::default());
+        newer.capture_linux_touchpad = true;
+        newer.sync_after_patch(&updated, &patch);
+        assert!(
+            newer.capture_linux_touchpad,
+            "newer local edit is preserved"
+        );
+    }
+
+    #[test]
+    fn peer_scroll_settings_sync_validate_and_preserve_edits() {
+        set_lang(Lang::En);
+        let defaults = ReceiverSettings::default();
+        assert!(defaults.peer_scroll_scales.is_empty());
+        assert!(defaults.peer_natural_scroll.is_empty());
+        let peer = "aa".repeat(16);
+        let other = "bb".repeat(16);
+        let status = Status {
+            pointer_scale_milli: 1000,
+            peer_scroll_scales: std::collections::BTreeMap::from([(peer.clone(), 1250)]),
+            peer_natural_scroll: std::collections::BTreeMap::from([(peer.clone(), true)]),
+            ..Status::default()
+        };
+        let mut receiver = ReceiverSettings::from_status(&status);
+        assert_eq!(receiver.peer_scroll_scales.get(&peer), Some(&1250));
+        assert_eq!(receiver.peer_natural_scroll.get(&peer), Some(&true));
+
+        let patch = SettingsPatch {
+            peer_scroll_scales: Some(std::collections::BTreeMap::from([(peer.clone(), 750)])),
+            peer_natural_scroll: Some(std::collections::BTreeMap::from([(peer.clone(), false)])),
+            ..SettingsPatch::default()
+        };
+        let updated = Status {
+            pointer_scale_milli: 1000,
+            peer_scroll_scales: std::collections::BTreeMap::from([(peer.clone(), 750)]),
+            peer_natural_scroll: std::collections::BTreeMap::from([(peer.clone(), false)]),
+            ..Status::default()
+        };
+        receiver.peer_scroll_scales.insert(peer.clone(), 750);
+        receiver.peer_natural_scroll.insert(peer.clone(), false);
+        receiver.sync_after_patch(&updated, &patch);
+        assert_eq!(receiver.peer_scroll_scales.get(&peer), Some(&750));
+        assert_eq!(receiver.peer_natural_scroll.get(&peer), Some(&false));
+
+        let mut newer = ReceiverSettings::from_status(&status);
+        let previous = newer.clone();
+        let fresh = ReceiverSettings::from_status(&updated);
+        assert!(!newer.sync_from_server(&previous, &fresh));
+        assert_eq!(newer.peer_scroll_scales.get(&peer), Some(&750));
+        assert_eq!(newer.peer_natural_scroll.get(&peer), Some(&false));
+
+        let mut edited = ReceiverSettings::from_status(&status);
+        edited.peer_scroll_scales.insert(peer.clone(), 3000);
+        let previous = ReceiverSettings::from_status(&status);
+        assert!(edited.sync_from_server(&previous, &fresh));
+        assert_eq!(edited.peer_scroll_scales.get(&peer), Some(&3000));
+        assert_eq!(edited.peer_natural_scroll.get(&peer), Some(&false));
+
+        for bad in [0, 199, 5001] {
+            receiver.peer_scroll_scales.insert(other.clone(), bad);
+            assert!(
+                receiver.boundary_settings_error().is_some(),
+                "scroll speed {bad} must be rejected"
+            );
+        }
+        receiver.peer_scroll_scales.insert(other.clone(), 200);
+        let boundary_error = receiver.boundary_settings_error();
+        assert!(boundary_error.is_none(), "{boundary_error:?}");
+        receiver.peer_scroll_scales.insert(other.clone(), 5000);
+        assert!(receiver.boundary_settings_error().is_none());
+        for bad_peer in ["not-a-peer".to_owned(), "0g".repeat(16)] {
+            receiver.peer_scroll_scales.insert(bad_peer.clone(), 1000);
+            assert!(receiver.boundary_settings_error().is_some());
+            receiver.peer_scroll_scales.remove(&bad_peer);
+            receiver.peer_natural_scroll.insert(bad_peer.clone(), true);
+            assert!(receiver.boundary_settings_error().is_some());
+            receiver.peer_natural_scroll.remove(&bad_peer);
+        }
     }
 
     #[test]
@@ -5266,6 +6007,7 @@ mod tests {
                 peer_id: remote_id.to_owned(),
                 name: "Desk".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -5496,6 +6238,7 @@ mod tests {
             peer_id: id.repeat(32),
             name: id.to_owned(),
             address: None,
+            pinned_address: None,
             connected,
             app_version: None,
             rtt_ms: None,
@@ -5534,5 +6277,109 @@ mod tests {
         assert!(commute_candidate(&model).is_none());
         model.server.status.active_network = None;
         assert!(commute_candidate(&model).is_none());
+    }
+
+    #[test]
+    fn action_hotkeys_round_trip_localize_and_reject_conflicts() {
+        set_lang(Lang::En);
+        let status = Status {
+            emergency_shortcut: "LCtrl+LAlt+LShift+F12".to_owned(),
+            emergency_hold_ms: 1200,
+            emergency_double_tap_ms: 350,
+            emergency_trigger_mode: "press".to_owned(),
+            emergency_tap_count: 2,
+            action_hotkeys: vec![
+                ActionHotkeyBinding {
+                    shortcut: "MouseBack".to_owned(),
+                    action: HotkeyAction::ToggleGameMode,
+                },
+                ActionHotkeyBinding {
+                    shortcut: "Alt+MouseForward".to_owned(),
+                    action: HotkeyAction::JumpPeer {
+                        peer_id: "02".repeat(16),
+                    },
+                },
+            ],
+            ..Status::default()
+        };
+        let mut receiver = ReceiverSettings::from_status(&status);
+        assert_eq!(receiver.action_hotkeys.len(), 2);
+        assert!(receiver.action_hotkeys_settings_error().is_none());
+        let patch = receiver.emergency_patch().expect("action hotkeys patch");
+        assert_eq!(
+            patch.action_hotkeys.as_ref().map(Vec::len),
+            Some(2),
+            "shortcut saves carry action bindings"
+        );
+        let names = DeviceDirectory::from_status(&status);
+        assert_eq!(
+            action_hotkey_label(&HotkeyAction::ToggleGameMode, &names),
+            "Toggle relative pointer mode"
+        );
+        assert!(action_hotkey_label(&receiver.action_hotkeys[1].action, &names).contains("02"));
+
+        receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("LCtrl+LAlt+LShift+F12");
+        assert!(receiver.action_hotkeys_settings_error().is_some());
+        assert!(receiver.emergency_patch().is_err());
+
+        receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("MouseBack");
+        receiver.action_hotkeys[1].action = HotkeyAction::ToggleGameMode;
+        assert!(receiver.action_hotkeys_settings_error().is_some());
+        assert!(receiver.emergency_patch().is_err());
+
+        receiver.action_hotkeys[1].action = HotkeyAction::ToggleCapture;
+        receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("BTN_LEFT");
+        assert!(receiver.action_hotkeys_settings_error().is_some());
+        receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("LCtrl+LAlt");
+        assert!(receiver.action_hotkeys_settings_error().is_some());
+        receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("MouseForward");
+        assert!(receiver.action_hotkeys_settings_error().is_none());
+
+        let mut updated = status.clone();
+        updated.action_hotkeys = receiver.action_hotkeys_bindings();
+        let patch = receiver.emergency_patch().expect("valid patch");
+        receiver.sync_after_patch(&updated, &patch);
+        assert_eq!(receiver.action_hotkeys_bindings(), updated.action_hotkeys);
+    }
+
+    #[test]
+    fn tray_status_includes_game_mode_capsule_text() {
+        set_lang(Lang::En);
+        let status = Status {
+            local_peer_id: "01".repeat(16),
+            local_name: Some("Studio".to_owned()),
+            capture: "on".to_owned(),
+            game_mode_active: true,
+            ..Status::default()
+        };
+        assert_eq!(
+            tray_status_label(&status),
+            "Studio · Sharing keyboard and mouse · Relative pointer mode (LCtrl + LAlt + LShift + F12 exits)"
+        );
+    }
+
+    #[test]
+    fn game_mode_toggle_requires_active_outbound_and_online_service() {
+        let active = limina_ipc::LeaseView {
+            target: "02".repeat(16),
+            source: "01".repeat(16),
+            epoch: 1,
+            remaining_ms: 1000,
+            policy: String::new(),
+            state: "active".to_owned(),
+        };
+        let mut model = Model::default();
+        assert!(!can_toggle_game_mode(&model));
+        model.server.status.local_peer_id = "01".repeat(16);
+        model.server.status.outbound = Some(limina_ipc::LeaseView {
+            state: "provisional".to_owned(),
+            ..active.clone()
+        });
+        assert!(!can_toggle_game_mode(&model));
+        model.server.status.outbound = Some(active);
+        assert!(can_toggle_game_mode(&model));
+        model.server.status.game_mode_active = true;
+        model.link_error = Some("offline".to_owned());
+        assert!(!can_toggle_game_mode(&model));
     }
 }

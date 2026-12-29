@@ -360,11 +360,7 @@ fn add_device_candidate(entries: &mut Vec<(String, String)>, id: &str, name: &st
     }
 }
 
-pub(crate) fn resolve_operate_target(status: &Status, target: &str) -> Result<String, String> {
-    let needle = target.trim();
-    if needle.is_empty() {
-        return Err("device target must not be empty".to_owned());
-    }
+fn device_entries(status: &Status) -> Vec<(String, String)> {
     let mut entries: Vec<(String, String)> = Vec::new();
     add_device_candidate(
         &mut entries,
@@ -384,13 +380,24 @@ pub(crate) fn resolve_operate_target(status: &Status, target: &str) -> Result<St
             add_device_candidate(&mut entries, &member.peer_id, &member.name);
         }
     }
+    entries
+}
+
+fn resolve_device_target(
+    status: &Status,
+    target: &str,
+    local_error: impl Fn(&str) -> String,
+) -> Result<String, String> {
+    let needle = target.trim();
+    if needle.is_empty() {
+        return Err("device target must not be empty".to_owned());
+    }
+    let entries = device_entries(status);
     let local_id = status.local_peer_id.trim().to_ascii_lowercase();
     let reject_local = |id: &str| -> Result<String, String> {
         if !local_id.is_empty() && id == local_id {
-            return Err(format!(
-                "cannot operate this device ({}); use --release or another device",
-                candidate_label(entries.iter().find(|(candidate, _)| candidate == id))
-            ));
+            let label = candidate_label(entries.iter().find(|(candidate, _)| candidate == id));
+            return Err(local_error(&label));
         }
         Ok(id.to_owned())
     };
@@ -429,6 +436,45 @@ pub(crate) fn resolve_operate_target(status: &Status, target: &str) -> Result<St
         "unknown device {target:?}; candidates: {}",
         device_candidates(&entries.iter().collect::<Vec<_>>())
     ))
+}
+
+pub(crate) fn resolve_operate_target(status: &Status, target: &str) -> Result<String, String> {
+    resolve_device_target(status, target, |label| {
+        format!("cannot operate this device ({label}); use --release or another device")
+    })
+}
+
+pub(crate) fn resolve_send_target(status: &Status, target: &str) -> Result<String, String> {
+    let peer_id = resolve_device_target(status, target, |label| {
+        format!("cannot send to this device ({label}); choose another device")
+    })?;
+    let peer = status
+        .peers
+        .iter()
+        .find(|peer| peer.peer_id.eq_ignore_ascii_case(&peer_id));
+    if peer.is_none_or(|peer| !peer.connected) {
+        return Err(format!(
+            "cannot send to {target:?}: device is offline; reconnect it and try again"
+        ));
+    }
+    if let Some(topology) = status.topology.as_ref()
+        && let Some(node) = topology
+            .nodes
+            .iter()
+            .find(|node| hex(&node.peer.0).eq_ignore_ascii_case(&peer_id))
+        && node.presence != limina_proto::NodePresence::Active
+    {
+        return Err(format!(
+            "cannot send to {target:?}: device is away or unreachable; bring it online and try again"
+        ));
+    }
+    Ok(peer_id)
+}
+
+pub(crate) fn resolve_peer_target(status: &Status, target: &str) -> Result<String, String> {
+    resolve_device_target(status, target, |label| {
+        format!("cannot pin this device ({label}); choose another device")
+    })
 }
 
 fn candidate_label(entry: Option<&(String, String)>) -> String {
@@ -923,6 +969,7 @@ mod tests {
             peer_id: hex(&[byte; 16]),
             name: name.to_owned(),
             address: None,
+            pinned_address: None,
             connected: true,
             app_version: None,
             rtt_ms: None,
@@ -1111,6 +1158,48 @@ mod tests {
                 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
                 0xee, 0xff,
             ]))
+        );
+    }
+    #[test]
+    fn send_target_rejects_offline_and_inactive_peers() {
+        let mut status = Status {
+            local_peer_id: "11".repeat(16),
+            peers: vec![limina_ipc::PeerView {
+                peer_id: "22".repeat(16),
+                name: "Desk".to_owned(),
+                address: None,
+                pinned_address: None,
+                connected: false,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
+            }],
+            ..Status::default()
+        };
+        let err = resolve_send_target(&status, "Desk").expect_err("offline peer");
+        assert!(err.contains("offline"));
+        status.peers[0].connected = true;
+        status.topology = Some(limina_proto::TopologyAnnounce {
+            revision: 1,
+            author: limina_proto::PeerId([0x11; 16]),
+            nodes: vec![limina_proto::TopologyNode {
+                peer: limina_proto::PeerId([0x22; 16]),
+                name: "Desk".to_owned(),
+                x: 0,
+                y: 0,
+                presence: limina_proto::NodePresence::Away,
+                hidden_outputs: Vec::new(),
+            }],
+            edges: Vec::new(),
+            aligned: true,
+            alignments: Vec::new(),
+        });
+        let err = resolve_send_target(&status, "Desk").expect_err("away peer");
+        assert!(err.contains("away") || err.contains("unreachable"));
+        status.topology = None;
+        assert_eq!(
+            resolve_send_target(&status, "Desk").expect("connected peer"),
+            "22".repeat(16)
         );
     }
 }

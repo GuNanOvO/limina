@@ -333,6 +333,7 @@ mod tests {
                     peer_id: hex(&peer(2).0),
                     name: "desk".to_owned(),
                     address: None,
+                    pinned_address: None,
                     connected: true,
                     app_version: None,
                     rtt_ms: None,

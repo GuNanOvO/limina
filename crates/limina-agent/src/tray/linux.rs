@@ -7,9 +7,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
 use crate::model::{
-    Action, Model, TrayAction, clipboard_transfer_label, service_online, tray_attention,
-    tray_can_toggle_presence, tray_icon_state, tray_inactive_networks, tray_presence_away,
-    tray_status_text, tray_tooltip_text,
+    Action, Model, TrayAction, can_toggle_game_mode as game_mode_toggle_available,
+    clipboard_transfer_label, service_online, tray_attention, tray_can_toggle_presence,
+    tray_icon_state, tray_inactive_networks, tray_presence_away, tray_status_text,
+    tray_tooltip_text,
 };
 use crate::tray::icons;
 
@@ -81,6 +82,8 @@ impl Tray for AgentTray {
             networks,
             pending_offer,
             transfer,
+            game_mode_active,
+            can_toggle_game_mode,
         ) = self
             .model
             .lock()
@@ -99,6 +102,8 @@ impl Tray for AgentTray {
                         .clipboard_transfer
                         .clone()
                         .filter(|transfer| transfer.error.is_none() && !transfer.completed),
+                    model.server.status.game_mode_active,
+                    game_mode_toggle_available(&model),
                 )
             })
             .unwrap_or_else(|_| {
@@ -111,6 +116,8 @@ impl Tray for AgentTray {
                     Vec::new(),
                     None,
                     None,
+                    false,
+                    false,
                 )
             });
         let mut items = Vec::with_capacity(16);
@@ -215,6 +222,28 @@ impl Tray for AgentTray {
                 .into(),
             );
         }
+        let game_mode_sender = self.actions.clone();
+        items.push(
+            StandardItem {
+                label: t(if game_mode_active {
+                    Key::TrayGameModeDisable
+                } else {
+                    Key::TrayGameModeEnable
+                })
+                .to_owned(),
+                enabled: online && can_toggle_game_mode,
+                icon_name: if game_mode_active {
+                    "media-playback-pause".to_owned()
+                } else {
+                    "media-playback-start".to_owned()
+                },
+                activate: Box::new(move |_| {
+                    let _ = game_mode_sender.send(Action::SetGameMode(!game_mode_active));
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         let presence_action = if presence_away {
             Action::ResumeNetwork
         } else {

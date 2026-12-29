@@ -7,8 +7,9 @@ use crate::i18n::{self, Key, t};
 use crate::model::{
     Action, ConnectionIssueFingerprint, DeviceDirectory, DismissedConnectionIssue, Model,
     OfflinePrimaryAction, PeerErrorIdentity, StatusHomeState, SyncErrorIdentity, action_enabled,
-    editable_local_device_name, emergency_summary_label, local_device_label,
-    normalized_device_name, offline_primary_action, paired_device_count, status_home_state,
+    can_toggle_game_mode, editable_local_device_name, emergency_shortcut_label,
+    emergency_summary_label, local_device_label, normalized_device_name, offline_primary_action,
+    paired_device_count, status_home_state,
 };
 
 use super::super::AgentApp;
@@ -647,6 +648,42 @@ fn take_focus_button(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender
     }
 }
 
+fn game_mode_capsule(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
+    if !model.server.status.game_mode_active {
+        return;
+    }
+    ui.add_space(SPACE_2);
+    egui::Frame::new()
+        .fill(accent_soft())
+        .stroke(egui::Stroke::new(1.0_f32, accent()))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_1 as i8))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let shortcut = emergency_shortcut_label(&model.server.status);
+                ui.label(
+                    egui::RichText::new(i18n::format(
+                        Key::StatusGameModeActive,
+                        &[("shortcut", &shortcut)],
+                    ))
+                    .family(semibold_family())
+                    .size(LABEL_SIZE)
+                    .color(ink()),
+                );
+                if AgentApp::secondary_button_width_enabled(
+                    ui,
+                    t(Key::StatusGameModeDisable),
+                    ControlWidth::Narrow,
+                    true,
+                )
+                .clicked()
+                {
+                    let _ = actions.send(Action::SetGameMode(false));
+                }
+            });
+        });
+}
+
 fn status_controls(
     ui: &mut egui::Ui,
     model: &mut Model,
@@ -741,6 +778,25 @@ fn status_controls(
         .clicked()
         {
             let _ = actions.send(Action::SetEdgeSuppress(!suppressed));
+        }
+        let game_mode_active = model.server.status.game_mode_active;
+        if can_toggle_game_mode(model)
+            && AgentApp::secondary_button_width_enabled(
+                ui,
+                icons::with_text(
+                    Glyph::Crosshair,
+                    if game_mode_active {
+                        t(Key::StatusGameModeDisable)
+                    } else {
+                        t(Key::StatusGameModeEnable)
+                    },
+                ),
+                ControlWidth::Regular,
+                true,
+            )
+            .clicked()
+        {
+            let _ = actions.send(Action::SetGameMode(!game_mode_active));
         }
         let enabled = action_enabled(model, &Action::Reconnect);
         if AgentApp::secondary_button_width_enabled(
@@ -1214,6 +1270,7 @@ fn single_device_status_view(
         &status_sentence(model),
         actions,
     );
+    game_mode_capsule(ui, model, actions);
     ui.add_space(SPACE_3);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1315,6 +1372,7 @@ fn multi_device_status_view(
         &status_sentence(model),
         actions,
     );
+    game_mode_capsule(ui, model, actions);
     ui.add_space(SPACE_3);
     AgentApp::focus_map(ui, model);
     ui.add_space(SPACE_3);
@@ -1896,6 +1954,7 @@ mod tests {
                         peer_id: remote,
                         name: "Laptop".to_owned(),
                         address: None,
+                        pinned_address: None,
                         connected: true,
                         app_version: None,
                         rtt_ms: None,
@@ -1985,6 +2044,7 @@ mod tests {
                 peer_id: remote.clone(),
                 name: "Laptop".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -2016,6 +2076,7 @@ mod tests {
                 peer_id: remote.clone(),
                 name: "Laptop".to_owned(),
                 address: None,
+                pinned_address: None,
                 connected: true,
                 app_version: None,
                 rtt_ms: None,
@@ -2296,6 +2357,7 @@ mod tests {
             peer_id: "03".repeat(16),
             name: "Tablet".to_owned(),
             address: None,
+            pinned_address: None,
             connected: false,
             app_version: None,
             rtt_ms: None,
@@ -2747,7 +2809,12 @@ mod tests {
         welcome.server.status.local_peer_id = "01".repeat(16);
         let mut single = welcome.clone();
         single.server.status.active_network = Some("net-1".to_owned());
-        for mut model in [Model::default(), welcome, single, online_multi_model()] {
+        let mut models = Vec::new();
+        models.push(Model::default());
+        models.push(welcome);
+        models.push(single);
+        models.push(online_multi_model());
+        for mut model in models {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -2780,5 +2847,38 @@ mod tests {
         assert_eq!(mesh_port_label(&status).as_deref(), Some("29384"));
         status.listen_port = 0;
         assert!(mesh_port_label(&status).is_none());
+    }
+
+    #[test]
+    fn game_mode_capsule_is_visible_and_toggle_action_is_wired() {
+        set_lang(Lang::En);
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let (actions, _sent) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = Model::default();
+        model.server.status.local_peer_id = "01".repeat(16);
+        model.server.status.capture = "on".to_owned();
+        model.server.status.game_mode_active = true;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(620.0, 760.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    single_device_status_view(ui, &mut model, &actions);
+                });
+            },
+        );
+        let text = status_text(&output);
+        let active = i18n::format(
+            Key::StatusGameModeActive,
+            &[("shortcut", "LCtrl + LAlt + LShift + F12")],
+        );
+        assert!(text.contains(&active), "{text}");
+        assert!(text.contains(t(Key::StatusGameModeDisable)), "{text}");
     }
 }

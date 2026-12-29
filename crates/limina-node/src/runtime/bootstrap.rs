@@ -314,6 +314,7 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         calibration_session: None,
         calibration_error: None,
         visual_cues: settings.visual_cues,
+        shake_to_locate: settings.shake_to_locate,
         connected: false,
         listen_port,
         port_fallback_from,
@@ -354,8 +355,11 @@ fn build_initial_status(init: StatusInit<'_>) -> Status {
         edge_push_px: settings.edge_push_px,
         pause_edge_while_modifier_held: settings.pause_edge_while_modifier_held,
         ignore_third_party_injected_input: settings.ignore_third_party_injected_input,
+        capture_linux_touchpad: settings.capture_linux_touchpad,
         pointer_scale_milli: (settings.pointer_scale * 1000.0).round() as u16,
         peer_pointer_scales: settings.peer_pointer_scales.clone(),
+        peer_scroll_scales: settings.peer_scroll_scales.clone(),
+        peer_natural_scroll: settings.peer_natural_scroll.clone(),
         edge_suppressed: false,
         edge_suppress_shortcut: settings.effective_edge_suppress_shortcut(),
         edge_suppress_notice: None,
@@ -576,6 +580,7 @@ pub(super) async fn run_inner(
         ControlDeps {
             clipboard_gate: clipboard_gate_rx.clone(),
             clipboard_events: clipboard_events.clone(),
+            direct: clipboard.direct.clone(),
             bulk: bulk.clone(),
             shutdown: shutdown_flag.clone(),
         },
@@ -589,22 +594,10 @@ pub(super) async fn run_inner(
     #[cfg(windows)]
     tokio::spawn(windows_session_monitor(events_tx.clone(), uid));
 
-    if args.discovery {
-        let shared = discovery_announcement
-            .clone()
-            .expect("discovery announcement prepared");
-        match limina_discovery::bind(limina_discovery::DISCOVERY_PORT).await {
-            Ok(socket) => {
-                tokio::spawn(async move {
-                    if let Err(err) = limina_discovery::serve_dynamic(socket, shared).await {
-                        tracing::warn!(target: "limina_node::runtime", %err, "discovery responder stopped");
-                    }
-                });
-            }
-            Err(err) => {
-                tracing::warn!(target: "limina_node::runtime", %err, "discovery port unavailable")
-            }
-        }
+    if args.discovery
+        && let Some(shared) = discovery_announcement.clone()
+    {
+        crate::mdns_discovery::start_responders(shared, shutdown_flag.clone()).await;
     }
 
     let (input_tx, input_rx) = mpsc::channel::<Vec<InputEvent>>(1024);
@@ -612,6 +605,9 @@ pub(super) async fn run_inner(
     let (helper_critical_tx, helper_critical_rx) =
         mpsc::channel::<HelperCommand>(crate::helper_bridge::CRITICAL_QUEUE);
     let (helper_warp_tx, helper_warp_rx) = mpsc::channel::<HelperCommand>(4);
+    let touchpad_prefs = Arc::new(crate::touchpad_prefs::TouchpadPrefsHandle::new(
+        crate::touchpad_prefs::TouchpadPrefs::from_settings(&settings),
+    ));
     #[cfg(windows)]
     let mut portable_helper_guard: Option<Arc<Mutex<PortableHelper>>> = None;
     let helper = if args.dry_run_input {
@@ -640,6 +636,7 @@ pub(super) async fn run_inner(
                 session_source: HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Arc::clone(&critical_retry),
+                touchpad_prefs: Arc::clone(&touchpad_prefs),
             },
             HelperLoopChannels {
                 input_tx,
@@ -696,6 +693,7 @@ pub(super) async fn run_inner(
                         session_source: HelperSessionSource::Current,
                         portable_helper: Some(portable),
                         critical_retry: Arc::clone(&critical_retry),
+                        touchpad_prefs: Arc::clone(&touchpad_prefs),
                     },
                     HelperLoopChannels {
                         input_tx,
@@ -819,6 +817,7 @@ pub(super) async fn run_inner(
             service_mode: args.service,
             #[cfg(not(windows))]
             service_mode: false,
+            touchpad_prefs,
             ..InputTelemetry::default()
         },
         pending_input_ack: None,
@@ -864,6 +863,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_stored_action_hotkeys_fail_bootstrap() {
+        use clap::Parser as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_dir = dir.path().join("config");
+        let runtime_dir = dir.path().join("runtime");
+        fs::create_dir_all(&config_dir).expect("config dir");
+        fs::create_dir_all(&runtime_dir).expect("runtime dir");
+        let paths = limina_config::Paths::from_dirs(&config_dir, &runtime_dir);
+        let mut settings = LocalSettings::default();
+        settings
+            .action_hotkeys
+            .push(limina_proto::ActionHotkeyBinding {
+                shortcut: "NotAKey".to_owned(),
+                action: limina_proto::HotkeyAction::NextPeer,
+            });
+        settings
+            .save(paths.settings_path())
+            .expect("write invalid stored action hotkey");
+        let args = crate::cli::Args::try_parse_from([
+            "liminad",
+            "--config-dir",
+            config_dir.to_str().expect("config path"),
+            "--runtime-dir",
+            runtime_dir.to_str().expect("runtime path"),
+        ])
+        .expect("parse args");
+        let error = match prepare_bootstrap(&args) {
+            Ok(_) => panic!("invalid stored action hotkeys must fail bootstrap"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("action hotkey"),
+            "bootstrap error must identify action hotkey: {error}"
+        );
+    }
+
+    #[test]
     fn invalid_emergency_gesture_is_repaired_and_persisted() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
@@ -879,5 +915,34 @@ mod tests {
         assert!(EmergencyConfig::from_settings(&settings).is_ok());
         let loaded = LocalSettings::load(&path).expect("load repaired settings");
         assert_eq!(loaded.emergency_shortcut, "LCtrl+LAlt+LShift+F12");
+    }
+
+    #[test]
+    fn initial_status_uses_stored_shake_setting() {
+        use clap::Parser as _;
+        let args = crate::cli::Args::try_parse_from(["liminad"]).expect("parse args");
+        let settings = LocalSettings {
+            shake_to_locate: false,
+            ..LocalSettings::default()
+        };
+        let status = build_initial_status(StatusInit {
+            args: &args,
+            settings: &settings,
+            local: PeerId([0x11; 16]),
+            name: "desk",
+            listen_port: 0,
+            port_fallback_from: None,
+            peers: Vec::new(),
+            layout: limina_proto::LayoutAnnounce {
+                revision: 1,
+                outputs: Vec::new(),
+                edges: Vec::new(),
+            },
+            active_network: None,
+            networks: Vec::new(),
+            topology: None,
+            presence: NetworkPresence::Left,
+        });
+        assert!(!status.shake_to_locate);
     }
 }

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clipboard_policy;
+pub mod hotkeys;
 pub mod keymap;
 pub mod monitor;
 pub mod pairing_input;
@@ -13,6 +14,7 @@ pub mod pairing_input;
 pub mod wire;
 
 pub use clipboard_policy::*;
+pub use hotkeys::*;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -235,6 +237,9 @@ pub struct TopologyNode {
     pub y: i32,
     #[serde(default, skip_serializing_if = "presence_is_active")]
     pub presence: NodePresence,
+    /// Output ids hidden from edge projection on this node. Sorted ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_outputs: Vec<u16>,
 }
 
 /// A directed side assignment. A valid graph always carries the reciprocal

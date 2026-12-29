@@ -50,10 +50,11 @@ use super::hook_state::{HookLiveness, ResumeGate};
 use super::inject::Injector;
 
 use crate::windows_convert::{
-    InjectionLoopGuard, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, NULL_HANDLE_SOURCE_BIT,
-    RawAbsoluteTracker, is_external_injection, is_synthetic_modifier, key_event,
-    mouse_button_event, raw_relative_delta, third_party_injection_ignored,
-    third_party_pointer_ignored, wheel_events_accumulated,
+    BTN_EXTRA, BTN_SIDE, InjectionLoopGuard, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP,
+    NULL_HANDLE_SOURCE_BIT, RawAbsoluteTracker, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    is_external_injection, is_synthetic_modifier, key_event, mouse_button_event,
+    raw_relative_delta, third_party_injection_ignored, third_party_pointer_ignored,
+    wheel_events_accumulated,
 };
 use crate::{DeviceClass, DeviceInfo, EV_REL, EV_SYN, InputBackend, update_pointer_buttons};
 
@@ -237,6 +238,10 @@ pub(super) struct Shared {
     /// Emit raw relative displacement to the local monitor. Armed by the
     /// daemon only while an edge push barrier is pending.
     pub(super) push_track: AtomicBool,
+    /// Emit raw relative displacement to the local monitor for shake detection.
+    pub(super) shake_track: AtomicBool,
+    /// Mouse side buttons configured as local action hotkeys.
+    pub(super) action_side_buttons: AtomicU8,
     /// False until a non-absolute Raw Input report proves relative motion.
     pub(super) raw_relative_seen: AtomicBool,
     /// Set while a `WM_APP_DRAIN` wakeup is in flight so a burst of hook
@@ -299,6 +304,8 @@ impl Shared {
             raw_absolute: Mutex::new(RawAbsoluteTracker::new()),
             buttons: AtomicU8::new(0),
             push_track: AtomicBool::new(false),
+            shake_track: AtomicBool::new(false),
+            action_side_buttons: AtomicU8::new(0),
             raw_relative_seen: AtomicBool::new(false),
             wake_pending: AtomicBool::new(false),
             pressed: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -908,6 +915,17 @@ fn observes_mouse_monitor(limina_injected: bool, injected_flag: bool, paused: bo
     !(limina_injected || (paused && injected_flag))
 }
 
+/// Paused mouse side buttons are reported as monitor keys so action hotkeys
+/// can observe `MouseBack` / `MouseForward`; left/right/middle stay pointer
+/// button state only.
+fn paused_mouse_key_event(message: u32, event: Option<WireEvent>) -> Option<WireEvent> {
+    if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+        event
+    } else {
+        None
+    }
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0
         && let Some(shared) = hook_shared()
@@ -1053,6 +1071,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 WindowsMonitorEvent::PointerButtons { buttons: next },
             );
         }
+        let mut swallow_side_button = false;
         if !observes {
             if limina_injected {
                 // Remote-held button releases stay ordinary injected passes.
@@ -1067,6 +1086,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         } else {
             if paused && let Some(event) = button_event.as_ref() {
                 track_paused_event(shared, event.code, event.value != 0);
+                if let Some(monitor_key) = paused_mouse_key_event(message, button_event) {
+                    enqueue_local(shared, WindowsMonitorEvent::Key(monitor_key));
+                    swallow_side_button = paused_side_button_swallowed(shared, monitor_key.code);
+                }
             }
             enqueue_local(shared, WindowsMonitorEvent::Pointer);
             if !paused {
@@ -1111,6 +1134,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     return 1;
                 }
             }
+        }
+        if swallow_side_button {
+            return 1;
         }
     }
     passthrough(code, wparam, lparam)
@@ -1206,6 +1232,23 @@ fn raw_input_is_physical(extra_information: usize) -> bool {
     extra_information != INJECT_TAG
 }
 
+fn paused_relative_tracking(shared: &Shared) -> bool {
+    shared.push_track.load(Ordering::Relaxed) || shared.shake_track.load(Ordering::Relaxed)
+}
+
+const ACTION_SIDE_BACK: u8 = 1;
+const ACTION_SIDE_FORWARD: u8 = 2;
+
+pub(super) fn action_side_button_mask(mouse_back: bool, mouse_forward: bool) -> u8 {
+    u8::from(mouse_back) * ACTION_SIDE_BACK + u8::from(mouse_forward) * ACTION_SIDE_FORWARD
+}
+
+fn paused_side_button_swallowed(shared: &Shared, code: u16) -> bool {
+    let configured = shared.action_side_buttons.load(Ordering::Relaxed);
+    (code == BTN_SIDE && configured & ACTION_SIDE_BACK != 0)
+        || (code == BTN_EXTRA && configured & ACTION_SIDE_FORWARD != 0)
+}
+
 /// A null handle cannot distinguish virtual/RDP/tablet or third-party injected
 /// devices. Keep one stable ambiguous source bucket instead of incorporating
 /// transient report flags/extra data, which would split one device into stale
@@ -1267,8 +1310,9 @@ fn handle_raw_input(lparam: LPARAM) {
                 }
                 // While the local desktop owns the cursor, Raw Input still
                 // reports device displacement after the pointer clamps at an
-                // outer edge. Feed it to the push barrier only while armed.
-                if shared.push_track.load(Ordering::Relaxed)
+                // outer edge. Feed it to push barriers and shake detection
+                // only while armed.
+                if paused_relative_tracking(shared)
                     && let Some((dx, dy)) =
                         raw_relative_delta(mouse.usFlags, mouse.lLastX, mouse.lLastY)
                 {
@@ -1700,16 +1744,19 @@ impl InputBackend for Backend {
 mod tests {
     use super::{
         EV_REL, EV_SYN, EventQueue, INJECT_TAG, KeyDestination, PRESSED_WORDS, Shared,
-        cancel_resume, claim_resume, clear_preheld, clear_preheld_bit, enqueue_local,
-        is_limina_injected, key_destination, merge_paused_preheld, note_external_injection,
-        note_pressed, observes_mouse_monitor, physical_key_destination, preheld_event_passthrough,
-        raw_input_is_physical, raw_mouse_source, reset_conflict_state, snapshot_preheld_from,
-        track_paused_event, track_paused_unmapped, trip_input_conflict,
+        action_side_button_mask, cancel_resume, claim_resume, clear_preheld, clear_preheld_bit,
+        enqueue_local, is_limina_injected, key_destination, merge_paused_preheld,
+        note_external_injection, note_pressed, observes_mouse_monitor, paused_mouse_key_event,
+        paused_relative_tracking, paused_side_button_swallowed, physical_key_destination,
+        preheld_event_passthrough, raw_input_is_physical, raw_mouse_source, reset_conflict_state,
+        snapshot_preheld_from, track_paused_event, track_paused_unmapped, trip_input_conflict,
         unmapped_preheld_passthrough, vk_to_evdev,
     };
     use crate::EV_KEY;
     use crate::windows_convert::{
-        BTN_LEFT, INJECTION_LOOP_THRESHOLD, NULL_HANDLE_SOURCE_BIT, REL_X, REL_Y,
+        BTN_EXTRA, BTN_LEFT, BTN_SIDE, INJECTION_LOOP_THRESHOLD, NULL_HANDLE_SOURCE_BIT, REL_X,
+        REL_Y, WM_LBUTTONDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+        mouse_button_event,
     };
     use limina_proto::InputEvent as WireEvent;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1731,6 +1778,40 @@ mod tests {
         assert!(shared.paused.load(Ordering::Acquire));
         assert!(!shared.conflict_active.load(Ordering::Acquire));
         assert!(!shared.ignore_third_party_injected.load(Ordering::Acquire));
+        assert!(!shared.push_track.load(Ordering::Acquire));
+        assert!(!shared.shake_track.load(Ordering::Acquire));
+        assert_eq!(shared.action_side_buttons.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn paused_side_buttons_swallow_only_configured_buttons() {
+        let shared = Shared::new();
+        assert!(!paused_side_button_swallowed(&shared, BTN_SIDE));
+        shared
+            .action_side_buttons
+            .store(action_side_button_mask(true, false), Ordering::Release);
+        assert!(paused_side_button_swallowed(&shared, BTN_SIDE));
+        assert!(!paused_side_button_swallowed(&shared, BTN_EXTRA));
+        shared
+            .action_side_buttons
+            .store(action_side_button_mask(false, true), Ordering::Release);
+        assert!(!paused_side_button_swallowed(&shared, BTN_SIDE));
+        assert!(paused_side_button_swallowed(&shared, BTN_EXTRA));
+        shared.action_side_buttons.store(0, Ordering::Release);
+        assert!(!paused_side_button_swallowed(&shared, BTN_SIDE));
+    }
+
+    #[test]
+    fn paused_relative_tracking_accepts_either_arm() {
+        let shared = Shared::new();
+        assert!(!paused_relative_tracking(&shared));
+        shared.shake_track.store(true, Ordering::Release);
+        assert!(paused_relative_tracking(&shared));
+        shared.shake_track.store(false, Ordering::Release);
+        shared.push_track.store(true, Ordering::Release);
+        assert!(paused_relative_tracking(&shared));
+        shared.push_track.store(false, Ordering::Release);
+        assert!(!paused_relative_tracking(&shared));
     }
 
     #[test]
@@ -2143,6 +2224,38 @@ mod tests {
         shared.resume_token.store(8, Ordering::Release);
         assert!(cancel_resume(&shared, 8));
         assert!(!claim_resume(&shared, 8));
+    }
+
+    #[test]
+    fn paused_xbuttons_forward_as_monitor_keys() {
+        let down = mouse_button_event(WM_XBUTTONDOWN, XBUTTON1).expect("xbutton1 down");
+        assert_eq!(
+            down,
+            WireEvent {
+                kind: EV_KEY,
+                code: BTN_SIDE,
+                value: 1
+            }
+        );
+        assert_eq!(
+            paused_mouse_key_event(WM_XBUTTONDOWN, Some(down)),
+            Some(down)
+        );
+
+        let up = mouse_button_event(WM_XBUTTONUP, XBUTTON2).expect("xbutton2 up");
+        assert_eq!(
+            up,
+            WireEvent {
+                kind: EV_KEY,
+                code: BTN_EXTRA,
+                value: 0
+            }
+        );
+        assert_eq!(paused_mouse_key_event(WM_XBUTTONUP, Some(up)), Some(up));
+
+        let left = mouse_button_event(WM_LBUTTONDOWN, 0).expect("left down");
+        assert_eq!(paused_mouse_key_event(WM_LBUTTONDOWN, Some(left)), None);
+        assert_eq!(paused_mouse_key_event(WM_XBUTTONDOWN, None), None);
     }
 
     #[test]

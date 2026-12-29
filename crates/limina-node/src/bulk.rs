@@ -103,7 +103,14 @@ pub(crate) struct BulkServeNotice {
     pub(crate) lz4_allowed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BulkRoute {
+    Clipboard,
+    Direct,
+}
+
 struct PendingServe {
+    route: BulkRoute,
     peer_id: PeerId,
     offer_id: [u8; 16],
     lane: u8,
@@ -114,9 +121,23 @@ struct PendingServe {
 }
 
 struct ActiveBulk {
+    route: BulkRoute,
     cancel: watch::Sender<Option<u32>>,
     peer_id: PeerId,
     offer_id: [u8; 16],
+}
+
+type ActiveAbortTarget = ([u8; 16], [u8; 16], PeerId, watch::Sender<Option<u32>>);
+
+struct PendingRouteRegistration {
+    route: BulkRoute,
+    peer_id: PeerId,
+    offer_id: [u8; 16],
+    lane: u8,
+    meta: Vec<u8>,
+    stream: BulkStream,
+    gate: watch::Receiver<ClipboardGateState>,
+    broadcast: bool,
 }
 
 pub(crate) enum BulkUpgradeDirection {
@@ -127,20 +148,38 @@ pub(crate) enum BulkUpgradeDirection {
 pub(crate) struct BulkUpgrade {
     pub(crate) reply: Reply,
     pub(crate) transfer_id: [u8; 16],
+    pub(crate) offer_id: [u8; 16],
     pub(crate) max_bytes: u64,
     pub(crate) direction: BulkUpgradeDirection,
     pub(crate) stream: BulkStream,
     pub(crate) cancel: watch::Receiver<Option<u32>>,
     pub(crate) gate_epoch: u64,
     pub(crate) lz4_allowed: bool,
+    pub(crate) route: BulkRoute,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectBulkEvent {
+    Opened {
+        offer_id: [u8; 16],
+    },
+    Finished {
+        offer_id: [u8; 16],
+        transfer_id: [u8; 16],
+        served: bool,
+        ok: bool,
+    },
+}
+
+type DirectBulkHook = Arc<dyn Fn(DirectBulkEvent) + Send + Sync>;
+
 #[derive(Debug, Clone, Copy)]
-enum RejectKind {
+pub(crate) enum RejectKind {
     PolicyDenied,
     GateClosed,
     NoSubscriber,
     QuotaExceeded,
+    OfferExpired,
 }
 
 pub(crate) struct BulkCoordinator {
@@ -148,6 +187,7 @@ pub(crate) struct BulkCoordinator {
     pending: Mutex<HashMap<[u8; 16], PendingServe>>,
     active: Mutex<HashMap<[u8; 16], ActiveBulk>>,
     serve_tx: broadcast::Sender<BulkServeNotice>,
+    direct_hooks: Mutex<Vec<DirectBulkHook>>,
 }
 
 impl BulkCoordinator {
@@ -158,7 +198,55 @@ impl BulkCoordinator {
             pending: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             serve_tx,
+            direct_hooks: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn register_direct_hook(&self, hook: DirectBulkHook) {
+        self.direct_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(hook);
+    }
+
+    pub(crate) fn notify_direct_event(&self, event: DirectBulkEvent) {
+        let hooks = self
+            .direct_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for hook in hooks {
+            hook(event);
+        }
+    }
+
+    pub(crate) fn notify_direct_finished(
+        &self,
+        offer_id: [u8; 16],
+        transfer_id: [u8; 16],
+        served: bool,
+        ok: bool,
+    ) {
+        self.notify_direct_event(DirectBulkEvent::Finished {
+            offer_id,
+            transfer_id,
+            served,
+            ok,
+        });
+    }
+
+    pub(crate) fn has_direct_streams_for_offer(&self, offer_id: [u8; 16]) -> bool {
+        let active = self.lock_active();
+        if active
+            .values()
+            .any(|entry| entry.route == BulkRoute::Direct && entry.offer_id == offer_id)
+        {
+            return true;
+        }
+        let pending = self.lock_pending();
+        pending
+            .values()
+            .any(|entry| entry.route == BulkRoute::Direct && entry.offer_id == offer_id)
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<BulkServeNotice> {
@@ -208,18 +296,27 @@ impl BulkCoordinator {
             .collect()
     }
 
-    fn register_pending(
+    fn register_pending_route(
         self: &Arc<Self>,
-        peer_id: PeerId,
-        offer_id: [u8; 16],
-        lane: u8,
-        meta: Vec<u8>,
-        stream: BulkStream,
-        gate: &watch::Receiver<ClipboardGateState>,
-    ) -> Result<[u8; 16], (RejectKind, &'static str)> {
+        registration: PendingRouteRegistration,
+    ) -> Result<BulkServeNotice, (RejectKind, &'static str)> {
+        let PendingRouteRegistration {
+            route,
+            peer_id,
+            offer_id,
+            lane,
+            meta,
+            stream,
+            gate,
+            broadcast,
+        } = registration;
+        let gate_closed = match route {
+            BulkRoute::Clipboard => "clipboard gate is closed",
+            BulkRoute::Direct => "direct file gate is closed",
+        };
         let lz4_allowed = stream.capabilities() & lw::CAP_LZ4_CHUNK != 0;
         if !gate.borrow().open {
-            return Err((RejectKind::GateClosed, "clipboard gate is closed"));
+            return Err((RejectKind::GateClosed, gate_closed));
         }
         for expired in self.clean_expired() {
             Self::spawn_abort(expired.stream, CLOSE_POLICY_DENIED);
@@ -247,6 +344,7 @@ impl BulkCoordinator {
             pending.insert(
                 transfer_id,
                 PendingServe {
+                    route,
                     peer_id,
                     offer_id,
                     lane,
@@ -258,7 +356,7 @@ impl BulkCoordinator {
             );
             if !gate.borrow().open {
                 pending.remove(&transfer_id);
-                return Err((RejectKind::GateClosed, "clipboard gate is closed"));
+                return Err((RejectKind::GateClosed, gate_closed));
             }
         }
         let notice = BulkServeNotice {
@@ -269,7 +367,7 @@ impl BulkCoordinator {
             meta_cbor: meta,
             lz4_allowed,
         };
-        if self.serve_tx.send(notice).is_err() {
+        if broadcast && self.serve_tx.send(notice.clone()).is_err() {
             self.lock_pending().remove(&transfer_id);
             return Err((RejectKind::NoSubscriber, "no local clipboard subscriber"));
         }
@@ -278,7 +376,54 @@ impl BulkCoordinator {
             tokio::time::sleep(BULK_RENDEZVOUS_TIMEOUT).await;
             bulk.expire_pending(transfer_id).await;
         });
-        Ok(transfer_id)
+        Ok(notice)
+    }
+
+    fn register_pending(
+        self: &Arc<Self>,
+        peer_id: PeerId,
+        offer_id: [u8; 16],
+        lane: u8,
+        meta: Vec<u8>,
+        stream: BulkStream,
+        gate: &watch::Receiver<ClipboardGateState>,
+    ) -> Result<[u8; 16], (RejectKind, &'static str)> {
+        self.register_pending_route(PendingRouteRegistration {
+            route: BulkRoute::Clipboard,
+            peer_id,
+            offer_id,
+            lane,
+            meta,
+            stream,
+            gate: gate.clone(),
+            broadcast: true,
+        })
+        .map(|notice| notice.transfer_id)
+    }
+
+    pub(crate) fn register_pending_direct(
+        self: &Arc<Self>,
+        peer_id: PeerId,
+        offer_id: [u8; 16],
+        lane: u8,
+        meta: Vec<u8>,
+        stream: BulkStream,
+        gate: &watch::Receiver<ClipboardGateState>,
+    ) -> Result<BulkServeNotice, (RejectKind, &'static str)> {
+        let result = self.register_pending_route(PendingRouteRegistration {
+            route: BulkRoute::Direct,
+            peer_id,
+            offer_id,
+            lane,
+            meta,
+            stream,
+            gate: gate.clone(),
+            broadcast: false,
+        });
+        if result.is_ok() {
+            self.notify_direct_event(DirectBulkEvent::Opened { offer_id });
+        }
+        result
     }
 
     async fn expire_pending(&self, transfer_id: [u8; 16]) {
@@ -296,12 +441,20 @@ impl BulkCoordinator {
         .await;
     }
 
-    fn promote_serve(&self, transfer_id: [u8; 16], offer_id: [u8; 16]) -> PromoteResult {
+    fn promote_serve(
+        &self,
+        route: BulkRoute,
+        transfer_id: [u8; 16],
+        offer_id: [u8; 16],
+    ) -> PromoteResult {
         let mut active = self.lock_active();
         let mut pending = self.lock_pending();
         let Some(existing) = pending.get(&transfer_id) else {
             return Err(("unknown bulk transfer", None));
         };
+        if existing.route != route {
+            return Err(("bulk offer route mismatch", None));
+        }
         if existing.offer_id != offer_id {
             return Err(("bulk offer mismatch", None));
         }
@@ -319,6 +472,7 @@ impl BulkCoordinator {
         active.insert(
             transfer_id,
             ActiveBulk {
+                route: pending_entry.route,
                 cancel: cancel_tx,
                 peer_id: pending_entry.peer_id,
                 offer_id: pending_entry.offer_id,
@@ -329,6 +483,7 @@ impl BulkCoordinator {
 
     fn insert_active(
         &self,
+        route: BulkRoute,
         transfer_id: [u8; 16],
         peer_id: PeerId,
         offer_id: [u8; 16],
@@ -341,6 +496,7 @@ impl BulkCoordinator {
         active.insert(
             transfer_id,
             ActiveBulk {
+                route,
                 cancel: cancel_tx,
                 peer_id,
                 offer_id,
@@ -360,14 +516,41 @@ impl BulkCoordinator {
         max_bytes: u64,
         gate: watch::Receiver<ClipboardGateState>,
     ) -> Result<BulkUpgrade, &'static str> {
+        self.prepare_open_route(BulkRoute::Clipboard, transfer_id, role, max_bytes, gate)
+            .await
+    }
+
+    pub(crate) async fn prepare_open_direct(
+        &self,
+        transfer_id: [u8; 16],
+        role: BulkStreamRole,
+        max_bytes: u64,
+        gate: watch::Receiver<ClipboardGateState>,
+    ) -> Result<BulkUpgrade, &'static str> {
+        self.prepare_open_route(BulkRoute::Direct, transfer_id, role, max_bytes, gate)
+            .await
+    }
+
+    async fn prepare_open_route(
+        &self,
+        route: BulkRoute,
+        transfer_id: [u8; 16],
+        role: BulkStreamRole,
+        max_bytes: u64,
+        gate: watch::Receiver<ClipboardGateState>,
+    ) -> Result<BulkUpgrade, &'static str> {
+        let gate_closed = match route {
+            BulkRoute::Clipboard => "clipboard gate is closed",
+            BulkRoute::Direct => "direct file gate is closed",
+        };
         let gate_state = *gate.borrow();
         if !gate_state.open {
-            return Err("clipboard gate is closed");
+            return Err(gate_closed);
         }
         let gate_epoch = gate_state.epoch;
         match role {
             BulkStreamRole::ServeOffer { offer_id } => {
-                let (pending, cancel) = match self.promote_serve(transfer_id, offer_id) {
+                let (pending, cancel) = match self.promote_serve(route, transfer_id, offer_id) {
                     Ok(value) => value,
                     Err((message, Some(expired))) => {
                         let PendingServe {
@@ -385,9 +568,13 @@ impl BulkCoordinator {
                     }
                     Err((message, None)) => return Err(message),
                 };
+                if route == BulkRoute::Direct {
+                    self.notify_direct_event(DirectBulkEvent::Opened { offer_id });
+                }
                 Ok(BulkUpgrade {
                     reply: Reply::ok("bulk stream ready", None),
                     transfer_id,
+                    offer_id,
                     max_bytes,
                     direction: BulkUpgradeDirection::ServeOffer {
                         lane: pending.lane,
@@ -397,6 +584,7 @@ impl BulkCoordinator {
                     cancel,
                     gate_epoch,
                     lz4_allowed: pending.lz4_allowed,
+                    route,
                 })
             }
             BulkStreamRole::FetchFromPeer {
@@ -405,6 +593,9 @@ impl BulkCoordinator {
                 lane,
                 meta_cbor,
             } => {
+                if route == BulkRoute::Direct && lane != 4 {
+                    return Err("direct file streams use lane 4");
+                }
                 if meta_cbor.len() > lw::MAX_STREAM_META_LEN {
                     return Err("bulk metadata too large");
                 }
@@ -420,7 +611,10 @@ impl BulkCoordinator {
                 if header_offer != Some(offer_id) {
                     return Err("invalid bulk metadata");
                 }
-                let mut cancel = self.insert_active(transfer_id, peer_id, offer_id)?;
+                let mut cancel = self.insert_active(route, transfer_id, peer_id, offer_id)?;
+                if route == BulkRoute::Direct {
+                    self.notify_direct_event(DirectBulkEvent::Opened { offer_id });
+                }
                 let Some(mesh) = self.mesh.as_ref() else {
                     self.remove_active(transfer_id);
                     return Err("mesh is unavailable");
@@ -443,7 +637,7 @@ impl BulkCoordinator {
                     }
                     _ = wait_gate_closed(&mut gate_watch, gate_epoch) => {
                         self.remove_active(transfer_id);
-                        return Err("clipboard gate is closed");
+                        return Err(gate_closed);
                     }
                 };
                 let stream = match opened {
@@ -458,7 +652,7 @@ impl BulkCoordinator {
                 if !state.open || state.epoch != gate_epoch {
                     self.remove_active(transfer_id);
                     stream.abort(CLOSE_GATE_CLOSED).await;
-                    return Err("clipboard gate is closed");
+                    return Err(gate_closed);
                 }
                 let pending_cancel = *cancel.borrow();
                 if let Some(code) = pending_cancel {
@@ -474,6 +668,7 @@ impl BulkCoordinator {
                 Ok(BulkUpgrade {
                     reply: Reply::ok("bulk stream ready", None),
                     transfer_id,
+                    offer_id,
                     max_bytes,
                     direction: BulkUpgradeDirection::FetchFromPeer {
                         lane,
@@ -483,6 +678,7 @@ impl BulkCoordinator {
                     stream,
                     cancel,
                     gate_epoch,
+                    route,
                 })
             }
         }
@@ -503,74 +699,116 @@ impl BulkCoordinator {
             return;
         }
         if let Some(pending) = pending {
+            let detail = match pending.route {
+                BulkRoute::Clipboard => "local clipboard proxy declined bulk stream",
+                BulkRoute::Direct => "local direct sender declined bulk stream",
+            };
             reject_incoming(
                 pending.stream,
                 pending.lane,
                 &pending.meta,
                 RejectKind::NoSubscriber,
-                "local clipboard proxy declined bulk stream",
+                detail,
             )
             .await;
         }
     }
 
+    pub(crate) fn transfer_info(
+        &self,
+        transfer_id: [u8; 16],
+    ) -> Option<(BulkRoute, [u8; 16], PeerId)> {
+        if let Some(entry) = self.lock_pending().get(&transfer_id) {
+            return Some((entry.route, entry.offer_id, entry.peer_id));
+        }
+        let active = self.lock_active();
+        active
+            .get(&transfer_id)
+            .map(|entry| (entry.route, entry.offer_id, entry.peer_id))
+    }
+
     pub(crate) fn abort_all(&self, code: u32) {
-        let pending: Vec<PendingServe> = {
-            let mut guard = self.lock_pending();
-            let keys: Vec<[u8; 16]> = guard.keys().copied().collect();
-            keys.into_iter()
-                .filter_map(|key| guard.remove(&key))
-                .collect()
-        };
-        for entry in pending {
-            Self::spawn_abort(entry.stream, code);
-        }
-        let senders: Vec<watch::Sender<Option<u32>>> = self
-            .lock_active()
-            .values()
-            .map(|entry| entry.cancel.clone())
-            .collect();
-        for sender in senders {
-            let _ = sender.send(Some(code));
-        }
+        let _ = self.abort_matching_route(BulkRoute::Clipboard, None, None, code);
+    }
+
+    pub(crate) fn abort_all_direct(&self, code: u32) -> Vec<([u8; 16], [u8; 16], PeerId)> {
+        self.abort_matching_route(BulkRoute::Direct, None, None, code)
     }
 
     pub(crate) fn abort_offer(&self, offer_id: [u8; 16], code: u32) {
-        self.abort_matching(offer_id, None, code);
+        let _ = self.abort_matching_route(BulkRoute::Clipboard, Some(offer_id), None, code);
     }
 
     pub(crate) fn abort_peer_offer(&self, peer_id: PeerId, offer_id: [u8; 16], code: u32) {
-        self.abort_matching(offer_id, Some(peer_id), code);
+        let _ =
+            self.abort_matching_route(BulkRoute::Clipboard, Some(offer_id), Some(peer_id), code);
     }
 
-    fn abort_matching(&self, offer_id: [u8; 16], peer: Option<PeerId>, code: u32) {
-        let pending: Vec<PendingServe> = {
+    pub(crate) fn abort_direct_offer(
+        &self,
+        offer_id: [u8; 16],
+        code: u32,
+    ) -> Vec<([u8; 16], [u8; 16], PeerId)> {
+        self.abort_matching_route(BulkRoute::Direct, Some(offer_id), None, code)
+    }
+
+    pub(crate) fn abort_direct_peer(
+        &self,
+        peer_id: PeerId,
+        code: u32,
+    ) -> Vec<([u8; 16], [u8; 16], PeerId)> {
+        self.abort_matching_route(BulkRoute::Direct, None, Some(peer_id), code)
+    }
+
+    fn abort_matching_route(
+        &self,
+        route: BulkRoute,
+        offer_id: Option<[u8; 16]>,
+        peer: Option<PeerId>,
+        code: u32,
+    ) -> Vec<([u8; 16], [u8; 16], PeerId)> {
+        let pending: Vec<([u8; 16], PendingServe)> = {
             let mut guard = self.lock_pending();
             let keys: Vec<[u8; 16]> = guard
                 .iter()
                 .filter(|(_, entry)| {
-                    entry.offer_id == offer_id && peer.is_none_or(|peer| entry.peer_id == peer)
+                    entry.route == route
+                        && offer_id.is_none_or(|id| entry.offer_id == id)
+                        && peer.is_none_or(|peer| entry.peer_id == peer)
                 })
                 .map(|(key, _)| *key)
                 .collect();
             keys.into_iter()
-                .filter_map(|key| guard.remove(&key))
+                .filter_map(|key| guard.remove(&key).map(|entry| (key, entry)))
                 .collect()
         };
-        for entry in pending {
+        let mut affected = Vec::new();
+        for (transfer_id, entry) in pending {
+            affected.push((transfer_id, entry.offer_id, entry.peer_id));
             Self::spawn_abort(entry.stream, code);
         }
-        let senders: Vec<watch::Sender<Option<u32>>> = self
+        let active: Vec<ActiveAbortTarget> = self
             .lock_active()
-            .values()
-            .filter(|entry| {
-                entry.offer_id == offer_id && peer.is_none_or(|peer| entry.peer_id == peer)
+            .iter()
+            .filter(|(_, entry)| {
+                entry.route == route
+                    && offer_id.is_none_or(|id| entry.offer_id == id)
+                    && peer.is_none_or(|peer| entry.peer_id == peer)
             })
-            .map(|entry| entry.cancel.clone())
+            .map(|(transfer_id, entry)| {
+                (
+                    *transfer_id,
+                    entry.offer_id,
+                    entry.peer_id,
+                    entry.cancel.clone(),
+                )
+            })
             .collect();
-        for sender in senders {
+        for (transfer_id, offer_id, peer_id, sender) in active {
+            affected.push((transfer_id, offer_id, peer_id));
             let _ = sender.send(Some(code));
         }
+        affected
     }
 }
 
@@ -617,7 +855,7 @@ pub(crate) async fn handle_incoming(
     }
 }
 
-async fn reject_incoming(
+pub(crate) async fn reject_incoming(
     stream: BulkStream,
     lane: u8,
     meta: &[u8],
@@ -631,6 +869,7 @@ async fn reject_incoming(
                 let code = match kind {
                     RejectKind::GateClosed => lw::ClipboardRejectCode::GateClosed,
                     RejectKind::NoSubscriber => lw::ClipboardRejectCode::NoSubscriber,
+                    RejectKind::OfferExpired => lw::ClipboardRejectCode::OfferExpired,
                     RejectKind::PolicyDenied | RejectKind::QuotaExceeded => {
                         lw::ClipboardRejectCode::PolicyDenied
                     }
@@ -650,6 +889,7 @@ async fn reject_incoming(
                 let code = match kind {
                     RejectKind::GateClosed => lw::BulkRejectCode::GateClosed,
                     RejectKind::NoSubscriber => lw::BulkRejectCode::NoSubscriber,
+                    RejectKind::OfferExpired => lw::BulkRejectCode::OfferExpired,
                     RejectKind::PolicyDenied => lw::BulkRejectCode::PolicyDenied,
                     RejectKind::QuotaExceeded => lw::BulkRejectCode::QuotaExceeded,
                 };
@@ -671,7 +911,9 @@ async fn reject_incoming(
     let close_code = match kind {
         RejectKind::GateClosed => CLOSE_GATE_CLOSED,
         RejectKind::QuotaExceeded => CLOSE_QUOTA_OR_SPACE,
-        RejectKind::PolicyDenied | RejectKind::NoSubscriber => CLOSE_POLICY_DENIED,
+        RejectKind::PolicyDenied | RejectKind::NoSubscriber | RejectKind::OfferExpired => {
+            CLOSE_POLICY_DENIED
+        }
     };
     stream.stop_recv(close_code).await;
 }
@@ -1113,22 +1355,31 @@ pub(crate) async fn run_upgrade(
 ) -> std::io::Result<()> {
     let BulkUpgrade {
         transfer_id,
+        offer_id,
         max_bytes,
         direction,
         stream,
         cancel,
         gate_epoch,
         lz4_allowed,
+        route,
         ..
     } = upgrade;
+    let served = matches!(&direction, BulkUpgradeDirection::ServeOffer { .. });
     let gate_now = *gate.borrow();
     let cancel_now = *cancel.borrow();
     if !gate_now.open || gate_now.epoch != gate_epoch {
+        if route == BulkRoute::Direct {
+            bulk.notify_direct_finished(offer_id, transfer_id, served, false);
+        }
         stream.abort(CLOSE_GATE_CLOSED).await;
         bulk.remove_active(transfer_id);
         return Ok(());
     }
     if let Some(code) = cancel_now {
+        if route == BulkRoute::Direct {
+            bulk.notify_direct_finished(offer_id, transfer_id, served, false);
+        }
         stream.abort(code).await;
         bulk.remove_active(transfer_id);
         return Ok(());
@@ -1168,6 +1419,10 @@ pub(crate) async fn run_upgrade(
             .await
         }
     };
+    let ok = result.is_ok();
+    if route == BulkRoute::Direct {
+        bulk.notify_direct_finished(offer_id, transfer_id, served, ok);
+    }
     if let Err(code) = result {
         tracing::debug!(code, "bulk relay aborted");
         stream.abort(code).await;
@@ -1448,6 +1703,501 @@ mod tests {
             .expect("read response");
         assert_eq!(received, expected);
         assert!(bulk_b.lock_active().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_serve_route_does_not_broadcast_or_abort_clipboard_routes() {
+        let mut pair = connected_meshes().await;
+        let bulk_b = Arc::new(BulkCoordinator::new(Some(pair.b_mesh.clone())));
+        let mut clipboard_notices = bulk_b.subscribe();
+        let offer_id = [0x51; 16];
+        let header = lw::BulkFetchHeader {
+            offer_id,
+            mode: lw::BulkFetchMode::ManifestOnly,
+        };
+        let meta = header.encode_meta().expect("meta");
+        let a_stream = pair
+            .a_mesh
+            .open_bulk_stream(pair.b_peer, 4, meta.clone())
+            .await
+            .expect("open lane 4");
+        a_stream.finish_send().await.expect("finish request");
+        let (peer, incoming_offer, incoming_meta, b_stream) =
+            wait_incoming(&mut pair.b_events, 4).await;
+        assert_eq!(peer, pair.a_peer);
+        assert_eq!(incoming_offer, offer_id);
+        assert_eq!(incoming_meta, meta);
+        let notice = bulk_b
+            .register_pending_direct(
+                pair.a_peer,
+                offer_id,
+                4,
+                meta.clone(),
+                b_stream,
+                &open_gate_rx(),
+            )
+            .expect("register direct pending");
+        assert!(
+            clipboard_notices.try_recv().is_err(),
+            "direct serve must not notify clipboard subscribers"
+        );
+        assert_eq!(
+            bulk_b.transfer_info(notice.transfer_id),
+            Some((BulkRoute::Direct, offer_id, pair.a_peer))
+        );
+        let (_gate_tx, gate_rx) = watch::channel(ClipboardGateState::opened());
+        assert_eq!(
+            bulk_b
+                .prepare_open(
+                    notice.transfer_id,
+                    BulkStreamRole::ServeOffer { offer_id },
+                    4096,
+                    gate_rx.clone(),
+                )
+                .await
+                .err(),
+            Some("bulk offer route mismatch")
+        );
+        bulk_b.abort_offer(offer_id, CLOSE_USER_CANCELLED);
+        assert_eq!(
+            bulk_b.transfer_info(notice.transfer_id),
+            Some((BulkRoute::Direct, offer_id, pair.a_peer)),
+            "clipboard abort must not touch direct rendezvous"
+        );
+        let mut upgrade = bulk_b
+            .prepare_open_direct(
+                notice.transfer_id,
+                BulkStreamRole::ServeOffer { offer_id },
+                4096,
+                gate_rx,
+            )
+            .await
+            .expect("promote direct serve");
+        assert_eq!(upgrade.route, BulkRoute::Direct);
+        bulk_b.abort_all(CLOSE_USER_CANCELLED);
+        assert!(
+            upgrade.cancel.borrow().is_none(),
+            "clipboard abort-all must not cancel direct active transfer"
+        );
+        bulk_b.abort_direct_offer(offer_id, CLOSE_USER_CANCELLED);
+        assert_eq!(
+            *upgrade.cancel.borrow_and_update(),
+            Some(CLOSE_USER_CANCELLED),
+            "direct abort must cancel direct active transfer"
+        );
+        bulk_b.remove_active(notice.transfer_id);
+        assert!(bulk_b.transfer_info(notice.transfer_id).is_none());
+        assert!(bulk_b.lock_active().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_sender_serve_stream_routes_to_sender_not_clipboard() {
+        use limina_ipc::DirectFileEvent;
+        use limina_proto::{DirectFileDecision, FileOfferSummary};
+
+        let mut pair = connected_meshes().await;
+        let bulk_b = Arc::new(BulkCoordinator::new(Some(pair.b_mesh.clone())));
+        let mut clipboard_notices = bulk_b.subscribe();
+        let offer_id = [0x61; 16];
+        let status = Arc::new(crate::status_feed::StatusFeed::new(
+            limina_ipc::Status::default(),
+        ));
+        let direct = crate::direct_send::DirectSendCoordinator::new(
+            pair.b_peer,
+            None,
+            status,
+            bulk_b.clone(),
+        );
+        direct.enforce_gate(true).await;
+        let (events_tx, mut events_rx) = mpsc::channel(8);
+        direct
+            .start_sender(
+                pair.a_peer,
+                offer_id,
+                FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 5,
+                    skipped_symlinks: 0,
+                    preview_names: Vec::new(),
+                },
+                events_tx,
+            )
+            .await
+            .expect("start direct sender");
+        direct
+            .handle_decision(
+                pair.a_peer,
+                DirectFileDecision {
+                    offer_id,
+                    accepted: true,
+                    reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            events_rx.try_recv().expect("decision event"),
+            DirectFileEvent::Decision { accepted: true, .. }
+        ));
+
+        let header = lw::BulkFetchHeader {
+            offer_id,
+            mode: lw::BulkFetchMode::ManifestOnly,
+        };
+        let meta = header.encode_meta().expect("meta");
+        let a_stream = pair
+            .a_mesh
+            .open_bulk_stream(pair.b_peer, 4, meta.clone())
+            .await
+            .expect("open lane 4");
+        a_stream.finish_send().await.expect("finish request");
+        let (peer, incoming_offer, incoming_meta, b_stream) =
+            wait_incoming(&mut pair.b_events, 4).await;
+        assert_eq!(peer, pair.a_peer);
+        assert_eq!(incoming_offer, offer_id);
+        assert_eq!(incoming_meta, meta);
+        direct
+            .handle_incoming_stream(peer, 4, incoming_offer, incoming_meta, b_stream)
+            .await;
+        let DirectFileEvent::ServeStream {
+            transfer_id,
+            offer_id: routed_offer,
+            lane,
+            meta_cbor,
+            ..
+        } = events_rx.try_recv().expect("serve stream event")
+        else {
+            panic!("expected ServeStream direct event");
+        };
+        assert_eq!(routed_offer, offer_id);
+        assert_eq!(lane, 4);
+        assert_eq!(meta_cbor, meta);
+        assert!(
+            clipboard_notices.try_recv().is_err(),
+            "direct serve must not reach clipboard subscribers"
+        );
+
+        let upgrade = direct
+            .open_bulk(transfer_id, BulkStreamRole::ServeOffer { offer_id }, 4096)
+            .await
+            .expect("open direct serve")
+            .expect("direct route upgrade");
+        assert_eq!(upgrade.route, BulkRoute::Direct);
+        drop(upgrade);
+        bulk_b.remove_active(transfer_id);
+        direct.unregister_sender(offer_id);
+        assert!(direct.pending_views().is_empty());
+        assert!(bulk_b.transfer_info(transfer_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_serve_stream_finished_waits_for_relay_and_survives_eof() {
+        use limina_ipc::DirectFileEvent;
+        use limina_proto::{DirectFileDecision, FileOfferSummary};
+
+        let mut pair = connected_meshes().await;
+        let bulk_b = Arc::new(BulkCoordinator::new(Some(pair.b_mesh.clone())));
+        let status = Arc::new(crate::status_feed::StatusFeed::new(
+            limina_ipc::Status::default(),
+        ));
+        let direct = crate::direct_send::DirectSendCoordinator::new(
+            pair.b_peer,
+            None,
+            status,
+            bulk_b.clone(),
+        );
+        direct.enforce_gate(true).await;
+        let offer_id = [0x81; 16];
+        let summary = FileOfferSummary {
+            entries: 1,
+            total_bytes: 5,
+            skipped_symlinks: 0,
+            preview_names: vec!["a.txt".to_owned()],
+        };
+        let (events_tx, mut events_rx) = mpsc::channel(8);
+        direct
+            .start_sender(pair.a_peer, offer_id, summary, events_tx)
+            .await
+            .expect("start sender");
+        let guard = direct.sender_guard(offer_id);
+        direct
+            .handle_decision(
+                pair.a_peer,
+                DirectFileDecision {
+                    offer_id,
+                    accepted: true,
+                    reason: None,
+                },
+            )
+            .await;
+        assert!(matches!(
+            events_rx.try_recv().expect("decision"),
+            DirectFileEvent::Decision { accepted: true, .. }
+        ));
+        let header = lw::BulkFetchHeader {
+            offer_id,
+            mode: lw::BulkFetchMode::ManifestOnly,
+        };
+        let meta = header.encode_meta().expect("meta");
+        let a_stream = pair
+            .a_mesh
+            .open_bulk_stream(pair.b_peer, 4, meta.clone())
+            .await
+            .expect("open lane 4");
+        a_stream.finish_send().await.expect("finish request");
+        let (peer, incoming_offer, incoming_meta, b_stream) =
+            wait_incoming(&mut pair.b_events, 4).await;
+        direct
+            .handle_incoming_stream(peer, 4, incoming_offer, incoming_meta, b_stream)
+            .await;
+        let DirectFileEvent::ServeStream { transfer_id, .. } =
+            events_rx.try_recv().expect("serve stream")
+        else {
+            panic!("expected ServeStream");
+        };
+        let upgrade = direct
+            .open_bulk(
+                transfer_id,
+                BulkStreamRole::ServeOffer { offer_id },
+                1024 * 1024,
+            )
+            .await
+            .expect("open serve")
+            .expect("direct serve upgrade");
+        let (_dir, server_read, server_write, _client_read, mut client_write) = ipc_halves().await;
+        let relay = tokio::spawn(run_upgrade(
+            server_read,
+            server_write,
+            upgrade,
+            direct.gate_receiver(),
+            bulk_b.clone(),
+        ));
+        let manifest = lw::BulkManifest {
+            offer_id,
+            entries: vec![lw::BulkEntry {
+                rel_path: "a.txt".to_owned(),
+                entry_kind: lw::BulkEntryKind::File,
+                size: 5,
+                mtime_unix: 0,
+                executable: false,
+            }],
+            skipped_symlinks: 0,
+        };
+        let encoded = lw::encode_manifest_only(&manifest, false).expect("manifest");
+        let reply = lw::encode_bulk_reply(
+            &lw::BulkFetchReply::Ok {
+                total_bytes: u64::from(encoded.uncompressed_len),
+            },
+            &header,
+        )
+        .expect("reply");
+        let mut expected = reply.clone();
+        expected.extend_from_slice(&encoded.bytes);
+        client_write.write_all(&reply).await.expect("write reply");
+        client_write.flush().await.expect("flush reply");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            events_rx.try_recv().is_err(),
+            "StreamFinished must wait for the relay to finish"
+        );
+        client_write
+            .write_all(&encoded.bytes)
+            .await
+            .expect("write manifest");
+        client_write.flush().await.expect("flush manifest");
+        let event = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .expect("stream finished timeout")
+            .expect("stream finished event");
+        assert!(matches!(
+            event,
+            DirectFileEvent::StreamFinished {
+                transfer_id: got,
+                ok: true,
+            } if got == transfer_id
+        ));
+        drop(guard);
+        let mut received = vec![0u8; expected.len()];
+        tokio::time::timeout(Duration::from_secs(2), a_stream.read_exact(&mut received))
+            .await
+            .expect("remote read timeout")
+            .expect("remote read");
+        assert_eq!(
+            received, expected,
+            "EOF cleanup must not truncate the stream"
+        );
+        relay.await.expect("relay task").expect("relay result");
+        assert!(bulk_b.transfer_info(transfer_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn active_direct_stream_prevents_accepted_ttl_expiry_until_idle() {
+        use limina_ipc::DirectFileEvent;
+        use limina_proto::{DirectFileDecision, FileOfferSummary};
+
+        let mut pair = connected_meshes().await;
+        let bulk_b = Arc::new(BulkCoordinator::new(Some(pair.b_mesh.clone())));
+        let status = Arc::new(crate::status_feed::StatusFeed::new(
+            limina_ipc::Status::default(),
+        ));
+        let direct = crate::direct_send::DirectSendCoordinator::new_with_timings(
+            pair.b_peer,
+            None,
+            status,
+            bulk_b.clone(),
+            Duration::from_secs(60),
+            Duration::from_millis(60),
+        );
+        direct.enforce_gate(true).await;
+        let offer_id = [0x82; 16];
+        let (events_tx, mut events_rx) = mpsc::channel(8);
+        direct
+            .start_sender(
+                pair.a_peer,
+                offer_id,
+                FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 5,
+                    skipped_symlinks: 0,
+                    preview_names: Vec::new(),
+                },
+                events_tx,
+            )
+            .await
+            .expect("start sender");
+        direct
+            .handle_decision(
+                pair.a_peer,
+                DirectFileDecision {
+                    offer_id,
+                    accepted: true,
+                    reason: None,
+                },
+            )
+            .await;
+        let _ = events_rx.try_recv();
+        let header = lw::BulkFetchHeader {
+            offer_id,
+            mode: lw::BulkFetchMode::ManifestOnly,
+        };
+        let meta = header.encode_meta().expect("meta");
+        let a_stream = pair
+            .a_mesh
+            .open_bulk_stream(pair.b_peer, 4, meta)
+            .await
+            .expect("open lane 4");
+        a_stream.finish_send().await.expect("finish request");
+        let (peer, incoming_offer, incoming_meta, b_stream) =
+            wait_incoming(&mut pair.b_events, 4).await;
+        direct
+            .handle_incoming_stream(peer, 4, incoming_offer, incoming_meta, b_stream)
+            .await;
+        let DirectFileEvent::ServeStream { transfer_id, .. } =
+            events_rx.try_recv().expect("serve stream")
+        else {
+            panic!("expected ServeStream");
+        };
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            direct.is_outgoing_target(pair.a_peer, offer_id),
+            "active direct stream must keep accepted offer alive"
+        );
+        assert_eq!(
+            bulk_b.transfer_info(transfer_id),
+            Some((BulkRoute::Direct, offer_id, pair.a_peer))
+        );
+        bulk_b.abort_direct_offer(offer_id, CLOSE_USER_CANCELLED);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while direct.is_outgoing_target(pair.a_peer, offer_id) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "idle accepted offer must expire"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_fetch_route_requires_accepted_offer_and_stays_off_clipboard() {
+        use limina_ipc::DirectFileReceiveEvent;
+        use limina_proto::{DirectFileOffer, FileOfferSummary};
+
+        let mut pair = connected_meshes().await;
+        let bulk_a = Arc::new(BulkCoordinator::new(Some(pair.a_mesh.clone())));
+        let mut clipboard_notices = bulk_a.subscribe();
+        let status = Arc::new(crate::status_feed::StatusFeed::new(
+            limina_ipc::Status::default(),
+        ));
+        let direct = crate::direct_send::DirectSendCoordinator::new(
+            pair.a_peer,
+            Some(pair.a_mesh.clone()),
+            status,
+            bulk_a.clone(),
+        );
+        direct.enforce_gate(true).await;
+        let offer_id = [0x71; 16];
+        let offer = DirectFileOffer {
+            offer_id,
+            origin: pair.b_peer,
+            file_summary: FileOfferSummary {
+                entries: 1,
+                total_bytes: 5,
+                skipped_symlinks: 0,
+                preview_names: Vec::new(),
+            },
+        };
+        direct
+            .handle_offer(pair.b_peer, offer.clone(), "remote".to_owned(), true, false)
+            .await;
+        let mut receive_events = direct.subscribe_receive();
+        let header = lw::BulkFetchHeader {
+            offer_id,
+            mode: lw::BulkFetchMode::ManifestOnly,
+        };
+        let meta = header.encode_meta().expect("meta");
+        let transfer_id = [0x72; 16];
+        let role = BulkStreamRole::FetchFromPeer {
+            peer_id: pair.b_peer,
+            offer_id,
+            lane: 4,
+            meta_cbor: meta.clone(),
+        };
+        assert!(matches!(
+            direct
+                .open_bulk(transfer_id, role.clone(), 1024 * 1024)
+                .await,
+            Err("direct file offer is not accepted")
+        ));
+        assert!(bulk_a.transfer_info(transfer_id).is_none());
+        assert!(clipboard_notices.try_recv().is_err());
+
+        direct
+            .respond_offer(offer_id, true, None, true)
+            .await
+            .expect("accept direct offer");
+        assert!(matches!(
+            receive_events.try_recv(),
+            Ok(DirectFileReceiveEvent::DownloadGranted { offer }) if offer.offer_id == offer_id
+        ));
+        let upgrade = direct
+            .open_bulk(transfer_id, role, 1024 * 1024)
+            .await
+            .expect("open direct fetch")
+            .expect("direct fetch route");
+        assert_eq!(upgrade.route, BulkRoute::Direct);
+        assert_eq!(
+            bulk_a.transfer_info(transfer_id),
+            Some((BulkRoute::Direct, offer_id, pair.b_peer))
+        );
+        let (peer, incoming_offer, incoming_meta, b_stream) =
+            wait_incoming(&mut pair.b_events, 4).await;
+        assert_eq!(peer, pair.a_peer);
+        assert_eq!(incoming_offer, offer_id);
+        assert_eq!(incoming_meta, meta);
+        assert!(clipboard_notices.try_recv().is_err());
+        upgrade.stream.abort(CLOSE_USER_CANCELLED).await;
+        b_stream.abort(CLOSE_USER_CANCELLED).await;
+        bulk_a.remove_active(transfer_id);
+        assert!(bulk_a.transfer_info(transfer_id).is_none());
     }
 
     #[tokio::test]
@@ -2032,6 +2782,12 @@ mod tests {
             .expect("network state"),
         ));
         let status = Arc::new(crate::status_feed::StatusFeed::new(Status::default()));
+        let direct = crate::direct_send::DirectSendCoordinator::new(
+            local,
+            None,
+            status.clone(),
+            bulk.clone(),
+        );
         let (events_tx, _events_rx) = mpsc::channel(8);
         let pairing = Arc::new(crate::pairing::PairingService {
             identity,
@@ -2064,6 +2820,7 @@ mod tests {
         let deps = crate::control::ControlDeps {
             clipboard_gate: gate_rx,
             clipboard_events,
+            direct,
             bulk,
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };

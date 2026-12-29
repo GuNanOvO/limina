@@ -50,6 +50,11 @@ pub const FILE_OFFER_PREVIEW_NAMES_MAX: usize = 4;
 pub const FILE_OFFER_PREVIEW_NAME_MAX_BYTES: usize = 120;
 /// Maximum age of a file announcement eligible for automatic fetch.
 pub const CLIPBOARD_FILE_FRESHNESS_MS: u64 = 5 * 60 * 1000;
+/// Wire payload bounds for direct file offers and decisions.
+pub const MAX_DIRECT_FILE_OFFER_PAYLOAD_BYTES: u32 = 16 * 1024;
+pub const MAX_DIRECT_FILE_DECISION_PAYLOAD_BYTES: u32 = 1024;
+/// Maximum UTF-8 byte length of a direct-file decision reason.
+pub const MAX_DIRECT_FILE_DECISION_REASON_BYTES: usize = 512;
 
 /// Clipboard sharing mode. Default is fully enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -102,10 +107,34 @@ pub struct FileOfferSummary {
     pub preview_names: Vec<String>,
 }
 
+/// Unicode bidirectional formatting controls (the full `Bidi_Control`
+/// property). Untrusted display names and paths must reject these so a peer
+/// cannot visually reorder or spoof a name.
+pub const fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// True when `character` is a control character or a bidirectional control.
+pub fn is_control_or_bidi(character: char) -> bool {
+    character.is_control() || is_bidi_control(character)
+}
+
+/// True when `text` contains any control or bidirectional control character.
+pub fn contains_control_or_bidi(text: &str) -> bool {
+    text.chars().any(is_control_or_bidi)
+}
+
 fn valid_preview_name(name: &str) -> bool {
     !name.trim().is_empty()
         && name.len() <= FILE_OFFER_PREVIEW_NAME_MAX_BYTES
-        && !name.chars().any(char::is_control)
+        && !contains_control_or_bidi(name)
 }
 
 /// Bound and trim display names for inclusion in a file offer announcement.
@@ -117,7 +146,7 @@ where
         .into_iter()
         .filter_map(|name| {
             let trimmed = name.trim();
-            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            if trimmed.is_empty() || contains_control_or_bidi(trimmed) {
                 return None;
             }
             let mut bounded = String::new();
@@ -145,6 +174,52 @@ impl FileOfferSummary {
                 .preview_names
                 .iter()
                 .all(|name| valid_preview_name(name))
+    }
+}
+
+/// Explicit direct-send offer for a file or folder tree. This is independent
+/// of clipboard state and is delivered unicast over Lane 2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectFileOffer {
+    pub offer_id: [u8; 16],
+    pub origin: PeerId,
+    pub file_summary: FileOfferSummary,
+}
+
+impl DirectFileOffer {
+    pub fn validate(&self) -> bool {
+        self.offer_id != [0u8; 16] && self.origin.0 != [0u8; 16] && self.file_summary.validate()
+    }
+
+    /// Validate this offer and require its claimed origin to match the
+    /// authenticated peer that delivered it.
+    pub fn validate_from(&self, authenticated_peer: PeerId) -> bool {
+        self.validate() && self.origin == authenticated_peer
+    }
+}
+
+/// Receiver decision for one direct-send offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectFileDecision {
+    pub offer_id: [u8; 16],
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl DirectFileDecision {
+    pub fn validate(&self) -> bool {
+        self.offer_id != [0u8; 16]
+            && self.reason.as_ref().is_none_or(|reason| {
+                reason.len() <= MAX_DIRECT_FILE_DECISION_REASON_BYTES
+                    && !reason.chars().any(char::is_control)
+            })
+    }
+
+    /// Validate this decision and require the authenticated sender to be the
+    /// expected peer for the outstanding offer.
+    pub fn validate_for_sender(&self, expected_peer: PeerId, sender: PeerId) -> bool {
+        self.validate() && sender == expected_peer
     }
 }
 
@@ -492,6 +567,47 @@ mod tests {
     }
 
     #[test]
+    fn bidi_control_characters_are_rejected_in_preview_names() {
+        const BIDI: [char; 12] = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        for character in BIDI {
+            assert!(is_bidi_control(character));
+            let evil = format!("invoice{character}txt.exe");
+            let summary = FileOfferSummary {
+                entries: 1,
+                total_bytes: 1,
+                skipped_symlinks: 0,
+                preview_names: vec![evil.clone()],
+            };
+            assert!(
+                !summary.validate(),
+                "U+{:04X} must be rejected",
+                u32::from(character)
+            );
+            let encoded = serde_json::to_string(&summary).expect("serialize summary");
+            let decoded: FileOfferSummary = serde_json::from_str(&encoded).expect("decode summary");
+            assert!(!decoded.validate());
+            assert_eq!(
+                sanitize_file_preview_names(vec![evil, "ok.bin".to_owned()]),
+                vec!["ok.bin".to_owned()]
+            );
+        }
+        let legitimate = FileOfferSummary {
+            entries: 1,
+            total_bytes: 1,
+            skipped_symlinks: 0,
+            preview_names: vec!["图像 1 (final).bin".to_owned()],
+        };
+        assert!(legitimate.validate());
+        assert_eq!(
+            sanitize_file_preview_names(vec!["图像 1 (final).bin".to_owned()]),
+            vec!["图像 1 (final).bin".to_owned()]
+        );
+    }
+
+    #[test]
     fn legacy_file_summary_without_preview_names_decodes() {
         let summary: FileOfferSummary =
             serde_json::from_str(r#"{"entries":1,"total_bytes":5,"skipped_symlinks":0}"#)
@@ -513,5 +629,72 @@ mod tests {
             ..revoke.clone()
         };
         assert!(!zero.validate());
+    }
+
+    #[test]
+    fn direct_file_offer_and_decision_validate_bounds() {
+        let summary = FileOfferSummary {
+            entries: 2,
+            total_bytes: 2048,
+            skipped_symlinks: 0,
+            preview_names: vec!["folder".to_owned()],
+        };
+        let offer = DirectFileOffer {
+            offer_id: [5; 16],
+            origin: PeerId([6; 16]),
+            file_summary: summary.clone(),
+        };
+        assert!(offer.validate());
+        let mut zero_id = offer.clone();
+        zero_id.offer_id = [0; 16];
+        assert!(!zero_id.validate());
+        let mut zero_origin = offer.clone();
+        zero_origin.origin = PeerId([0; 16]);
+        assert!(!zero_origin.validate());
+        let origin = offer.origin;
+        assert!(offer.validate_from(origin));
+        assert!(!offer.validate_from(PeerId([7; 16])));
+        let mut bad_summary = offer;
+        bad_summary.file_summary.entries = 0;
+        assert!(!bad_summary.validate());
+
+        let decision = DirectFileDecision {
+            offer_id: [5; 16],
+            accepted: false,
+            reason: Some("declined".to_owned()),
+        };
+        assert!(decision.validate());
+        let zero = DirectFileDecision {
+            offer_id: [0; 16],
+            ..decision.clone()
+        };
+        assert!(!zero.validate());
+        let too_long = DirectFileDecision {
+            offer_id: [5; 16],
+            accepted: false,
+            reason: Some("x".repeat(MAX_DIRECT_FILE_DECISION_REASON_BYTES + 1)),
+        };
+        assert!(!too_long.validate());
+        let control = DirectFileDecision {
+            offer_id: [5; 16],
+            accepted: false,
+            reason: Some("bad\nreason".to_owned()),
+        };
+        assert!(!control.validate());
+        let accepted_without_reason = DirectFileDecision {
+            offer_id: [5; 16],
+            accepted: true,
+            reason: None,
+        };
+        assert!(accepted_without_reason.validate());
+        let expected = PeerId([6; 16]);
+        assert!(decision.validate_for_sender(expected, expected));
+        assert!(!decision.validate_for_sender(expected, PeerId([7; 16])));
+        let zero_sender = DirectFileDecision {
+            offer_id: [0; 16],
+            accepted: false,
+            reason: None,
+        };
+        assert!(!zero_sender.validate_for_sender(expected, expected));
     }
 }

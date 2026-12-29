@@ -4,6 +4,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Notify;
 
+use limina_clipboard::direct_file::{
+    DirectFileClient, DirectSendOutcome, DirectSendTiming, max_bytes_for_mib, new_offer_id,
+    send_direct_offer,
+};
+use limina_clipboard::file_transfer::{capture_files, progress_percent};
+
 enum ControlJob {
     Pending {
         pending: PendingAction,
@@ -11,6 +17,10 @@ enum ControlJob {
     },
     UpdateSettings(SettingsPatch),
     SetDeviceName(String),
+    SetPeerPinnedAddress {
+        peer_id: String,
+        address: Option<String>,
+    },
     SetTopology {
         topology: limina_proto::TopologyAnnounce,
         expected_network_id: String,
@@ -41,6 +51,7 @@ enum ControlJob {
         action: String,
     },
     SetEdgeSuppress(bool),
+    SetGameMode(bool),
     Capture {
         enabled: bool,
         generation: u64,
@@ -49,6 +60,14 @@ enum ControlJob {
     ClipboardAcceptOffer([u8; 16]),
     ClipboardDeclineOffer([u8; 16]),
     ClipboardCancelTransfer([u8; 16]),
+    RespondDirectFileOffer {
+        offer_id: [u8; 16],
+        accepted: bool,
+    },
+    SendDirectFiles {
+        peer_id: String,
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -265,25 +284,63 @@ fn spawn_discovery_round(
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        let stream_tx = actions_tx.clone();
-        let result = limina_discovery::discover_stream_with(
-            limina_discovery::DiscoverOptions {
-                timeout: Duration::from_secs(2),
-                target: None,
-                filter: limina_discovery::InterfaceFilter::from_env(),
-            },
-            move |peer| {
-                let _ = stream_tx.send(Action::DiscoveryPeer {
+        match discover_round_peers().await {
+            Ok(peers) => {
+                for peer in &peers {
+                    let _ = actions_tx.send(Action::DiscoveryPeer {
+                        token,
+                        peer: Box::new(peer.clone()),
+                    });
+                }
+                let _ = actions_tx.send(Action::Discovered {
                     token,
-                    peer: Box::new(peer.clone()),
+                    result: Ok(peers),
                 });
-                limina_discovery::DiscoveryControl::Continue
-            },
-        )
-        .await
-        .map_err(|err| i18n::format(Key::ErrorDiscoveryFailed, &[("error", &err.to_string())]));
-        let _ = actions_tx.send(Action::Discovered { token, result });
+            }
+            Err(err) => {
+                let error = i18n::format(Key::ErrorDiscoveryFailed, &[("error", &err.to_string())]);
+                let _ = actions_tx.send(Action::Discovered {
+                    token,
+                    result: Err(error),
+                });
+            }
+        }
     });
+}
+
+async fn discover_round_peers() -> Result<Vec<limina_discovery::Discovered>, String> {
+    let timeout = Duration::from_secs(2);
+    let filter = limina_discovery::InterfaceFilter::from_env();
+    let udp = limina_discovery::discover_with(limina_discovery::DiscoverOptions {
+        timeout,
+        target: None,
+        filter: filter.clone(),
+    });
+    let mdns = limina_discovery::mdns::discover(timeout, &filter);
+    let (udp_result, mdns_result) = tokio::join!(udp, mdns);
+    merge_discovery_sources(
+        udp_result.map_err(|err| err.to_string()),
+        mdns_result.map_err(|err| err.to_string()),
+    )
+}
+
+fn merge_discovery_sources(
+    udp: Result<Vec<limina_discovery::Discovered>, String>,
+    mdns: Result<Vec<limina_discovery::Discovered>, String>,
+) -> Result<Vec<limina_discovery::Discovered>, String> {
+    match (udp, mdns) {
+        (Ok(mut peers), Ok(mdns_peers)) => {
+            let _ = limina_discovery::mdns::merge_discovered(&mut peers, mdns_peers);
+            Ok(peers)
+        }
+        (Ok(peers), Err(_)) => Ok(peers),
+        (Err(_), Ok(mdns_peers)) => {
+            let mut peers = Vec::new();
+            let _ = limina_discovery::mdns::merge_discovered(&mut peers, mdns_peers);
+            Ok(peers)
+        }
+        (Err(udp_err), Err(mdns_err)) => Err(format!("udp: {udp_err}; mdns: {mdns_err}")),
+    }
 }
 
 pub(crate) fn read_log_tail(path: &Path, max_bytes: u64, max_lines: usize) -> Option<String> {
@@ -370,6 +427,120 @@ async fn enqueue_auto_resume(
     {
         auto_resume_busy.store(false, Ordering::SeqCst);
     }
+}
+
+async fn send_direct_files_task(
+    socket: PathBuf,
+    model: Arc<Mutex<Model>>,
+    repaint: Arc<Mutex<Option<RepaintHandle>>>,
+    peer_id: String,
+    paths: Vec<PathBuf>,
+) {
+    let (peer_label, max_file_mib) = match model.lock() {
+        Ok(model) => {
+            let label = DeviceDirectory::from_status(&model.server.status).label(&peer_id);
+            (label, model.server.status.clipboard_max_file_mib)
+        }
+        Err(_) => return,
+    };
+    let offer_id = match new_offer_id() {
+        Ok(offer_id) => offer_id,
+        Err(err) => {
+            if let Ok(mut model) = model.lock() {
+                model.error = Some(i18n::format(
+                    Key::NoticeFilesSendFailed,
+                    &[("error", &err.to_string())],
+                ));
+            }
+            wake(&repaint, false);
+            return;
+        }
+    };
+    let max_bytes = max_bytes_for_mib(max_file_mib);
+    let captured =
+        tokio::task::spawn_blocking(move || capture_files(offer_id, &paths, max_bytes)).await;
+    let offer = match captured {
+        Ok(Ok(offer)) => offer,
+        Ok(Err(err)) => {
+            if let Ok(mut model) = model.lock() {
+                model.error = Some(i18n::format(Key::NoticeFilesSendFailed, &[("error", &err)]));
+            }
+            wake(&repaint, false);
+            return;
+        }
+        Err(_) => {
+            if let Ok(mut model) = model.lock() {
+                model.error = Some(i18n::format(
+                    Key::NoticeFilesSendFailed,
+                    &[("error", "file capture task failed")],
+                ));
+            }
+            wake(&repaint, false);
+            return;
+        }
+    };
+    if let Ok(mut model) = model.lock() {
+        model.error = None;
+        model.notice = Some(i18n::format(Key::NoticeSendingFiles, &[("percent", "0")]));
+    }
+    wake(&repaint, false);
+    let client = DirectFileClient::connect(&socket, env!("CARGO_PKG_VERSION"));
+    let progress_model = Arc::clone(&model);
+    let progress_repaint = Arc::clone(&repaint);
+    let mut last_percent: Option<u8> = None;
+    let outcome = send_direct_offer(
+        &client,
+        peer_id,
+        &offer,
+        DirectSendTiming::default(),
+        |progress| {
+            let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
+            if last_percent == Some(percent) {
+                return;
+            }
+            last_percent = Some(percent);
+            if let Ok(mut model) = progress_model.lock() {
+                model.error = None;
+                model.notice = Some(i18n::format(
+                    Key::NoticeSendingFiles,
+                    &[("percent", &percent.to_string())],
+                ));
+            }
+            wake(&progress_repaint, false);
+        },
+    )
+    .await;
+    if let Ok(mut model) = model.lock() {
+        match outcome {
+            Ok(DirectSendOutcome::Sent { .. }) => {
+                model.error = None;
+                model.notice = Some(i18n::format(
+                    Key::NoticeFilesSent,
+                    &[("device", &peer_label)],
+                ));
+            }
+            Ok(DirectSendOutcome::Declined { reason }) => {
+                let message = match reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    Some(reason) => format!(
+                        "{} ({reason})",
+                        i18n::format(Key::NoticeFilesDeclined, &[("device", &peer_label)],)
+                    ),
+                    None => i18n::format(Key::NoticeFilesDeclined, &[("device", &peer_label)]),
+                };
+                model.notice = None;
+                model.error = Some(message);
+            }
+            Err(err) => {
+                model.notice = None;
+                model.error = Some(i18n::format(Key::NoticeFilesSendFailed, &[("error", &err)]));
+            }
+        }
+    }
+    wake(&repaint, false);
 }
 
 struct ControlTaskDeps {
@@ -487,8 +658,40 @@ async fn run_control_task(
                 }
                 refresh(&socket, &model).await;
             }
+            ControlJob::RespondDirectFileOffer { offer_id, accepted } => {
+                let result = control(
+                    &socket,
+                    &Command::RespondDirectFileOffer {
+                        offer_id,
+                        accepted,
+                        reason: None,
+                    },
+                )
+                .await;
+                if let Ok(mut model) = model.lock() {
+                    match result {
+                        Ok(reply) if reply.ok => model.error = None,
+                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                        Err(err) => model.error = Some(err),
+                    }
+                }
+                refresh(&socket, &model).await;
+            }
+            ControlJob::SendDirectFiles { peer_id, paths } => {
+                let task_socket = socket.clone();
+                let task_model = Arc::clone(&model);
+                let task_repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    send_direct_files_task(task_socket, task_model, task_repaint, peer_id, paths)
+                        .await;
+                });
+            }
             ControlJob::SetDeviceName(name) => {
                 set_device_name(&socket, &model, name).await;
+                refresh(&socket, &model).await;
+            }
+            ControlJob::SetPeerPinnedAddress { peer_id, address } => {
+                set_peer_pinned_address(&socket, &model, peer_id, address).await;
                 refresh(&socket, &model).await;
             }
             ControlJob::SetTopology {
@@ -647,6 +850,17 @@ async fn run_control_task(
                         Ok(reply) if reply.ok => {
                             model.error = None;
                         }
+                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                        Err(err) => model.error = Some(err),
+                    }
+                }
+                refresh(&socket, &model).await;
+            }
+            ControlJob::SetGameMode(enabled) => {
+                let result = control(&socket, &Command::SetGameMode { enabled }).await;
+                if let Ok(mut model) = model.lock() {
+                    match result {
+                        Ok(reply) if reply.ok => model.error = None,
                         Ok(reply) => model.error = Some(reply_error_text(&reply)),
                         Err(err) => model.error = Some(err),
                     }
@@ -896,6 +1110,7 @@ impl Worker {
             | Action::ShowLayout
             | Action::ShowAbout) => self.handle_navigation(action).await,
             action @ (Action::SetDeviceName(_)
+            | Action::SetPeerPinnedAddress { .. }
             | Action::IdentifyScreen { .. }
             | Action::SetTopology { .. }
             | Action::NetworkCreate
@@ -908,13 +1123,16 @@ impl Worker {
             | Action::ClipboardAcceptOffer(_)
             | Action::ClipboardDeclineOffer(_)
             | Action::ClipboardCancelTransfer(_)
+            | Action::RespondDirectFileOffer { .. }
+            | Action::SendDirectFiles { .. }
             | Action::PendingControlDone) => self.handle_control(action).await,
             action @ (Action::CalibrationOpen { .. }
             | Action::CalibrationDraft { .. }
             | Action::CalibrationPointer { .. }
             | Action::CalibrationGesture { .. }
             | Action::RelayCalibration { .. }
-            | Action::SetEdgeSuppress(_)) => self.handle_calibration(action).await,
+            | Action::SetEdgeSuppress(_)
+            | Action::SetGameMode(_)) => self.handle_calibration(action).await,
             action @ (Action::LoadNodeLog
             | Action::LoadLocalLog(_)
             | Action::LocalLogLoaded { .. }) => self.handle_logs(action).await,
@@ -1630,6 +1848,12 @@ impl Worker {
             Action::SetDeviceName(name) => {
                 let _ = self.control_tx.send(ControlJob::SetDeviceName(name)).await;
             }
+            Action::SetPeerPinnedAddress { peer_id, address } => {
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::SetPeerPinnedAddress { peer_id, address })
+                    .await;
+            }
             Action::IdentifyScreen { peer, output } => {
                 let _ = self
                     .control_tx
@@ -1707,6 +1931,18 @@ impl Worker {
                     .send(ControlJob::ClipboardCancelTransfer(transfer_id))
                     .await;
             }
+            Action::RespondDirectFileOffer { offer_id, accepted } => {
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::RespondDirectFileOffer { offer_id, accepted })
+                    .await;
+            }
+            Action::SendDirectFiles { peer_id, paths } => {
+                let _ = self
+                    .control_tx
+                    .send(ControlJob::SendDirectFiles { peer_id, paths })
+                    .await;
+            }
             Action::PendingControlDone => {}
             _ => {}
         }
@@ -1768,6 +2004,9 @@ impl Worker {
                     .control_tx
                     .send(ControlJob::SetEdgeSuppress(suppressed))
                     .await;
+            }
+            Action::SetGameMode(enabled) => {
+                let _ = self.control_tx.send(ControlJob::SetGameMode(enabled)).await;
             }
             _ => {}
         }
@@ -1992,6 +2231,55 @@ mod tests {
     use crate::model::mock_accept_command;
     #[cfg(unix)]
     use limina_ipc::PairingInfo;
+
+    #[test]
+    fn discovery_sources_merge_dedup_and_tolerate_one_failure() {
+        let announcement =
+            limina_discovery::Announcement::node(limina_proto::PeerId([2; 16]), "Desk", 29381)
+                .with_pair_port(29382);
+        let udp = limina_discovery::Discovered {
+            announcement: announcement.clone(),
+            address: "192.0.2.20:29383".parse().expect("udp source"),
+        };
+        let mdns_duplicate = limina_discovery::Discovered {
+            announcement: announcement.clone(),
+            address: "192.0.2.20:5353".parse().expect("mdns duplicate"),
+        };
+        let mdns_other = limina_discovery::Discovered {
+            announcement: limina_discovery::Announcement::node(
+                limina_proto::PeerId([3; 16]),
+                "Laptop",
+                29381,
+            )
+            .with_pair_port(29382),
+            address: "192.0.2.21:5353".parse().expect("mdns other"),
+        };
+        let merged =
+            merge_discovery_sources(Ok(vec![udp]), Ok(vec![mdns_duplicate, mdns_other.clone()]))
+                .expect("merged sources");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].address, "192.0.2.20:29383".parse().unwrap());
+        assert_eq!(merged[1].address, "192.0.2.21:5353".parse().unwrap());
+        assert_eq!(
+            merge_discovery_sources(
+                Err("udp down".to_owned()),
+                Ok(vec![mdns_other.clone(), mdns_other.clone()])
+            )
+            .expect("mdns fallback")
+            .len(),
+            1
+        );
+        assert_eq!(
+            merge_discovery_sources(Ok(vec![mdns_other.clone()]), Err("mdns down".to_owned()))
+                .expect("udp fallback"),
+            vec![mdns_other]
+        );
+        let error =
+            merge_discovery_sources(Err("udp down".to_owned()), Err("mdns down".to_owned()))
+                .expect_err("both failed");
+        assert!(error.contains("udp down"));
+        assert!(error.contains("mdns down"));
+    }
 
     #[test]
     fn diagnostics_tail_is_bounded_and_keeps_the_newest_lines() {
@@ -2600,5 +2888,257 @@ mod tests {
             "controls must dispatch in request order: {lines:?}"
         );
         let _ = server.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_direct_files_task_captures_and_serves_with_notice() {
+        use limina_ipc::{BulkStreamRole, Command, ControlConnection, DirectFileEvent, Reply};
+        use limina_proto::wire::{
+            self as lw, BulkEntry, BulkEntryKind, BulkFetchHeader, BulkFetchMode,
+        };
+        use tokio::io::AsyncReadExt;
+
+        async fn accept_hello(listener: &mut limina_ipc::ControlListener) -> ControlConnection {
+            let mut connection = listener.accept().await.expect("accept");
+            let mut line = String::new();
+            assert!(connection.read_line(&mut line).await.expect("hello") > 0);
+            assert!(matches!(
+                serde_json::from_str::<Command>(line.trim()),
+                Ok(Command::Hello { .. })
+            ));
+            connection
+                .write_json_line(&Reply::ok("hello", None))
+                .await
+                .expect("hello reply");
+            connection
+        }
+        async fn read_command(connection: &mut ControlConnection) -> Option<Command> {
+            let mut line = String::new();
+            match connection.read_line(&mut line).await {
+                Ok(0) | Err(_) => None,
+                Ok(_) => serde_json::from_str(line.trim()).ok(),
+            }
+        }
+        async fn accept_serve(listener: &mut limina_ipc::ControlListener) -> ControlConnection {
+            let mut connection = accept_hello(listener).await;
+            let Some(Command::OpenBulkStream {
+                role: BulkStreamRole::ServeOffer { .. },
+                ..
+            }) = read_command(&mut connection).await
+            else {
+                panic!("expected serve bulk stream");
+            };
+            connection
+                .write_json_line(&Reply::ok("ready", None))
+                .await
+                .expect("bulk ready");
+            connection
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("report.txt");
+        std::fs::write(&file, b"report").expect("write");
+        let socket = temp.path().join("agent-send.sock");
+        let mut listener = limina_ipc::bind(&socket).await.expect("bind");
+        let server = tokio::spawn(async move {
+            let mut subscription = accept_hello(&mut listener).await;
+            let Some(Command::DirectFileOfferSubscribe {
+                target_peer,
+                offer_id,
+                file_summary,
+            }) = read_command(&mut subscription).await
+            else {
+                panic!("expected offer subscription");
+            };
+            assert_eq!(target_peer, "22".repeat(16));
+            assert_eq!(file_summary.entries, 1);
+            subscription
+                .write_json_line(&Reply::ok("subscribed", None))
+                .await
+                .expect("ack");
+            subscription
+                .write_json_line(&DirectFileEvent::Decision {
+                    offer_id,
+                    accepted: true,
+                    reason: None,
+                })
+                .await
+                .expect("decision");
+            let manifest_meta = BulkFetchHeader {
+                offer_id,
+                mode: BulkFetchMode::ManifestOnly,
+            }
+            .encode_meta()
+            .expect("manifest meta");
+            subscription
+                .write_json_line(&DirectFileEvent::ServeStream {
+                    transfer_id: [0x71; 16],
+                    offer_id,
+                    lane: 4,
+                    meta_cbor: manifest_meta,
+                    lz4_allowed: false,
+                })
+                .await
+                .expect("manifest event");
+            let file_meta = BulkFetchHeader {
+                offer_id,
+                mode: BulkFetchMode::FileRange {
+                    file_index: 0,
+                    start_offset: 0,
+                },
+            }
+            .encode_meta()
+            .expect("file meta");
+            subscription
+                .write_json_line(&DirectFileEvent::ServeStream {
+                    transfer_id: [0x72; 16],
+                    offer_id,
+                    lane: 4,
+                    meta_cbor: file_meta,
+                    lz4_allowed: false,
+                })
+                .await
+                .expect("file event");
+            for transfer_id in [[0x71u8; 16], [0x72u8; 16]] {
+                let bulk = accept_serve(&mut listener).await;
+                let (mut read, _write) = bulk.into_split();
+                let mut bytes = Vec::new();
+                read.read_to_end(&mut bytes).await.expect("read bulk");
+                assert!(!bytes.is_empty());
+                subscription
+                    .write_json_line(&DirectFileEvent::StreamFinished {
+                        transfer_id,
+                        ok: true,
+                    })
+                    .await
+                    .expect("stream finished");
+            }
+            let _ = (
+                BulkEntry {
+                    rel_path: String::new(),
+                    entry_kind: BulkEntryKind::File,
+                    size: 0,
+                    mtime_unix: 0,
+                    executable: false,
+                },
+                lw::BulkManifest {
+                    offer_id,
+                    entries: Vec::new(),
+                    skipped_symlinks: 0,
+                },
+            );
+        });
+
+        let model = Arc::new(Mutex::new(Model {
+            server: ServerState {
+                status: Status {
+                    local_peer_id: "11".repeat(16),
+                    clipboard_max_file_mib: 1,
+                    peers: vec![limina_ipc::PeerView {
+                        peer_id: "22".repeat(16),
+                        name: "Desk".to_owned(),
+                        address: None,
+                        pinned_address: None,
+                        connected: true,
+                        app_version: None,
+                        rtt_ms: None,
+                        rttvar_ms: None,
+                    }],
+                    ..Status::default()
+                },
+            },
+            ..Default::default()
+        }));
+        let repaint = Arc::new(Mutex::new(None));
+        let task = tokio::spawn(send_direct_files_task(
+            socket.clone(),
+            Arc::clone(&model),
+            Arc::clone(&repaint),
+            "22".repeat(16),
+            vec![file],
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let expected_en =
+            i18n::text(i18n::Lang::En, Key::NoticeFilesSent).replace("{device}", "Desk");
+        let expected_zh =
+            i18n::text(i18n::Lang::Zh, Key::NoticeFilesSent).replace("{device}", "Desk");
+        let mut final_notice = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(model) = model.lock()
+                && let Some(notice) = model.notice.as_deref()
+                && (notice == expected_en || notice == expected_zh)
+            {
+                final_notice = Some(notice.to_owned());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        task.await.expect("send task");
+        server.await.expect("server task");
+        assert!(
+            final_notice.is_some(),
+            "sender must finish with a sent notice"
+        );
+        assert!(model.lock().expect("model").error.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn respond_direct_file_offer_control_job_sends_command() {
+        use tokio::io::AsyncWriteExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let socket = temp.path().join("agent-respond.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+        let offer_id = [0x66u8; 16];
+        let server = tokio::spawn(async move {
+            let (mut stream, request) = mock_accept_command(&listener).await;
+            assert!(
+                request.contains("\"cmd\":\"respond_direct_file_offer\""),
+                "{request}"
+            );
+            assert!(request.contains("\"accepted\":true"), "{request}");
+            stream
+                .write_all(b"{\"ok\":true,\"message\":\"answered\"}\n")
+                .await
+                .expect("reply");
+            let (mut stream, request) = mock_accept_command(&listener).await;
+            assert_eq!(request, "{\"cmd\":\"status\"}\n");
+            stream
+                .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
+                .await
+                .expect("status");
+        });
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions_tx, _actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (jobs_tx, jobs_rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(run_control_task(
+            ControlTaskDeps {
+                socket,
+                model: Arc::clone(&model),
+                repaint: Arc::new(Mutex::new(None)),
+                actions_tx,
+                resume_generation: Arc::new(AtomicU64::new(0)),
+                auto_resume_busy: Arc::new(AtomicBool::new(false)),
+                calibration_outbox: Arc::new(Mutex::new(CalibrationOutbox::default())),
+                calibration_wake: Arc::new(Notify::new()),
+            },
+            jobs_rx,
+        ));
+        jobs_tx
+            .send(ControlJob::RespondDirectFileOffer {
+                offer_id,
+                accepted: true,
+            })
+            .await
+            .expect("queue job");
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("server timeout")
+            .expect("server task");
+        task.abort();
+        let _ = task.await;
+        assert!(model.lock().expect("model").error.is_none());
     }
 }

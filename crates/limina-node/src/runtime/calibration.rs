@@ -95,26 +95,6 @@ fn active_network(runtime: &Runtime) -> String {
         .unwrap_or_default()
         .to_owned()
 }
-fn session_order(id: &CalibrationSessionId) -> (u64, u64, [u8; 16]) {
-    (id.boot, id.counter, id.opened_by.0)
-}
-fn seam_sort_key(seam: &SeamKey) -> (u128, u16, u8, u128, u16, u8) {
-    let end_key = |end: SeamEnd| {
-        (
-            u128::from_be_bytes(end.peer.0),
-            end.output,
-            match end.side {
-                Side::Left => 0,
-                Side::Right => 1,
-                Side::Top => 2,
-                Side::Bottom => 3,
-            },
-        )
-    };
-    let first = end_key(seam.first);
-    let second = end_key(seam.second);
-    (first.0, first.1, first.2, second.0, second.1, second.2)
-}
 fn error_view(err: CalibrationCloseError) -> CalibrationErrorView {
     match err {
         CalibrationCloseError::Conflict => CalibrationErrorView::Conflict,
@@ -386,15 +366,6 @@ fn apply_pointer_broadcast(
     runtime.publish_calibration_status();
 }
 
-fn parse_action(action: &str) -> Option<CalibrationCloseAction> {
-    match action {
-        "save" => Some(CalibrationCloseAction::Save),
-        "reset" => Some(CalibrationCloseAction::Reset),
-        "cancel" => Some(CalibrationCloseAction::Cancel),
-        _ => None,
-    }
-}
-
 pub(super) fn gesture(runtime: &mut Runtime, session: u64, dragging: bool) {
     let matches = runtime
         .calibration
@@ -442,7 +413,7 @@ impl Runtime {
                 }
             })
             .collect();
-        drafts.sort_by_key(|draft| seam_sort_key(&draft.seam_key));
+        drafts.sort_by_key(|draft| calibration_seam_sort_key(&draft.seam_key));
         Some(CalibrationSessionView {
             session_id: current.id.counter,
             opened_by: hex(&current.id.opened_by.0),
@@ -675,7 +646,7 @@ impl Runtime {
         if current.id.counter != session {
             return;
         }
-        let Some(close) = parse_action(&action) else {
+        let Some(close) = parse_calibration_action(&action) else {
             return;
         };
         if current.id.opened_by == self.local {
@@ -772,7 +743,7 @@ impl Runtime {
             if current.id == session {
                 return;
             }
-            if session_order(&session) <= session_order(&current.id) {
+            if calibration_session_order(&session) <= calibration_session_order(&current.id) {
                 return;
             }
             true

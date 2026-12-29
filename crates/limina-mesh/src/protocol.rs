@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use crate::transport::BulkStream;
 use limina_proto::{
-    ClipboardAnnounce, ClipboardRevoke, InputEvent, LastPeerError, OutputAnnounce, PeerErrorCode,
-    PeerId, SeamKey, TopologyAnnounce,
+    ClipboardAnnounce, ClipboardRevoke, DirectFileDecision, DirectFileOffer, InputEvent,
+    LastPeerError, OutputAnnounce, PeerErrorCode, PeerId, SeamKey, TopologyAnnounce,
 };
 
 const MAX_NETWORK_MEMBERS: usize = 64;
@@ -108,6 +108,7 @@ pub enum MeshMessage {
     ToggleEdgeSuppress {
         target: String,
     },
+    LocateCursor,
     LeaseClaim {
         target: String,
         source: String,
@@ -123,6 +124,7 @@ pub enum MeshMessage {
         corner_deadzone_px: Option<u16>,
         pointer_scale_milli: Option<u16>,
         pause_edge_while_modifier_held: Option<bool>,
+        suppress_edges: Option<bool>,
     },
     LeasePolicy {
         target: String,
@@ -133,6 +135,7 @@ pub enum MeshMessage {
         corner_deadzone_px: Option<u16>,
         pointer_scale_milli: Option<u16>,
         pause_edge_while_modifier_held: Option<bool>,
+        suppress_edges: Option<bool>,
     },
     LeaseAck {
         target: String,
@@ -275,6 +278,12 @@ pub enum MeshMessage {
     },
     ClipboardRevoke {
         revoke: ClipboardRevoke,
+    },
+    DirectFileOffer {
+        offer: DirectFileOffer,
+    },
+    DirectFileDecision {
+        decision: DirectFileDecision,
     },
 }
 

@@ -40,6 +40,7 @@ const NOTICE_TIMER_ID: usize = 1;
 const NOTICE_TIMER_MS: u32 = 25;
 const NOTICE_CLASS_NAME: &str = "LiminaClipboardProgressNotice";
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+const SAVED_NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
 
 enum NoticeCommand {
     Stop,
@@ -110,6 +111,69 @@ pub(super) fn spawn(
     on_click: impl FnOnce() + Send + 'static,
 ) -> ProgressNotice {
     spawn_with(title, body, on_click, None, None, false)
+}
+
+pub(super) fn spawn_direct(
+    title: &str,
+    body: &str,
+    on_click: impl FnOnce() + Send + 'static,
+) -> ProgressNotice {
+    spawn_with(title, body, on_click, None, None, true)
+}
+
+pub(super) fn spawn_direct_offer(
+    title: &str,
+    body: &str,
+    on_click: impl FnOnce() + Send + 'static,
+    on_timeout: impl FnOnce() + Send + 'static,
+) -> ProgressNotice {
+    spawn_with(
+        title,
+        body,
+        on_click,
+        Some(Box::new(on_timeout)),
+        None,
+        true,
+    )
+}
+
+pub(super) fn spawn_saved(title: &str, body: &str, on_click: impl FnOnce() + Send + 'static) {
+    let title = title.to_owned();
+    let body = body.to_owned();
+    let _ = thread::Builder::new()
+        .name("limina-clipboard-saved".to_owned())
+        .spawn(move || {
+            let (tx, rx) = mpsc::channel();
+            run_notice(
+                rx,
+                &title,
+                &body,
+                Some(Box::new(on_click)),
+                None,
+                Some(Instant::now() + SAVED_NOTICE_TIMEOUT),
+                false,
+            );
+            drop(tx);
+        });
+}
+
+pub(super) fn spawn_direct_error(title: &str, body: &str) {
+    let title = title.to_owned();
+    let body = body.to_owned();
+    let _ = thread::Builder::new()
+        .name("limina-clipboard-direct-error".to_owned())
+        .spawn(move || {
+            let (_tx, rx) = mpsc::channel();
+            run_notice(
+                rx,
+                &title,
+                &body,
+                Some(Box::new(|| {})),
+                None,
+                Some(Instant::now() + Duration::from_secs(6)),
+                false,
+            );
+        });
 }
 
 pub(super) fn spawn_offer(
@@ -357,7 +421,7 @@ unsafe extern "system" fn notice_window_proc(
                     cell.borrow_mut().as_mut().and_then(|state| {
                         if clicked {
                             state.on_click.take()
-                        } else if timed_out {
+                        } else if timed_out || hidden {
                             state.on_timeout.take()
                         } else {
                             None
@@ -567,5 +631,10 @@ mod tests {
         assert_eq!(data.szInfoTitle.first(), Some(&(b'R' as u16)));
         assert_eq!(data.szInfoTitle.last(), Some(&0));
         assert_eq!(data.szInfo.last(), Some(&0));
+    }
+
+    #[test]
+    fn saved_notification_timeout_is_bounded() {
+        assert_eq!(SAVED_NOTICE_TIMEOUT, Duration::from_secs(10));
     }
 }

@@ -5,18 +5,18 @@ use crate::wire::registry::{
     MAX_NETWORK_MEMBERS, MAX_NETWORK_TOMBSTONES, MAX_OUTPUTS, MAX_TOPOLOGY_ALIGNMENTS,
     MAX_TOPOLOGY_EDGES, MAX_TOPOLOGY_NODES, MSG_CALIBRATION_CLOSE, MSG_CALIBRATION_DRAFT,
     MSG_CALIBRATION_OPEN, MSG_CLIPBOARD_ANNOUNCE, MSG_CLIPBOARD_REVOKE, MSG_DIAG_PING,
-    MSG_DIAG_PONG, MSG_IDENTIFY_SCREEN, MSG_INPUT_APPLIED, MSG_INPUT_DISCRETE, MSG_INPUT_REJECTED,
-    MSG_LEASE_ACK, MSG_LEASE_CLAIM, MSG_LEASE_HANDOFF, MSG_LEASE_HANDOFF_REJECT,
-    MSG_LEASE_HEARTBEAT, MSG_LEASE_POLICY, MSG_LEASE_REJECT, MSG_LEASE_RELEASE, MSG_LEASE_RETURN,
-    MSG_NETWORK_CLOSED, MSG_NETWORK_MEMBER_LEFT, MSG_NETWORK_SNAPSHOT, MSG_OUTPUTS_ANNOUNCE,
-    MSG_PRESENCE_UPDATE, MSG_SESSION_HELLO, MSG_SESSION_REJECT, MSG_TOGGLE_EDGE_SUPPRESS,
-    MSG_TOPOLOGY_ANNOUNCE,
+    MSG_DIAG_PONG, MSG_DIRECT_FILE_DECISION, MSG_DIRECT_FILE_OFFER, MSG_IDENTIFY_SCREEN,
+    MSG_INPUT_APPLIED, MSG_INPUT_DISCRETE, MSG_INPUT_REJECTED, MSG_LEASE_ACK, MSG_LEASE_CLAIM,
+    MSG_LEASE_HANDOFF, MSG_LEASE_HANDOFF_REJECT, MSG_LEASE_HEARTBEAT, MSG_LEASE_POLICY,
+    MSG_LEASE_REJECT, MSG_LEASE_RELEASE, MSG_LEASE_RETURN, MSG_LOCATE_CURSOR, MSG_NETWORK_CLOSED,
+    MSG_NETWORK_MEMBER_LEFT, MSG_NETWORK_SNAPSHOT, MSG_OUTPUTS_ANNOUNCE, MSG_PRESENCE_UPDATE,
+    MSG_SESSION_HELLO, MSG_SESSION_REJECT, MSG_TOGGLE_EDGE_SUPPRESS, MSG_TOPOLOGY_ANNOUNCE,
 };
 use crate::wire::session::{SessionHello, SessionReject};
 use crate::wire::{WireReject, WireResult};
 use crate::{
-    ClipboardAnnounce, ClipboardRevoke, InputEvent, OutputAnnounce, PeerId, SeamKey, Side,
-    TopologyAnnounce,
+    ClipboardAnnounce, ClipboardRevoke, DirectFileDecision, DirectFileOffer, InputEvent,
+    OutputAnnounce, PeerId, SeamKey, Side, TopologyAnnounce,
 };
 
 fn valid_along(along: u16) -> WireResult<()> {
@@ -458,6 +458,15 @@ impl IdentifyScreen {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LocateCursor;
+
+impl LocateCursor {
+    pub fn validate(&self) -> WireResult<()> {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibrationOpen {
     pub network: String,
@@ -561,6 +570,7 @@ pub enum WireMessage {
     NetworkMemberLeft(NetworkMemberLeft),
     NetworkClosed(NetworkClosed),
     IdentifyScreen(IdentifyScreen),
+    LocateCursor(LocateCursor),
     CalibrationOpen(CalibrationOpen),
     CalibrationDraft(CalibrationDraft),
     CalibrationClose(CalibrationClose),
@@ -568,6 +578,8 @@ pub enum WireMessage {
     DiagPong(DiagPong),
     ClipboardAnnounce(ClipboardAnnounce),
     ClipboardRevoke(ClipboardRevoke),
+    DirectFileOffer(DirectFileOffer),
+    DirectFileDecision(DirectFileDecision),
 }
 
 impl WireMessage {
@@ -595,6 +607,7 @@ impl WireMessage {
             Self::NetworkMemberLeft(_) => MSG_NETWORK_MEMBER_LEFT,
             Self::NetworkClosed(_) => MSG_NETWORK_CLOSED,
             Self::IdentifyScreen(_) => MSG_IDENTIFY_SCREEN,
+            Self::LocateCursor(_) => MSG_LOCATE_CURSOR,
             Self::CalibrationOpen(_) => MSG_CALIBRATION_OPEN,
             Self::CalibrationDraft(_) => MSG_CALIBRATION_DRAFT,
             Self::CalibrationClose(_) => MSG_CALIBRATION_CLOSE,
@@ -602,6 +615,8 @@ impl WireMessage {
             Self::DiagPong(_) => MSG_DIAG_PONG,
             Self::ClipboardAnnounce(_) => MSG_CLIPBOARD_ANNOUNCE,
             Self::ClipboardRevoke(_) => MSG_CLIPBOARD_REVOKE,
+            Self::DirectFileOffer(_) => MSG_DIRECT_FILE_OFFER,
+            Self::DirectFileDecision(_) => MSG_DIRECT_FILE_DECISION,
         }
     }
 
@@ -628,6 +643,7 @@ impl WireMessage {
             Self::Presence(message) => message.validate(),
             Self::NetworkMemberLeft(message) => message.validate(),
             Self::NetworkClosed(message) => message.validate(),
+            Self::LocateCursor(message) => message.validate(),
             Self::IdentifyScreen(message) => message.validate(),
             Self::CalibrationOpen(message) => message.validate(),
             Self::CalibrationDraft(message) => message.validate(),
@@ -646,6 +662,20 @@ impl WireMessage {
                     Ok(())
                 } else {
                     Err(WireReject::InvalidMessage("invalid clipboard revocation"))
+                }
+            }
+            Self::DirectFileOffer(message) => {
+                if message.validate() {
+                    Ok(())
+                } else {
+                    Err(WireReject::InvalidMessage("invalid direct file offer"))
+                }
+            }
+            Self::DirectFileDecision(message) => {
+                if message.validate() {
+                    Ok(())
+                } else {
+                    Err(WireReject::InvalidMessage("invalid direct file decision"))
                 }
             }
         }

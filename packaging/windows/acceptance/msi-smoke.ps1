@@ -64,6 +64,44 @@ function Get-LiminaRuleSummary {
     @($items)
 }
 
+function Assert-LiminaFirewallRules {
+    $rules = Get-LiminaRuleSummary
+    foreach ($port in @('29381', '29382', '29383', '5353')) {
+        $matching = @($rules | Where-Object { $_.Port -eq $port })
+        if ($matching.Count -ne 2) {
+            throw "expected 2 firewall rules for port $port, got $($matching.Count)"
+        }
+        foreach ($rule in $matching) {
+            if ($rule.Enabled -ne 'True') { throw "firewall rule disabled: $($rule.Name)" }
+            if ($rule.Direction -ne 'Inbound') { throw "firewall rule not inbound: $($rule.Name)" }
+            if ($rule.Action -ne 'Allow') { throw "firewall rule not allow: $($rule.Name)" }
+            if ($rule.Profile -match 'Public') { throw "firewall rule opens Public profile: $($rule.Name)" }
+        }
+        $profiles = @($matching | ForEach-Object { $_.Profile } | Sort-Object -Unique)
+        if ($profiles.Count -ne 2 -or $profiles -notcontains 'Domain' -or $profiles -notcontains 'Private') {
+            throw "expected Domain and Private firewall rules for port $port, got $($profiles -join ', ')"
+        }
+    }
+
+    $programRules = @(Get-LiminaRules | Where-Object {
+        $app = $_ | Get-NetFirewallApplicationFilter
+        $app.Program -like '*limina-node.exe'
+    })
+    if ($programRules.Count -ne 2) {
+        throw "expected Domain+Private limina-node.exe firewall rules for fallback ports, got $($programRules.Count)"
+    }
+    foreach ($rule in $programRules) {
+        if ($rule.Enabled -ne 'True') { throw "program firewall rule disabled: $($rule.Name)" }
+        if ($rule.Direction -ne 'Inbound') { throw "program firewall rule not inbound: $($rule.Name)" }
+        if ($rule.Action -ne 'Allow') { throw "program firewall rule not allow: $($rule.Name)" }
+        if ($rule.Profile -match 'Public') { throw "program firewall rule opens Public profile: $($rule.Name)" }
+    }
+    $programProfiles = @($programRules | ForEach-Object { $_.Profile.ToString() } | Sort-Object -Unique)
+    if ($programProfiles.Count -ne 2 -or $programProfiles -notcontains 'Domain' -or $programProfiles -notcontains 'Private') {
+        throw "expected Domain and Private firewall rules for limina-node.exe, got $($programProfiles -join ', ')"
+    }
+}
+
 function Assert-ServiceAcl {
     $output = (& sc.exe sdshow LiminaNode 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) {
@@ -156,6 +194,12 @@ function Get-InstalledAgentProcesses([string]$Directory) {
     })
 }
 
+function Get-InstalledTrayAgentProcesses([string]$Directory) {
+    @(Get-InstalledAgentProcesses $Directory | Where-Object {
+        $_.CommandLine -notmatch '(^|\s)--clipboard-worker(\s|$)'
+    })
+}
+
 try {
     Invoke-Msiexec @('/i', $resolved) $installLog
     Wait-Until { (Get-Service -Name LiminaNode -ErrorAction SilentlyContinue).Status -eq 'Running' } $TimeoutSeconds 'LiminaNode service Running'
@@ -183,34 +227,7 @@ try {
         }
     }
     Assert-ServiceAcl
-
-    $rules = Get-LiminaRuleSummary
-    foreach ($port in @('29381', '29382', '29383')) {
-        $matching = @($rules | Where-Object { $_.Port -eq $port })
-        if ($matching.Count -ne 2) {
-            throw "expected 2 firewall rules for port $port, got $($matching.Count)"
-        }
-        foreach ($rule in $matching) {
-            if ($rule.Enabled -ne 'True') { throw "firewall rule disabled: $($rule.Name)" }
-            if ($rule.Direction -ne 'Inbound') { throw "firewall rule not inbound: $($rule.Name)" }
-            if ($rule.Action -ne 'Allow') { throw "firewall rule not allow: $($rule.Name)" }
-            if ($rule.Profile -match 'Public') { throw "firewall rule opens Public profile: $($rule.Name)" }
-        }
-    }
-
-    $programRules = @(Get-LiminaRules | Where-Object {
-        $app = $_ | Get-NetFirewallApplicationFilter
-        $app.Program -like '*limina-node.exe'
-    })
-    if ($programRules.Count -lt 2) {
-        throw "expected Domain+Private limina-node.exe firewall rules for fallback ports, got $($programRules.Count)"
-    }
-    foreach ($rule in $programRules) {
-        if ($rule.Enabled -ne 'True') { throw "program firewall rule disabled: $($rule.Name)" }
-        if ($rule.Direction -ne 'Inbound') { throw "program firewall rule not inbound: $($rule.Name)" }
-        if ($rule.Action -ne 'Allow') { throw "program firewall rule not allow: $($rule.Name)" }
-        if ($rule.Profile -match 'Public') { throw "program firewall rule opens Public profile: $($rule.Name)" }
-    }
+    Assert-LiminaFirewallRules
 
     # Exercise the same-version major upgrade path with an already-running
     # agent, matching the production updater hand-off. A headless CI runner has
@@ -242,7 +259,8 @@ try {
     }
     Wait-Until { (Get-Service -Name LiminaNode -ErrorAction SilentlyContinue).Status -eq 'Running' } $TimeoutSeconds 'LiminaNode service Running after same-version upgrade'
     Assert-ServiceAcl
-    $remainingAgents = Get-InstalledAgentProcesses $installDir
+    Assert-LiminaFirewallRules
+    $remainingAgents = Get-InstalledTrayAgentProcesses $installDir
     if ($remainingAgents.Count -gt 0) {
         $detail = ($remainingAgents | ForEach-Object { "$($_.ProcessId):$($_.ExecutablePath)" }) -join ', '
         throw "limina-agent.exe still running after same-version upgrade: $detail"

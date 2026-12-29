@@ -14,6 +14,7 @@ use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::Event;
+use crate::touchpad_prefs::SharedTouchpadPrefs;
 
 mod session;
 
@@ -85,8 +86,21 @@ pub(crate) enum HelperCommand {
     GrabLocal,
     /// Arm or disarm the helper's post-edge relative displacement stream.
     PushTrack(bool),
+    /// Arm or disarm the helper's shake-detection relative motion stream.
+    SetShakeTracking(bool),
+    /// Ask the helper for the current logical desktop cursor position.
+    QueryCursorPosition(oneshot::Sender<Option<(i32, i32)>>),
     SetIdleInhibit(bool),
     SetInjectionPolicy(bool),
+    ConfigureTouchpad {
+        enabled: bool,
+        tap_to_click: bool,
+        natural_scroll: bool,
+    },
+    SetActionSideButtons {
+        mouse_back: bool,
+        mouse_forward: bool,
+    },
     Shutdown,
     Warp {
         side: String,
@@ -575,6 +589,7 @@ pub(crate) struct HelperLoopConfig {
     pub(crate) session_source: HelperSessionSource,
     pub(crate) portable_helper: Option<PortableHelperHandle>,
     pub(crate) critical_retry: Arc<CriticalRetry>,
+    pub(crate) touchpad_prefs: SharedTouchpadPrefs,
 }
 
 pub(crate) struct HelperLoopChannels {
@@ -612,7 +627,13 @@ impl HelperLoopState {
                 continue;
             };
             let mut session = HelperSession::new(helper, false);
-            match session.start(&self.channels.node_events).await {
+            match session
+                .start(
+                    &self.channels.node_events,
+                    self.config.touchpad_prefs.snapshot(),
+                )
+                .await
+            {
                 Ok(()) => {}
                 Err(StartFailure::Retry) => {
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1389,6 +1410,20 @@ pub(crate) async fn release_local_immediate(helper: &Option<HelperHandle>) {
 
 async fn send_critical(helper: &HelperHandle, command: HelperCommand) -> bool {
     helper.try_critical(command)
+}
+
+pub(crate) async fn query_cursor_position(helper: &Option<HelperHandle>) -> Option<(i32, i32)> {
+    let (reply, response) = oneshot::channel();
+    if !send_helper(helper, HelperCommand::QueryCursorPosition(reply)).await {
+        return None;
+    }
+    // Longer than the helper's 80 ms cursor-query bound. A timeout only skips
+    // this cue; the helper session remains healthy and may still complete it.
+    tokio::time::timeout(Duration::from_millis(150), response)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
 }
 
 pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) -> bool {
@@ -2199,6 +2234,7 @@ mod helper_loop_ordering_tests {
         listener: UnixListener,
         observed: mpsc::UnboundedSender<Observed>,
         mut scripted: mpsc::UnboundedReceiver<WireMessage>,
+        query_delay: Duration,
     ) {
         let (stream, _) = listener.accept().await.expect("accept helper client");
         let (read, mut write) = stream.into_split();
@@ -2230,6 +2266,10 @@ mod helper_loop_ordering_tests {
                         Request::PushTrack { .. } => ("push_track", None),
                         Request::SetIdleInhibit { .. } => ("set_idle_inhibit", None),
                         Request::SetInjectionPolicy { .. } => ("set_injection_policy", None),
+                        Request::ConfigureTouchpad { .. } => ("configure_touchpad", None),
+                        Request::QueryCursorPosition => ("query_cursor_position", None),
+                        Request::SetShakeTracking { .. } => ("set_shake_tracking", None),
+                        Request::SetActionSideButtons { .. } => ("set_action_side_buttons", None),
                     };
                     let _ = observed.send(Observed {
                         kind,
@@ -2244,6 +2284,11 @@ mod helper_loop_ordering_tests {
                     }
                     let message = if kind == "version" {
                         wire_version()
+                    } else if kind == "query_cursor_position" {
+                        if !query_delay.is_zero() {
+                            tokio::time::sleep(query_delay).await;
+                        }
+                        r#"{"x":123,"y":-45}"#.to_owned()
                     } else {
                         String::new()
                     };
@@ -2267,7 +2312,13 @@ mod helper_loop_ordering_tests {
         lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
         write: &mut tokio::net::unix::OwnedWriteHalf,
     ) {
-        for expected in ["version", "warmup", "monitor_local", "release"] {
+        for expected in [
+            "version",
+            "configure_touchpad",
+            "warmup",
+            "monitor_local",
+            "release",
+        ] {
             let line = lines
                 .next_line()
                 .await
@@ -2276,6 +2327,7 @@ mod helper_loop_ordering_tests {
             let request: Request = serde_json::from_str(&line).expect("parse startup request");
             let kind = match &request {
                 Request::Version => "version",
+                Request::ConfigureTouchpad { .. } => "configure_touchpad",
                 Request::Warmup => "warmup",
                 Request::MonitorLocal => "monitor_local",
                 Request::Release => "release",
@@ -2328,12 +2380,21 @@ mod helper_loop_ordering_tests {
     }
 
     async fn start() -> Fixture {
+        start_with_query_delay(Duration::ZERO).await
+    }
+
+    async fn start_with_query_delay(query_delay: Duration) -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("helper.sock");
         let listener = UnixListener::bind(&path).expect("bind fake helper socket");
         let (observed_tx, observed) = mpsc::unbounded_channel();
         let (scripted, scripted_rx) = mpsc::unbounded_channel();
-        let server = tokio::spawn(serve_fake_helper(listener, observed_tx, scripted_rx));
+        let server = tokio::spawn(serve_fake_helper(
+            listener,
+            observed_tx,
+            scripted_rx,
+            query_delay,
+        ));
 
         let (input_tx, input_rx) = mpsc::channel(8);
         let (commands, commands_rx) = mpsc::channel(8);
@@ -2349,6 +2410,7 @@ mod helper_loop_ordering_tests {
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Default::default(),
+                touchpad_prefs: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -2371,7 +2433,13 @@ mod helper_loop_ordering_tests {
             _input_rx: input_rx,
             _dir: dir,
         };
-        for expected in ["version", "warmup", "monitor_local", "release"] {
+        for expected in [
+            "version",
+            "configure_touchpad",
+            "warmup",
+            "monitor_local",
+            "release",
+        ] {
             let item = next_observed(&mut fixture.observed).await;
             assert_eq!(item.kind, expected, "unexpected startup sequence");
         }
@@ -2407,6 +2475,73 @@ mod helper_loop_ordering_tests {
             .expect("fake helper did not exit")
             .expect("fake helper task");
         std::iter::from_fn(|| fixture.observed.try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    async fn shake_tracking_and_cursor_query_reach_helper() {
+        let mut fixture = start().await;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        fixture
+            .critical
+            .send(HelperCommand::SetShakeTracking(true))
+            .await
+            .expect("queue shake tracking");
+        fixture
+            .critical
+            .send(HelperCommand::QueryCursorPosition(reply))
+            .await
+            .expect("queue cursor query");
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "set_shake_tracking"
+        );
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "query_cursor_position"
+        );
+        assert_eq!(
+            tokio::time::timeout(WAIT, response)
+                .await
+                .expect("cursor query response timed out")
+                .expect("cursor query channel closed"),
+            Some((123, -45))
+        );
+        shutdown(fixture).await;
+    }
+
+    #[tokio::test]
+    async fn cursor_query_timeout_does_not_disconnect_helper() {
+        let mut fixture = start_with_query_delay(Duration::from_millis(500)).await;
+        let handle = Some(super::HelperHandle {
+            apply: fixture.commands.clone(),
+            critical: fixture.critical.clone(),
+            warp: fixture.warps.clone(),
+            critical_retry: std::sync::Arc::new(super::CriticalRetry::default()),
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(super::query_cursor_position(&handle).await, None);
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "query_cursor_position"
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), fixture.node_events.recv())
+                .await
+                .is_err(),
+            "cursor query timeout must not emit HelperDisconnected"
+        );
+        fixture
+            .critical
+            .send(HelperCommand::ReleaseAll)
+            .await
+            .expect("queue release after delayed query");
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "release_all"
+        );
+        shutdown(fixture).await;
     }
 
     #[tokio::test]
@@ -3299,6 +3434,7 @@ mod helper_loop_ordering_tests {
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Default::default(),
+                touchpad_prefs: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -3437,6 +3573,7 @@ mod helper_loop_ordering_tests {
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Default::default(),
+                touchpad_prefs: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -3533,6 +3670,7 @@ mod helper_loop_ordering_tests {
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Default::default(),
+                touchpad_prefs: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,
@@ -3637,7 +3775,7 @@ mod helper_loop_ordering_tests {
                     continue;
                 }
                 reply(&mut write, &wire_version()).await;
-                for expected in ["warmup", "monitor_local", "release"] {
+                for expected in ["configure_touchpad", "warmup", "monitor_local", "release"] {
                     let line = lines
                         .next_line()
                         .await
@@ -3645,6 +3783,7 @@ mod helper_loop_ordering_tests {
                         .expect("startup request line");
                     let request: Request = serde_json::from_str(&line).expect("parse startup");
                     let kind = match request {
+                        Request::ConfigureTouchpad { .. } => "configure_touchpad",
                         Request::Warmup => "warmup",
                         Request::MonitorLocal => "monitor_local",
                         Request::Release => "release",
@@ -3678,6 +3817,7 @@ mod helper_loop_ordering_tests {
                 session_source: super::HelperSessionSource::Active,
                 portable_helper: None,
                 critical_retry: Default::default(),
+                touchpad_prefs: Default::default(),
             },
             super::HelperLoopChannels {
                 input_tx,

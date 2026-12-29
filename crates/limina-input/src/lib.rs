@@ -15,9 +15,12 @@ use limina_proto::keymap::modifier;
 
 pub mod coalesce;
 pub mod pointer;
+pub mod scroll;
+pub mod shake;
 pub mod shortcuts;
 pub mod syn_report;
 pub mod timer;
+pub mod touchpad;
 pub mod windows_convert;
 
 pub use timer::HighResTimerGuard;
@@ -294,8 +297,8 @@ mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    Capture, GrabbedDevice, Injector, LinuxBackend, LocalMonitor, LocalMonitorEvent,
-    PreparedCapture, classify, discover, from_wire, to_wire,
+    Capture, CaptureTouchpadOptions, GrabbedDevice, Injector, LinuxBackend, LocalMonitor,
+    LocalMonitorEvent, PreparedCapture, classify, discover, from_wire, to_wire,
 };
 
 #[cfg(any(test, target_os = "windows"))]

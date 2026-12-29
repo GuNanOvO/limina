@@ -196,15 +196,22 @@ pub fn is_modifier_key(code: u16) -> bool {
     modifier_bit(code) != 0
 }
 
-/// Single-key shortcuts are safe only for function keys or system/media keys.
-/// Letters, digits, Space, Enter, Backspace, Tab, Escape, arrows, mouse
-/// buttons, and lone modifiers must be combined with a modifier instead.
+/// Single-key shortcuts are safe only for function keys, system/media keys,
+/// and mouse side buttons. Letters, digits, Space, Enter, Backspace, Tab,
+/// Escape, arrows, left/right/middle mouse buttons, and lone modifiers must
+/// be combined with a modifier instead.
 pub fn is_safe_single_key(shortcut: &Shortcut) -> bool {
     if shortcut.keys.len() != 1 {
         return false;
     }
     if modifier_bit(shortcut.keys[0]) != 0 {
         return true;
+    }
+    if matches!(shortcut.keys[0], 0x113 | 0x114) {
+        return true;
+    }
+    if matches!(shortcut.keys[0], 0x110..=0x112) {
+        return false;
     }
     let Some(name) = key_name(shortcut.keys[0]) else {
         return false;
@@ -379,6 +386,8 @@ pub const KEY_NAMES: &[&str] = &[
     "f22",
     "f23",
     "f24",
+    "MouseBack",
+    "MouseForward",
 ];
 
 pub fn key_name(code: u16) -> Option<&'static str> {
@@ -717,8 +726,6 @@ mod tests {
 
     #[test]
     fn mouse_buttons_can_be_blocked_by_their_evdev_names() {
-        // Mouse buttons are not currently in the text vocabulary; keep the
-        // matcher honest by constructing the rule directly.
         let mut filter = ShortcutFilter::new(vec![Shortcut {
             modifiers: ModifierMask::empty(),
             key: 0x110,
@@ -726,6 +733,23 @@ mod tests {
         }]);
         assert!(is_button(0x110));
         assert!(filter.filter(&[key(0x110, 1)]).is_empty());
+    }
+
+    #[test]
+    fn side_buttons_parse_to_evdev_codes_and_block_matching_input() {
+        let back = parse_shortcut("MouseBack").expect("back");
+        let forward = parse_shortcut("MouseForward").expect("forward");
+        assert_eq!(back.key, 0x113);
+        assert_eq!(forward.key, 0x114);
+        assert_eq!(key_name(0x113), Some("MouseBack"));
+        assert_eq!(key_name(0x114), Some("MouseForward"));
+        assert!(back.chord().starts_with("MouseBack"));
+        assert!(is_safe_single_key(&back));
+        assert!(is_safe_single_key(&forward));
+
+        let mut filter = ShortcutFilter::new(vec![forward]);
+        let forwarded = filter.filter(&[key(0x114, 1), key(0x114, 0), key(0x113, 1)]);
+        assert_eq!(codes(&forwarded), vec![(0x113, 1)]);
     }
     #[test]
     fn right_ctrl_k_requires_the_right_ctrl_physical_key() {
@@ -812,9 +836,22 @@ mod tests {
             "volumeup",
             "printscreen",
             "RShift",
+            "MouseBack",
+            "MouseForward",
         ] {
             let shortcut = parse_shortcut(input).expect(input);
             assert!(is_safe_single_key(&shortcut), "{input} should be safe");
+        }
+        for code in [0x110u16, 0x111, 0x112] {
+            let shortcut = Shortcut {
+                modifiers: ModifierMask::empty(),
+                key: code,
+                keys: vec![code],
+            };
+            assert!(
+                !is_safe_single_key(&shortcut),
+                "pointer button {code:#x} must not be single-key safe"
+            );
         }
         let combo = parse_shortcut("Ctrl+Alt+K").expect("combo");
         assert!(!is_safe_single_key(&combo));

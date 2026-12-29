@@ -10,12 +10,14 @@
 //! cannot be eliminated through the standard library path APIs.
 
 mod manifest;
+mod motw;
 mod paths;
 mod receive;
 #[cfg(unix)]
 mod unix;
 
 pub use manifest::*;
+pub use motw::*;
 pub use paths::*;
 pub use receive::*;
 #[cfg(unix)]

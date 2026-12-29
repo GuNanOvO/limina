@@ -38,15 +38,20 @@ still be operated and can hand input back through the edge it entered.
   pinned Ed25519 identities and mutual TLS 1.3 over QUIC on UDP 29381,
   carrying the LWP v1 five-lane protocol (Lane 0 pointer/calibration
   datagrams, Lane 1 input, Lane 2 control, Lane 3/4 bulk streams). Pairing
-  uses TCP 29382 and LAN discovery uses UDP 29383; discovery is only a
-  candidate hint and never grants trust.
+  uses TCP 29382; LAN discovery uses UDP 29383 broadcast and mDNS/DNS-SD
+  `_limina._udp.local.` on UDP 5353. Discovery sends mDNS only on allowed
+  discovery interfaces, is only a candidate hint, and never grants trust; on
+  trusted LAN/VPN interfaces allow UDP 29383 and 5353 through the firewall.
 - **Linux, including headless setups** — the node runs as the dedicated
   unprivileged `limina` system user; `limina-helper` runs as the unprivileged
   `limina-helper` user with an empty capability set and owns `evdev`/`uinput`
   through udev. KDE Plasma (KWin script), GNOME Wayland (Shell extension +
   bridge), X11, and wlroots/compatible compositors are supported through the
   runtime-selected `limina-bridge`. A keyboard-less SSH host can be configured
-  with the CLI.
+  with the CLI. Linux multitouch touchpads are captured through a translated
+  relative-motion path (`capture_linux_touchpad`, default on), while
+  `PropType::DIRECT` touchscreens, stylus/tablet devices, and single-axis
+  absolute devices remain excluded.
 - **Windows** — the MSI installs a `LiminaNode` service (Session 0,
   LocalSystem), a per-session `limina-helper`, and a medium-integrity tray
   agent with per-machine autostart. The bundled `install-service.ps1` script
@@ -60,15 +65,43 @@ still be operated and can hand input back through the edge it entered.
   keyboard and mouse may leave it; it does not block inbound input or the
   return edge. Per-target leases, conflict modes, emergency watchdog, and a
   configurable edge-suppress shortcut keep multi-machine setups recoverable.
+- **Actions and input comfort** — configurable action shortcuts switch to a
+  numbered or next online device, return home, toggle edge-switch suppression
+  or capture, or toggle game mode, with mouse side-button support and the
+  emergency key always taking priority. Per-target scroll speed and
+  natural-scroll inversion apply on the source side without double-scaling
+  high-resolution wheels. Game mode is a manual relative-pointer mode that
+  suppresses target edge return until it exits. Shake the pointer to show a
+  short locate-cursor ring when visual cues are enabled; on Wayland the ring
+  falls back to the last-known or primary-display point.
+- **Multi-machine convenience** — remember bounded per-peer endpoint candidates
+  with pinned-address priority and low-latency Happy-Eyeballs dialing, hide
+  individual displays on the topology canvas while keeping their visibility one
+  click away, and stream read-only status deltas with `limina watch --json`.
 - **Default-on clipboard sharing** — copied text, rich text, images, and files
   synchronize across devices. Files and folders up to the
   automatic threshold transfer after focus dwell; larger offers wait for an
   explicit receive action in the native notification, desktop UI, or
   `limina clipboard accept`. Clipboard sharing is disabled only with
   `--no-clipboard` / `-NoClipboard` or the Off mode.
+- **Explicit direct file/folder send** — drag files or folders onto a connected
+  device card or run `limina send <peer> <path>`; the receiver confirms the
+  offer. Transfer streams over LWP Lane 4 through user-space processes and
+  saves accepted content to `~/Downloads/Limina/` with safe duplicate naming,
+  digest verification, and Windows MOTW marking. It never replaces or modifies
+  clipboard content, and the daemon never receives local file paths or touches
+  user files. Explicit consent bypasses clipboard mode but still obeys
+  lock/sleep/Away/network safety gates.
 - **Tray UI and CLI** — a light/dark `egui` desktop UI covers pairing,
-  networks, topology, status, diagnostics, settings, and shortcuts; `limina`
-  exposes status, discovery, pairing, topology, leases, and diagnostics.
+  networks, topology, status, diagnostics, settings, shortcuts, action
+  bindings, per-device pointer/scroll controls, hidden displays, and
+  drag-and-drop file sending; `limina` exposes status, discovery, pairing,
+  topology, leases, diagnostics, `watch --json`, `send`, `peer pin/unpin`, and
+  `game-mode`.
+
+These capabilities are covered by automated tests. Live hardware, desktop
+compositor, Windows runtime, and multi-host verification boundaries are listed
+in [`docs/PLATFORMS.md`](docs/PLATFORMS.md).
 
 ## Interface
 
@@ -195,6 +228,10 @@ limina status
 limina discover
 limina pair join 192.0.2.20:29382 12345678
 limina discover --interface tailscale0 --target 100.64.0.2:29383
+limina watch --json
+limina send desk ./report.pdf ./photos
+limina peer pin desk 192.0.2.20:29381
+limina game-mode on
 ```
 
 `192.0.2.0/24` is RFC 5737 documentation space; `100.64.0.2` is an example of
@@ -238,6 +275,14 @@ session, and no lock-down or sleep state; see
 [`docs/PLATFORMS.md`](docs/PLATFORMS.md) for the platform matrix and validation
 boundaries.
 
+Explicit direct sending is separate from clipboard sharing: `limina send` or
+a drag-and-drop onto a connected device card offers selected local files or
+folders to one target. The target must confirm; accepted offers download to
+the user's `Downloads/Limina/` folder with digest checks and MOTW marking on
+Windows. The node only routes control messages and Lane 4 streams and receives
+no local file paths, while the desktop CLI/agent/worker processes perform all
+disk access; clipboard content remains untouched.
+
 ## Platform support
 
 | Platform | Status |
@@ -268,6 +313,16 @@ requires hardware acceptance, is maintained in [`docs/PLATFORMS.md`](docs/PLATFO
   session state, and Windows UIPI/secure-desktop boundaries stop capture and
   release grants. Remote lock-screen/UAC input is default-off and requires
   both installed service mode and explicit local opt-ins.
+- **Discovery and routing hints are untrusted** — UDP 29383 broadcasts, mDNS
+  `_limina._udp.local.` records, and multi-endpoint candidates never grant
+  trust or focus. mDNS advertises `psid` only while a pairing code is active
+  and transmits only on filtered discovery interfaces. Sessions still require
+  SPAKE2 pairing and pinned Ed25519 mutual TLS.
+- **Direct send is user-space and consent-gated** — the daemon never receives
+  local file paths or touches user files; sender/receiver disk access happens
+  in interactive user processes, receiver export uses safe no-follow paths,
+  digests, duplicate naming, and MOTW, and explicit consent still respects
+  lock/sleep/Away/network gates.
 - **No keystroke logging** — logs, diagnostics, and persisted configuration do
   not record typed key contents or clipboard payloads.
 -- **Clipboard is gated** — sensitive offers are dropped before reading;
@@ -291,10 +346,10 @@ dependencies require):
 | `limina-pair` | SPAKE2 v2 one-time-code pairing and encrypted metadata exchange | Cross-platform |
 | `limina-config` | Identity/certificate storage, peers, networks, settings, paths | Cross-platform |
 | `limina-layout` | Validated 2D topology, outer-edge projection, seam geometry | Cross-platform |
-| `limina-discovery` | LAN UDP discovery and interface filters | Cross-platform |
+| `limina-discovery` | LAN UDP broadcast and mDNS/DNS-SD discovery with interface filters | Cross-platform |
 | `limina-mesh` | QUIC/TLS 1.3 LWP v1 five-lane session engine | Cross-platform |
 | `limina-ipc` | Control protocol and transports (Unix socket / Windows named pipe) | Cross-platform |
-| `limina-clipboard` | Shared clipboard validation and safe filesystem primitives | Cross-platform |
+| `limina-clipboard` | Shared clipboard validation, direct-send streaming clients, and safe filesystem primitives | Cross-platform |
 | `limina-node` | Peer node daemon: capture policy, leases, routing, clipboard, service | Cross-platform |
 | `limina-input` | Input capture/injection and shortcut filtering | Cross-platform |
 | `limina-helper` | Isolated input executor for Linux and Windows | Cross-platform |

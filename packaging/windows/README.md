@@ -45,9 +45,10 @@ supplied by the release pipeline.
   key, a `PermissionEx` service ACL that adds query/start/stop for the
   local Console Logon group while SYSTEM and Administrators keep full
   control, inbound firewall rules grouped as `Limina` for UDP 29381 (QUIC mesh),
-  TCP 29382 (pairing), UDP 29383 (discovery), plus a `limina-node.exe` program
-  rule covering fallback ports 29384..=29390, all on Domain + Private only
-  (Public is never opened), a default
+  TCP 29382 (pairing), UDP 29383 (broadcast discovery), and UDP 5353
+  (mDNS/DNS-SD discovery on trusted networks; not required for explicit
+  pairing), plus a `limina-node.exe` program rule covering fallback ports
+  29384..=29390, all on Domain + Private only (Public is never opened), a default
   Start Menu shortcut, an optional desktop shortcut, default per-machine
   autostart under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`, and a
   post-install/upgrade/repair launch of `limina-agent.exe` through the
@@ -75,7 +76,9 @@ supplied by the release pipeline.
   restart (all three failures restart after 5 seconds, reset after one day),
   applies the same Console Logon query/start/stop service ACL used by the MSI
   (`sc.exe sdset`, SID `S-1-2-1`; SYSTEM and Administrators retain full
-  control), creates the same Domain + Private firewall rules in group `Limina`, and protects
+  control), creates the same Domain + Private firewall rules in group `Limina`
+  (including UDP 5353 mDNS discovery; optional for explicit pairing and never
+  opened on the Public profile), and protects
   `%ProgramData%\Limina`, `config`, and `runtime` with an explicit
   SYSTEM + Administrators DACL using well-known SIDs. `-Upgrade` stops the
   existing service, waits for `Stopped`, takes ownership of data files that
@@ -200,7 +203,8 @@ MSI, run:
 
 The script installs silently, asserts the service, binaries, data directories,
 the Console Logon service ACL (before and after a same-version upgrade), and
-Domain/Private firewall rules, then uninstalls and asserts their removal.
+Domain/Private firewall rules (including UDP 5353 mDNS discovery), then
+uninstalls and asserts their removal.
 It refuses to run when a Limina service or firewall rules already exist. The
 Windows CI workflow runs this smoke test and the release workflow gates
 Windows packages on the Windows format, clippy, and test job.

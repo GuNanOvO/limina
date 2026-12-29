@@ -582,6 +582,7 @@ pub(super) fn apply_server_status(
         model.topology_reset_network = None;
         model.topology_reset_revision = None;
     }
+    model.draft.sync_peer_pinned_addresses(&previous, &status);
     if let Some(target) = model.draft.network_name_target.as_deref() {
         let still_known = status.active_network.as_deref() == Some(target)
             || status
@@ -958,6 +959,73 @@ pub(super) async fn set_device_name(socket: &Path, model: &Arc<Mutex<Model>>, na
         Ok(reply) => {
             let error = if reply.code == Some(ReplyCode::InvalidSettings) {
                 t(Key::ErrorDeviceNameInvalid).to_owned()
+            } else {
+                reply_error_text(&reply)
+            };
+            set_error(model, error);
+        }
+        Err(err) => set_error(model, err),
+    }
+}
+
+pub(super) async fn set_peer_pinned_address(
+    socket: &Path,
+    model: &Arc<Mutex<Model>>,
+    peer_id: String,
+    address: Option<String>,
+) {
+    let normalized = match address.as_deref() {
+        None => None,
+        Some(raw) => match validate_pinned_address(raw) {
+            Ok(address) => address,
+            Err(error) => {
+                set_error(model, error);
+                return;
+            }
+        },
+    };
+    if let Ok(mut model) = model.lock() {
+        model.busy = true;
+        model.error = None;
+    }
+    let result = control(
+        socket,
+        &Command::SetPeerPinnedAddress {
+            peer_id: peer_id.clone(),
+            address: normalized.clone(),
+        },
+    )
+    .await;
+    match result {
+        Ok(reply) if reply.ok => {
+            apply_reply(model, reply);
+            if let Ok(mut model) = model.lock() {
+                for peer in &mut model.server.status.peers {
+                    if peer.peer_id.eq_ignore_ascii_case(&peer_id) {
+                        peer.pinned_address = normalized.clone();
+                    }
+                }
+                for network in &mut model.server.status.networks {
+                    for peer in &mut network.members {
+                        if peer.peer_id.eq_ignore_ascii_case(&peer_id) {
+                            peer.pinned_address = normalized.clone();
+                        }
+                    }
+                }
+                model.draft.peer_pinned_address_drafts.remove(&peer_id);
+                model.notice = Some(
+                    if normalized.is_some() {
+                        t(Key::NoticePinnedAddressUpdated)
+                    } else {
+                        t(Key::NoticePinnedAddressCleared)
+                    }
+                    .to_owned(),
+                );
+            }
+        }
+        Ok(reply) => {
+            let error = if reply.code == Some(ReplyCode::InvalidSettings) {
+                t(Key::ErrorPinnedAddressInvalid).to_owned()
             } else {
                 reply_error_text(&reply)
             };

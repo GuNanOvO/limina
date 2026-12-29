@@ -53,6 +53,21 @@ pub(super) fn section(
                 ..Default::default()
             }));
         }
+        ui.add_space(SPACE_2);
+        let mut shake_to_locate = model.draft.receiver.shake_to_locate;
+        let shake_changed = ui
+            .add_enabled_ui(online, |ui| {
+                AgentApp::checkbox(ui, &mut shake_to_locate, t(Key::SettingsShakeToLocate))
+                    .changed()
+            })
+            .inner;
+        if shake_changed {
+            model.draft.receiver.shake_to_locate = shake_to_locate;
+            let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                shake_to_locate: Some(shake_to_locate),
+                ..Default::default()
+            }));
+        }
         ui.add_space(SPACE_3);
         let hard_disabled = model.server.status.clipboard_hard_disabled;
         let mut clipboard_mode = model.draft.receiver.clipboard_mode;
@@ -167,4 +182,129 @@ pub(super) fn section(
         }
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{Lang, text};
+    use crate::model::{Action, Model};
+    use crate::settings::Settings;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    fn collect_text_centers(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push((
+                icons::strip_label(text.galley.text()).to_owned(),
+                text.pos + text.galley.size() / 2.0,
+            )),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_centers(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        model: &mut Model,
+        settings: &mut Settings,
+        actions: &UnboundedSender<Action>,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let _ = section(ui, model, settings, actions, true);
+                    });
+                });
+            },
+        )
+    }
+
+    #[test]
+    fn shake_to_locate_checkbox_sends_patch() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1800.0));
+        let mut model = Model::default();
+        let mut settings = Settings::default();
+        let (actions, mut received) = unbounded_channel();
+        let labels = [
+            text(Lang::En, Key::SettingsShakeToLocate),
+            text(Lang::Zh, Key::SettingsShakeToLocate),
+        ];
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = frame(
+                &ctx,
+                screen,
+                &mut model,
+                &mut settings,
+                &actions,
+                Vec::new(),
+            );
+            centers.clear();
+            for clipped in &output.shapes {
+                collect_text_centers(&clipped.shape, &mut centers);
+            }
+        }
+        let position = centers
+            .iter()
+            .find(|(label, _)| labels.contains(&label.as_str()))
+            .map(|(_, center)| *center)
+            .expect("shake-to-locate label");
+        let modifiers = egui::Modifiers::default();
+        let _ = frame(
+            &ctx,
+            screen,
+            &mut model,
+            &mut settings,
+            &actions,
+            vec![egui::Event::PointerMoved(position)],
+        );
+        let _ = frame(
+            &ctx,
+            screen,
+            &mut model,
+            &mut settings,
+            &actions,
+            vec![egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+        );
+        let _ = frame(
+            &ctx,
+            screen,
+            &mut model,
+            &mut settings,
+            &actions,
+            vec![egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+        );
+        assert!(!model.draft.receiver.shake_to_locate);
+        match received.try_recv() {
+            Ok(Action::UpdateSettings(patch)) => {
+                assert_eq!(patch.shake_to_locate, Some(false));
+                assert_eq!(patch.visual_cues, None);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
 }

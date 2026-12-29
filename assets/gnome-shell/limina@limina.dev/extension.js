@@ -539,6 +539,12 @@ export default class LiminaEdgeBridgeExtension extends Extension {
             if (!Number.isFinite(ringX) || !Number.isFinite(ringY))
                 return;
             hasRing = true;
+        } else if (kind === 'locate_cursor') {
+            ringX = Number(x);
+            ringY = Number(y);
+            if (!Number.isFinite(ringX) || !Number.isFinite(ringY))
+                return;
+            hasRing = true;
         } else {
             return;
         }

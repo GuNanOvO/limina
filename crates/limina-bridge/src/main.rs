@@ -12,6 +12,7 @@ mod idle_inhibit;
 mod kwin;
 mod layer_shell;
 mod none;
+mod touchpad;
 mod x11;
 
 use std::path::PathBuf;
@@ -181,6 +182,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(limina_ipc::default_control_socket);
     if let Some(socket) = socket.as_ref() {
         clipboard::start(socket.clone());
+        touchpad::start(socket.clone());
     }
     let _idle_inhibit = socket
         .as_ref()

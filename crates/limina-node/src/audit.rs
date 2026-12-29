@@ -265,8 +265,13 @@ pub(crate) fn command_kind(command: &Command) -> Option<&'static str> {
         Command::NetworkRemoveMember { .. } => Some("network_remove_member"),
         Command::SetTopology { .. } => Some("set_topology"),
         Command::SetDeviceName { .. } => Some("set_device_name"),
+        Command::SetPeerPinnedAddress { .. } => Some("set_peer_pinned_address"),
         Command::SetEdgeSuppress { .. } => Some("set_edge_suppress"),
+        Command::SetGameMode { .. } => Some("set_game_mode"),
         Command::ClipboardSubscribe => Some("clipboard_subscribe"),
+        Command::DirectFileOfferSubscribe { .. } => Some("direct_file_offer_subscribe"),
+        Command::DirectFileReceiveSubscribe => Some("direct_file_receive_subscribe"),
+        Command::RespondDirectFileOffer { .. } => Some("respond_direct_file_offer"),
         Command::OpenBulkStream { .. } => Some("open_bulk_stream"),
         Command::CancelTransfer { .. } => Some("cancel_transfer"),
         Command::ReadNodeLog { .. } => Some("read_node_log"),
@@ -277,6 +282,7 @@ pub(crate) fn command_kind(command: &Command) -> Option<&'static str> {
         Command::ReleaseTarget => Some("release_target"),
         Command::Capture { .. } => Some("capture"),
         Command::UpdateSettings { .. } => Some("update_settings"),
+        Command::ReportTouchpadPrefs { .. } => Some("report_touchpad_prefs"),
         Command::Reconnect => Some("reconnect"),
         Command::PrepareQuit => Some("prepare_quit"),
         Command::Shutdown => Some("shutdown"),
@@ -421,6 +427,61 @@ mod tests {
             }),
             Some("update_settings")
         );
+        assert_eq!(
+            command_kind(&Command::ReportTouchpadPrefs {
+                tap_to_click: true,
+                natural_scroll: false,
+            }),
+            Some("report_touchpad_prefs")
+        );
+        assert_eq!(
+            command_kind(&Command::SetPeerPinnedAddress {
+                peer_id: "ab".repeat(16),
+                address: Some("203.0.113.10:29381".to_owned()),
+            }),
+            Some("set_peer_pinned_address")
+        );
+        assert_eq!(
+            command_kind(&Command::DirectFileOfferSubscribe {
+                target_peer: "ab".repeat(16),
+                offer_id: [1; 16],
+                file_summary: limina_proto::FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 1,
+                    skipped_symlinks: 0,
+                    preview_names: Vec::new(),
+                },
+            }),
+            Some("direct_file_offer_subscribe")
+        );
+        assert_eq!(
+            command_kind(&Command::DirectFileReceiveSubscribe),
+            Some("direct_file_receive_subscribe")
+        );
+        assert_eq!(
+            command_kind(&Command::RespondDirectFileOffer {
+                offer_id: [1; 16],
+                accepted: true,
+                reason: None,
+            }),
+            Some("respond_direct_file_offer")
+        );
+    }
+
+    #[test]
+    fn pinned_address_audit_records_command_kind_without_address_payload() {
+        let dir = private_tempdir();
+        let path = dir.path().join("audit.jsonl");
+        let audit = AuditLog::open_with_limit(&path, 4096).expect("open audit");
+        audit
+            .control_start("set_peer_pinned_address")
+            .expect("start");
+        audit
+            .control_command("set_peer_pinned_address", "ok", None)
+            .expect("finish");
+        let text = fs::read_to_string(&path).expect("audit text");
+        assert!(text.contains("\"operation\":\"set_peer_pinned_address\""));
+        assert!(!text.contains("203.0.113.10:29381"));
     }
 
     #[test]

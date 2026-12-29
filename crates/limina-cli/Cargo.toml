@@ -12,12 +12,14 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+limina-clipboard = { path = "../limina-clipboard" }
 limina-config = { path = "../limina-config" }
 limina-ipc = { path = "../limina-ipc" }
 limina-layout = { path = "../limina-layout" }
 limina-input = { path = "../limina-input" }
-limina-proto = { path = "../limina-proto" }
+limina-proto = { path = "../limina-proto", features = ["wire"] }
 limina-discovery = { path = "../limina-discovery" }
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

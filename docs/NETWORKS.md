@@ -114,6 +114,40 @@ serializes throttle accounting; clipboard sync is allowed only while the
 network is active, the session is allowed, and neither lock-down nor sleep is
 set.
 
+## Discovery
+
+LAN discovery is only a candidate hint and never grants trust or admits a
+session. Two mechanisms run in parallel and are merged/deduplicated by peer
+identity, source address, and pairing port:
+
+- **Broadcast discovery** uses UDP 29383 with the existing `LIMINA-DISCOVERY-V2`
+  announcements. `LIMINA_DISCOVERY_INCLUDE`, `LIMINA_DISCOVERY_EXCLUDE`, and
+  `LIMINA_DISCOVERY_TARGET` control interface selection and directed probes.
+- **mDNS / DNS-SD** advertises and queries `_limina._udp.local.` on
+  `224.0.0.251:5353` (IPv4). Each selected interface gets its own socket and
+  multicast route; when the interface filter selects no interface, mDNS does
+  not fall back to the OS default route. Optional IPv6 bind/join support exists,
+  but query/advertise helpers remain IPv4-only.
+
+mDNS packets carry PTR/SRV/A/AAAA/TXT records for the current mesh and pairing
+ports. TXT includes `v=1`, the full peer id, device name, pairing port,
+pairing state, and a short network hash; `psid` is present only while the node
+is actively showing a pairing code (`pairing=1`). Responses are bounded to 1500
+bytes, jittered by 20–120 ms, rate-limited per source and globally, and DNS
+name compression pointers are rejected after 16 hops. Malformed or oversized
+packets are dropped. Discovery candidates (broadcast or mDNS) never create
+trust, focus, or membership; connecting still requires the one-time SPAKE2
+pairing exchange and pinned Ed25519 mutual TLS.
+
+On trusted LAN or VPN interfaces, allow UDP 5353 in addition to UDP 29383 so
+mDNS discovery works; firewalls may block mDNS independently of broadcast
+discovery. Discovered addresses are merged into the candidate list for nearby
+devices and pairing, but production discovery results are not yet written into
+the peer candidate store: that store currently learns addresses from pinned
+configuration and successful connections. Any future discovery-fed candidates
+remain untrusted routing hints and are capped/sorted by the same peer-endpoint
+policy.
+
 ## Input links and capture
 
 Capture and participation are separate. Capture decides only whether this
@@ -186,6 +220,11 @@ topology value.
 - Local edits increment the Lamport revision and set `author = local`.
 - Revisions compare lexicographically by `(revision, author_id)`. A stale or
   equal snapshot is ignored; concurrent edits converge deterministically.
+- Each node carries bounded `hidden_outputs` (at most 16, deduplicated,
+  ascending). Display projection first determines real/fallback output geometry
+  and then removes hidden outputs; a node whose outputs are all hidden produces
+  no effective outputs and never resurrects fallback output 0. Canvas position
+  sync skips all-hidden nodes and restores edges when output visibility returns.
 - Validation rejects: more than 64 nodes, empty/oversized names, unknown
   nodes, self edges, two edges from the same node/side, two links between the
   same pair, and missing reciprocal edges.
@@ -226,9 +265,17 @@ topology value.
 - `networks.toml`: active id, network name, closed tombstone, membership
   epoch, per-network `removed_members` tombstones, and the last topology
   snapshot. Writes are temp + rename.
-- `peers.toml`: peer records include `network_id` and a mandatory verified
-  Ed25519 certificate. The same peer id may appear once per network; all
-  network-aware lookups use `(network, peer)`.
+- `peers.toml`: peer records include `network_id`, a mandatory verified
+  Ed25519 certificate, and optional `pinned_address` plus bounded
+  `candidate_addresses` (Pinned/Learned/Discovered, at most 8, deduplicated and
+  ordered pinned-first then lower RTT/recent). The legacy `address` field stays
+  synchronized with the preferred address. Existing pins are protected across
+  snapshot merges, upserts, and connected-address updates. The same peer id may
+  appear once per network; all network-aware lookups use `(network, peer)`.
+  Dialing tries a pinned address first and only falls back after a failed
+  attempt, then uses 250 ms staggered Happy-Eyeballs probing with at most two
+  concurrent attempts per peer; the first authenticated success cancels the
+  rest.
 - The local layout is projected in memory from the authoritative topology and
   live reported outputs; it is not persisted to disk.
 - Network ids are mandatory explicit values: empty ids are rejected and no
@@ -310,5 +357,14 @@ trust-table failures close before application frames; local diagnostics record
   `removed_members` tombstones are authoritative over stale membership
   snapshots. Concurrent joins are merged by snapshots; a full per-member
   OR-set/epoch protocol is future work.
-- Addresses are still routing hints captured at pairing time; there is no
-  NAT-traversal or endpoint-exchange protocol.
+- Addresses remain routing hints captured at pairing time, pinned by the user,
+  or learned from successful connections; there is no NAT-traversal or
+  endpoint-exchange protocol. Discovery results are not yet fed into the peer
+  candidate store (see Discovery).
+- mDNS discovery is candidate-only and IPv6 mDNS query/advertise is not
+  implemented; Windows/macOS multicast routing and multi-interface behavior
+  require live-platform verification. Explicit direct file/folder sending
+  shares Lane 4 bulk transport with clipboard files but uses a separate
+  control/offer route: the daemon never receives local file paths, receiver
+  acceptance obeys lock/sleep/Away/network safety gates independently of the
+  clipboard mode, and the clipboard state/content is not overwritten.

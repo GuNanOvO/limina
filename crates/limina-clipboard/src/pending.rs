@@ -121,6 +121,7 @@ mod tests {
             peer_id: "07".repeat(16),
             name: "Studio".to_owned(),
             address: None,
+            pinned_address: None,
             connected: true,
             app_version: None,
             rtt_ms: None,

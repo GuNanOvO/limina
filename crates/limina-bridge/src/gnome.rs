@@ -1004,6 +1004,15 @@ impl VisualCueState {
     }
 }
 
+fn visual_kind_name(kind: VisualCueKind) -> &'static str {
+    match kind {
+        VisualCueKind::EdgeFlash => "edge_flash",
+        VisualCueKind::Enter => "enter",
+        VisualCueKind::IdentifyScreen => "identify_screen",
+        VisualCueKind::LocateCursor => "locate_cursor",
+    }
+}
+
 async fn apply_visual(
     proxy: &GnomeShellBridgeProxy<'_>,
     action: VisualAction,
@@ -1012,11 +1021,7 @@ async fn apply_visual(
     match action {
         VisualAction::None => {}
         VisualAction::Show(cue) => {
-            let kind = match cue.kind {
-                VisualCueKind::EdgeFlash => "edge_flash",
-                VisualCueKind::Enter => "enter",
-                VisualCueKind::IdentifyScreen => "identify_screen",
-            };
+            let kind = visual_kind_name(cue.kind);
             let side = cue.side.map(|side| side.as_str()).unwrap_or("");
             let x = cue.x.unwrap_or(0);
             let y = cue.y.unwrap_or(0);
@@ -1396,6 +1401,23 @@ mod tests {
         assert_eq!(
             state.update(true, Some(&reenabled)),
             VisualAction::Show(reenabled)
+        );
+    }
+
+    #[test]
+    fn visual_cues_forward_locate_cursor_kind() {
+        let mut state = VisualCueState::default();
+        let cue = VisualCue::locate_cursor(6, 1, 640, 360);
+        assert_eq!(
+            state.update(true, Some(&cue)),
+            VisualAction::Show(cue.clone())
+        );
+        assert_eq!(visual_kind_name(cue.kind), "locate_cursor");
+        assert_eq!(visual_kind_name(VisualCueKind::EdgeFlash), "edge_flash");
+        assert_eq!(visual_kind_name(VisualCueKind::Enter), "enter");
+        assert_eq!(
+            visual_kind_name(VisualCueKind::IdentifyScreen),
+            "identify_screen"
         );
     }
 

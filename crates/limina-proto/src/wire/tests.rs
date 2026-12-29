@@ -5,9 +5,9 @@ use super::*;
 use crate::wire::cbor::{ByteBuf, decode_cbor, encode_cbor};
 use crate::wire::session::{NegotiationError, negotiate_session};
 use crate::{
-    ClipboardAnnounce, ClipboardRevoke, ClipboardRevokeReason, InputEvent, PeerErrorCode, PeerId,
-    SeamCalibration, SeamEnd, SeamKey, Side, TEXT_PLAIN_MIME, TopologyAnnounce, TopologyEdge,
-    TopologyNode,
+    ClipboardAnnounce, ClipboardRevoke, ClipboardRevokeReason, DirectFileDecision, DirectFileOffer,
+    FileOfferSummary, InputEvent, PeerErrorCode, PeerId, SeamCalibration, SeamEnd, SeamKey, Side,
+    TEXT_PLAIN_MIME, TopologyAnnounce, TopologyEdge, TopologyNode,
 };
 
 fn peer(byte: u8) -> PeerId {
@@ -67,6 +67,7 @@ fn sample_topology() -> TopologyAnnounce {
                 x: 0,
                 y: 0,
                 presence: crate::NodePresence::Active,
+                hidden_outputs: Vec::new(),
             },
             TopologyNode {
                 peer: second,
@@ -74,6 +75,7 @@ fn sample_topology() -> TopologyAnnounce {
                 x: 1920,
                 y: 0,
                 presence: crate::NodePresence::Away,
+                hidden_outputs: Vec::new(),
             },
         ],
         edges: vec![TopologyEdge {
@@ -285,6 +287,7 @@ fn sample_messages() -> Vec<WireMessage> {
             by: owner,
         }),
         WireMessage::IdentifyScreen(IdentifyScreen { target, output: 1 }),
+        WireMessage::LocateCursor(LocateCursor),
         WireMessage::CalibrationOpen(CalibrationOpen {
             network: "home".to_owned(),
             session,
@@ -335,6 +338,21 @@ fn sample_messages() -> Vec<WireMessage> {
             offer_id: [0x41; 16],
             origin: source,
             reason: ClipboardRevokeReason::GateClosed,
+        }),
+        WireMessage::DirectFileOffer(DirectFileOffer {
+            offer_id: [0x43; 16],
+            origin: source,
+            file_summary: FileOfferSummary {
+                entries: 2,
+                total_bytes: 4096,
+                skipped_symlinks: 1,
+                preview_names: vec!["folder".to_owned()],
+            },
+        }),
+        WireMessage::DirectFileDecision(DirectFileDecision {
+            offer_id: [0x43; 16],
+            accepted: false,
+            reason: Some("declined".to_owned()),
         }),
     ]
 }
@@ -388,14 +406,14 @@ fn stream_headers_are_big_endian_and_validate_flags_and_meta() {
 }
 
 #[test]
-fn legacy_message_map_covers_all_mesh_variants_once() {
-    assert_eq!(LEGACY_MESSAGE_MAP.len(), 30);
-    assert_eq!(MESSAGE_SPECS.len(), 29);
+fn legacy_message_map_maps_each_entry_once_and_exempts_locate_cursor() {
+    assert_eq!(LEGACY_MESSAGE_MAP.len(), 32);
+    assert_eq!(MESSAGE_SPECS.len(), 32);
     let names: BTreeSet<&str> = LEGACY_MESSAGE_MAP
         .iter()
         .map(|entry| entry.legacy_name)
         .collect();
-    assert_eq!(names.len(), 30);
+    assert_eq!(names.len(), LEGACY_MESSAGE_MAP.len());
     let mut mapped_frames = BTreeSet::new();
     let mut lane0 = None;
     for entry in &LEGACY_MESSAGE_MAP {
@@ -413,12 +431,232 @@ fn legacy_message_map_covers_all_mesh_variants_once() {
         }
     }
     assert_eq!(lane0, Some(0x02));
-    assert_eq!(mapped_frames.len(), MESSAGE_SPECS.len());
+    assert_eq!(mapped_frames.len(), 31);
+    // LocateCursor is a new LWP control frame with no legacy MeshMessage
+    // mapping; it is the only intentional message-spec exemption here.
+    let unmapped: BTreeSet<u16> = MESSAGE_SPECS
+        .iter()
+        .map(|spec| spec.msg_type)
+        .filter(|msg_type| !mapped_frames.contains(msg_type))
+        .collect();
+    assert_eq!(unmapped, BTreeSet::from([MSG_LOCATE_CURSOR]));
     for spec in MESSAGE_SPECS {
-        assert!(mapped_frames.contains(&spec.msg_type));
+        assert_eq!(message_spec(spec.msg_type), Some(spec));
     }
     let types: BTreeSet<u16> = MESSAGE_SPECS.iter().map(|spec| spec.msg_type).collect();
     assert_eq!(types.len(), MESSAGE_SPECS.len());
+}
+
+#[test]
+fn locate_cursor_is_capability_gated_and_payload_free() {
+    let spec = message_spec(MSG_LOCATE_CURSOR).expect("locate cursor spec");
+    assert_eq!(MSG_LOCATE_CURSOR, 0x0214);
+    assert_eq!(MAX_LOCATE_PAYLOAD_BYTES, 256);
+    assert_eq!(spec.lane, StreamKind::Control);
+    assert_eq!(spec.required_cap, CAP_LOCATE_CURSOR_V1);
+    assert_eq!(spec.max_payload_bytes, MAX_LOCATE_PAYLOAD_BYTES);
+    assert_eq!(spec.gate, GateState::ActiveNetworkOnly);
+    assert!(!spec.sensitive_payload);
+
+    let message = WireMessage::LocateCursor(LocateCursor);
+    let raw = encode_frame(&message).expect("locate cursor frame");
+    assert_eq!(raw, [0, 0, 0, 4, 0x02, 0x14, 0, 0]);
+    let decoded = decode_frame(
+        StreamKind::Control,
+        CAP_LOCATE_CURSOR_V1,
+        GateState::ActiveNetworkOnly,
+        &raw,
+    )
+    .expect("decode locate cursor");
+    assert_eq!(decoded.spec, *spec);
+    assert_eq!(decoded.message, message);
+    assert_eq!(
+        decode_frame(StreamKind::Control, 0, GateState::ActiveNetworkOnly, &raw),
+        Err(WireReject::CapabilityRequired {
+            required: CAP_LOCATE_CURSOR_V1,
+            negotiated: 0,
+        })
+    );
+    assert_eq!(
+        decode_frame(
+            StreamKind::Control,
+            CAP_INPUT_V1,
+            GateState::ActiveNetworkOnly,
+            &raw
+        ),
+        Err(WireReject::CapabilityRequired {
+            required: CAP_LOCATE_CURSOR_V1,
+            negotiated: CAP_INPUT_V1,
+        })
+    );
+    assert_eq!(
+        decode_frame(
+            StreamKind::Input,
+            CAP_LOCATE_CURSOR_V1,
+            GateState::ActiveNetworkOnly,
+            &raw
+        ),
+        Err(WireReject::WrongLane {
+            expected: StreamKind::Control,
+            actual: StreamKind::Input,
+        })
+    );
+    assert_eq!(
+        decode_frame(
+            StreamKind::Control,
+            CAP_LOCATE_CURSOR_V1,
+            GateState::PreAuth,
+            &raw
+        ),
+        Err(WireReject::GateViolation {
+            required: GateState::ActiveNetworkOnly,
+            current: GateState::PreAuth,
+        })
+    );
+
+    let mut payloadful = raw;
+    if let Some(length) = payloadful.get_mut(3) {
+        *length = 5;
+    }
+    payloadful.push(0);
+    assert_eq!(
+        decode_frame(
+            StreamKind::Control,
+            CAP_LOCATE_CURSOR_V1,
+            GateState::ActiveNetworkOnly,
+            &payloadful
+        ),
+        Err(WireReject::InvalidMessage(
+            "locate cursor frame payload must be empty"
+        ))
+    );
+}
+
+#[test]
+fn direct_file_messages_are_capability_gated_and_validated() {
+    let offer_spec = message_spec(MSG_DIRECT_FILE_OFFER).expect("offer spec");
+    assert_eq!(MSG_DIRECT_FILE_OFFER, 0x0212);
+    assert_eq!(offer_spec.lane, StreamKind::Control);
+    assert_eq!(offer_spec.required_cap, CAP_DIRECT_SEND_V1);
+    assert_eq!(
+        offer_spec.max_payload_bytes,
+        MAX_DIRECT_FILE_OFFER_PAYLOAD_BYTES
+    );
+    assert_eq!(offer_spec.gate, GateState::ActiveNetworkOnly);
+    assert!(offer_spec.sensitive_payload);
+
+    let decision_spec = message_spec(MSG_DIRECT_FILE_DECISION).expect("decision spec");
+    assert_eq!(MSG_DIRECT_FILE_DECISION, 0x0213);
+    assert_eq!(decision_spec.lane, StreamKind::Control);
+    assert_eq!(decision_spec.required_cap, CAP_DIRECT_SEND_V1);
+    assert_eq!(
+        decision_spec.max_payload_bytes,
+        MAX_DIRECT_FILE_DECISION_PAYLOAD_BYTES
+    );
+    assert_eq!(decision_spec.gate, GateState::ActiveNetworkOnly);
+    assert!(decision_spec.sensitive_payload);
+
+    let source = sequence_peer(0x51);
+    let offer = WireMessage::DirectFileOffer(DirectFileOffer {
+        offer_id: [0x55; 16],
+        origin: source,
+        file_summary: FileOfferSummary {
+            entries: 1,
+            total_bytes: 123,
+            skipped_symlinks: 0,
+            preview_names: vec!["report.pdf".to_owned()],
+        },
+    });
+    let raw = encode_frame(&offer).expect("encode offer");
+    assert_eq!(raw.get(4..6), Some(&[0x02, 0x12][..]));
+    assert_eq!(
+        decode_frame(StreamKind::Control, 0, GateState::ActiveNetworkOnly, &raw),
+        Err(WireReject::CapabilityRequired {
+            required: CAP_DIRECT_SEND_V1,
+            negotiated: 0,
+        })
+    );
+    assert_eq!(
+        decode_frame(
+            StreamKind::Control,
+            CAP_DIRECT_SEND_V1,
+            GateState::PreAuth,
+            &raw
+        ),
+        Err(WireReject::GateViolation {
+            required: GateState::ActiveNetworkOnly,
+            current: GateState::PreAuth,
+        })
+    );
+    assert_eq!(
+        decode_frame(
+            StreamKind::Input,
+            CAP_DIRECT_SEND_V1,
+            GateState::ActiveNetworkOnly,
+            &raw
+        ),
+        Err(WireReject::WrongLane {
+            expected: StreamKind::Control,
+            actual: StreamKind::Input,
+        })
+    );
+    let decoded = decode_frame(
+        StreamKind::Control,
+        CAP_DIRECT_SEND_V1,
+        GateState::ActiveNetworkOnly,
+        &raw,
+    )
+    .expect("decode offer");
+    assert_eq!(decoded.message, offer);
+
+    let decision = WireMessage::DirectFileDecision(DirectFileDecision {
+        offer_id: [0x55; 16],
+        accepted: true,
+        reason: None,
+    });
+    let raw = encode_frame(&decision).expect("encode decision");
+    assert_eq!(raw.get(4..6), Some(&[0x02, 0x13][..]));
+    let decoded = decode_frame(
+        StreamKind::Control,
+        CAP_DIRECT_SEND_V1,
+        GateState::ActiveNetworkOnly,
+        &raw,
+    )
+    .expect("decode decision");
+    assert_eq!(decoded.message, decision);
+
+    let zero_offer = WireMessage::DirectFileOffer(DirectFileOffer {
+        offer_id: [0; 16],
+        origin: source,
+        file_summary: FileOfferSummary {
+            entries: 1,
+            total_bytes: 1,
+            skipped_symlinks: 0,
+            preview_names: Vec::new(),
+        },
+    });
+    assert!(matches!(
+        encode_frame(&zero_offer),
+        Err(WireReject::InvalidMessage("invalid direct file offer"))
+    ));
+    let control_decision = WireMessage::DirectFileDecision(DirectFileDecision {
+        offer_id: [0x55; 16],
+        accepted: false,
+        reason: Some("bad\nreason".to_owned()),
+    });
+    assert!(matches!(
+        encode_frame(&control_decision),
+        Err(WireReject::InvalidMessage("invalid direct file decision"))
+    ));
+    let long_decision = WireMessage::DirectFileDecision(DirectFileDecision {
+        offer_id: [0x55; 16],
+        accepted: false,
+        reason: Some("x".repeat(crate::MAX_DIRECT_FILE_DECISION_REASON_BYTES + 1)),
+    });
+    assert!(matches!(
+        encode_frame(&long_decision),
+        Err(WireReject::InvalidMessage("invalid direct file decision"))
+    ));
 }
 
 #[test]
@@ -1451,6 +1689,90 @@ fn bulk_manifest_validation_and_manifest_only_roundtrip_with_integrity() {
         skipped_symlinks: 0,
     };
     assert!(validate_bulk_manifest(&too_many).is_err());
+
+    let zero_offer = BulkManifest {
+        offer_id: [0; 16],
+        entries: vec![BulkEntry {
+            rel_path: "file".to_owned(),
+            entry_kind: BulkEntryKind::File,
+            size: 1,
+            mtime_unix: 0,
+            executable: false,
+        }],
+        skipped_symlinks: 0,
+    };
+    assert!(validate_bulk_manifest(&zero_offer).is_err());
+
+    for entries in [
+        vec![
+            BulkEntry {
+                rel_path: "Dir".to_owned(),
+                entry_kind: BulkEntryKind::Dir,
+                size: 0,
+                mtime_unix: 0,
+                executable: false,
+            },
+            BulkEntry {
+                rel_path: "dir/file".to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 1,
+                mtime_unix: 0,
+                executable: false,
+            },
+        ],
+        vec![
+            BulkEntry {
+                rel_path: "Dir".to_owned(),
+                entry_kind: BulkEntryKind::Dir,
+                size: 0,
+                mtime_unix: 0,
+                executable: false,
+            },
+            BulkEntry {
+                rel_path: "Dir/sub".to_owned(),
+                entry_kind: BulkEntryKind::Dir,
+                size: 0,
+                mtime_unix: 0,
+                executable: false,
+            },
+            BulkEntry {
+                rel_path: "dir/sub/file".to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 1,
+                mtime_unix: 0,
+                executable: false,
+            },
+        ],
+    ] {
+        let manifest = BulkManifest {
+            offer_id: [0x22; 16],
+            entries,
+            skipped_symlinks: 0,
+        };
+        assert!(validate_bulk_manifest(&manifest).is_err());
+    }
+
+    let matching_case_prefix = BulkManifest {
+        offer_id: [0x22; 16],
+        entries: vec![
+            BulkEntry {
+                rel_path: "Dir".to_owned(),
+                entry_kind: BulkEntryKind::Dir,
+                size: 0,
+                mtime_unix: 0,
+                executable: false,
+            },
+            BulkEntry {
+                rel_path: "Dir/file".to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 1,
+                mtime_unix: 0,
+                executable: false,
+            },
+        ],
+        skipped_symlinks: 0,
+    };
+    validate_bulk_manifest(&matching_case_prefix).expect("matching case prefix");
 }
 
 #[test]
@@ -1575,7 +1897,7 @@ fn bulk_chunks_reject_compression_bombs_and_oversize_limits() {
 
     let declared_too_large = encode_manifest_only(
         &BulkManifest {
-            offer_id: [0; 16],
+            offer_id: [0x22; 16],
             entries: Vec::new(),
             skipped_symlinks: 0,
         },
@@ -1585,7 +1907,7 @@ fn bulk_chunks_reject_compression_bombs_and_oversize_limits() {
 
     let mut manifest_bomb = encode_manifest_only(
         &BulkManifest {
-            offer_id: [0; 16],
+            offer_id: [0x22; 16],
             entries: Vec::new(),
             skipped_symlinks: 0,
         },

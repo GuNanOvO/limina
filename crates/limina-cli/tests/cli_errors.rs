@@ -109,6 +109,7 @@ fn base_status() -> Status {
                 x: 0,
                 y: 0,
                 presence: Default::default(),
+                hidden_outputs: Vec::new(),
             },
             TopologyNode {
                 peer: desk,
@@ -116,6 +117,7 @@ fn base_status() -> Status {
                 x: 1920,
                 y: 0,
                 presence: Default::default(),
+                hidden_outputs: Vec::new(),
             },
         ],
         edges: vec![

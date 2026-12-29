@@ -114,12 +114,18 @@ impl Runtime {
             self.clipboard
                 .project_status_fields(&mut status, &self.settings);
             status.visual_cues = self.settings.visual_cues;
+            status.shake_to_locate = self.settings.shake_to_locate;
             status.edge_suppressed = self.edge_state.suppress.active();
             status.edge_suppress_shortcut = self.settings.effective_edge_suppress_shortcut();
             status.edge_suppress_notice = self.edge_state.suppress.notice(Instant::now());
+            status.action_hotkeys = self.settings.action_hotkeys.clone();
+            status.peer_scroll_scales = self.settings.peer_scroll_scales.clone();
+            status.peer_natural_scroll = self.settings.peer_natural_scroll.clone();
+            status.game_mode_active = self.input_telemetry.game_mode.is_active();
             status.pause_edge_while_modifier_held = self.settings.pause_edge_while_modifier_held;
             status.ignore_third_party_injected_input =
                 self.settings.ignore_third_party_injected_input;
+            status.capture_linux_touchpad = self.settings.capture_linux_touchpad;
             status.capture = if self.session_state.session.capture_intent == CaptureIntent::On {
                 "on"
             } else {

@@ -31,6 +31,56 @@ fn publish_any(runtime: &mut Runtime, mut cue: limina_ipc::VisualCue) {
     });
 }
 
+pub(super) async fn locate_cursor(runtime: &mut Runtime) {
+    if !runtime.settings.visual_cues || runtime.calibration.active() {
+        return;
+    }
+    if !runtime
+        .input_telemetry
+        .claim_locate_request(Runtime::now_ms())
+    {
+        return;
+    }
+    let queried = crate::helper_bridge::query_cursor_position(&runtime.helper).await;
+    let (_, outputs) = local_outputs(&runtime.network.layout);
+    let point = crate::locate_cursor::resolve_point(
+        &outputs,
+        queried,
+        runtime.input_telemetry.last_local_cursor,
+    );
+    if queried.is_some() {
+        runtime
+            .input_telemetry
+            .record_resolved_cursor(&outputs, point);
+    }
+    publish(
+        runtime,
+        limina_ipc::VisualCue::locate_cursor(0, point.output, point.x, point.y),
+    );
+}
+
+pub(super) async fn shake_locate(runtime: &mut Runtime) {
+    if !runtime.settings.shake_to_locate {
+        return;
+    }
+    let outbound = runtime.outbound_active();
+    let target = outbound.map(|lease| lease.target);
+    let destination = crate::locate_cursor::destination_for(
+        runtime.network.active_network().is_some(),
+        target.is_some_and(|peer| runtime.network.connected.contains(&peer)),
+        target,
+        runtime.focus_state.focus == runtime.local,
+        runtime.pending_lease.is_some(),
+    );
+    match destination {
+        crate::locate_cursor::LocateDestination::Peer(peer) => {
+            runtime.mesh.send_locate_cursor(peer).await;
+        }
+        crate::locate_cursor::LocateDestination::Local => locate_cursor(runtime).await,
+        crate::locate_cursor::LocateDestination::Skip => {}
+    }
+}
+
 pub(super) fn identify_local(runtime: &mut Runtime, output: u16) {
     if !runtime.settings.visual_cues {
         return;

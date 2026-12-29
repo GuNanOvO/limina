@@ -20,11 +20,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use limina_config::{Identity, PeerStore};
+use limina_config::{Identity, PeerDialTarget, PeerStore};
 use limina_proto::wire as lw;
 use limina_proto::{InputBatch, InputEvent, LastPeerError, PeerErrorCode, PeerId};
 use limina_tls::TrustedPeerTable;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 
 use crate::handle::{Command, DeferredCommands, MeshHandle};
 use crate::lwp;
@@ -51,6 +52,12 @@ const REJECT_FLUSH_DELAY: Duration = Duration::from_millis(15);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// Poll interval for refreshing trust and dialing peers.
 const DIAL_TICK: Duration = Duration::from_millis(250);
+/// Happy-Eyeballs delay between starting additional candidates for one peer.
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+/// Maximum simultaneous candidate connection attempts for one peer.
+const MAX_CONCURRENT_DIAL_ATTEMPTS: usize = 2;
+/// Upper bound for one candidate hostname resolution attempt.
+const DIAL_DNS_TIMEOUT: Duration = Duration::from_secs(3);
 /// Non-preferred (higher-id) side delays its dial so the deterministic
 /// lower-id outgoing connection usually wins without a replace race.
 const NON_PREFERRED_DIAL_DELAY: Duration = Duration::from_millis(300);
@@ -1487,16 +1494,38 @@ async fn process_stream_frame(
     raw: &[u8],
     ctx: &ReaderCtx,
 ) -> Result<(), u32> {
-    let decoded = lw::decode_frame(
+    let decoded = match lw::decode_frame(
         lane,
         ctx.capabilities.bits(),
         lw::GateState::ActiveNetworkOnly,
         raw,
-    )
-    .map_err(|err| {
-        tracing::warn!(?lane, %err, peer = %lwp::peer_hex(ctx.peer), "LWP frame rejected");
-        CLOSE_PROTOCOL_VIOLATION
-    })?;
+    ) {
+        Ok(decoded) => decoded,
+        Err(lw::WireReject::CapabilityRequired { required, .. })
+            if required == lw::CAP_DIRECT_SEND_V1 =>
+        {
+            tracing::debug!(
+                ?lane,
+                peer = %lwp::peer_hex(ctx.peer),
+                "dropping direct file frame without negotiated capability"
+            );
+            return Ok(());
+        }
+        Err(lw::WireReject::CapabilityRequired { required, .. })
+            if required == lw::CAP_LOCATE_CURSOR_V1 =>
+        {
+            tracing::debug!(
+                ?lane,
+                peer = %lwp::peer_hex(ctx.peer),
+                "dropping locate cursor frame without negotiated capability"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            tracing::warn!(?lane, %err, peer = %lwp::peer_hex(ctx.peer), "LWP frame rejected");
+            return Err(CLOSE_PROTOCOL_VIOLATION);
+        }
+    };
     match decoded.message {
         lw::WireMessage::InputDiscrete(input) => {
             let message = lwp::wire_to_mesh(
@@ -1545,6 +1574,7 @@ async fn process_stream_frame(
         | lw::WireMessage::NetworkMemberLeft(_)
         | lw::WireMessage::NetworkClosed(_)
         | lw::WireMessage::IdentifyScreen(_)
+        | lw::WireMessage::LocateCursor(_)
         | lw::WireMessage::CalibrationOpen(_)
         | lw::WireMessage::CalibrationDraft(_)
         | lw::WireMessage::CalibrationClose(_)
@@ -1564,6 +1594,22 @@ async fn process_stream_frame(
                 tail.clear_if_epoch(*epoch);
             }
             emit_mesh_message(ctx, message).await;
+        }
+        lw::WireMessage::DirectFileOffer(offer) => {
+            if !offer.validate_from(ctx.peer) {
+                tracing::debug!(
+                    peer = %lwp::peer_hex(ctx.peer),
+                    "dropping direct file offer with mismatched origin"
+                );
+                return Ok(());
+            }
+            emit_mesh_message(ctx, MeshMessage::DirectFileOffer { offer }).await;
+        }
+        lw::WireMessage::DirectFileDecision(decision) => {
+            // The mesh layer has no outstanding-offer state; the receiver must
+            // bind this authenticated sender to the expected target peer via
+            // `DirectFileDecision::validate_for_sender`.
+            emit_mesh_message(ctx, MeshMessage::DirectFileDecision { decision }).await;
         }
     }
     Ok(())
@@ -1854,6 +1900,20 @@ async fn write_control_message(
     ) && !capabilities.contains(lw::CAP_CLIPBOARD_V2)
     {
         tracing::debug!("dropping clipboard frame for peer without CAP_CLIPBOARD_V2");
+        return Ok(());
+    }
+    if matches!(
+        message,
+        MeshMessage::DirectFileOffer { .. } | MeshMessage::DirectFileDecision { .. }
+    ) && !capabilities.contains(lw::CAP_DIRECT_SEND_V1)
+    {
+        tracing::debug!("dropping direct file frame for peer without CAP_DIRECT_SEND_V1");
+        return Ok(());
+    }
+    if matches!(message, MeshMessage::LocateCursor)
+        && !capabilities.contains(lw::CAP_LOCATE_CURSOR_V1)
+    {
+        tracing::debug!("dropping locate cursor frame for peer without CAP_LOCATE_CURSOR_V1");
         return Ok(());
     }
     let (lane, frame) = lwp::encode_message_frame(message).map_err(MeshError::Protocol)?;
@@ -2415,6 +2475,10 @@ async fn run_command_loop(
                 enqueue_to_peer(&shared, target, message).await;
             }
             Command::Broadcast(message) => {
+                if !MeshHandle::broadcast_allowed(&message) {
+                    tracing::debug!("dropping unicast-only message from broadcast");
+                    continue;
+                }
                 let targets: Vec<PeerId> = shared
                     .sessions
                     .lock()
@@ -2479,6 +2543,15 @@ async fn run_command_loop(
                     StopCommand::drain(CLOSE_NORMAL, "disconnected"),
                 )
                 .await;
+            }
+            Command::Capabilities { peer, reply } => {
+                let capabilities = shared
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&peer)
+                    .map(|entry| entry.capabilities.bits());
+                let _ = reply.send(capabilities);
             }
             Command::OpenBulk {
                 peer,
@@ -2658,7 +2731,232 @@ async fn enqueue_to_peer(shared: &Shared, target: PeerId, message: MeshMessage) 
     }
 }
 
-async fn dial_peer(shared: Arc<Shared>, target: PeerId, address: String) {
+#[derive(Debug, Clone)]
+struct DialScheduler {
+    addresses: Vec<String>,
+    next_index: usize,
+    active: usize,
+    max_concurrent: usize,
+    stagger: Duration,
+    next_launch_at: Duration,
+    pinned_first: bool,
+    pinned_in_flight: bool,
+    succeeded: bool,
+}
+
+impl DialScheduler {
+    fn new(
+        addresses: Vec<String>,
+        pinned_first: bool,
+        stagger: Duration,
+        max_concurrent: usize,
+    ) -> Self {
+        Self {
+            addresses,
+            next_index: 0,
+            active: 0,
+            max_concurrent: max_concurrent.max(1),
+            stagger,
+            next_launch_at: Duration::ZERO,
+            pinned_first,
+            pinned_in_flight: false,
+            succeeded: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.active
+    }
+
+    fn is_finished(&self) -> bool {
+        self.succeeded || (self.next_index >= self.addresses.len() && self.active == 0)
+    }
+
+    fn take_ready(&mut self, now: Duration) -> Option<String> {
+        if self.succeeded
+            || self.active >= self.max_concurrent
+            || self.pinned_in_flight
+            || now < self.next_launch_at
+        {
+            return None;
+        }
+        let is_pinned_attempt = self.pinned_first && self.next_index == 0;
+        let address = self.addresses.get(self.next_index)?.clone();
+        self.next_index = self.next_index.saturating_add(1);
+        self.active = self.active.saturating_add(1);
+        self.next_launch_at = now.saturating_add(self.stagger);
+        if is_pinned_attempt {
+            self.pinned_in_flight = true;
+        }
+        Some(address)
+    }
+
+    fn next_deadline(&self) -> Option<Duration> {
+        if self.succeeded
+            || self.pinned_in_flight
+            || self.next_index >= self.addresses.len()
+            || self.active >= self.max_concurrent
+        {
+            None
+        } else {
+            Some(self.next_launch_at)
+        }
+    }
+
+    fn complete_failure(&mut self, now: Duration) {
+        if self.succeeded {
+            return;
+        }
+        self.active = self.active.saturating_sub(1);
+        if self.pinned_in_flight {
+            self.pinned_in_flight = false;
+            if self.next_index < self.addresses.len() {
+                self.next_launch_at = now;
+            }
+        } else if self.active < self.max_concurrent && self.next_index < self.addresses.len() {
+            self.next_launch_at = self.next_launch_at.min(now);
+        }
+    }
+
+    fn complete_success(&mut self) {
+        self.succeeded = true;
+        self.active = 0;
+    }
+}
+
+async fn connect_dial_candidate(
+    transport: Arc<PeerTransport>,
+    target: PeerId,
+    address: String,
+) -> Result<(quinn::Connection, SocketAddr), PeerErrorCode> {
+    let resolved =
+        match tokio::time::timeout(DIAL_DNS_TIMEOUT, tokio::net::lookup_host(address.as_str()))
+            .await
+        {
+            Ok(Ok(resolved)) => resolved,
+            Ok(Err(err)) => {
+                tracing::debug!(%address, %err, "mesh peer hostname resolution failed");
+                return Err(PeerErrorCode::TlsHandshake);
+            }
+            Err(_) => {
+                tracing::debug!(%address, "mesh peer hostname resolution timed out");
+                return Err(PeerErrorCode::TlsHandshake);
+            }
+        };
+    let mut last_error = None;
+    for candidate in resolved {
+        match transport.connect(candidate, limina_tls::SERVER_NAME).await {
+            Ok(connection) => {
+                let peer = match crate::transport::peer_id_from_connection(&connection) {
+                    Ok(peer) => peer,
+                    Err(err) => {
+                        tracing::warn!(expected = %lwp::peer_hex(target), %err, "mesh dial certificate invalid");
+                        connection.close(
+                            quinn::VarInt::from_u32(CLOSE_UNTRUSTED_OR_REMOVED),
+                            b"invalid certificate",
+                        );
+                        return Err(PeerErrorCode::CertificateMismatch);
+                    }
+                };
+                if peer != target {
+                    tracing::warn!(
+                        expected = %lwp::peer_hex(target),
+                        actual = %lwp::peer_hex(peer),
+                        "mesh dial peer identity mismatch"
+                    );
+                    connection.close(
+                        quinn::VarInt::from_u32(CLOSE_UNTRUSTED_OR_REMOVED),
+                        b"unexpected peer identity",
+                    );
+                    return Err(PeerErrorCode::CertificateMismatch);
+                }
+                return Ok((connection, candidate));
+            }
+            Err(err) => {
+                tracing::debug!(
+                    address = %candidate,
+                    %err,
+                    "mesh QUIC connect failed; trying next resolved address"
+                );
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error.map_or(PeerErrorCode::TlsHandshake, |err| {
+        transport_failure_code(&err)
+    }))
+}
+
+async fn race_dial_candidates<F, Fut, T>(
+    candidates: Vec<String>,
+    pinned_first: bool,
+    stagger: Duration,
+    max_concurrent: usize,
+    mut launch: F,
+) -> (Option<(String, T)>, Option<PeerErrorCode>)
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<T, PeerErrorCode>> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut scheduler = DialScheduler::new(candidates, pinned_first, stagger, max_concurrent);
+    let started = Instant::now();
+    let mut tasks: JoinSet<(String, Result<T, PeerErrorCode>)> = JoinSet::new();
+    let mut last_error = None;
+    loop {
+        let now = started.elapsed();
+        while let Some(address) = scheduler.take_ready(now) {
+            let future = launch(address.clone());
+            tasks.spawn(async move { (address, future.await) });
+        }
+        if tasks.is_empty() && scheduler.is_finished() {
+            return (None, last_error);
+        }
+        let deadline = scheduler.next_deadline();
+        let joined = if let Some(deadline) = deadline {
+            let delay = deadline.saturating_sub(started.elapsed());
+            if tasks.is_empty() {
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            tokio::select! {
+                biased;
+                joined = tasks.join_next() => joined,
+                _ = tokio::time::sleep(delay) => None,
+            }
+        } else if tasks.is_empty() {
+            continue;
+        } else {
+            tasks.join_next().await
+        };
+        let Some(joined) = joined else {
+            continue;
+        };
+        match joined {
+            Ok((_address, Ok(winner))) => {
+                tasks.abort_all();
+                scheduler.complete_success();
+                return (Some((_address, winner)), None);
+            }
+            Ok((_address, Err(code))) => {
+                last_error = Some(code);
+                scheduler.complete_failure(started.elapsed());
+            }
+            Err(_) => {
+                last_error = Some(PeerErrorCode::TlsHandshake);
+                scheduler.complete_failure(started.elapsed());
+            }
+        }
+    }
+}
+
+async fn dial_peer(
+    shared: Arc<Shared>,
+    target: PeerId,
+    addresses: Vec<String>,
+    pinned_first: bool,
+) {
     let record_failure = |code: PeerErrorCode| {
         let delay = shared
             .handshake_backoff
@@ -2672,46 +2970,32 @@ async fn dial_peer(shared: Arc<Shared>, target: PeerId, address: String) {
             "mesh dial failed; backing off peer"
         );
     };
-    let resolved = match tokio::net::lookup_host(&address).await {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            tracing::debug!(%address, %err, "mesh peer hostname resolution failed");
-            record_failure(PeerErrorCode::TlsHandshake);
-            return;
-        }
-    };
-    let mut connected = None;
-    let mut last_error = None;
-    for candidate in resolved {
-        match shared
-            .transport
-            .connect(candidate, limina_tls::SERVER_NAME)
-            .await
-        {
-            Ok(connection) => {
-                connected = Some((connection, candidate));
-                break;
-            }
-            Err(err) => {
-                tracing::debug!(address = %candidate, %err, "mesh QUIC connect failed; trying next address");
-                last_error = Some(err);
-            }
-        }
-    }
-    let Some((connection, remote_addr)) = connected else {
-        if let Some(err) = last_error {
-            let code = transport_failure_code(&err);
+    let (winner, last_error) = race_dial_candidates(
+        addresses,
+        pinned_first,
+        HAPPY_EYEBALLS_STAGGER,
+        MAX_CONCURRENT_DIAL_ATTEMPTS,
+        |address| {
+            let transport = shared.transport.clone();
+            async move { connect_dial_candidate(transport, target, address).await }
+        },
+    )
+    .await;
+    let Some((_address, (connection, remote_addr))) = winner else {
+        let code = last_error.unwrap_or(PeerErrorCode::TlsHandshake);
+        if last_error.is_some() {
             let network = shared
                 .network
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             emit_handshake_failure(&shared.events, Some(target), &network, code, None).await;
-            record_failure(code);
-        } else {
-            record_failure(PeerErrorCode::TlsHandshake);
         }
-        tracing::debug!(peer = %lwp::peer_hex(target), "mesh peer has no reachable resolved address");
+        record_failure(code);
+        tracing::debug!(
+            peer = %lwp::peer_hex(target),
+            "mesh peer has no reachable dial candidate"
+        );
         return;
     };
     let failure = handle_connection(
@@ -2829,24 +3113,21 @@ async fn run_dial_loop(shared: Arc<Shared>) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let targets: Vec<(PeerId, String)> = {
+        let targets: Vec<PeerDialTarget> = {
             let store = shared
                 .store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store
-                .targets_network(&active)
-                .filter_map(|record| {
-                    record
-                        .address
-                        .as_ref()
-                        .map(|address| (record.peer_id, address.clone()))
-                })
-                .collect()
+            store.dial_targets_network(&active)
         };
         let now = Instant::now();
-        non_preferred_seen.retain(|peer, _| targets.iter().any(|(target, _)| target == peer));
-        for (target, address) in targets {
+        non_preferred_seen.retain(|peer, _| targets.iter().any(|target| target.peer_id == *peer));
+        for target in targets {
+            let PeerDialTarget {
+                peer_id: target,
+                addresses,
+                pinned,
+            } = target;
             if shared
                 .sessions
                 .lock()
@@ -2883,7 +3164,7 @@ async fn run_dial_loop(shared: Arc<Shared>) {
             let shared = shared.clone();
             let in_flight_task = in_flight.clone();
             tokio::spawn(async move {
-                dial_peer(shared, target, address).await;
+                dial_peer(shared, target, addresses, pinned).await;
                 in_flight_task
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2973,8 +3254,18 @@ mod tests {
     }
 
     fn reserve_udp() -> SocketAddr {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve udp");
-        socket.local_addr().expect("udp addr")
+        static RESERVED: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<u16>>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        loop {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("reserve udp");
+            let addr = socket.local_addr().expect("udp addr");
+            let mut reserved = RESERVED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if reserved.insert(addr.port()) {
+                return addr;
+            }
+        }
     }
 
     fn record(
@@ -3182,6 +3473,308 @@ mod tests {
         assert!(backoff.retry_allowed(peer, now));
         assert!(backoff.retry_allowed(other, now));
         assert_eq!(backoff.record_failure(other, now), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dial_scheduler_staggers_and_caps_two_concurrent_attempts() {
+        let mut scheduler = DialScheduler::new(
+            vec![
+                "192.0.2.10:1".to_owned(),
+                "192.0.2.11:1".to_owned(),
+                "192.0.2.12:1".to_owned(),
+                "192.0.2.13:1".to_owned(),
+            ],
+            false,
+            HAPPY_EYEBALLS_STAGGER,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+        );
+        assert_eq!(
+            scheduler.take_ready(Duration::ZERO).as_deref(),
+            Some("192.0.2.10:1")
+        );
+        assert_eq!(scheduler.active_count(), 1);
+        assert_eq!(scheduler.next_deadline(), Some(Duration::from_millis(250)));
+        assert!(scheduler.take_ready(Duration::from_millis(249)).is_none());
+
+        assert_eq!(
+            scheduler.take_ready(Duration::from_millis(250)).as_deref(),
+            Some("192.0.2.11:1")
+        );
+        assert_eq!(scheduler.active_count(), 2);
+        assert_eq!(scheduler.next_deadline(), None);
+        assert!(scheduler.take_ready(Duration::from_secs(1)).is_none());
+        assert_eq!(scheduler.active_count(), 2);
+    }
+
+    #[test]
+    fn dial_scheduler_falls_back_immediately_after_pinned_failure() {
+        let mut scheduler = DialScheduler::new(
+            vec![
+                "203.0.113.10:1".to_owned(),
+                "203.0.113.11:1".to_owned(),
+                "203.0.113.12:1".to_owned(),
+            ],
+            true,
+            HAPPY_EYEBALLS_STAGGER,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+        );
+        assert_eq!(
+            scheduler.take_ready(Duration::ZERO).as_deref(),
+            Some("203.0.113.10:1")
+        );
+        scheduler.complete_failure(Duration::from_millis(10));
+        assert_eq!(scheduler.active_count(), 0);
+        assert_eq!(scheduler.next_deadline(), Some(Duration::from_millis(10)));
+        assert_eq!(
+            scheduler.take_ready(Duration::from_millis(10)).as_deref(),
+            Some("203.0.113.11:1")
+        );
+        scheduler.complete_failure(Duration::from_millis(20));
+        assert_eq!(
+            scheduler.take_ready(Duration::from_millis(20)).as_deref(),
+            Some("203.0.113.12:1")
+        );
+        scheduler.complete_failure(Duration::from_millis(30));
+        assert!(scheduler.is_finished());
+        assert!(scheduler.next_deadline().is_none());
+        assert!(scheduler.take_ready(Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn dial_scheduler_holds_fallbacks_while_pinned_attempt_is_pending() {
+        let mut scheduler = DialScheduler::new(
+            vec![
+                "203.0.113.10:1".to_owned(),
+                "203.0.113.11:1".to_owned(),
+                "203.0.113.12:1".to_owned(),
+            ],
+            true,
+            HAPPY_EYEBALLS_STAGGER,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+        );
+        assert_eq!(
+            scheduler.take_ready(Duration::ZERO).as_deref(),
+            Some("203.0.113.10:1")
+        );
+        assert_eq!(scheduler.active_count(), 1);
+        assert!(scheduler.take_ready(Duration::from_millis(250)).is_none());
+        assert!(scheduler.take_ready(Duration::from_secs(5)).is_none());
+        assert_eq!(scheduler.next_deadline(), None);
+        assert_eq!(scheduler.active_count(), 1);
+
+        scheduler.complete_failure(Duration::from_secs(5));
+        assert_eq!(scheduler.active_count(), 0);
+        assert_eq!(scheduler.next_deadline(), Some(Duration::from_secs(5)));
+        assert_eq!(
+            scheduler.take_ready(Duration::from_secs(5)).as_deref(),
+            Some("203.0.113.11:1")
+        );
+        assert_eq!(scheduler.active_count(), 1);
+        assert_eq!(
+            scheduler.next_deadline(),
+            Some(Duration::from_secs(5) + HAPPY_EYEBALLS_STAGGER)
+        );
+    }
+
+    #[test]
+    fn dial_scheduler_pinned_success_never_starts_fallbacks() {
+        let mut scheduler = DialScheduler::new(
+            vec!["203.0.113.10:1".to_owned(), "203.0.113.11:1".to_owned()],
+            true,
+            HAPPY_EYEBALLS_STAGGER,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+        );
+        assert_eq!(
+            scheduler.take_ready(Duration::ZERO).as_deref(),
+            Some("203.0.113.10:1")
+        );
+        scheduler.complete_success();
+        assert!(scheduler.is_finished());
+        assert_eq!(scheduler.active_count(), 0);
+        assert_eq!(scheduler.next_deadline(), None);
+        assert!(scheduler.take_ready(Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn dial_scheduler_success_stops_scheduling_further_attempts() {
+        let mut scheduler = DialScheduler::new(
+            vec![
+                "192.0.2.20:1".to_owned(),
+                "192.0.2.21:1".to_owned(),
+                "192.0.2.22:1".to_owned(),
+            ],
+            false,
+            HAPPY_EYEBALLS_STAGGER,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+        );
+        assert!(scheduler.take_ready(Duration::ZERO).is_some());
+        assert!(scheduler.take_ready(Duration::from_millis(250)).is_some());
+        scheduler.complete_success();
+        assert!(scheduler.is_finished());
+        assert_eq!(scheduler.active_count(), 0);
+        assert!(scheduler.next_deadline().is_none());
+        assert!(scheduler.take_ready(Duration::from_secs(1)).is_none());
+    }
+
+    #[tokio::test]
+    async fn dial_race_first_success_aborts_losing_attempts() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_task = dropped.clone();
+        let (winner, last_error) = race_dial_candidates(
+            vec!["192.0.2.30:1".to_owned(), "192.0.2.31:1".to_owned()],
+            false,
+            Duration::ZERO,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+            move |address| {
+                let dropped = dropped_task.clone();
+                async move {
+                    if address.starts_with("192.0.2.30") {
+                        struct DropFlag(Arc<AtomicBool>);
+                        impl Drop for DropFlag {
+                            fn drop(&mut self) {
+                                self.0.store(true, AtomicOrdering::SeqCst);
+                            }
+                        }
+                        let _guard = DropFlag(dropped);
+                        std::future::pending::<Result<u8, PeerErrorCode>>().await
+                    } else {
+                        Ok::<u8, PeerErrorCode>(7)
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(winner.map(|(_, value)| value), Some(7));
+        assert_eq!(last_error, None);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !dropped.load(AtomicOrdering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("losing candidate attempt must be cancelled");
+    }
+
+    #[tokio::test]
+    async fn dial_race_pinned_pending_holds_fallbacks_until_failure() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+        let pinned_started = Arc::new(AtomicBool::new(false));
+        let release_pinned = Arc::new(tokio::sync::Notify::new());
+        let fallback_started = Arc::new(AtomicUsize::new(0));
+        let pinned_started_task = pinned_started.clone();
+        let release_pinned_task = release_pinned.clone();
+        let fallback_started_task = fallback_started.clone();
+        let race = race_dial_candidates(
+            vec!["203.0.113.10:1".to_owned(), "203.0.113.11:1".to_owned()],
+            true,
+            Duration::from_millis(20),
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+            move |address| {
+                let pinned_started = pinned_started_task.clone();
+                let release_pinned = release_pinned_task.clone();
+                let fallback_started = fallback_started_task.clone();
+                async move {
+                    if address.starts_with("203.0.113.10") {
+                        pinned_started.store(true, AtomicOrdering::SeqCst);
+                        release_pinned.notified().await;
+                        Err::<u8, PeerErrorCode>(PeerErrorCode::TlsHandshake)
+                    } else {
+                        fallback_started.fetch_add(1, AtomicOrdering::SeqCst);
+                        Ok::<u8, PeerErrorCode>(7)
+                    }
+                }
+            },
+        );
+        tokio::pin!(race);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut race)
+                .await
+                .is_err(),
+            "fallback must not start while pinned is pending"
+        );
+        assert!(pinned_started.load(AtomicOrdering::SeqCst));
+        assert_eq!(fallback_started.load(AtomicOrdering::SeqCst), 0);
+
+        release_pinned.notify_waiters();
+        let (winner, last_error) = tokio::time::timeout(Duration::from_secs(2), race)
+            .await
+            .expect("race finishes after pinned failure");
+        assert_eq!(
+            winner,
+            Some(("203.0.113.11:1".to_owned(), 7)),
+            "fallback must start immediately after pinned failure"
+        );
+        assert_eq!(last_error, None);
+        assert_eq!(fallback_started.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dial_race_pinned_success_never_starts_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let fallback_started = Arc::new(AtomicUsize::new(0));
+        let fallback_started_task = fallback_started.clone();
+        let (winner, last_error) = race_dial_candidates(
+            vec!["203.0.113.10:1".to_owned(), "203.0.113.11:1".to_owned()],
+            true,
+            Duration::from_millis(10),
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+            move |address| {
+                let fallback_started = fallback_started_task.clone();
+                async move {
+                    if address.starts_with("203.0.113.10") {
+                        Ok::<u8, PeerErrorCode>(7)
+                    } else {
+                        fallback_started.fetch_add(1, AtomicOrdering::SeqCst);
+                        Ok::<u8, PeerErrorCode>(8)
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            winner,
+            Some(("203.0.113.10:1".to_owned(), 7)),
+            "pinned success must win"
+        );
+        assert_eq!(last_error, None);
+        assert_eq!(fallback_started.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn dial_race_all_candidates_fail_reports_one_backoff_step() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_task = attempts.clone();
+        let (winner, last_error) = race_dial_candidates(
+            vec![
+                "192.0.2.40:1".to_owned(),
+                "192.0.2.41:1".to_owned(),
+                "192.0.2.42:1".to_owned(),
+            ],
+            false,
+            Duration::ZERO,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+            move |_address| {
+                let attempts = attempts_task.clone();
+                async move {
+                    attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                    Err::<u8, PeerErrorCode>(PeerErrorCode::TlsHandshake)
+                }
+            },
+        )
+        .await;
+        assert!(winner.is_none());
+        assert_eq!(last_error, Some(PeerErrorCode::TlsHandshake));
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 3);
+
+        let peer = PeerId([0x41; 16]);
+        let mut backoff = HandshakeBackoff::default();
+        let now = Instant::now();
+        assert_eq!(backoff.record_failure(peer, now), Duration::from_secs(2));
+        assert_eq!(backoff.failures.get(&peer), Some(&1));
+        assert!(!backoff.retry_allowed(peer, now + Duration::from_millis(1999)));
+        assert!(backoff.retry_allowed(peer, now + Duration::from_secs(2)));
     }
 
     #[tokio::test]
@@ -3884,6 +4477,492 @@ mod tests {
         assert_eq!(lane, lw::StreamKind::Control);
         control.write_raw_frame(&frame).await.expect("write frame");
         assert_eq!(close_code(&session).await, CLOSE_PROTOCOL_VIOLATION);
+    }
+
+    #[tokio::test]
+    async fn direct_file_capability_query_and_messages_round_trip() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let caps = lw::CAP_INPUT_V1 | lw::CAP_DIRECT_SEND_V1 | lw::CAP_FILES_BULK_V1;
+        let (session, mut control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+        assert_eq!(
+            server.handle.peer_capabilities(client_peer).await,
+            Some(caps)
+        );
+        assert!(
+            server
+                .handle
+                .peer_supports_capability(client_peer, lw::CAP_DIRECT_SEND_V1)
+                .await
+        );
+        assert!(
+            server
+                .handle
+                .peer_supports_capability(client_peer, lw::CAP_FILES_BULK_V1)
+                .await
+        );
+
+        let offer = MeshMessage::DirectFileOffer {
+            offer: limina_proto::DirectFileOffer {
+                offer_id: [0x71; 16],
+                origin: client_peer,
+                file_summary: limina_proto::FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 64,
+                    skipped_symlinks: 0,
+                    preview_names: vec!["a.bin".to_owned()],
+                },
+            },
+        };
+        let (lane, frame) = lwp::encode_message_frame(&offer).expect("encode offer");
+        assert_eq!(lane, lw::StreamKind::Control);
+        control.write_raw_frame(&frame).await.expect("write offer");
+        let received = wait_message(&mut server.events, |message| {
+            matches!(message, MeshMessage::DirectFileOffer { .. })
+        })
+        .await;
+        assert_eq!(received, offer);
+
+        let decision = MeshMessage::DirectFileDecision {
+            decision: limina_proto::DirectFileDecision {
+                offer_id: [0x71; 16],
+                accepted: false,
+                reason: Some("declined".to_owned()),
+            },
+        };
+        server.handle.send(client_peer, decision.clone()).await;
+        let raw = tokio::time::timeout(Duration::from_secs(2), control.read_raw_frame())
+            .await
+            .expect("read decision timeout")
+            .expect("read decision")
+            .expect("decision frame");
+        let decoded = lw::decode_frame(
+            lw::StreamKind::Control,
+            caps,
+            lw::GateState::ActiveNetworkOnly,
+            &raw,
+        )
+        .expect("decode decision");
+        assert_eq!(
+            decoded.message,
+            lwp::to_wire_frame(&decision).expect("wire decision")
+        );
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn direct_file_offer_origin_mismatch_drops_without_closing() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let caps = lw::CAP_INPUT_V1 | lw::CAP_DIRECT_SEND_V1;
+        let (session, mut control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+
+        let forged = MeshMessage::DirectFileOffer {
+            offer: limina_proto::DirectFileOffer {
+                offer_id: [0x73; 16],
+                origin: server_peer,
+                file_summary: limina_proto::FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 1,
+                    skipped_symlinks: 0,
+                    preview_names: Vec::new(),
+                },
+            },
+        };
+        let (_, frame) = lwp::encode_message_frame(&forged).expect("encode forged offer");
+        control
+            .write_raw_frame(&frame)
+            .await
+            .expect("write forged offer");
+        let ping = MeshMessage::Ping { seq: 123 };
+        let (_, ping_frame) = lwp::encode_message_frame(&ping).expect("encode ping");
+        control
+            .write_raw_frame(&ping_frame)
+            .await
+            .expect("write ping");
+
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        let mut saw_offer = false;
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("timed out waiting for ping after forged offer"),
+                event = server.events.recv() => match event {
+                    Some(MeshEvent::Message {
+                        message: MeshMessage::Ping { seq: 123 },
+                        ..
+                    }) => break,
+                    Some(MeshEvent::Message {
+                        message: MeshMessage::DirectFileOffer { .. },
+                        ..
+                    }) => {
+                        saw_offer = true;
+                    }
+                    Some(_) => {}
+                    None => panic!("mesh events closed"),
+                }
+            }
+        }
+        assert!(!saw_offer, "mismatched origin must not be delivered");
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn direct_file_decision_delivers_authenticated_sender_for_binding() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let caps = lw::CAP_INPUT_V1 | lw::CAP_DIRECT_SEND_V1;
+        let (session, mut control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+
+        let sent = limina_proto::DirectFileDecision {
+            offer_id: [0x74; 16],
+            accepted: false,
+            reason: Some("declined".to_owned()),
+        };
+        let message = MeshMessage::DirectFileDecision {
+            decision: sent.clone(),
+        };
+        let (_, frame) = lwp::encode_message_frame(&message).expect("encode decision");
+        control
+            .write_raw_frame(&frame)
+            .await
+            .expect("write decision");
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("timed out waiting for direct file decision"),
+                event = server.events.recv() => match event {
+                    Some(MeshEvent::Message {
+                        peer,
+                        message: MeshMessage::DirectFileDecision { decision },
+                        ..
+                    }) => {
+                        assert_eq!(peer, client_peer);
+                        assert!(decision.validate_for_sender(client_peer, peer));
+                        assert!(!decision.validate_for_sender(server_peer, peer));
+                        assert_eq!(decision, sent);
+                        break;
+                    }
+                    Some(_) => {}
+                    None => panic!("mesh events closed"),
+                }
+            }
+        }
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn broadcast_drops_unicast_only_direct_and_locate_messages() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let caps = lw::CAP_INPUT_V1 | lw::CAP_DIRECT_SEND_V1 | lw::CAP_LOCATE_CURSOR_V1;
+        let (session, mut control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+
+        server
+            .handle
+            .broadcast(MeshMessage::DirectFileOffer {
+                offer: limina_proto::DirectFileOffer {
+                    offer_id: [0x75; 16],
+                    origin: server_peer,
+                    file_summary: limina_proto::FileOfferSummary {
+                        entries: 1,
+                        total_bytes: 1,
+                        skipped_symlinks: 0,
+                        preview_names: Vec::new(),
+                    },
+                },
+            })
+            .await;
+        server
+            .handle
+            .broadcast(MeshMessage::DirectFileDecision {
+                decision: limina_proto::DirectFileDecision {
+                    offer_id: [0x75; 16],
+                    accepted: false,
+                    reason: None,
+                },
+            })
+            .await;
+        server.handle.broadcast(MeshMessage::LocateCursor).await;
+        server
+            .handle
+            .send(client_peer, MeshMessage::Ping { seq: 77 })
+            .await;
+        let raw = tokio::time::timeout(Duration::from_secs(2), control.read_raw_frame())
+            .await
+            .expect("read ping timeout")
+            .expect("read ping")
+            .expect("ping frame");
+        let decoded = lw::decode_frame(
+            lw::StreamKind::Control,
+            caps,
+            lw::GateState::ActiveNetworkOnly,
+            &raw,
+        )
+        .expect("decode ping");
+        assert_eq!(
+            decoded.message,
+            lw::WireMessage::DiagPing(lw::DiagPing { seq: 77 })
+        );
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn unadvertised_direct_file_frames_drop_without_closing() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let caps = lw::CAP_INPUT_V1;
+        let (session, mut control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+        assert_eq!(
+            server.handle.peer_capabilities(client_peer).await,
+            Some(caps)
+        );
+        assert!(
+            !server
+                .handle
+                .peer_supports_capability(client_peer, lw::CAP_DIRECT_SEND_V1)
+                .await
+        );
+
+        let offer = MeshMessage::DirectFileOffer {
+            offer: limina_proto::DirectFileOffer {
+                offer_id: [0x72; 16],
+                origin: client_peer,
+                file_summary: limina_proto::FileOfferSummary {
+                    entries: 1,
+                    total_bytes: 1,
+                    skipped_symlinks: 0,
+                    preview_names: Vec::new(),
+                },
+            },
+        };
+        server.handle.send(client_peer, offer.clone()).await;
+        server
+            .handle
+            .send(client_peer, MeshMessage::Ping { seq: 77 })
+            .await;
+        let raw = tokio::time::timeout(Duration::from_secs(2), control.read_raw_frame())
+            .await
+            .expect("read ping timeout")
+            .expect("read ping")
+            .expect("ping frame");
+        let decoded = lw::decode_frame(
+            lw::StreamKind::Control,
+            caps,
+            lw::GateState::ActiveNetworkOnly,
+            &raw,
+        )
+        .expect("decode ping");
+        assert_eq!(
+            decoded.message,
+            lw::WireMessage::DiagPing(lw::DiagPing { seq: 77 })
+        );
+
+        let (_, offer_frame) = lwp::encode_message_frame(&offer).expect("encode offer frame");
+        control
+            .write_raw_frame(&offer_frame)
+            .await
+            .expect("write direct frame");
+        let ping = MeshMessage::Ping { seq: 88 };
+        let (_, ping_frame) = lwp::encode_message_frame(&ping).expect("encode ping frame");
+        control
+            .write_raw_frame(&ping_frame)
+            .await
+            .expect("write ping frame");
+        let received = wait_message(&mut server.events, |message| {
+            matches!(message, MeshMessage::Ping { seq: 88 })
+        })
+        .await;
+        assert_eq!(received, ping);
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn locate_cursor_delivers_when_negotiated_and_helper_sends() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let caps = lw::CAP_INPUT_V1 | lw::CAP_LOCATE_CURSOR_V1;
+        let (session, mut control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+        assert!(
+            server
+                .handle
+                .peer_supports_capability(client_peer, lw::CAP_LOCATE_CURSOR_V1)
+                .await
+        );
+
+        let locate = MeshMessage::LocateCursor;
+        let (lane, frame) = lwp::encode_message_frame(&locate).expect("locate frame");
+        assert_eq!(lane, lw::StreamKind::Control);
+        control
+            .write_raw_frame(&frame)
+            .await
+            .expect("write locate frame");
+        let received = wait_message(&mut server.events, |message| {
+            matches!(message, MeshMessage::LocateCursor)
+        })
+        .await;
+        assert_eq!(received, locate);
+
+        server.handle.send_locate_cursor(client_peer).await;
+        let raw = tokio::time::timeout(Duration::from_secs(2), control.read_raw_frame())
+            .await
+            .expect("read locate timeout")
+            .expect("read locate")
+            .expect("locate frame");
+        let decoded = lw::decode_frame(
+            lw::StreamKind::Control,
+            caps,
+            lw::GateState::ActiveNetworkOnly,
+            &raw,
+        )
+        .expect("decode locate");
+        assert_eq!(
+            decoded.message,
+            lw::WireMessage::LocateCursor(lw::LocateCursor)
+        );
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn unadvertised_locate_cursor_frames_drop_without_closing() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let caps = lw::CAP_INPUT_V1;
+        let (session, mut control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+        assert!(
+            !server
+                .handle
+                .peer_supports_capability(client_peer, lw::CAP_LOCATE_CURSOR_V1)
+                .await
+        );
+
+        let (_, locate_frame) =
+            lwp::encode_message_frame(&MeshMessage::LocateCursor).expect("encode locate frame");
+        control
+            .write_raw_frame(&locate_frame)
+            .await
+            .expect("write locate frame");
+        let ping = MeshMessage::Ping { seq: 88 };
+        let (_, ping_frame) = lwp::encode_message_frame(&ping).expect("encode ping frame");
+        control
+            .write_raw_frame(&ping_frame)
+            .await
+            .expect("write ping frame");
+        let received = wait_message(&mut server.events, |message| {
+            matches!(message, MeshMessage::Ping { seq: 88 })
+        })
+        .await;
+        assert_eq!(received, ping);
+
+        server.handle.send_locate_cursor(client_peer).await;
+        server
+            .handle
+            .send(client_peer, MeshMessage::LocateCursor)
+            .await;
+        let outbound_ping = MeshMessage::Ping { seq: 77 };
+        server.handle.send(client_peer, outbound_ping).await;
+        let raw = tokio::time::timeout(Duration::from_secs(2), control.read_raw_frame())
+            .await
+            .expect("read ping timeout")
+            .expect("read ping")
+            .expect("ping frame");
+        let decoded = lw::decode_frame(
+            lw::StreamKind::Control,
+            caps,
+            lw::GateState::ActiveNetworkOnly,
+            &raw,
+        )
+        .expect("decode ping");
+        assert_eq!(
+            decoded.message,
+            lw::WireMessage::DiagPing(lw::DiagPing { seq: 77 })
+        );
+        assert!(!session.is_closed());
     }
 
     #[tokio::test]

@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 
 use crate::cache;
 use crate::fs_safe::{self, ScannedOffer, ScannedSource};
-use crate::ipc_client::{ClipboardClient, FetchError};
+use crate::ipc_client::{BulkStreamClient, FetchError, open_lane4_fetch_with};
 
 const STREAM_TIMEOUT: Duration = Duration::from_secs(20);
 const FILE_PIPELINE_BLOCKS: usize = 16;
@@ -92,11 +92,21 @@ pub struct FileTransferProgress {
     pub total_bytes: u64,
 }
 
+/// Progress reported while serving one Lane 4 manifest or file-range stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lane4ServeProgress {
+    pub transfer_id: [u8; 16],
+    /// Manifest requests report `None`; file-range requests report the entry.
+    pub file_index: Option<u32>,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+}
+
 pub fn progress_percent(completed_bytes: u64, total_bytes: u64) -> u8 {
-    if total_bytes == 0 {
-        return 0;
+    if total_bytes == 0 || completed_bytes >= total_bytes {
+        return 100;
     }
-    let percent = completed_bytes.min(total_bytes).saturating_mul(100) / total_bytes;
+    let percent = u128::from(completed_bytes).saturating_mul(100) / u128::from(total_bytes);
     u8::try_from(percent).unwrap_or(100)
 }
 
@@ -105,6 +115,42 @@ pub struct LocalFileOffer {
     pub manifest: BulkManifest,
     pub sources: Vec<Option<ScannedSource>>,
     pub preview_names: Vec<String>,
+}
+
+/// Check that a manifest matches the user-visible offer summary before a
+/// direct offer is accepted or routed.
+pub fn manifest_matches_summary(manifest: &BulkManifest, summary: &FileOfferSummary) -> bool {
+    let Ok(entries) = u32::try_from(manifest.entries.len()) else {
+        return false;
+    };
+    let Some(total_bytes) = fs_safe::manifest_total_bytes(manifest) else {
+        return false;
+    };
+    if summary.entries != entries
+        || summary.total_bytes != total_bytes
+        || summary.skipped_symlinks != manifest.skipped_symlinks
+    {
+        return false;
+    }
+    if !summary.preview_names.is_empty() {
+        let mut names = Vec::new();
+        for entry in &manifest.entries {
+            let Some(top) = entry.rel_path.split('/').next() else {
+                continue;
+            };
+            if !names.iter().any(|name| name == top) {
+                names.push(top.to_owned());
+                if names.len() >= limina_proto::FILE_OFFER_PREVIEW_NAMES_MAX {
+                    break;
+                }
+            }
+        }
+        let preview_names = limina_proto::sanitize_file_preview_names(names);
+        if preview_names != summary.preview_names {
+            return false;
+        }
+    }
+    true
 }
 
 impl LocalFileOffer {
@@ -186,13 +232,29 @@ async fn finish_timed(write: &mut limina_ipc::ControlWriteHalf) -> Result<(), St
 }
 
 /// Serve one inbound Lane 4 request from a captured local file offer.
-pub async fn serve_lane4_request(
-    client: &ClipboardClient,
+pub async fn serve_lane4_request<C: BulkStreamClient + ?Sized>(
+    client: &C,
     transfer_id: [u8; 16],
     meta_cbor: &[u8],
     offer: &LocalFileOffer,
     lz4_allowed: bool,
 ) -> Result<(), String> {
+    serve_lane4_request_with_progress(client, transfer_id, meta_cbor, offer, lz4_allowed, |_| {})
+        .await
+}
+
+/// Serve one inbound Lane 4 request and report per-chunk progress to `on_progress`.
+pub async fn serve_lane4_request_with_progress<C: BulkStreamClient + ?Sized, F>(
+    client: &C,
+    transfer_id: [u8; 16],
+    meta_cbor: &[u8],
+    offer: &LocalFileOffer,
+    lz4_allowed: bool,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(Lane4ServeProgress),
+{
     let header = lw::BulkFetchHeader::decode_meta(meta_cbor)
         .map_err(|_| "invalid bulk request".to_owned())?;
     if header.offer_id != offer.manifest.offer_id {
@@ -200,28 +262,32 @@ pub async fn serve_lane4_request(
     }
     match header.mode {
         BulkFetchMode::ManifestOnly => {
-            serve_manifest(client, transfer_id, &header, offer, lz4_allowed).await
+            serve_manifest(
+                client,
+                transfer_id,
+                &header,
+                offer,
+                lz4_allowed,
+                &mut on_progress,
+            )
+            .await
         }
-        BulkFetchMode::FileRange {
-            file_index,
-            start_offset,
-        } => {
+        BulkFetchMode::FileRange { .. } => {
             serve_file_range(
                 client,
                 transfer_id,
                 &header,
                 offer,
-                file_index,
-                start_offset,
                 lz4_allowed,
+                &mut on_progress,
             )
             .await
         }
     }
 }
 
-async fn send_rejection(
-    client: &ClipboardClient,
+async fn send_rejection<C: BulkStreamClient + ?Sized>(
+    client: &C,
     transfer_id: [u8; 16],
     header: &BulkFetchHeader,
     code: BulkRejectCode,
@@ -229,24 +295,45 @@ async fn send_rejection(
 ) -> Result<(), String> {
     let frame = encode_reply(&reject(code, detail), header)?;
     let (_read, mut write) = client
-        .open_lane4_serve(transfer_id, header.offer_id, 0)
+        .open_bulk_stream(
+            transfer_id,
+            limina_ipc::BulkStreamRole::ServeOffer {
+                offer_id: header.offer_id,
+            },
+            0,
+        )
         .await
         .map_err(|err| err.to_string())?;
     write_all_timed(&mut write, &frame).await?;
     finish_timed(&mut write).await
 }
 
-async fn serve_manifest(
-    client: &ClipboardClient,
+async fn reject_request<C: BulkStreamClient + ?Sized>(
+    client: &C,
+    transfer_id: [u8; 16],
+    header: &BulkFetchHeader,
+    code: BulkRejectCode,
+    detail: &str,
+) -> Result<(), String> {
+    send_rejection(client, transfer_id, header, code, detail).await?;
+    Err(detail.to_owned())
+}
+
+async fn serve_manifest<C: BulkStreamClient + ?Sized, F>(
+    client: &C,
     transfer_id: [u8; 16],
     header: &BulkFetchHeader,
     offer: &LocalFileOffer,
     lz4_allowed: bool,
-) -> Result<(), String> {
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(Lane4ServeProgress),
+{
     let encoded = match lw::encode_manifest_only(&offer.manifest, lz4_allowed) {
         Ok(encoded) => encoded,
         Err(_) => {
-            return send_rejection(
+            return reject_request(
                 client,
                 transfer_id,
                 header,
@@ -259,29 +346,47 @@ async fn serve_manifest(
     let total_bytes = u64::from(encoded.uncompressed_len);
     let reply = encode_reply(&BulkFetchReply::Ok { total_bytes }, header)?;
     let (_read, mut write) = client
-        .open_lane4_serve(
+        .open_bulk_stream(
             transfer_id,
-            header.offer_id,
+            limina_ipc::BulkStreamRole::ServeOffer {
+                offer_id: header.offer_id,
+            },
             u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES),
         )
         .await
         .map_err(|err| err.to_string())?;
     write_all_timed(&mut write, &reply).await?;
     write_all_timed(&mut write, &encoded.bytes).await?;
-    finish_timed(&mut write).await
+    finish_timed(&mut write).await?;
+    on_progress(Lane4ServeProgress {
+        transfer_id,
+        file_index: None,
+        completed_bytes: total_bytes,
+        total_bytes,
+    });
+    Ok(())
 }
 
-async fn serve_file_range(
-    client: &ClipboardClient,
+async fn serve_file_range<C: BulkStreamClient + ?Sized, F>(
+    client: &C,
     transfer_id: [u8; 16],
     header: &BulkFetchHeader,
     offer: &LocalFileOffer,
-    file_index: u32,
-    start_offset: u64,
     lz4_allowed: bool,
-) -> Result<(), String> {
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(Lane4ServeProgress),
+{
+    let BulkFetchMode::FileRange {
+        file_index,
+        start_offset,
+    } = header.mode
+    else {
+        return Err("bulk request is not a file range".to_owned());
+    };
     let Some(entry_index) = usize::try_from(file_index).ok() else {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -291,7 +396,7 @@ async fn serve_file_range(
         .await;
     };
     let Some(entry) = offer.manifest.entries.get(entry_index) else {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -301,7 +406,7 @@ async fn serve_file_range(
         .await;
     };
     if entry.entry_kind != BulkEntryKind::File {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -311,7 +416,7 @@ async fn serve_file_range(
         .await;
     }
     if start_offset > entry.size {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -321,7 +426,7 @@ async fn serve_file_range(
         .await;
     }
     let Some(source) = offer.sources.get(entry_index).and_then(Option::as_ref) else {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -331,7 +436,7 @@ async fn serve_file_range(
         .await;
     };
     let Ok(file) = fs_safe::open_scanned_source(source) else {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -343,7 +448,7 @@ async fn serve_file_range(
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
         Err(_) => {
-            return send_rejection(
+            return reject_request(
                 client,
                 transfer_id,
                 header,
@@ -354,7 +459,7 @@ async fn serve_file_range(
         }
     };
     if metadata.len() != entry.size {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -372,14 +477,20 @@ async fn serve_file_range(
         header,
     )?;
     let (_read, mut write) = client
-        .open_lane4_serve(transfer_id, header.offer_id, remaining)
+        .open_bulk_stream(
+            transfer_id,
+            limina_ipc::BulkStreamRole::ServeOffer {
+                offer_id: header.offer_id,
+            },
+            remaining,
+        )
         .await
         .map_err(|err| err.to_string())?;
     write_all_timed(&mut write, &reply).await?;
 
     // Hashing a long resume prefix can exceed the rendezvous timeout, so the
     // service stream is already open before the blocking worker starts.
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(FILE_PIPELINE_BLOCKS);
+    let (frame_tx, mut frame_rx) = mpsc::channel::<(Vec<u8>, u64)>(FILE_PIPELINE_BLOCKS);
     let worker = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let mut file = file;
         let mut hasher = lw::StreamHasher::new(file_size);
@@ -412,7 +523,8 @@ async fn serve_file_range(
             let chunk = FileRangeChunk::from_data(&slice, final_chunk, digest, lz4_allowed)
                 .map_err(|_| "cannot encode file chunk".to_owned())?;
             let encoded = lw::encode_file_range_chunk(&chunk).map_err(|err| err.to_string())?;
-            if frame_tx.blocking_send(encoded).is_err() {
+            let chunk_len = u64::try_from(take).unwrap_or(u64::MAX);
+            if frame_tx.blocking_send((encoded, chunk_len)).is_err() {
                 return Ok(());
             }
             if final_chunk {
@@ -423,11 +535,19 @@ async fn serve_file_range(
     });
 
     let mut write_result = Ok(());
-    while let Some(frame) = frame_rx.recv().await {
+    let mut served = 0u64;
+    while let Some((frame, chunk_len)) = frame_rx.recv().await {
         if let Err(err) = write_all_timed(&mut write, &frame).await {
             write_result = Err(err);
             break;
         }
+        served = served.saturating_add(chunk_len);
+        on_progress(Lane4ServeProgress {
+            transfer_id,
+            file_index: Some(file_index),
+            completed_bytes: start_offset.saturating_add(served).min(file_size),
+            total_bytes: file_size,
+        });
     }
     drop(frame_rx);
     let worker_result = worker
@@ -555,18 +675,22 @@ pub fn decode_file_paths(
     classify_file_paths(mime, bytes, received_roots).ok()
 }
 
+fn push_file_uri(out: &mut String, path: &Path) {
+    let text = path.to_string_lossy();
+    if text.starts_with('/') {
+        out.push_str("file://");
+        out.push_str(&percent_encode_path(&text));
+    } else {
+        out.push_str("file:///");
+        out.push_str(&percent_encode_path(&text.replace('\\', "/")));
+    }
+}
+
 /// Encode received absolute paths as a `text/uri-list` clipboard payload.
 pub fn encode_uri_list(paths: &[PathBuf]) -> Vec<u8> {
     let mut out = String::new();
     for path in paths {
-        let text = path.to_string_lossy();
-        if text.starts_with('/') {
-            out.push_str("file://");
-            out.push_str(&percent_encode_path(&text));
-        } else {
-            out.push_str("file:///");
-            out.push_str(&percent_encode_path(&text.replace('\\', "/")));
-        }
+        push_file_uri(&mut out, path);
         out.push_str("\r\n");
     }
     out.into_bytes()
@@ -576,8 +700,7 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> Vec<u8> {
 pub fn encode_gnome_copied_files(paths: &[PathBuf]) -> Vec<u8> {
     let mut out = String::from("copy\n");
     for path in paths {
-        out.push_str("file://");
-        out.push_str(&percent_encode_path(&path.to_string_lossy()));
+        push_file_uri(&mut out, path);
         out.push('\n');
     }
     out.into_bytes()
@@ -681,6 +804,9 @@ pub struct ReceivedFileOffer {
     pub directory: PathBuf,
     pub paths: Vec<PathBuf>,
     pub manifest: BulkManifest,
+    /// Verified BLAKE3 digest for each manifest entry, aligned by index.
+    /// Directory entries use `None`.
+    pub digests: Vec<Option<[u8; 32]>>,
 }
 
 #[derive(Debug)]
@@ -933,8 +1059,8 @@ fn finish_part_file(
     }
 }
 
-struct DownloadContext<'a> {
-    client: &'a ClipboardClient,
+struct DownloadContext<'a, C: BulkStreamClient + ?Sized> {
+    client: &'a C,
     peer_id: limina_proto::PeerId,
     offer_id: [u8; 16],
     partial_root: &'a Path,
@@ -942,27 +1068,26 @@ struct DownloadContext<'a> {
     total_bytes: u64,
 }
 
-async fn fetch_file_digest(
-    ctx: &DownloadContext<'_>,
+async fn fetch_file_digest<C: BulkStreamClient + ?Sized>(
+    ctx: &DownloadContext<'_, C>,
     file_index: usize,
     entry: &lw::BulkEntry,
 ) -> Result<[u8; 32], ReceiveError> {
     let file_index_u32 =
         u32::try_from(file_index).map_err(|_| ReceiveError::Protocol("file index overflow"))?;
     let transfer_id = new_transfer_id()?;
-    let mut fetch = ctx
-        .client
-        .open_lane4_fetch(
-            ctx.peer_id,
-            ctx.offer_id,
-            transfer_id,
-            lw::BulkFetchMode::FileRange {
-                file_index: file_index_u32,
-                start_offset: entry.size,
-            },
-            0,
-        )
-        .await?;
+    let mut fetch = open_lane4_fetch_with(
+        ctx.client,
+        ctx.peer_id,
+        ctx.offer_id,
+        transfer_id,
+        lw::BulkFetchMode::FileRange {
+            file_index: file_index_u32,
+            start_offset: entry.size,
+        },
+        0,
+    )
+    .await?;
     if fetch.total_bytes() != entry.size {
         return Err(ReceiveError::Protocol("file size mismatch"));
     }
@@ -978,15 +1103,15 @@ async fn fetch_file_digest(
         .ok_or(ReceiveError::Protocol("missing file digest"))
 }
 
-async fn existing_final_matches(
-    ctx: &DownloadContext<'_>,
+async fn existing_final_matches<C: BulkStreamClient + ?Sized>(
+    ctx: &DownloadContext<'_, C>,
     file_index: usize,
     entry: &lw::BulkEntry,
-) -> Result<bool, ReceiveError> {
+) -> Result<Option<[u8; 32]>, ReceiveError> {
     let final_path = ctx.final_root.join(&entry.rel_path);
     let metadata = match fs::symlink_metadata(&final_path) {
         Ok(metadata) => metadata,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(ReceiveError::Io(err)),
     };
     if fs_safe::is_link_or_reparse(&metadata) || !metadata.is_file() {
@@ -1012,16 +1137,16 @@ async fn existing_final_matches(
             "existing destination digest mismatch",
         ));
     }
-    Ok(true)
+    Ok(Some(digest))
 }
 
-async fn download_file<F>(
-    ctx: &DownloadContext<'_>,
+async fn download_file<C: BulkStreamClient + ?Sized, F>(
+    ctx: &DownloadContext<'_, C>,
     file_index: usize,
     entry: &lw::BulkEntry,
     base_done: u64,
     on_progress: &mut F,
-) -> Result<(), ReceiveError>
+) -> Result<[u8; 32], ReceiveError>
 where
     F: FnMut(FileTransferProgress),
 {
@@ -1042,19 +1167,18 @@ where
         u32::try_from(file_index).map_err(|_| ReceiveError::Protocol("file index overflow"))?;
     let transfer_id = new_transfer_id()?;
     let max_bytes = entry.size.saturating_sub(offset);
-    let mut fetch = ctx
-        .client
-        .open_lane4_fetch(
-            ctx.peer_id,
-            ctx.offer_id,
-            transfer_id,
-            lw::BulkFetchMode::FileRange {
-                file_index: file_index_u32,
-                start_offset: offset,
-            },
-            max_bytes,
-        )
-        .await?;
+    let mut fetch = open_lane4_fetch_with(
+        ctx.client,
+        ctx.peer_id,
+        ctx.offer_id,
+        transfer_id,
+        lw::BulkFetchMode::FileRange {
+            file_index: file_index_u32,
+            start_offset: offset,
+        },
+        max_bytes,
+    )
+    .await?;
     if fetch.total_bytes() != entry.size {
         return Err(ReceiveError::Protocol("file size mismatch"));
     }
@@ -1072,7 +1196,7 @@ where
     let part_relative_owned = part_relative.clone();
     let entry_owned = entry.clone();
     let resume_offset = offset;
-    let mut worker = tokio::task::spawn_blocking(move || -> Result<(), ReceiveError> {
+    let mut worker = tokio::task::spawn_blocking(move || -> Result<[u8; 32], ReceiveError> {
         let mut file = file;
         let mut chunk_rx = chunk_rx;
         let mut hasher = lw::StreamHasher::new(entry_size);
@@ -1133,10 +1257,12 @@ where
                     &entry_owned,
                     &digest,
                 )?;
-                return Ok(());
+                return Ok(digest);
             }
         }
-        Ok(())
+        Err(ReceiveError::Protocol(
+            "file worker exited before final chunk",
+        ))
     });
 
     let mut stream_error: Option<ReceiveError> = None;
@@ -1153,7 +1279,7 @@ where
                 }
                 return match result {
                     Ok(Err(err)) => Err(err),
-                    Ok(Ok(())) => Err(ReceiveError::Protocol("file worker exited before final chunk")),
+                    Ok(Ok(_)) => Err(ReceiveError::Protocol("file worker exited before final chunk")),
                     Err(_) => Err(ReceiveError::Io(io::Error::other("file chunk task failed"))),
                 };
             }
@@ -1221,8 +1347,8 @@ where
 /// Fetch, validate, and materialize a remote file offer into the managed
 /// receive cache. Returns the real local paths that should be placed on the
 /// system clipboard.
-pub async fn receive_offer(
-    client: &ClipboardClient,
+pub async fn receive_offer<C: BulkStreamClient + ?Sized>(
+    client: &C,
     cache_root: &Path,
     peer_id: limina_proto::PeerId,
     offer_id: [u8; 16],
@@ -1241,8 +1367,8 @@ pub async fn receive_offer(
     .await
 }
 
-pub async fn receive_offer_with_progress<F>(
-    client: &ClipboardClient,
+pub async fn receive_offer_with_progress<C: BulkStreamClient + ?Sized, F>(
+    client: &C,
     cache_root: &Path,
     peer_id: limina_proto::PeerId,
     offer_id: [u8; 16],
@@ -1278,8 +1404,8 @@ where
     }
 }
 
-async fn receive_offer_inner<F>(
-    client: &ClipboardClient,
+async fn receive_offer_inner<C: BulkStreamClient + ?Sized, F>(
+    client: &C,
     cache_root: &Path,
     peer_id: limina_proto::PeerId,
     offer_id: [u8; 16],
@@ -1292,15 +1418,15 @@ where
 {
     cache::prepare_root(cache_root)?;
     let manifest_transfer = new_transfer_id()?;
-    let mut manifest_fetch = client
-        .open_lane4_fetch(
-            peer_id,
-            offer_id,
-            manifest_transfer,
-            lw::BulkFetchMode::ManifestOnly,
-            u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES),
-        )
-        .await?;
+    let mut manifest_fetch = open_lane4_fetch_with(
+        client,
+        peer_id,
+        offer_id,
+        manifest_transfer,
+        lw::BulkFetchMode::ManifestOnly,
+        u64::from(lw::MAX_MANIFEST_UNCOMPRESSED_BYTES),
+    )
+    .await?;
     let manifest = manifest_fetch.read_manifest().await?;
     if manifest.offer_id != offer_id || manifest.entries.is_empty() {
         return Err(ReceiveError::InvalidManifest(
@@ -1321,6 +1447,7 @@ where
     let partial_root = cache::prepare_partial_offer_dir(cache_root, &offer_id)?;
     let final_root = cache::prepare_offer_dir(cache_root, &offer_id)?;
     let mut completed_before = 0u64;
+    let mut digests = vec![None; manifest.entries.len()];
     for (index, entry) in manifest.entries.iter().enumerate() {
         if entry.entry_kind == BulkEntryKind::File {
             let context = DownloadContext {
@@ -1331,16 +1458,24 @@ where
                 final_root: &final_root,
                 total_bytes,
             };
-            if existing_final_matches(&context, index, entry).await? {
-                let transfer_id = new_transfer_id()?;
-                on_progress(FileTransferProgress {
-                    transfer_id,
-                    completed_bytes: completed_before.saturating_add(entry.size),
-                    total_bytes,
-                });
-            } else {
-                download_file(&context, index, entry, completed_before, on_progress).await?;
-            }
+            let digest =
+                if let Some(digest) = existing_final_matches(&context, index, entry).await? {
+                    let transfer_id = new_transfer_id()?;
+                    on_progress(FileTransferProgress {
+                        transfer_id,
+                        completed_bytes: completed_before.saturating_add(entry.size),
+                        total_bytes,
+                    });
+                    digest
+                } else {
+                    download_file(&context, index, entry, completed_before, on_progress).await?
+                };
+            let Some(slot) = digests.get_mut(index) else {
+                return Err(ReceiveError::InvalidManifest(
+                    "manifest digest index overflow",
+                ));
+            };
+            *slot = Some(digest);
             completed_before = completed_before.saturating_add(entry.size);
         }
     }
@@ -1360,6 +1495,7 @@ where
         directory: final_root,
         paths,
         manifest,
+        digests,
     })
 }
 
@@ -1376,11 +1512,18 @@ pub fn available_space(path: &std::path::Path) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::ipc_client::ClipboardClient;
+    #[cfg(unix)]
     use limina_ipc::{BulkStreamRole, Command, ControlConnection, Reply};
+    #[cfg(unix)]
     use limina_proto::PeerId;
+    #[cfg(unix)]
     use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[cfg(unix)]
     async fn test_accept_hello(listener: &mut limina_ipc::ControlListener) -> ControlConnection {
         let mut connection = listener.accept().await.expect("accept");
         let mut line = String::new();
@@ -1396,6 +1539,7 @@ mod tests {
         connection
     }
 
+    #[cfg(unix)]
     async fn test_read_command(connection: &mut ControlConnection) -> Option<Command> {
         let mut line = String::new();
         match connection.read_line(&mut line).await {
@@ -1404,6 +1548,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     async fn test_accept_bulk(
         listener: &mut limina_ipc::ControlListener,
     ) -> (lw::BulkFetchHeader, ControlConnection) {
@@ -1425,6 +1570,7 @@ mod tests {
         (header, bulk)
     }
 
+    #[cfg(unix)]
     #[derive(Clone, Copy)]
     enum TestFetchBehavior {
         Full,
@@ -1450,6 +1596,16 @@ mod tests {
         }
     }
 
+    fn raw_file_uri(path: &Path) -> String {
+        let text = path.to_string_lossy();
+        if text.starts_with('/') {
+            format!("file://{text}")
+        } else {
+            format!("file:///{}", text.replace('\\', "/"))
+        }
+    }
+
+    #[cfg(unix)]
     async fn spawn_test_lane4_server(
         mut listener: limina_ipc::ControlListener,
         manifest: lw::BulkManifest,
@@ -1558,6 +1714,70 @@ mod tests {
     }
 
     #[test]
+    fn manifest_matches_summary_checks_entries_total_and_skipped_count() {
+        let manifest = test_manifest(
+            [0x31; 16],
+            vec![test_file_entry("a.bin", 5), test_file_entry("b.bin", 7)],
+        );
+        let summary = FileOfferSummary {
+            entries: 2,
+            total_bytes: 12,
+            skipped_symlinks: 0,
+            preview_names: vec!["a.bin".to_owned(), "b.bin".to_owned()],
+        };
+        assert!(manifest_matches_summary(&manifest, &summary));
+        let wrong_entries = FileOfferSummary {
+            entries: 1,
+            ..summary.clone()
+        };
+        assert!(!manifest_matches_summary(&manifest, &wrong_entries));
+        let wrong_total = FileOfferSummary {
+            total_bytes: 11,
+            ..summary.clone()
+        };
+        assert!(!manifest_matches_summary(&manifest, &wrong_total));
+        let wrong_skips = FileOfferSummary {
+            skipped_symlinks: 1,
+            ..summary.clone()
+        };
+        assert!(!manifest_matches_summary(&manifest, &wrong_skips));
+        let named = FileOfferSummary {
+            preview_names: vec!["a.bin".to_owned(), "b.bin".to_owned()],
+            ..summary.clone()
+        };
+        assert!(manifest_matches_summary(&manifest, &named));
+        let wrong_name = FileOfferSummary {
+            preview_names: vec!["c.bin".to_owned()],
+            ..summary.clone()
+        };
+        assert!(!manifest_matches_summary(&manifest, &wrong_name));
+        let legacy_empty_preview = FileOfferSummary {
+            preview_names: Vec::new(),
+            ..summary
+        };
+        assert!(manifest_matches_summary(&manifest, &legacy_empty_preview));
+        let mut renamed = manifest.clone();
+        if let Some(entry) = renamed.entries.get_mut(0) {
+            entry.rel_path = "c.bin".to_owned();
+        }
+        assert!(!manifest_matches_summary(&renamed, &named));
+        let mut executable_diff = manifest;
+        if let Some(entry) = executable_diff.entries.get_mut(0) {
+            entry.executable = true;
+        }
+        assert!(manifest_matches_summary(&executable_diff, &named));
+    }
+
+    #[test]
+    fn progress_percent_reports_complete_for_zero_byte_and_large_totals() {
+        assert_eq!(progress_percent(0, 0), 100);
+        assert_eq!(progress_percent(0, 10), 0);
+        assert_eq!(progress_percent(5, 10), 50);
+        assert_eq!(progress_percent(10, 10), 100);
+        assert_eq!(progress_percent(11, 10), 100);
+    }
+
+    #[test]
     fn receive_error_retryability_classifies_transport_and_local_failures() {
         assert!(
             ReceiveError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")).is_retryable()
@@ -1586,6 +1806,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn transient_fetch_failure_preserves_partial_and_resumes_with_prefix_digest() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1671,6 +1892,7 @@ mod tests {
         assert!(!partial_root.exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn non_retryable_fetch_failure_cleans_partial_tree() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1719,6 +1941,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn multi_file_resume_skips_verified_completed_file_and_downloads_remainder() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1776,6 +1999,13 @@ mod tests {
             std::fs::read(received.directory.join("b.txt")).expect("b"),
             second_content
         );
+        assert_eq!(
+            received.digests,
+            vec![
+                Some(lw::blake3_digest(&first_content)),
+                Some(lw::blake3_digest(&second_content))
+            ]
+        );
         assert!(!partial_root.exists());
         assert!(progress.iter().any(|event| event.completed_bytes == 5));
         assert_eq!(
@@ -1786,6 +2016,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn existing_mismatched_final_file_is_rejected_without_overwrite() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1865,7 +2096,7 @@ mod tests {
             single,
             std::slice::from_ref(&first)
         ));
-        let display_uri = format!("file://{}", first.display());
+        let display_uri = raw_file_uri(&first);
         assert!(plain_text_matches_files(
             display_uri.as_str(),
             std::slice::from_ref(&first)
@@ -1904,10 +2135,16 @@ mod tests {
         assert!(is_file_path_list_text(
             "file:///tmp/a.png\r\nfile:///tmp/b.png\r\n"
         ));
-        assert!(is_file_path_list_text("/tmp/a.png\n/tmp/b.png"));
+        let local_first = std::env::temp_dir().join("a.png");
+        let local_second = std::env::temp_dir().join("b.png");
+        let local_paths = format!("{}\n{}", local_first.display(), local_second.display());
+        assert!(is_file_path_list_text(&local_paths));
         assert!(is_file_path_list_text("copy\nfile:///tmp/a.png\n"));
         assert!(!is_file_path_list_text("hello world"));
-        assert!(!is_file_path_list_text("line one\n/tmp/a.png"));
+        assert!(!is_file_path_list_text(&format!(
+            "line one\n{}",
+            local_first.display()
+        )));
         assert!(!is_file_path_list_text(""));
     }
 
@@ -1935,6 +2172,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn capture_rejects_colon_filename_with_explicit_reason() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1988,6 +2226,7 @@ mod tests {
             assert!(mixed.summary().validate());
         }
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn receive_offer_materializes_manifest_and_file_under_received_cache() {
         use limina_ipc::{BulkStreamRole, Command, ControlConnection, Reply};
@@ -2121,15 +2360,61 @@ mod tests {
         assert!(!cache::partial_offer_dir(&cache_root, &offer_id).exists());
         server.await.expect("server");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn receive_empty_file_persists_empty_digest_and_reports_complete() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cache_root = temp.path().join("received");
+        let offer_id = [0x35u8; 16];
+        let manifest = test_manifest(offer_id, vec![test_file_entry("empty.bin", 0)]);
+        let socket = temp.path().join("control.sock");
+        let listener = limina_ipc::bind(&socket).await.expect("bind");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server = spawn_test_lane4_server(
+            listener,
+            manifest,
+            vec![Vec::new()],
+            vec![TestFetchBehavior::Full],
+            Arc::clone(&requests),
+        )
+        .await;
+        let client = ClipboardClient::connect(&socket, "test")
+            .await
+            .expect("connect");
+        let mut progress = Vec::new();
+        let received = receive_offer_with_progress(
+            &client,
+            &cache_root,
+            PeerId([6u8; 16]),
+            offer_id,
+            0,
+            1024 * 1024,
+            |event| progress.push(event),
+        )
+        .await
+        .expect("receive empty file");
+        server.await.expect("server");
+        assert_eq!(received.digests, vec![Some(lw::blake3_digest(&[]))]);
+        let path = received.paths.first().expect("received path");
+        assert_eq!(std::fs::metadata(path).expect("metadata").len(), 0);
+        assert!(!progress.is_empty());
+        assert_eq!(
+            progress
+                .last()
+                .map(|event| progress_percent(event.completed_bytes, event.total_bytes)),
+            Some(100)
+        );
+        assert_eq!(*requests.lock().expect("requests"), vec![(0, 0)]);
+    }
+
     #[test]
     fn decode_file_paths_parses_uri_and_gnome_lists_and_rejects_received_roots() {
         let temp = tempfile::tempdir().expect("tempdir");
         let file = temp.path().join("a b.txt");
         std::fs::write(&file, b"x").expect("file");
-        let uri = format!(
-            "file://{}\r\n",
-            percent_encode_path(&file.to_string_lossy())
-        );
+        let uri = String::from_utf8(encode_uri_list(std::slice::from_ref(&file)))
+            .expect("uri list is utf-8");
         assert_eq!(
             decode_file_paths(
                 limina_proto::URI_LIST_MIME,
@@ -2138,10 +2423,8 @@ mod tests {
             ),
             Some(vec![file.clone()])
         );
-        let gnome = format!(
-            "copy\nfile://{}\n",
-            percent_encode_path(&file.to_string_lossy())
-        );
+        let gnome = String::from_utf8(encode_gnome_copied_files(std::slice::from_ref(&file)))
+            .expect("gnome list is utf-8");
         assert_eq!(
             decode_file_paths(
                 limina_proto::GNOME_COPIED_FILES_MIME,
@@ -2166,12 +2449,9 @@ mod tests {
             ),
             Err(FileListRejection::NotFileList)
         );
-        let cut = format!(
-            "cut\nfile://{}\n",
-            percent_encode_path(&temp.path().join("a b.txt").to_string_lossy())
-        );
+        let cut = gnome.replacen("copy\n", "cut\n", 1).into_bytes();
         assert_eq!(
-            classify_file_paths(limina_proto::GNOME_COPIED_FILES_MIME, cut.as_bytes(), &[]),
+            classify_file_paths(limina_proto::GNOME_COPIED_FILES_MIME, &cut, &[]),
             Err(FileListRejection::Rejected)
         );
         assert_eq!(
@@ -2213,16 +2493,15 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let file = temp.path().join("a.txt");
         std::fs::write(&file, b"x").expect("file");
-        let mixed = format!(
-            "file://{}\r\nfile:///limina-missing/b.txt\r\n",
-            percent_encode_path(&file.to_string_lossy())
-        );
+        let mut mixed = encode_uri_list(std::slice::from_ref(&file));
+        mixed.extend_from_slice(b"file:///limina-missing/b.txt\r\n");
         assert_eq!(
-            classify_file_paths(limina_proto::URI_LIST_MIME, mixed.as_bytes(), &[]),
+            classify_file_paths(limina_proto::URI_LIST_MIME, &mixed, &[]),
             Err(FileListRejection::NotFileList)
         );
     }
 
+    #[cfg(unix)]
     async fn spawn_test_serve_worker(
         mut listener: limina_ipc::ControlListener,
         offer_id: [u8; 16],
@@ -2320,6 +2599,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn serve_file_range_pipelines_compressed_chunks_and_resumes() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2355,20 +2635,51 @@ mod tests {
         let client = ClipboardClient::connect(&socket, "test")
             .await
             .expect("connect");
-        for header in &headers {
+        let mut progress = Vec::new();
+        for (index, header) in headers.iter().enumerate() {
             let meta = header.encode_meta().expect("meta");
-            serve_lane4_request(&client, [0x62u8; 16], &meta, &offer, true)
+            if index == 0 {
+                serve_lane4_request_with_progress(
+                    &client,
+                    [0x62u8; 16],
+                    &meta,
+                    &offer,
+                    true,
+                    |event| progress.push(event),
+                )
                 .await
                 .expect("serve");
+            } else {
+                serve_lane4_request(&client, [0x62u8; 16], &meta, &offer, true)
+                    .await
+                    .expect("serve");
+            }
         }
         let results = server.await.expect("server");
         assert_eq!(results.len(), 2);
         assert_eq!(results.first().expect("full"), &content);
+        assert!(!progress.is_empty());
+        assert!(progress.iter().all(|event| {
+            event.transfer_id == [0x62u8; 16]
+                && event.file_index == Some(0)
+                && event.total_bytes == u64::try_from(content.len()).expect("content len")
+        }));
+        assert!(progress.windows(2).all(|pair| {
+            let (Some(first), Some(second)) = (pair.first(), pair.get(1)) else {
+                return true;
+            };
+            first.completed_bytes <= second.completed_bytes
+        }));
+        assert_eq!(
+            progress.last().map(|event| event.completed_bytes),
+            Some(u64::try_from(content.len()).expect("content len"))
+        );
         let offset = usize::try_from(resume_offset).expect("offset");
         let expected_resume = content.get(offset..).expect("resume suffix");
         assert_eq!(results.get(1).expect("resume"), &expected_resume);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn multi_chunk_receive_pipeline_resumes_with_prefix_digest() {
         let temp = tempfile::tempdir().expect("tempdir");
