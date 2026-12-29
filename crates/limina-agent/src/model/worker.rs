@@ -41,6 +41,7 @@ enum ControlJob {
         action: String,
     },
     SetEdgeSuppress(bool),
+    SetGameMode(bool),
     Capture {
         enabled: bool,
         generation: u64,
@@ -265,25 +266,63 @@ fn spawn_discovery_round(
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        let stream_tx = actions_tx.clone();
-        let result = limina_discovery::discover_stream_with(
-            limina_discovery::DiscoverOptions {
-                timeout: Duration::from_secs(2),
-                target: None,
-                filter: limina_discovery::InterfaceFilter::from_env(),
-            },
-            move |peer| {
-                let _ = stream_tx.send(Action::DiscoveryPeer {
+        match discover_round_peers().await {
+            Ok(peers) => {
+                for peer in &peers {
+                    let _ = actions_tx.send(Action::DiscoveryPeer {
+                        token,
+                        peer: Box::new(peer.clone()),
+                    });
+                }
+                let _ = actions_tx.send(Action::Discovered {
                     token,
-                    peer: Box::new(peer.clone()),
+                    result: Ok(peers),
                 });
-                limina_discovery::DiscoveryControl::Continue
-            },
-        )
-        .await
-        .map_err(|err| i18n::format(Key::ErrorDiscoveryFailed, &[("error", &err.to_string())]));
-        let _ = actions_tx.send(Action::Discovered { token, result });
+            }
+            Err(err) => {
+                let error = i18n::format(Key::ErrorDiscoveryFailed, &[("error", &err.to_string())]);
+                let _ = actions_tx.send(Action::Discovered {
+                    token,
+                    result: Err(error),
+                });
+            }
+        }
     });
+}
+
+async fn discover_round_peers() -> Result<Vec<limina_discovery::Discovered>, String> {
+    let timeout = Duration::from_secs(2);
+    let filter = limina_discovery::InterfaceFilter::from_env();
+    let udp = limina_discovery::discover_with(limina_discovery::DiscoverOptions {
+        timeout,
+        target: None,
+        filter: filter.clone(),
+    });
+    let mdns = limina_discovery::mdns::discover(timeout, &filter);
+    let (udp_result, mdns_result) = tokio::join!(udp, mdns);
+    merge_discovery_sources(
+        udp_result.map_err(|err| err.to_string()),
+        mdns_result.map_err(|err| err.to_string()),
+    )
+}
+
+fn merge_discovery_sources(
+    udp: Result<Vec<limina_discovery::Discovered>, String>,
+    mdns: Result<Vec<limina_discovery::Discovered>, String>,
+) -> Result<Vec<limina_discovery::Discovered>, String> {
+    match (udp, mdns) {
+        (Ok(mut peers), Ok(mdns_peers)) => {
+            let _ = limina_discovery::mdns::merge_discovered(&mut peers, mdns_peers);
+            Ok(peers)
+        }
+        (Ok(peers), Err(_)) => Ok(peers),
+        (Err(_), Ok(mdns_peers)) => {
+            let mut peers = Vec::new();
+            let _ = limina_discovery::mdns::merge_discovered(&mut peers, mdns_peers);
+            Ok(peers)
+        }
+        (Err(udp_err), Err(mdns_err)) => Err(format!("udp: {udp_err}; mdns: {mdns_err}")),
+    }
 }
 
 pub(crate) fn read_log_tail(path: &Path, max_bytes: u64, max_lines: usize) -> Option<String> {
@@ -653,6 +692,17 @@ async fn run_control_task(
                 }
                 refresh(&socket, &model).await;
             }
+            ControlJob::SetGameMode(enabled) => {
+                let result = control(&socket, &Command::SetGameMode { enabled }).await;
+                if let Ok(mut model) = model.lock() {
+                    match result {
+                        Ok(reply) if reply.ok => model.error = None,
+                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                        Err(err) => model.error = Some(err),
+                    }
+                }
+                refresh(&socket, &model).await;
+            }
             ControlJob::Capture {
                 enabled,
                 generation,
@@ -914,7 +964,8 @@ impl Worker {
             | Action::CalibrationPointer { .. }
             | Action::CalibrationGesture { .. }
             | Action::RelayCalibration { .. }
-            | Action::SetEdgeSuppress(_)) => self.handle_calibration(action).await,
+            | Action::SetEdgeSuppress(_)
+            | Action::SetGameMode(_)) => self.handle_calibration(action).await,
             action @ (Action::LoadNodeLog
             | Action::LoadLocalLog(_)
             | Action::LocalLogLoaded { .. }) => self.handle_logs(action).await,
@@ -1769,6 +1820,9 @@ impl Worker {
                     .send(ControlJob::SetEdgeSuppress(suppressed))
                     .await;
             }
+            Action::SetGameMode(enabled) => {
+                let _ = self.control_tx.send(ControlJob::SetGameMode(enabled)).await;
+            }
             _ => {}
         }
     }
@@ -1992,6 +2046,55 @@ mod tests {
     use crate::model::mock_accept_command;
     #[cfg(unix)]
     use limina_ipc::PairingInfo;
+
+    #[test]
+    fn discovery_sources_merge_dedup_and_tolerate_one_failure() {
+        let announcement =
+            limina_discovery::Announcement::node(limina_proto::PeerId([2; 16]), "Desk", 29381)
+                .with_pair_port(29382);
+        let udp = limina_discovery::Discovered {
+            announcement: announcement.clone(),
+            address: "192.0.2.20:29383".parse().expect("udp source"),
+        };
+        let mdns_duplicate = limina_discovery::Discovered {
+            announcement: announcement.clone(),
+            address: "192.0.2.20:5353".parse().expect("mdns duplicate"),
+        };
+        let mdns_other = limina_discovery::Discovered {
+            announcement: limina_discovery::Announcement::node(
+                limina_proto::PeerId([3; 16]),
+                "Laptop",
+                29381,
+            )
+            .with_pair_port(29382),
+            address: "192.0.2.21:5353".parse().expect("mdns other"),
+        };
+        let merged =
+            merge_discovery_sources(Ok(vec![udp]), Ok(vec![mdns_duplicate, mdns_other.clone()]))
+                .expect("merged sources");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].address, "192.0.2.20:29383".parse().unwrap());
+        assert_eq!(merged[1].address, "192.0.2.21:5353".parse().unwrap());
+        assert_eq!(
+            merge_discovery_sources(
+                Err("udp down".to_owned()),
+                Ok(vec![mdns_other.clone(), mdns_other.clone()])
+            )
+            .expect("mdns fallback")
+            .len(),
+            1
+        );
+        assert_eq!(
+            merge_discovery_sources(Ok(vec![mdns_other.clone()]), Err("mdns down".to_owned()))
+                .expect("udp fallback"),
+            vec![mdns_other]
+        );
+        let error =
+            merge_discovery_sources(Err("udp down".to_owned()), Err("mdns down".to_owned()))
+                .expect_err("both failed");
+        assert!(error.contains("udp down"));
+        assert!(error.contains("mdns down"));
+    }
 
     #[test]
     fn diagnostics_tail_is_bounded_and_keeps_the_newest_lines() {

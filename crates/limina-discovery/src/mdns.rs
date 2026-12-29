@@ -757,7 +757,7 @@ pub async fn serve_dynamic(
         let Ok(message) = decode_message(buffer.get(..len).unwrap_or(&[])) else {
             continue;
         };
-        if message.flags & DNS_FLAG_RESPONSE != 0 || message.questions.is_empty() {
+        if !is_query_message(&message) {
             continue;
         }
         let current = announcement
@@ -767,7 +767,7 @@ pub async fn serve_dynamic(
         let Some(current) = current else {
             continue;
         };
-        if !query_wants_service(&message, &current) {
+        if !query_matches_service(&message, &current) {
             continue;
         }
         let addresses = local_addresses(&filter);
@@ -831,7 +831,14 @@ fn invalid_data(error: MdnsError) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, error)
 }
 
-fn query_wants_service(message: &DnsMessage, announcement: &Announcement) -> bool {
+/// Whether a decoded message is an mDNS query with at least one question.
+pub fn is_query_message(message: &DnsMessage) -> bool {
+    message.flags & DNS_FLAG_RESPONSE == 0 && !message.questions.is_empty()
+}
+
+/// Whether a query asks for the service type, advertised instance, or host
+/// target of `announcement`.
+pub fn query_matches_service(message: &DnsMessage, announcement: &Announcement) -> bool {
     let full_peer = encode_hex(&announcement.peer_id.0);
     let short_peer: String = full_peer.chars().take(8).collect();
     let instance = format!("{short_peer}.{SERVICE_TYPE}");
@@ -855,7 +862,9 @@ fn query_wants_service(message: &DnsMessage, announcement: &Announcement) -> boo
     })
 }
 
-fn query_requests_unicast(message: &DnsMessage, source: SocketAddr) -> bool {
+/// Whether a query asks for a unicast reply (legacy resolver source port or the
+/// QU bit on any question).
+pub fn query_requests_unicast(message: &DnsMessage, source: SocketAddr) -> bool {
     source.port() != MDNS_PORT
         || message
             .questions

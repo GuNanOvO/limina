@@ -589,22 +589,10 @@ pub(super) async fn run_inner(
     #[cfg(windows)]
     tokio::spawn(windows_session_monitor(events_tx.clone(), uid));
 
-    if args.discovery {
-        let shared = discovery_announcement
-            .clone()
-            .expect("discovery announcement prepared");
-        match limina_discovery::bind(limina_discovery::DISCOVERY_PORT).await {
-            Ok(socket) => {
-                tokio::spawn(async move {
-                    if let Err(err) = limina_discovery::serve_dynamic(socket, shared).await {
-                        tracing::warn!(target: "limina_node::runtime", %err, "discovery responder stopped");
-                    }
-                });
-            }
-            Err(err) => {
-                tracing::warn!(target: "limina_node::runtime", %err, "discovery port unavailable")
-            }
-        }
+    if args.discovery
+        && let Some(shared) = discovery_announcement.clone()
+    {
+        crate::mdns_discovery::start_responders(shared, shutdown_flag.clone()).await;
     }
 
     let (input_tx, input_rx) = mpsc::channel::<Vec<InputEvent>>(1024);
