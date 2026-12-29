@@ -837,15 +837,16 @@ fn external_injection_passthrough(
     if paused {
         return true;
     }
-    if note_external_injection(shared) {
-        return true;
-    }
     let ignore = shared.ignore_third_party_injected.load(Ordering::Relaxed);
-    if pointer {
+    let ignored = if pointer {
         third_party_pointer_ignored(limina_injected, synthetic, false, ignore)
     } else {
         third_party_injection_ignored(limina_injected, synthetic, false, ignore)
+    };
+    if ignored {
+        return true;
     }
+    note_external_injection(shared)
 }
 
 /// Where one physical key event must be delivered. A captured key travels
@@ -1276,8 +1277,9 @@ fn handle_raw_input(lparam: LPARAM) {
                 return;
             }
             shared.raw_input_events.fetch_add(1, Ordering::Relaxed);
-            let null_handle = raw.header.hDevice.is_null();
-            if external_injection_passthrough(shared, false, null_handle, false, true) {
+            let synthetic_pointer =
+                raw.header.hDevice.is_null() && !super::display::is_remote_desktop_session();
+            if external_injection_passthrough(shared, false, synthetic_pointer, false, true) {
                 return;
             }
             let source = raw_mouse_source(raw.header.hDevice);

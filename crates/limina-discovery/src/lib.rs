@@ -148,6 +148,7 @@ impl Announcement {
         self.protocol == PROTOCOL_VERSION
             && !self.name.is_empty()
             && self.name.len() <= 128
+            && !self.name.chars().any(char::is_control)
             && self.port != 0
             && valid_optional(self.network_id.as_deref(), 64)
             && valid_optional(self.network_name.as_deref(), 128)
