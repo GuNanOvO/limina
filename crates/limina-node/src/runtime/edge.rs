@@ -89,6 +89,8 @@ pub(crate) struct EdgeCoordinator {
     pub(super) last_edge_prepare_at: Option<Instant>,
     /// Latest left/right/middle buttons held by a local pointer.
     pub(super) local_buttons: u8,
+    /// Modifier bitmask held by local physical keys.
+    pub(super) local_modifiers: u8,
     /// Whether the helper monitor can report relative displacement.
     pub(super) local_push_available: bool,
     /// Whether the helper is currently streaming displacement for a pending
@@ -130,6 +132,7 @@ impl EdgeCoordinator {
             helper_edge_held: false,
             last_edge_prepare_at: None,
             local_buttons: 0,
+            local_modifiers: 0,
             local_push_available: false,
             push_tracking_armed: false,
             edge_token: 0,
@@ -171,6 +174,7 @@ impl EdgeCoordinator {
         self.early_pointer.clear();
         self.handoff_probe = None;
         self.handoff_probe_edge = None;
+        self.local_modifiers = 0;
     }
 
     pub(super) fn active_inbound_lease_for_edge(
@@ -1055,6 +1059,27 @@ impl Runtime {
             .edge_state
             .active_inbound_lease_for_edge(&self.leases, now)
         {
+            let policy = self
+                .edge_state
+                .inbound_policy(lease.source, lease.epoch)
+                .unwrap_or_default();
+            let inbound_modifiers = self.inbound_held.get(&lease.source).map_or(0, |held| {
+                limina_node::edge_policy::inbound_modifier_mask(held.keys())
+            });
+            if limina_node::edge_policy::edge_paused_by_modifiers(
+                policy.pause_edge_while_modifier_held(),
+                self.edge_state.local_modifiers,
+                inbound_modifiers,
+            ) {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::EdgeSuppressed,
+                    "modifier key is down",
+                ));
+                if helper_edge {
+                    self.edge_state.helper_edge_held = true;
+                }
+                return;
+            }
             if !self.remote_pointer_attributed() {
                 let _ = reply.send(Reply::coded(
                     ReplyCode::EntryEdgeSuppressed,
@@ -1084,10 +1109,6 @@ impl Runtime {
                     }
                     return;
                 }
-                let policy = self
-                    .edge_state
-                    .inbound_policy(lease.source, lease.epoch)
-                    .unwrap_or_default();
                 if allow_dwell && !push_ready {
                     let push_px = policy.edge_push_px();
                     if push_px > 0 {
@@ -1234,9 +1255,20 @@ impl Runtime {
                 ReplyCode::EdgeSuppressed,
                 "mouse button is down",
             ));
-            if helper_edge {
-                self.edge_state.helper_edge_held = true;
-            }
+            self.edge_state.helper_edge_held |= helper_edge;
+            return;
+        }
+        let local_modifier_paused = limina_node::edge_policy::edge_paused_by_modifiers(
+            self.settings.pause_edge_while_modifier_held,
+            self.edge_state.local_modifiers,
+            0,
+        );
+        if local_modifier_paused {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::EdgeSuppressed,
+                "modifier key is down",
+            ));
+            self.edge_state.helper_edge_held |= helper_edge;
             return;
         }
         let reply = if allow_dwell && !push_ready {
@@ -1399,6 +1431,7 @@ impl Runtime {
                     edge_dwell_ms: policy.edge_dwell_ms,
                     corner_deadzone_px: policy.corner_deadzone_px,
                     pointer_scale_milli: policy.pointer_scale_milli,
+                    pause_edge_while_modifier_held: Some(policy.pause_edge_while_modifier_held),
                 },
             )
             .await;

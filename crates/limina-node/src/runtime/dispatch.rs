@@ -121,6 +121,19 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .capture_desired(runtime.focus_state.focus, runtime.local);
             runtime.apply_capture(desired).await;
             runtime.refresh_runtime_status();
+            let _ = send_helper(
+                &runtime.helper,
+                HelperCommand::SetInjectionPolicy(
+                    runtime.settings.ignore_third_party_injected_input,
+                ),
+            )
+            .await;
+            let idle = runtime
+                .shared_status
+                .lock()
+                .map(|status| status.inhibit_idle_active)
+                .unwrap_or(false);
+            let _ = send_helper(&runtime.helper, HelperCommand::SetIdleInhibit(idle)).await;
         }
         Event::HelperDisconnected => {
             suppress::clear(runtime);
@@ -206,6 +219,22 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             runtime
                 .reject_inbound_leases(inbounds, RejectReason::SessionUnavailable)
                 .await;
+            runtime.input_telemetry.rdp_session_active = false;
+            runtime.refresh_runtime_status();
+        }
+        Event::HelperSessionInfo { rdp_session_active } => {
+            runtime.input_telemetry.rdp_session_active = rdp_session_active;
+            runtime.refresh_runtime_status();
+        }
+        Event::HelperInputConflict { active } => {
+            if active {
+                runtime.input_telemetry.input_conflict_warning = Some(
+                    "Injected input conflict detected; input returned to this device.".to_owned(),
+                );
+                runtime.reclaim_local_focus().await;
+            } else {
+                runtime.input_telemetry.input_conflict_warning = None;
+            }
             runtime.refresh_runtime_status();
         }
         Event::HelperCaptureBlocked { reason, generation } => {
@@ -361,15 +390,10 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 if runtime.mesh.network() != id {
                     runtime.mesh.set_network(id.clone());
                     runtime.mesh.reconnect();
-                    runtime.network.connected.clear();
+                    runtime.network.clear_connected();
                 }
                 runtime.network.sync_active_network();
-                refresh_network_status(
-                    &runtime.shared_status,
-                    &runtime.network.network_state,
-                    &runtime.network.peer_store,
-                    &runtime.network.connected,
-                );
+                refresh_network_status_for(runtime);
                 sync_layout_from_topology(&runtime.network, &runtime.shared_status);
             }
         }

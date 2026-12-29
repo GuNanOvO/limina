@@ -475,6 +475,7 @@ impl Runtime {
             edge_dwell_ms: Some(self.settings.edge_dwell_ms),
             corner_deadzone_px: Some(self.settings.corner_deadzone_px),
             pointer_scale_milli: Some(pointer_scale_milli),
+            pause_edge_while_modifier_held: self.settings.pause_edge_while_modifier_held,
         }
     }
 
@@ -491,6 +492,7 @@ impl Runtime {
                     edge_dwell_ms: policy.edge_dwell_ms,
                     corner_deadzone_px: policy.corner_deadzone_px,
                     pointer_scale_milli: policy.pointer_scale_milli,
+                    pause_edge_while_modifier_held: Some(policy.pause_edge_while_modifier_held),
                 },
             )
             .await;
@@ -1105,6 +1107,7 @@ impl Runtime {
     }
 
     pub(super) async fn on_local_activity(&mut self, key: bool) {
+        self.input_telemetry.mark_activity(Self::now_ms());
         if !key {
             // Pointer activity from a local device overrides remote-edge
             // attribution even when it does not preempt the inbound lease.
@@ -1252,6 +1255,11 @@ impl Runtime {
     }
 
     pub(super) async fn on_local_key(&mut self, event: InputEvent) {
+        self.input_telemetry.note_activity(&event, Self::now_ms());
+        self.edge_state.local_modifiers = limina_node::edge_policy::update_local_modifiers(
+            self.edge_state.local_modifiers,
+            &event,
+        );
         let now = Instant::now();
         let focus_local = self.focus_state.focus == self.local;
         let lease_active = self.leases.has_active_inbound(Self::now_ms());
@@ -1327,6 +1335,7 @@ impl Runtime {
                 .await;
             return;
         }
+        self.input_telemetry.note_events(&events, Self::now_ms());
         let now = Self::now_ms();
         let Some(lease) = self.leases.inbound_for(source) else {
             let reason = if self.leases.inbounds().is_empty() {
@@ -1373,6 +1382,7 @@ impl Runtime {
     }
 
     pub(super) async fn on_input_event(&mut self, event: InputEvent) {
+        self.input_telemetry.note_activity(&event, Self::now_ms());
         if event.kind == 2 && self.edge_state.pending_edge.is_some() {
             self.cancel_pending_edge();
         }
@@ -1918,6 +1928,7 @@ impl Runtime {
     }
 
     pub(super) async fn release_inbound_source_input(&mut self, source: PeerId) {
+        self.edge_state.local_modifiers = 0;
         self.shortcut_filter.remove(source);
         self.input_telemetry.sas_armed.remove(&source);
         self.input_telemetry.lock_armed.remove(&source);

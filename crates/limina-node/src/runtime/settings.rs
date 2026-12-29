@@ -43,6 +43,15 @@ pub(super) fn apply_settings_patch_for(
         }
         settings.edge_push_px = push;
     }
+    if let Some(enabled) = patch.pause_edge_while_modifier_held {
+        settings.pause_edge_while_modifier_held = enabled;
+    }
+    if let Some(enabled) = patch.prevent_sleep_while_active {
+        settings.prevent_sleep_while_active = enabled;
+    }
+    if let Some(enabled) = patch.ignore_third_party_injected_input {
+        settings.ignore_third_party_injected_input = enabled;
+    }
     if let Some(milli) = patch.pointer_scale_milli {
         if !(200..=5000).contains(&milli) {
             return Err("pointer scale must be between 0.2 and 5.0".to_owned());
@@ -271,8 +280,16 @@ impl Runtime {
             return;
         }
         let previous_push_px = self.settings.edge_push_px;
+        let previous_injection_policy = self.settings.ignore_third_party_injected_input;
         self.settings = settings.clone();
         self.pointer_scaler = next_scaler;
+        if self.settings.ignore_third_party_injected_input != previous_injection_policy {
+            let _ = send_helper(
+                &self.helper,
+                HelperCommand::SetInjectionPolicy(self.settings.ignore_third_party_injected_input),
+            )
+            .await;
+        }
         if let Some(lease) = self.leases.outbound() {
             self.send_lease_policy(lease.target, lease.epoch).await;
         }
@@ -335,6 +352,8 @@ impl Runtime {
             status.edge_suppressed = self.edge_state.suppress.active();
             status.edge_suppress_shortcut = settings.effective_edge_suppress_shortcut();
             status.edge_suppress_notice = self.edge_state.suppress.notice(Instant::now());
+            status.pause_edge_while_modifier_held = settings.pause_edge_while_modifier_held;
+            status.ignore_third_party_injected_input = settings.ignore_third_party_injected_input;
             status.emergency_shortcut = settings.emergency_shortcut.clone();
             status.emergency_single_key = settings.emergency_single_key;
             status.emergency_hold_ms = settings.emergency_hold_ms;
@@ -406,6 +425,7 @@ impl Runtime {
             self.edge_state.clear_transient_input();
         }
         crate::clipboard_runtime::after_settings_change(self).await;
+        self.refresh_runtime_status();
         let _ = reply.send(Reply::ok("settings updated", None));
     }
 }

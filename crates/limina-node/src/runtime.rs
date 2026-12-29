@@ -44,10 +44,11 @@ use crate::helper_bridge::{
 };
 use crate::pairing::PairingService;
 use crate::platform::libc_getuid;
-use crate::status_view::{network_views, peer_views, publish_peer_outputs, refresh_network_status};
+use crate::status_view::{network_views, peer_views, project_peer_live, publish_peer_outputs};
 use limina_node::edge_push::EdgePush;
 use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::watchdog::FocusWatchdog;
+use status::refresh_network_status_for;
 
 mod bootstrap;
 mod calibration;
@@ -58,7 +59,7 @@ mod input;
 mod lease;
 mod manual;
 mod network;
-mod network_state;
+pub(crate) mod network_state;
 mod session;
 #[cfg(test)]
 use network_state::member_info;
@@ -1542,6 +1543,9 @@ mod local_settings_tests {
             clipboard_mode: Some(limina_proto::ClipboardMode::TextAndImage),
             clipboard_auto_file_mib: Some(32),
             clipboard_max_file_mib: Some(1024),
+            prevent_sleep_while_active: Some(false),
+            pause_edge_while_modifier_held: Some(true),
+            ignore_third_party_injected_input: Some(true),
         };
         let (settings, rules) =
             apply_settings_patch(LocalSettings::default(), &patch).expect("valid settings patch");
@@ -1825,6 +1829,7 @@ mod runtime_event_tests {
                 network_presence: NetworkPresence::Left,
                 connected: HashSet::new(),
                 outputs_revision: 0,
+                peer_app_versions: HashMap::new(),
             },
             local,
             shared_status: status.clone(),
@@ -2991,6 +2996,90 @@ mod runtime_event_tests {
             critical.try_recv(),
             Ok(HelperCommand::PrepareLocal)
         ));
+    }
+
+    #[tokio::test]
+    async fn modifier_hold_pauses_edge_crossing_until_released() {
+        let FakeHelper { handle, .. } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.settings.pause_edge_while_modifier_held = true;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .create_active("edge-modifier")
+            .expect("active network");
+        runtime.network.sync_active_network();
+        let target = PeerId([0xc2; 16]);
+        runtime.network.connected.insert(target);
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: target,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        runtime
+            .on_local_key(InputEvent {
+                kind: 1,
+                code: 29,
+                value: 1,
+            })
+            .await;
+        assert_ne!(runtime.edge_state.local_modifiers, 0);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_edge_command(0, Side::Right, 500, None, reply_tx, false, false, false)
+            .await;
+        let reply = reply_rx.await.expect("edge reply");
+        assert_eq!(reply.code, Some(ReplyCode::EdgeSuppressed));
+        assert_eq!(reply.message, "modifier key is down");
+        assert!(runtime.pending_lease.is_none());
+
+        runtime
+            .on_local_key(InputEvent {
+                kind: 1,
+                code: 29,
+                value: 0,
+            })
+            .await;
+        assert_eq!(runtime.edge_state.local_modifiers, 0);
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        runtime
+            .on_edge_command(0, Side::Right, 500, None, reply_tx, false, false, false)
+            .await;
+        assert!(
+            runtime.pending_lease.is_some(),
+            "released modifier allows the edge claim"
+        );
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        runtime.edge_state.local_modifiers = 1;
+        suppress::set_explicit(runtime, true, false);
+        assert_eq!(runtime.edge_state.local_modifiers, 0);
     }
 
     #[tokio::test]
@@ -7580,7 +7669,12 @@ mod runtime_event_tests {
             ]
         );
         assert!(apply.try_recv().is_err());
-        assert!(critical.try_recv().is_err());
+        while let Ok(command) = critical.try_recv() {
+            assert!(
+                matches!(command, HelperCommand::SetIdleInhibit(_)),
+                "unexpected helper command after source release"
+            );
+        }
         assert!(runtime.leases.inbound_for(peer_b).is_some());
         assert_eq!(runtime.inbound_held.len(), 1);
     }
@@ -15277,6 +15371,43 @@ mod runtime_event_tests {
         assert!(runtime.input_telemetry.high_res_timer.is_some());
         runtime.stop_outbound().await;
         assert!(runtime.input_telemetry.high_res_timer.is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_inhibit_follows_active_lease_and_activity_window() {
+        let FakeHelper {
+            handle,
+            mut critical,
+            ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        let peer = PeerId([0x9f; 16]);
+        manual_ready(runtime, peer);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .begin_outbound(peer, 7, now, LEASE_TTL_MS)
+            .expect("outbound lease");
+        runtime
+            .leases
+            .activate_outbound(peer, 7, now, LEASE_TTL_MS)
+            .expect("active lease");
+        runtime.input_telemetry.mark_activity(Runtime::now_ms());
+        runtime.refresh_runtime_status();
+        assert!(runtime.shared_status.snapshot().inhibit_idle_active);
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::SetIdleInhibit(true))
+        ));
+
+        runtime.session_state.session.platform_session = PlatformSession::Locked;
+        runtime.refresh_runtime_status();
+        assert!(!runtime.shared_status.snapshot().inhibit_idle_active);
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::SetIdleInhibit(false))
+        ));
     }
 
     #[tokio::test]

@@ -85,6 +85,8 @@ pub(crate) enum HelperCommand {
     GrabLocal,
     /// Arm or disarm the helper's post-edge relative displacement stream.
     PushTrack(bool),
+    SetIdleInhibit(bool),
+    SetInjectionPolicy(bool),
     Shutdown,
     Warp {
         side: String,
@@ -2226,6 +2228,8 @@ mod helper_loop_ordering_tests {
                         Request::ApplyFast { batch } => ("apply_fast", Some(batch)),
                         Request::Metrics => ("metrics", None),
                         Request::PushTrack { .. } => ("push_track", None),
+                        Request::SetIdleInhibit { .. } => ("set_idle_inhibit", None),
+                        Request::SetInjectionPolicy { .. } => ("set_injection_policy", None),
                     };
                     let _ = observed.send(Observed {
                         kind,

@@ -4,6 +4,14 @@ use super::*;
 
 pub(super) const HOT_STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
 
+pub(super) fn refresh_network_status_for(runtime: &Runtime) {
+    crate::status_view::refresh_runtime_network_status(
+        &runtime.shared_status,
+        &runtime.network,
+        &runtime.input_telemetry,
+    );
+}
+
 pub(super) fn status_refresh_due(hot: bool, last: Option<Instant>, now: Instant) -> bool {
     !hot || last
         .is_none_or(|last| now.saturating_duration_since(last) >= HOT_STATUS_REFRESH_INTERVAL)
@@ -85,6 +93,22 @@ impl Runtime {
                 epoch: *epoch,
                 reason: reason.clone(),
             });
+        let has_active_lease =
+            self.leases.outbound().is_some_and(|lease| {
+                lease.state == OutboundState::Active && !lease.is_expired(now)
+            }) || self.leases.has_active_inbound(now);
+        let idle_gate = self.network.network_presence == NetworkPresence::Active
+            && self.session_state.session.platform_session == PlatformSession::Allowed
+            && !self.session_state.session.sleeping()
+            && self.session_state.capture_block_reason.is_none();
+        let inhibit_idle = self.input_telemetry.inhibit_idle_desired(
+            self.settings.prevent_sleep_while_active,
+            has_active_lease,
+            idle_gate,
+            now,
+        );
+        let rdp_session_active = self.input_telemetry.rdp_session_active;
+        let input_conflict_warning = self.input_telemetry.input_conflict_warning.clone();
         if let Ok(mut status) = self.shared_status.lock() {
             status.presence = presence.to_owned();
             self.clipboard
@@ -93,6 +117,9 @@ impl Runtime {
             status.edge_suppressed = self.edge_state.suppress.active();
             status.edge_suppress_shortcut = self.settings.effective_edge_suppress_shortcut();
             status.edge_suppress_notice = self.edge_state.suppress.notice(Instant::now());
+            status.pause_edge_while_modifier_held = self.settings.pause_edge_while_modifier_held;
+            status.ignore_third_party_injected_input =
+                self.settings.ignore_third_party_injected_input;
             status.capture = if self.session_state.session.capture_intent == CaptureIntent::On {
                 "on"
             } else {
@@ -109,6 +136,14 @@ impl Runtime {
             status.outbound = outbound;
             status.inbounds = inbounds;
             status.reject = reject;
+            if status.inhibit_idle_active != inhibit_idle {
+                status.inhibit_idle_active = inhibit_idle;
+                if let Some(helper) = self.helper.as_ref() {
+                    let _ = helper.try_critical(HelperCommand::SetIdleInhibit(inhibit_idle));
+                }
+            }
+            status.rdp_session_active = rdp_session_active;
+            status.input_conflict_warning = input_conflict_warning;
             status.remote_unlock = self.settings.remote_unlock;
             status.allow_admin_windows = self.settings.allow_admin_windows;
             status.remote_lock_allowed = self.session_state.session.remote_lock_allowed;
@@ -154,6 +189,11 @@ impl Runtime {
             status.mesh_rtt_ms = mesh_rtt.map(|(srtt, _)| srtt);
             status.mesh_rttvar_ms = mesh_rtt.map(|(_, rttvar)| rttvar);
             self.input_telemetry.write_pointer_pacing(&mut status);
+            project_peer_live(
+                &mut status,
+                &self.network.peer_app_versions,
+                &self.input_telemetry.mesh_rtt,
+            );
             status.local_name = Some(self.network.name.clone());
         }
     }
