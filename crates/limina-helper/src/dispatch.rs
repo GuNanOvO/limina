@@ -101,6 +101,13 @@ pub trait HelperBackend {
         let _ = ignore_third_party_injected;
         Reply::ok("injection policy unchanged")
     }
+
+    async fn configure_touchpad(
+        &mut self,
+        enabled: bool,
+        tap_to_click: bool,
+        natural_scroll: bool,
+    ) -> Reply;
     async fn monitor_local(&mut self) -> Reply;
     async fn monitor_stop(&mut self) -> Reply;
     /// Arm or disarm post-edge relative displacement reporting.
@@ -138,6 +145,15 @@ pub async fn handle<B: HelperBackend>(request: Request, backend: &mut B) -> Opti
         } => Some(
             backend
                 .set_injection_policy(ignore_third_party_injected)
+                .await,
+        ),
+        Request::ConfigureTouchpad {
+            enabled,
+            tap_to_click,
+            natural_scroll,
+        } => Some(
+            backend
+                .configure_touchpad(enabled, tap_to_click, natural_scroll)
                 .await,
         ),
         Request::Metrics => Some(Reply::ok(
@@ -187,6 +203,7 @@ mod tests {
         applied: Vec<InputEvent>,
         fast_applied: Vec<InputEvent>,
         lock_supported: bool,
+        touchpad: Option<(bool, bool, bool)>,
     }
 
     impl HelperBackend for FakeBackend {
@@ -256,6 +273,17 @@ mod tests {
             self.calls.push("apply_fast");
             self.fast_applied.extend_from_slice(&batch.events);
             Some(Reply::ok("must not be sent"))
+        }
+
+        async fn configure_touchpad(
+            &mut self,
+            enabled: bool,
+            tap_to_click: bool,
+            natural_scroll: bool,
+        ) -> Reply {
+            self.calls.push("configure_touchpad");
+            self.touchpad = Some((enabled, tap_to_click, natural_scroll));
+            Reply::ok("touchpad configured")
         }
 
         async fn shutdown(&mut self) -> Reply {
@@ -376,6 +404,25 @@ mod tests {
             Some(Reply::ok("locked"))
         );
         assert_eq!(supported.calls, ["lock_workstation"]);
+    }
+
+    #[tokio::test]
+    async fn configure_touchpad_routes_all_flags_to_the_backend() {
+        let mut backend = FakeBackend::default();
+        assert_eq!(
+            handle(
+                Request::ConfigureTouchpad {
+                    enabled: false,
+                    tap_to_click: true,
+                    natural_scroll: true,
+                },
+                &mut backend
+            )
+            .await,
+            Some(Reply::ok("touchpad configured"))
+        );
+        assert_eq!(backend.calls, ["configure_touchpad"]);
+        assert_eq!(backend.touchpad, Some((false, true, true)));
     }
 
     #[tokio::test]

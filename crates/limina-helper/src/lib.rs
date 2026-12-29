@@ -42,13 +42,14 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 }
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
-/// value rather than interpreting an incompatible request stream. Version 15
-/// adds display-sleep inhibition, session-info reporting, injection-conflict
+/// value rather than interpreting an incompatible request stream. Version 16
+/// adds Linux touchpad translation configuration. Version 15 adds
+/// display-sleep inhibition, session-info reporting, injection-conflict
 /// reporting, and the third-party injection policy. Version 14 widened
 /// `InputBatch.epoch` to `u64`; version 13 added `PushTrack`, batched helper
 /// event frames, and local pointer samples; older builds fail exact version
 /// negotiation and must be upgraded with the daemon.
-pub const PROTOCOL_VERSION: &str = "15";
+pub const PROTOCOL_VERSION: &str = "16";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum JSON line accepted from either side of the helper protocol.
 pub const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
@@ -122,6 +123,12 @@ pub enum Request {
     /// Explicitly ignore third-party injected input while captured.
     SetInjectionPolicy {
         ignore_third_party_injected: bool,
+    },
+    /// Configure Linux touchpad translation and tap/scroll preferences.
+    ConfigureTouchpad {
+        enabled: bool,
+        tap_to_click: bool,
+        natural_scroll: bool,
     },
 }
 
@@ -1037,6 +1044,21 @@ impl HelperClient {
         .map(|_| ())
     }
 
+    pub async fn configure_touchpad(
+        &mut self,
+        enabled: bool,
+        tap_to_click: bool,
+        natural_scroll: bool,
+    ) -> io::Result<()> {
+        self.request(Request::ConfigureTouchpad {
+            enabled,
+            tap_to_click,
+            natural_scroll,
+        })
+        .await
+        .map(|_| ())
+    }
+
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -1141,15 +1163,39 @@ mod protocol_version_tests {
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=15;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=16;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_is_rejected_by_exact_comparison() {
-        let old = format!("protocol=14;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "15");
-        assert_ne!(wire_version(), old);
+        let old_14 = format!("protocol=14;package={PACKAGE_VERSION}");
+        let old_15 = format!("protocol=15;package={PACKAGE_VERSION}");
+        assert_eq!(PROTOCOL_VERSION, "16");
+        assert_ne!(wire_version(), old_14);
+        assert_ne!(wire_version(), old_15);
+    }
+
+    #[test]
+    fn configure_touchpad_request_round_trips() {
+        let line = serde_json::to_string(&Request::ConfigureTouchpad {
+            enabled: true,
+            tap_to_click: false,
+            natural_scroll: true,
+        })
+        .expect("encode configure touchpad");
+        assert_eq!(
+            line,
+            r#"{"cmd":"configure_touchpad","enabled":true,"tap_to_click":false,"natural_scroll":true}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<Request>(&line).expect("decode configure touchpad"),
+            Request::ConfigureTouchpad {
+                enabled: true,
+                tap_to_click: false,
+                natural_scroll: true,
+            }
+        ));
     }
 
     #[test]

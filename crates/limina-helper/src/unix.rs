@@ -14,8 +14,8 @@ use clap::Parser;
 use limina_helper::dispatch::{self, HelperBackend, Reply};
 use limina_helper::{MAX_HELPER_LINE_BYTES, WireMessage};
 use limina_input::{
-    Capture, HighResTimerGuard, Injector, LocalMonitor, LocalMonitorEvent, PreparedCapture,
-    discover,
+    Capture, CaptureTouchpadOptions, DeviceClass, DeviceInfo, HighResTimerGuard, Injector,
+    LocalMonitor, LocalMonitorEvent, PreparedCapture, discover,
 };
 use limina_ipc::{BoundedLine, read_bounded_line};
 use limina_proto::{InputBatch, InputEvent};
@@ -121,11 +121,42 @@ const LOCAL_POINTER_ACTIVITY_INTERVAL: Duration = Duration::from_millis(40);
 const MONITOR_RETRY_BASE: Duration = Duration::from_millis(500);
 const MONITOR_RETRY_MAX: Duration = Duration::from_secs(30);
 
-fn discover_capturable() -> io::Result<Vec<limina_input::DeviceInfo>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TouchpadPrefs {
+    enabled: bool,
+    tap_to_click: bool,
+    natural_scroll: bool,
+}
+
+impl Default for TouchpadPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tap_to_click: true,
+            natural_scroll: false,
+        }
+    }
+}
+
+impl TouchpadPrefs {
+    fn capture_options(self) -> CaptureTouchpadOptions {
+        CaptureTouchpadOptions {
+            enabled: self.enabled,
+            tap_to_click: self.tap_to_click,
+            natural_scroll: self.natural_scroll,
+        }
+    }
+}
+
+fn include_capturable_info(info: &DeviceInfo, touchpad_enabled: bool) -> bool {
+    info.class.is_capturable() || (touchpad_enabled && info.class == DeviceClass::Touchpad)
+}
+
+fn discover_capturable(touchpad_enabled: bool) -> io::Result<Vec<DeviceInfo>> {
     discover().map(|devices| {
         devices
             .into_iter()
-            .filter(|info| info.class.is_capturable())
+            .filter(|info| include_capturable_info(info, touchpad_enabled))
             .collect()
     })
 }
@@ -217,16 +248,27 @@ fn gid_for_name(name: &str) -> Option<u32> {
     })
 }
 
-fn start_prewarm(tx: &mpsc::Sender<(Option<PreparedCapture>, bool)>) {
+fn start_prewarm(tx: &mpsc::Sender<(Option<PreparedCapture>, bool)>, prefs: TouchpadPrefs) {
     let tx = tx.clone();
+    let options = prefs.capture_options();
     tokio::task::spawn_blocking(move || {
-        let result = match discover_capturable() {
+        let result = match discover_capturable(options.enabled) {
             Ok(devices) if devices.is_empty() => (None, true),
-            Ok(devices) => (Capture::prepare(&devices).ok(), false),
+            Ok(devices) => (Capture::prepare_with_options(&devices, options).ok(), false),
             Err(_) => (None, false),
         };
         let _ = tx.blocking_send(result);
     });
+}
+
+fn begin_prewarm(state: &mut ClientState) {
+    state.prewarm_pending = true;
+    state.prewarm_touchpad = state.touchpad;
+    start_prewarm(&state.prewarm_tx, state.touchpad);
+}
+
+fn touchpad_prewarm_is_stale(state: &ClientState) -> bool {
+    state.prewarm_touchpad != state.touchpad
 }
 
 /// Reply for a successful `monitor_local` request. The monitor-ready frame
@@ -284,6 +326,7 @@ struct ClientState {
     no_input_until: Option<Instant>,
     prewarm_tx: mpsc::Sender<(Option<PreparedCapture>, bool)>,
     prewarm_pending: bool,
+    prewarm_touchpad: TouchpadPrefs,
     grab_requested: bool,
     capture_events: Option<mpsc::Receiver<InputEvent>>,
     capture_replay: VecDeque<InputEvent>,
@@ -300,6 +343,7 @@ struct ClientState {
     /// means unknown after a monitor failure, discovery error, or stop.
     input_presence: Option<bool>,
     high_res_timer: Option<HighResTimerGuard>,
+    touchpad: TouchpadPrefs,
 }
 
 fn sync_capture_timer(state: &mut ClientState) {
@@ -352,6 +396,15 @@ impl HelperBackend for UnixBackend {
 
     async fn push_track(&mut self, enabled: bool) -> Reply {
         handle_push_track(&mut self.state, enabled).await
+    }
+
+    async fn configure_touchpad(
+        &mut self,
+        enabled: bool,
+        tap_to_click: bool,
+        natural_scroll: bool,
+    ) -> Reply {
+        handle_configure_touchpad(&mut self.state, enabled, tap_to_click, natural_scroll).await
     }
 
     async fn apply(&mut self, batch: &InputBatch) -> Reply {
@@ -613,6 +666,7 @@ pub(crate) async fn handle_client(stream: UnixStream) -> io::Result<()> {
         no_input_until: None,
         prewarm_tx,
         prewarm_pending: false,
+        prewarm_touchpad: TouchpadPrefs::default(),
         grab_requested: false,
         capture_events: None,
         capture_replay: VecDeque::new(),
@@ -626,6 +680,7 @@ pub(crate) async fn handle_client(stream: UnixStream) -> io::Result<()> {
         monitor_retry_attempt: 0,
         input_presence: None,
         high_res_timer: None,
+        touchpad: TouchpadPrefs::default(),
     };
     let mut watchdog_tick = tokio::time::interval(std::time::Duration::from_secs(5));
     watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -648,14 +703,15 @@ async fn handle_warmup(state: &mut ClientState) -> Reply {
             Err(err) => return Reply::error(format!("uinput failed: {err}")),
         }
     }
+    let options = state.touchpad.capture_options();
     if state.prepared.is_none()
-        && let Ok(devices) = discover_capturable()
+        && let Ok(devices) = discover_capturable(options.enabled)
     {
         if devices.is_empty() {
             state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
         } else {
             state.no_input_until = None;
-            state.prepared = Capture::prepare(&devices).ok();
+            state.prepared = Capture::prepare_with_options(&devices, options).ok();
         }
     }
     Reply::ok("warm")
@@ -681,8 +737,7 @@ async fn handle_prepare(state: &mut ClientState) -> Reply {
     {
         return Reply::error("no keyboard or pointer found");
     }
-    state.prewarm_pending = true;
-    start_prewarm(&state.prewarm_tx);
+    begin_prewarm(state);
     Reply::ok("capture prewarm started")
 }
 
@@ -716,39 +771,40 @@ async fn handle_grab(state: &mut ClientState) -> Reply {
         // A prewarm can take hundreds of milliseconds on a slow device scan.
         // Acknowledge now and report the result with WireMessage::Captured;
         // blocking this connection would also block release and warp.
-        state.prewarm_pending = true;
-        start_prewarm(&state.prewarm_tx);
+        begin_prewarm(state);
         return Reply::error("capture prewarm in progress");
     }
     state.grab_requested = false;
+    let options = state.touchpad.capture_options();
     let prepared_capture = state.prepared.take();
     let result = if let Some(prepared_capture) = prepared_capture {
         match Capture::start_prepared(prepared_capture).await {
             Ok(capture) => Ok(capture),
             Err(err) => {
                 tracing::warn!(%err, "prepared capture failed; re-discovering");
-                match discover_capturable() {
+                match discover_capturable(options.enabled) {
                     Ok(devices) if devices.is_empty() => {
                         state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
                         return Reply::error("no keyboard or pointer found");
                     }
-                    Ok(devices) => Capture::start(&devices).await,
+                    Ok(devices) => Capture::start_with_options(&devices, options).await,
                     Err(err) => return Reply::error(format!("discover failed: {err}")),
                 }
             }
         }
     } else {
-        match discover_capturable() {
+        match discover_capturable(options.enabled) {
             Ok(devices) if devices.is_empty() => {
                 state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
                 return Reply::error("no keyboard or pointer found");
             }
-            Ok(devices) => Capture::start(&devices).await,
+            Ok(devices) => Capture::start_with_options(&devices, options).await,
             Err(err) => return Reply::error(format!("discover failed: {err}")),
         }
     };
     match result {
         Ok(mut new_capture) => {
+            new_capture.set_touchpad_options(options);
             state.no_input_until = None;
             state.capture_events = new_capture.take_events();
             state.capture = Some(new_capture);
@@ -791,8 +847,7 @@ async fn pause_capture(state: &mut ClientState, release_keys: bool) -> Reply {
             .no_input_until
             .is_none_or(|until| Instant::now() >= until)
     {
-        state.prewarm_pending = true;
-        start_prewarm(&state.prewarm_tx);
+        begin_prewarm(state);
     }
     Reply::ok("released")
 }
@@ -852,6 +907,34 @@ async fn handle_push_track(state: &mut ClientState, enabled: bool) -> Reply {
         "push tracking disarmed"
     })
     .with_follow_up(WireMessage::PointerState { buttons })
+}
+
+async fn handle_configure_touchpad(
+    state: &mut ClientState,
+    enabled: bool,
+    tap_to_click: bool,
+    natural_scroll: bool,
+) -> Reply {
+    let prefs = TouchpadPrefs {
+        enabled,
+        tap_to_click,
+        natural_scroll,
+    };
+    let changed = state.touchpad != prefs;
+    state.touchpad = prefs;
+    let options = prefs.capture_options();
+    if let Some(capture) = state.capture.as_ref() {
+        capture.set_touchpad_options(options);
+    }
+    if changed {
+        // A prewarmed handle stores the device set and options snapshot it was
+        // opened with. Drop it so the next Grab prepares the new touchpad set.
+        state.prepared = None;
+        if enabled {
+            state.no_input_until = None;
+        }
+    }
+    Reply::ok("touchpad configuration updated")
 }
 
 async fn handle_apply(state: &mut ClientState, batch: &InputBatch) -> Reply {
@@ -938,6 +1021,17 @@ async fn handle_prewarm_complete(
     // Consume the intent once: a release that arrived while prewarming has
     // already cleared it, and must not be overridden by this completion.
     let requested = std::mem::take(&mut state.grab_requested);
+    if touchpad_prewarm_is_stale(state) {
+        if requested {
+            if state.capture.is_none() {
+                state.grab_requested = true;
+                begin_prewarm(state);
+            } else {
+                dispatch::captured(out, false, "already capturing").await;
+            }
+        }
+        return;
+    }
     let Some((candidate, empty)) = prepared_new else {
         if requested {
             dispatch::captured(out, false, "capture prewarm failed").await;
@@ -955,6 +1049,7 @@ async fn handle_prewarm_complete(
             if state.capture.is_none() {
                 match Capture::start_prepared(candidate).await {
                     Ok(mut new_capture) => {
+                        new_capture.set_touchpad_options(state.touchpad.capture_options());
                         state.capture_events = new_capture.take_events();
                         state.capture = Some(new_capture);
                         sync_capture_timer(state);
@@ -1208,6 +1303,7 @@ mod tests {
                 no_input_until: None,
                 prewarm_tx,
                 prewarm_pending,
+                prewarm_touchpad: TouchpadPrefs::default(),
                 grab_requested,
                 capture_events: None,
                 capture_replay: VecDeque::new(),
@@ -1221,9 +1317,108 @@ mod tests {
                 monitor_retry_attempt: 0,
                 input_presence: None,
                 high_res_timer: None,
+                touchpad: TouchpadPrefs::default(),
             },
             prewarm_rx,
         )
+    }
+
+    #[test]
+    fn touchpad_prefs_defaults_and_device_selection_match_settings() {
+        let defaults = TouchpadPrefs::default();
+        assert_eq!(
+            defaults,
+            TouchpadPrefs {
+                enabled: true,
+                tap_to_click: true,
+                natural_scroll: false,
+            }
+        );
+        assert_eq!(
+            defaults.capture_options(),
+            CaptureTouchpadOptions {
+                enabled: true,
+                tap_to_click: true,
+                natural_scroll: false,
+            }
+        );
+        let pointer = DeviceInfo {
+            path: PathBuf::from("synthetic-pointer"),
+            name: "pointer".to_owned(),
+            class: DeviceClass::Pointer,
+        };
+        let touchpad = DeviceInfo {
+            path: PathBuf::from("synthetic-touchpad"),
+            name: "touchpad".to_owned(),
+            class: DeviceClass::Touchpad,
+        };
+        let other = DeviceInfo {
+            path: PathBuf::from("synthetic-other"),
+            name: "other".to_owned(),
+            class: DeviceClass::Other,
+        };
+        assert!(include_capturable_info(&pointer, false));
+        assert!(include_capturable_info(&pointer, true));
+        assert!(!include_capturable_info(&touchpad, false));
+        assert!(include_capturable_info(&touchpad, true));
+        assert!(!include_capturable_info(&other, true));
+    }
+
+    #[tokio::test]
+    async fn configure_touchpad_updates_prefs_and_invalidates_prepared_capture() {
+        let (mut state, _prewarm_rx) = test_state(false, false);
+        state.prepared = Capture::prepare_with_options(&[], state.touchpad.capture_options()).ok();
+        assert!(state.prepared.is_some());
+        let reply = handle_configure_touchpad(&mut state, false, false, true).await;
+        assert!(reply.ok, "{}", reply.message);
+        assert_eq!(
+            state.touchpad,
+            TouchpadPrefs {
+                enabled: false,
+                tap_to_click: false,
+                natural_scroll: true,
+            }
+        );
+        assert_eq!(
+            state.touchpad.capture_options(),
+            CaptureTouchpadOptions {
+                enabled: false,
+                tap_to_click: false,
+                natural_scroll: true,
+            }
+        );
+        assert!(
+            state.prepared.is_none(),
+            "prepared capture must be re-created with the new touchpad options"
+        );
+
+        state.prepared = Capture::prepare_with_options(&[], state.touchpad.capture_options()).ok();
+        let reply = handle_configure_touchpad(&mut state, false, false, true).await;
+        assert!(reply.ok, "{}", reply.message);
+        assert!(
+            state.prepared.is_some(),
+            "unchanged preferences keep the prepared capture"
+        );
+    }
+
+    #[tokio::test]
+    async fn touchpad_prewarm_change_discards_a_stale_completion() {
+        let (mut state, _prewarm_rx) = test_state(false, false);
+        state.prewarm_pending = true;
+        state.prewarm_touchpad = state.touchpad;
+        let reply = handle_configure_touchpad(&mut state, false, true, false).await;
+        assert!(reply.ok, "{}", reply.message);
+        assert!(touchpad_prewarm_is_stale(&state));
+
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let candidate = Capture::prepare_with_options(&[], state.touchpad.capture_options()).ok();
+        handle_prewarm_complete(&mut state, &out_tx, Some((candidate, false))).await;
+        assert!(state.prepared.is_none());
+        assert!(!state.prewarm_pending);
+        assert!(
+            out_rx.try_recv().is_err(),
+            "a stale prewarm completion must not replace the current prepared capture"
+        );
     }
 
     #[test]

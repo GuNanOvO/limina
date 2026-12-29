@@ -1247,6 +1247,15 @@ impl HelperBackend for WindowsState {
         Reply::ok("injection policy updated")
     }
 
+    async fn configure_touchpad(
+        &mut self,
+        _enabled: bool,
+        _tap_to_click: bool,
+        _natural_scroll: bool,
+    ) -> Reply {
+        Reply::ok("touchpad settings ignored on Windows")
+    }
+
     async fn monitor_local(&mut self) -> Reply {
         match local_input_present() {
             Ok(present) => {
