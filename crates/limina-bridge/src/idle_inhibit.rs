@@ -47,6 +47,7 @@ const SCREEN_SAVER_PATHS: [&str; 2] = ["/org/freedesktop/ScreenSaver", "/ScreenS
 const INHIBIT_APP_NAME: &str = "Limina";
 const INHIBIT_REASON: &str = "Active remote input session";
 const DBUS_TIMEOUT: Duration = Duration::from_millis(1500);
+const ACTIVATION_RETRY: Duration = Duration::from_secs(5);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 const WAYLAND_NAMESPACE: &str = "limina-idle-inhibit";
 
@@ -532,11 +533,18 @@ async fn run_loop(
 ) {
     let mut machine = InhibitMachine::default();
     let mut active: Option<ActiveResource> = None;
+    let mut retry = tokio::time::interval(ACTIVATION_RETRY);
+    retry.tick().await;
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => {
                 release_active(&mut active).await;
                 break;
+            }
+            _ = retry.tick() => {
+                if machine.desired && active.is_none() {
+                    active = activate(&mut machine).await;
+                }
             }
             _ = status_rx.changed() => {
                 let event = status_rx.borrow_and_update().clone();
