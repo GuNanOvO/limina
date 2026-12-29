@@ -87,7 +87,9 @@ impl fmt::Display for ConfigError {
                 f,
                 "invalid pinned certificate or stale TLS key state; run `limina reset` to clear it"
             ),
-            Self::InvalidPeerAddress => f.write_str("peer address must be 1..=256 bytes"),
+            Self::InvalidPeerAddress => {
+                f.write_str("peer address must be host:port or [IPv6]:port, 1..=256 bytes")
+            }
             Self::InvalidNetworkId => f.write_str("network id must be 1..=64 bytes"),
             Self::InvalidNetworkName => f.write_str("network name must be 1..=128 bytes"),
             Self::DuplicateNetwork => f.write_str("duplicate network id"),
@@ -551,16 +553,25 @@ mod tests {
         let (peer, cert) = test_peer_material(9);
         let explicit = PeerRecord::new_with_cert(peer, "trusted", cert.clone())
             .expect("record")
+            .with_pinned_address("203.0.113.10:29381")
+            .expect("pin")
             .with_network("one")
             .expect("network");
         store.upsert(explicit).expect("explicit");
         let before = fs::read(&path).expect("read store before gossip");
         let gossip = PeerRecord::new_with_cert(peer, "evil", cert)
             .expect("record")
+            .with_address("198.51.100.20:29381")
+            .expect("address")
+            .with_pinned_address("203.0.113.66:29381")
+            .expect("gossip pin")
             .with_network("one")
             .expect("network");
         assert!(!store.insert_if_absent(gossip).expect("gossip"));
-        assert_eq!(store.get_in("one", peer).expect("record").name, "trusted");
+        let record = store.get_in("one", peer).expect("record");
+        assert_eq!(record.name, "trusted");
+        assert_eq!(record.pinned_address.as_deref(), Some("203.0.113.10:29381"));
+        assert_eq!(record.address.as_deref(), Some("203.0.113.10:29381"));
         assert_eq!(
             fs::read(&path).expect("read store after gossip"),
             before,
@@ -1144,10 +1155,11 @@ mod tests {
         assert_eq!(targets.len(), 2);
         let peer_target = targets
             .iter()
-            .find(|(target, _)| *target == peer)
+            .find(|target| target.peer_id == peer)
             .expect("peer target");
+        assert!(peer_target.pinned);
         assert_eq!(
-            peer_target.1,
+            peer_target.addresses,
             vec![
                 "203.0.113.10:29381".to_owned(),
                 "198.51.100.20:29381".to_owned(),
@@ -1156,9 +1168,13 @@ mod tests {
         );
         let other_target = targets
             .iter()
-            .find(|(target, _)| *target == other)
+            .find(|target| target.peer_id == other)
             .expect("other target");
-        assert_eq!(other_target.1, vec!["198.51.100.40:29381".to_owned()]);
+        assert!(!other_target.pinned);
+        assert_eq!(
+            other_target.addresses,
+            vec!["198.51.100.40:29381".to_owned()]
+        );
         assert_eq!(
             store
                 .targets_network("home")
@@ -1170,6 +1186,36 @@ mod tests {
 
     #[test]
     fn invalid_peer_addresses_are_rejected() {
+        for valid in [
+            "192.0.2.10:29381",
+            "[2001:db8::1]:29381",
+            "desk.local:1",
+            "desk_host:65535",
+        ] {
+            assert_eq!(
+                normalize_peer_address(&format!(" {valid} ")).expect("valid address"),
+                valid
+            );
+        }
+        for invalid in [
+            "desk",
+            "desk:",
+            ":29381",
+            "desk:0",
+            "desk:65536",
+            "desk:99999",
+            "2001:db8::1:29381",
+            "[2001:db8::1]",
+            "[]:1",
+            "desk:1:2",
+            "bad address:1",
+        ] {
+            assert_eq!(
+                normalize_peer_address(invalid),
+                Err(ConfigError::InvalidPeerAddress),
+                "address must be rejected: {invalid:?}"
+            );
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("peers.toml");
         let (peer, cert) = test_peer_material(0x84);
@@ -1248,6 +1294,168 @@ mod tests {
             PeerStore::load(&path).err(),
             Some(ConfigError::InvalidPeerAddress)
         );
+    }
+
+    #[test]
+    fn endpoint_mutations_reload_concurrent_store_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers.toml");
+        let (peer_a, cert_a) = test_peer_material(0x91);
+        let (peer_b, cert_b) = test_peer_material(0x92);
+        let mut store_a = PeerStore::load(&path).expect("a load");
+        store_a
+            .upsert(
+                PeerRecord::new_with_cert(peer_a, "a", cert_a.clone())
+                    .expect("a record")
+                    .with_address("192.0.2.10:29381")
+                    .expect("a address")
+                    .with_network("home")
+                    .expect("a network"),
+            )
+            .expect("a seed");
+        let mut store_b = PeerStore::load(&path).expect("b load");
+        store_b
+            .upsert(
+                PeerRecord::new_with_cert(peer_b, "b", cert_b)
+                    .expect("b record")
+                    .with_address("192.0.2.20:29381")
+                    .expect("b address")
+                    .with_network("home")
+                    .expect("b network"),
+            )
+            .expect("b seed");
+        store_b
+            .set_pinned_address("home", peer_b, Some("203.0.113.20:29381"))
+            .expect("b pin");
+
+        store_a
+            .set_pinned_address("home", peer_a, Some("203.0.113.10:29381"))
+            .expect("a pin");
+        let reloaded = PeerStore::load(&path).expect("reload after a pin");
+        let record_a = reloaded.get_in("home", peer_a).expect("a record");
+        assert_eq!(
+            record_a.pinned_address.as_deref(),
+            Some("203.0.113.10:29381")
+        );
+        let record_b = reloaded.get_in("home", peer_b).expect("b record");
+        assert_eq!(
+            record_b.pinned_address.as_deref(),
+            Some("203.0.113.20:29381")
+        );
+
+        store_b
+            .upsert(
+                PeerRecord::new_with_cert(peer_a, "a renamed", cert_a)
+                    .expect("changed a record")
+                    .with_address("192.0.2.11:29381")
+                    .expect("changed a address")
+                    .with_network("home")
+                    .expect("changed a network"),
+            )
+            .expect("b update a");
+        store_a
+            .record_endpoint(
+                "home",
+                peer_a,
+                PeerEndpoint::new("198.51.100.90:29381", EndpointSource::Learned, 500, Some(7))
+                    .expect("endpoint"),
+            )
+            .expect("a record endpoint");
+        let reloaded = PeerStore::load(&path).expect("reload after a endpoint");
+        let record_a = reloaded.get_in("home", peer_a).expect("a final record");
+        assert_eq!(record_a.name, "a renamed");
+        assert_eq!(
+            record_a.pinned_address.as_deref(),
+            Some("203.0.113.10:29381")
+        );
+        assert_eq!(record_a.address.as_deref(), Some("203.0.113.10:29381"));
+        assert!(
+            record_a
+                .candidate_addresses
+                .iter()
+                .any(|candidate| candidate.address == "198.51.100.90:29381")
+        );
+        assert!(reloaded.contains_in("home", peer_b));
+        assert_eq!(
+            reloaded
+                .get_in("home", peer_b)
+                .and_then(|record| record.pinned_address.as_deref()),
+            Some("203.0.113.20:29381")
+        );
+    }
+
+    #[test]
+    fn endpoint_rtt_merge_respects_timestamp_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers.toml");
+        let (peer, cert) = test_peer_material(0x93);
+        let mut store = PeerStore::load(&path).expect("load");
+        store
+            .upsert(
+                PeerRecord::new_with_cert(peer, "peer", cert)
+                    .expect("record")
+                    .with_network("home")
+                    .expect("network"),
+            )
+            .expect("seed");
+        let address = "198.51.100.10:29381";
+        store
+            .record_endpoint(
+                "home",
+                peer,
+                PeerEndpoint::new(address, EndpointSource::Learned, 200, Some(20))
+                    .expect("newer endpoint"),
+            )
+            .expect("record newer");
+        store
+            .record_endpoint(
+                "home",
+                peer,
+                PeerEndpoint::new(address, EndpointSource::Learned, 100, Some(5))
+                    .expect("older endpoint"),
+            )
+            .expect("record older");
+        let record = store.get_in("home", peer).expect("record after older");
+        let candidate = record
+            .candidate_addresses
+            .iter()
+            .find(|candidate| candidate.address == address)
+            .expect("candidate");
+        assert_eq!(candidate.last_seen_ms, 200);
+        assert_eq!(candidate.last_rtt_ms, Some(20));
+
+        store
+            .record_endpoint(
+                "home",
+                peer,
+                PeerEndpoint::new(address, EndpointSource::Learned, 200, Some(12))
+                    .expect("same timestamp endpoint"),
+            )
+            .expect("record same timestamp");
+        let record = store.get_in("home", peer).expect("record after same");
+        let candidate = record
+            .candidate_addresses
+            .iter()
+            .find(|candidate| candidate.address == address)
+            .expect("candidate");
+        assert_eq!(candidate.last_rtt_ms, Some(12));
+
+        store
+            .record_endpoint(
+                "home",
+                peer,
+                PeerEndpoint::new(address, EndpointSource::Learned, 300, Some(30))
+                    .expect("latest endpoint"),
+            )
+            .expect("record latest");
+        let record = store.get_in("home", peer).expect("record after latest");
+        let candidate = record
+            .candidate_addresses
+            .iter()
+            .find(|candidate| candidate.address == address)
+            .expect("candidate");
+        assert_eq!(candidate.last_seen_ms, 300);
+        assert_eq!(candidate.last_rtt_ms, Some(30));
     }
 
     #[test]

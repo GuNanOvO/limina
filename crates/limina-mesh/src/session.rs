@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use limina_config::{Identity, PeerStore};
+use limina_config::{Identity, PeerDialTarget, PeerStore};
 use limina_proto::wire as lw;
 use limina_proto::{InputBatch, InputEvent, LastPeerError, PeerErrorCode, PeerId};
 use limina_tls::TrustedPeerTable;
@@ -2739,11 +2739,18 @@ struct DialScheduler {
     max_concurrent: usize,
     stagger: Duration,
     next_launch_at: Duration,
+    pinned_first: bool,
+    pinned_in_flight: bool,
     succeeded: bool,
 }
 
 impl DialScheduler {
-    fn new(addresses: Vec<String>, stagger: Duration, max_concurrent: usize) -> Self {
+    fn new(
+        addresses: Vec<String>,
+        pinned_first: bool,
+        stagger: Duration,
+        max_concurrent: usize,
+    ) -> Self {
         Self {
             addresses,
             next_index: 0,
@@ -2751,6 +2758,8 @@ impl DialScheduler {
             max_concurrent: max_concurrent.max(1),
             stagger,
             next_launch_at: Duration::ZERO,
+            pinned_first,
+            pinned_in_flight: false,
             succeeded: false,
         }
     }
@@ -2765,18 +2774,27 @@ impl DialScheduler {
     }
 
     fn take_ready(&mut self, now: Duration) -> Option<String> {
-        if self.succeeded || self.active >= self.max_concurrent || now < self.next_launch_at {
+        if self.succeeded
+            || self.active >= self.max_concurrent
+            || self.pinned_in_flight
+            || now < self.next_launch_at
+        {
             return None;
         }
+        let is_pinned_attempt = self.pinned_first && self.next_index == 0;
         let address = self.addresses.get(self.next_index)?.clone();
         self.next_index = self.next_index.saturating_add(1);
         self.active = self.active.saturating_add(1);
         self.next_launch_at = now.saturating_add(self.stagger);
+        if is_pinned_attempt {
+            self.pinned_in_flight = true;
+        }
         Some(address)
     }
 
     fn next_deadline(&self) -> Option<Duration> {
         if self.succeeded
+            || self.pinned_in_flight
             || self.next_index >= self.addresses.len()
             || self.active >= self.max_concurrent
         {
@@ -2791,7 +2809,12 @@ impl DialScheduler {
             return;
         }
         self.active = self.active.saturating_sub(1);
-        if self.active < self.max_concurrent && self.next_index < self.addresses.len() {
+        if self.pinned_in_flight {
+            self.pinned_in_flight = false;
+            if self.next_index < self.addresses.len() {
+                self.next_launch_at = now;
+            }
+        } else if self.active < self.max_concurrent && self.next_index < self.addresses.len() {
             self.next_launch_at = self.next_launch_at.min(now);
         }
     }
@@ -2867,6 +2890,7 @@ async fn connect_dial_candidate(
 
 async fn race_dial_candidates<F, Fut, T>(
     candidates: Vec<String>,
+    pinned_first: bool,
     stagger: Duration,
     max_concurrent: usize,
     mut launch: F,
@@ -2876,7 +2900,7 @@ where
     Fut: Future<Output = Result<T, PeerErrorCode>> + Send + 'static,
     T: Send + 'static,
 {
-    let mut scheduler = DialScheduler::new(candidates, stagger, max_concurrent);
+    let mut scheduler = DialScheduler::new(candidates, pinned_first, stagger, max_concurrent);
     let started = Instant::now();
     let mut tasks: JoinSet<(String, Result<T, PeerErrorCode>)> = JoinSet::new();
     let mut last_error = None;
@@ -2927,7 +2951,12 @@ where
     }
 }
 
-async fn dial_peer(shared: Arc<Shared>, target: PeerId, addresses: Vec<String>) {
+async fn dial_peer(
+    shared: Arc<Shared>,
+    target: PeerId,
+    addresses: Vec<String>,
+    pinned_first: bool,
+) {
     let record_failure = |code: PeerErrorCode| {
         let delay = shared
             .handshake_backoff
@@ -2943,6 +2972,7 @@ async fn dial_peer(shared: Arc<Shared>, target: PeerId, addresses: Vec<String>) 
     };
     let (winner, last_error) = race_dial_candidates(
         addresses,
+        pinned_first,
         HAPPY_EYEBALLS_STAGGER,
         MAX_CONCURRENT_DIAL_ATTEMPTS,
         |address| {
@@ -3083,7 +3113,7 @@ async fn run_dial_loop(shared: Arc<Shared>) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let targets: Vec<(PeerId, Vec<String>)> = {
+        let targets: Vec<PeerDialTarget> = {
             let store = shared
                 .store
                 .lock()
@@ -3091,8 +3121,13 @@ async fn run_dial_loop(shared: Arc<Shared>) {
             store.dial_targets_network(&active)
         };
         let now = Instant::now();
-        non_preferred_seen.retain(|peer, _| targets.iter().any(|(target, _)| target == peer));
-        for (target, addresses) in targets {
+        non_preferred_seen.retain(|peer, _| targets.iter().any(|target| target.peer_id == *peer));
+        for target in targets {
+            let PeerDialTarget {
+                peer_id: target,
+                addresses,
+                pinned,
+            } = target;
             if shared
                 .sessions
                 .lock()
@@ -3129,7 +3164,7 @@ async fn run_dial_loop(shared: Arc<Shared>) {
             let shared = shared.clone();
             let in_flight_task = in_flight.clone();
             tokio::spawn(async move {
-                dial_peer(shared, target, addresses).await;
+                dial_peer(shared, target, addresses, pinned).await;
                 in_flight_task
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3439,6 +3474,7 @@ mod tests {
                 "192.0.2.12:1".to_owned(),
                 "192.0.2.13:1".to_owned(),
             ],
+            false,
             HAPPY_EYEBALLS_STAGGER,
             MAX_CONCURRENT_DIAL_ATTEMPTS,
         );
@@ -3468,6 +3504,7 @@ mod tests {
                 "203.0.113.11:1".to_owned(),
                 "203.0.113.12:1".to_owned(),
             ],
+            true,
             HAPPY_EYEBALLS_STAGGER,
             MAX_CONCURRENT_DIAL_ATTEMPTS,
         );
@@ -3494,6 +3531,61 @@ mod tests {
     }
 
     #[test]
+    fn dial_scheduler_holds_fallbacks_while_pinned_attempt_is_pending() {
+        let mut scheduler = DialScheduler::new(
+            vec![
+                "203.0.113.10:1".to_owned(),
+                "203.0.113.11:1".to_owned(),
+                "203.0.113.12:1".to_owned(),
+            ],
+            true,
+            HAPPY_EYEBALLS_STAGGER,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+        );
+        assert_eq!(
+            scheduler.take_ready(Duration::ZERO).as_deref(),
+            Some("203.0.113.10:1")
+        );
+        assert_eq!(scheduler.active_count(), 1);
+        assert!(scheduler.take_ready(Duration::from_millis(250)).is_none());
+        assert!(scheduler.take_ready(Duration::from_secs(5)).is_none());
+        assert_eq!(scheduler.next_deadline(), None);
+        assert_eq!(scheduler.active_count(), 1);
+
+        scheduler.complete_failure(Duration::from_secs(5));
+        assert_eq!(scheduler.active_count(), 0);
+        assert_eq!(scheduler.next_deadline(), Some(Duration::from_secs(5)));
+        assert_eq!(
+            scheduler.take_ready(Duration::from_secs(5)).as_deref(),
+            Some("203.0.113.11:1")
+        );
+        assert_eq!(scheduler.active_count(), 1);
+        assert_eq!(
+            scheduler.next_deadline(),
+            Some(Duration::from_secs(5) + HAPPY_EYEBALLS_STAGGER)
+        );
+    }
+
+    #[test]
+    fn dial_scheduler_pinned_success_never_starts_fallbacks() {
+        let mut scheduler = DialScheduler::new(
+            vec!["203.0.113.10:1".to_owned(), "203.0.113.11:1".to_owned()],
+            true,
+            HAPPY_EYEBALLS_STAGGER,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+        );
+        assert_eq!(
+            scheduler.take_ready(Duration::ZERO).as_deref(),
+            Some("203.0.113.10:1")
+        );
+        scheduler.complete_success();
+        assert!(scheduler.is_finished());
+        assert_eq!(scheduler.active_count(), 0);
+        assert_eq!(scheduler.next_deadline(), None);
+        assert!(scheduler.take_ready(Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
     fn dial_scheduler_success_stops_scheduling_further_attempts() {
         let mut scheduler = DialScheduler::new(
             vec![
@@ -3501,6 +3593,7 @@ mod tests {
                 "192.0.2.21:1".to_owned(),
                 "192.0.2.22:1".to_owned(),
             ],
+            false,
             HAPPY_EYEBALLS_STAGGER,
             MAX_CONCURRENT_DIAL_ATTEMPTS,
         );
@@ -3520,6 +3613,7 @@ mod tests {
         let dropped_task = dropped.clone();
         let (winner, last_error) = race_dial_candidates(
             vec!["192.0.2.30:1".to_owned(), "192.0.2.31:1".to_owned()],
+            false,
             Duration::ZERO,
             MAX_CONCURRENT_DIAL_ATTEMPTS,
             move |address| {
@@ -3553,6 +3647,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dial_race_pinned_pending_holds_fallbacks_until_failure() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+        let pinned_started = Arc::new(AtomicBool::new(false));
+        let release_pinned = Arc::new(tokio::sync::Notify::new());
+        let fallback_started = Arc::new(AtomicUsize::new(0));
+        let pinned_started_task = pinned_started.clone();
+        let release_pinned_task = release_pinned.clone();
+        let fallback_started_task = fallback_started.clone();
+        let race = race_dial_candidates(
+            vec!["203.0.113.10:1".to_owned(), "203.0.113.11:1".to_owned()],
+            true,
+            Duration::from_millis(20),
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+            move |address| {
+                let pinned_started = pinned_started_task.clone();
+                let release_pinned = release_pinned_task.clone();
+                let fallback_started = fallback_started_task.clone();
+                async move {
+                    if address.starts_with("203.0.113.10") {
+                        pinned_started.store(true, AtomicOrdering::SeqCst);
+                        release_pinned.notified().await;
+                        Err::<u8, PeerErrorCode>(PeerErrorCode::TlsHandshake)
+                    } else {
+                        fallback_started.fetch_add(1, AtomicOrdering::SeqCst);
+                        Ok::<u8, PeerErrorCode>(7)
+                    }
+                }
+            },
+        );
+        tokio::pin!(race);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut race)
+                .await
+                .is_err(),
+            "fallback must not start while pinned is pending"
+        );
+        assert!(pinned_started.load(AtomicOrdering::SeqCst));
+        assert_eq!(fallback_started.load(AtomicOrdering::SeqCst), 0);
+
+        release_pinned.notify_waiters();
+        let (winner, last_error) = tokio::time::timeout(Duration::from_secs(2), race)
+            .await
+            .expect("race finishes after pinned failure");
+        assert_eq!(
+            winner,
+            Some(("203.0.113.11:1".to_owned(), 7)),
+            "fallback must start immediately after pinned failure"
+        );
+        assert_eq!(last_error, None);
+        assert_eq!(fallback_started.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dial_race_pinned_success_never_starts_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let fallback_started = Arc::new(AtomicUsize::new(0));
+        let fallback_started_task = fallback_started.clone();
+        let (winner, last_error) = race_dial_candidates(
+            vec!["203.0.113.10:1".to_owned(), "203.0.113.11:1".to_owned()],
+            true,
+            Duration::from_millis(10),
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+            move |address| {
+                let fallback_started = fallback_started_task.clone();
+                async move {
+                    if address.starts_with("203.0.113.10") {
+                        Ok::<u8, PeerErrorCode>(7)
+                    } else {
+                        fallback_started.fetch_add(1, AtomicOrdering::SeqCst);
+                        Ok::<u8, PeerErrorCode>(8)
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            winner,
+            Some(("203.0.113.10:1".to_owned(), 7)),
+            "pinned success must win"
+        );
+        assert_eq!(last_error, None);
+        assert_eq!(fallback_started.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn dial_race_all_candidates_fail_reports_one_backoff_step() {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -3563,6 +3742,7 @@ mod tests {
                 "192.0.2.41:1".to_owned(),
                 "192.0.2.42:1".to_owned(),
             ],
+            false,
             Duration::ZERO,
             MAX_CONCURRENT_DIAL_ATTEMPTS,
             move |_address| {

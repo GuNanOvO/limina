@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::net::Ipv6Addr;
 
 use super::*;
 use crate::identity::{hex_decode, hex_encode, write_private};
@@ -54,6 +55,13 @@ pub struct PeerRecord {
     pub network_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerDialTarget {
+    pub peer_id: PeerId,
+    pub addresses: Vec<String>,
+    pub pinned: bool,
+}
+
 fn validate_network_id(network_id: &str) -> Result<(), ConfigError> {
     let network_id = network_id.trim();
     if network_id.is_empty() || network_id.len() > 64 || network_id == INACTIVE_NETWORK {
@@ -62,13 +70,52 @@ fn validate_network_id(network_id: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn normalize_peer_address(value: &str) -> Result<String, ConfigError> {
+fn valid_peer_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+fn valid_peer_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
+/// Normalize and validate a peer connection address in `host:port` or
+/// `[IPv6]:port` form.
+pub fn normalize_peer_address(value: &str) -> Result<String, ConfigError> {
     let address = value.trim();
     if address.is_empty()
         || address.len() > MAX_PEER_ADDRESS
         || address.chars().any(char::is_control)
         || address.chars().any(char::is_whitespace)
     {
+        return Err(ConfigError::InvalidPeerAddress);
+    }
+    let valid = if let Some(rest) = address.strip_prefix('[') {
+        rest.split_once("]:")
+            .is_some_and(|(host, port)| host.parse::<Ipv6Addr>().is_ok() && valid_peer_port(port))
+    } else {
+        let mut parts = address.split(':');
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(host), Some(port), None)
+                if valid_peer_host(host) && valid_peer_port(port)
+        )
+    };
+    if !valid {
         return Err(ConfigError::InvalidPeerAddress);
     }
     Ok(address.to_owned())
@@ -301,21 +348,11 @@ fn apply_record_endpoint(
     endpoint.address = normalize_peer_address(&endpoint.address)?;
     let previous_address = record.address.clone();
     let previous_port = record.session_port;
-    let mut candidates = merge_candidates(
+    let candidates = merge_candidates(
         &record.candidate_addresses,
         std::slice::from_ref(&endpoint),
         record.pinned_address.as_deref(),
     )?;
-    if let Some(target) = candidates
-        .iter_mut()
-        .find(|candidate| candidate.address == endpoint.address)
-    {
-        target.last_seen_ms = target.last_seen_ms.max(endpoint.last_seen_ms);
-        if endpoint.last_rtt_ms.is_some() {
-            target.last_rtt_ms = endpoint.last_rtt_ms;
-        }
-    }
-    let candidates = sanitize_candidates(candidates, record.pinned_address.as_deref())?;
     let mut address = if let Some(pinned) = &record.pinned_address {
         Some(pinned.clone())
     } else {
@@ -557,14 +594,18 @@ impl PeerStore {
 
     /// Dial target candidates for one network: every peer with at least one
     /// usable address, ordered pinned-first with bounded fallback candidates.
-    pub fn dial_targets_network(&self, network: &str) -> Vec<(PeerId, Vec<String>)> {
+    pub fn dial_targets_network(&self, network: &str) -> Vec<PeerDialTarget> {
         self.iter_network(network)
             .filter_map(|record| {
                 let addresses = record.dial_candidate_addresses();
                 if addresses.is_empty() {
                     None
                 } else {
-                    Some((record.peer_id, addresses))
+                    Some(PeerDialTarget {
+                        peer_id: record.peer_id,
+                        addresses,
+                        pinned: record.pinned_address.is_some(),
+                    })
                 }
             })
             .collect()
@@ -572,6 +613,8 @@ impl PeerStore {
 
     pub fn remove_network(&mut self, network: &str) -> Result<usize, ConfigError> {
         let _lock = self.lock()?;
+        let disk = PeerStore::load(&self.path)?;
+        self.peers = disk.peers;
         let previous = self.peers.clone();
         let before = self.peers.len();
         self.peers.retain(|peer| peer.network_id != network);
@@ -691,14 +734,8 @@ impl PeerStore {
         Ok(true)
     }
 
-    pub fn upsert_reloading(&mut self, mut record: PeerRecord) -> Result<(), ConfigError> {
-        validate_network_id(&record.network_id)?;
-        validate_peer_certificate(record.peer_id, &record.cert)?;
-        normalize_record_endpoints(&mut record)?;
-        let _lock = self.lock()?;
-        let disk = PeerStore::load(&self.path)?;
-        self.peers = disk.peers;
-        self.upsert_locked(record)
+    pub fn upsert_reloading(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
+        self.upsert(record)
     }
 
     pub fn upsert(&mut self, mut record: PeerRecord) -> Result<(), ConfigError> {
@@ -706,6 +743,8 @@ impl PeerStore {
         validate_peer_certificate(record.peer_id, &record.cert)?;
         normalize_record_endpoints(&mut record)?;
         let _lock = self.lock()?;
+        let disk = PeerStore::load(&self.path)?;
+        self.peers = disk.peers;
         self.upsert_locked(record)
     }
 
@@ -760,6 +799,8 @@ impl PeerStore {
         address: Option<&str>,
     ) -> Result<bool, ConfigError> {
         let _lock = self.lock()?;
+        let disk = PeerStore::load(&self.path)?;
+        self.peers = disk.peers;
         let previous = self.peers.clone();
         let Some(record) = self
             .peers
@@ -788,6 +829,8 @@ impl PeerStore {
         endpoint: PeerEndpoint,
     ) -> Result<bool, ConfigError> {
         let _lock = self.lock()?;
+        let disk = PeerStore::load(&self.path)?;
+        self.peers = disk.peers;
         let previous = self.peers.clone();
         let Some(record) = self
             .peers
@@ -821,6 +864,8 @@ impl PeerStore {
 
     pub fn remove_in(&mut self, network: &str, peer_id: PeerId) -> Result<bool, ConfigError> {
         let _lock = self.lock()?;
+        let disk = PeerStore::load(&self.path)?;
+        self.peers = disk.peers;
         let previous = self.peers.clone();
         let before = self.peers.len();
         self.peers
