@@ -14,6 +14,117 @@ use std::path::{Path, PathBuf};
 pub const CURSOR_HIDDEN_PREFIX: &str = "cursor-hidden";
 pub const MOUSEKEYS_TEMP_PREFIX: &str = "mousekeys-temp";
 
+/// `MOUSEKEYS.dw_flags` bit that enables the Mouse Keys accessibility feature
+/// (`MKF_MOUSEKEYSON`).
+pub const MKF_MOUSEKEYSON: u32 = 0x0000_0001;
+/// `MOUSEKEYS.dw_flags` bit that makes the numeric keypad drive the pointer
+/// (`MKF_REPLACENUMBERS`).
+pub const MKF_REPLACENUMBERS: u32 = 0x0000_0080;
+
+/// Desired temporary Mouse Keys transition computed from the user's flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemporaryMouseKeysPlan {
+    /// The user already enabled Mouse Keys; Limina must not touch the setting.
+    AlreadyEnabled,
+    /// Snapshot the original flags and apply the temporary flags that keep the
+    /// numeric keypad usable.
+    Enable {
+        saved_flags: u32,
+        applied_flags: u32,
+    },
+}
+
+/// Parsed contents of the `mousekeys-temp.session-<id>` crash marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseKeysMarker {
+    /// A full `MOUSEKEYS.dw_flags` snapshot encoded as ASCII hex.
+    Snapshot(u32),
+    /// Zero-byte marker written by older helpers; clear only the enable bit.
+    LegacyEmpty,
+    /// Unparseable marker contents; clear only the enable bit and never
+    /// restore garbage flags.
+    Malformed,
+}
+
+/// Recovery mode derived from a MouseKeys crash marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseKeysRecovery {
+    /// Restore an exact original `MOUSEKEYS.dw_flags` snapshot.
+    RestoreFlags(u32),
+    /// Legacy or malformed marker: only clear `MKF_MOUSEKEYSON`.
+    ClearEnableBit,
+}
+
+impl MouseKeysMarker {
+    /// Convert the parsed marker into the recovery action it authorizes.
+    pub fn recovery(self) -> MouseKeysRecovery {
+        match self {
+            Self::Snapshot(flags) => MouseKeysRecovery::RestoreFlags(flags),
+            Self::LegacyEmpty | Self::Malformed => MouseKeysRecovery::ClearEnableBit,
+        }
+    }
+}
+
+/// Encode a `MOUSEKEYS.dw_flags` snapshot for the crash marker file.
+pub fn encode_mouse_keys_marker(flags: u32) -> String {
+    format!("0x{flags:08x}")
+}
+
+/// Parse a MouseKeys crash marker. Accepts the canonical `0x`-prefixed form,
+/// up to eight hex digits without a prefix, and surrounding ASCII whitespace;
+/// an empty file is the legacy disable-only marker.
+pub fn parse_mouse_keys_marker(bytes: &[u8]) -> MouseKeysMarker {
+    if bytes.is_empty() {
+        return MouseKeysMarker::LegacyEmpty;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return MouseKeysMarker::Malformed;
+    };
+    let text = text.trim();
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return MouseKeysMarker::Malformed;
+    }
+    match u32::from_str_radix(digits, 16) {
+        Ok(flags) => MouseKeysMarker::Snapshot(flags),
+        Err(_) => MouseKeysMarker::Malformed,
+    }
+}
+
+/// Compute the flags written while Limina temporarily enables Mouse Keys:
+/// enable Mouse Keys but clear `MKF_REPLACENUMBERS` so the keypad stays a
+/// numeric keypad.
+pub fn temporary_mouse_keys_flags(original: u32) -> u32 {
+    (original | MKF_MOUSEKEYSON) & !MKF_REPLACENUMBERS
+}
+
+/// Plan a temporary Mouse Keys enable from the current flags. A user-enabled
+/// Mouse Keys setting is left completely untouched.
+pub fn plan_temporary_mouse_keys(current: u32) -> TemporaryMouseKeysPlan {
+    if current & MKF_MOUSEKEYSON != 0 {
+        TemporaryMouseKeysPlan::AlreadyEnabled
+    } else {
+        TemporaryMouseKeysPlan::Enable {
+            saved_flags: current,
+            applied_flags: temporary_mouse_keys_flags(current),
+        }
+    }
+}
+
+/// Compute the `dw_flags` value a crash recovery should write. Valid snapshot
+/// markers restore their exact flags; legacy or malformed markers only clear
+/// the enable bit from the live flags.
+pub fn recovered_mouse_keys_flags(recovery: MouseKeysRecovery, current: u32) -> u32 {
+    match recovery {
+        MouseKeysRecovery::RestoreFlags(flags) => flags,
+        MouseKeysRecovery::ClearEnableBit => current & !MKF_MOUSEKEYSON,
+    }
+}
+
 /// Temporary directory shared by helper instances for the same temp scope.
 /// The session id in each marker scopes recovery to the crashed session.
 ///
@@ -37,8 +148,17 @@ pub fn recovery_marker_path(state_dir: &Path, session: u32, prefix: &str) -> Pat
 }
 
 pub fn write_recovery_marker(state_dir: &Path, session: u32, prefix: &str) -> std::io::Result<()> {
+    write_recovery_marker_contents(state_dir, session, prefix, b"")
+}
+
+pub fn write_recovery_marker_contents(
+    state_dir: &Path,
+    session: u32,
+    prefix: &str,
+    contents: &[u8],
+) -> std::io::Result<()> {
     std::fs::create_dir_all(state_dir)?;
-    std::fs::write(recovery_marker_path(state_dir, session, prefix), b"")
+    std::fs::write(recovery_marker_path(state_dir, session, prefix), contents)
 }
 
 pub fn clear_recovery_marker(state_dir: &Path, session: u32, prefix: &str) -> std::io::Result<()> {
@@ -66,7 +186,7 @@ pub fn recover_session_sentinels(
     state_dir: &Path,
     session: u32,
     restore_cursor: impl FnOnce() -> bool,
-    restore_mouse_keys: impl FnOnce() -> bool,
+    restore_mouse_keys: impl FnOnce(MouseKeysRecovery) -> bool,
 ) -> SentinelRecovery {
     let mut recovered = SentinelRecovery::default();
     if recovery_marker_present(state_dir, session, CURSOR_HIDDEN_PREFIX)
@@ -75,11 +195,14 @@ pub fn recover_session_sentinels(
     {
         recovered.cursor = true;
     }
-    if recovery_marker_present(state_dir, session, MOUSEKEYS_TEMP_PREFIX)
-        && restore_mouse_keys()
-        && clear_recovery_marker(state_dir, session, MOUSEKEYS_TEMP_PREFIX).is_ok()
-    {
-        recovered.mouse_keys = true;
+    let marker_path = recovery_marker_path(state_dir, session, MOUSEKEYS_TEMP_PREFIX);
+    if let Ok(bytes) = std::fs::read(&marker_path) {
+        let recovery = parse_mouse_keys_marker(&bytes).recovery();
+        if restore_mouse_keys(recovery)
+            && clear_recovery_marker(state_dir, session, MOUSEKEYS_TEMP_PREFIX).is_ok()
+        {
+            recovered.mouse_keys = true;
+        }
     }
     recovered
 }
@@ -516,10 +639,10 @@ mod win32 {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CURSOR_SHOWING, CURSORINFO, ClipCursor, CreateCursor, DestroyCursor, GetCursorInfo,
-        GetCursorPos, GetSystemMetrics, HTCLIENT, MKF_MOUSEKEYSON, OCR_APPSTARTING, OCR_CROSS,
-        OCR_HAND, OCR_HELP, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS,
-        OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT, SM_CXCURSOR, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
-        SM_CYCURSOR, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_XVIRTUALSCREEN,
+        GetCursorPos, GetSystemMetrics, HTCLIENT, OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_HELP,
+        OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE,
+        OCR_SIZEWE, OCR_UP, OCR_WAIT, SM_CXCURSOR, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYCURSOR,
+        SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_REMOTESESSION, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_GETMOUSEKEYS, SPI_SETCURSORS,
         SPI_SETMOUSEKEYS, SPIF_SENDCHANGE, SYSTEM_CURSOR_ID, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
         SendMessageTimeoutW, SetSystemCursor, SystemParametersInfoW, WM_MOUSEMOVE, WM_NCHITTEST,
@@ -528,9 +651,11 @@ mod win32 {
 
     use super::super::hook::INJECT_TAG;
     use super::{
-        CURSOR_HIDDEN_PREFIX, DisplayMonitor, MouseKeys, VirtualDesktop, clear_recovery_marker,
-        dpi_pair_to_scale_milli, raw_mouse_desktop, recovery_state_dir, sort_monitors,
-        write_recovery_marker,
+        CURSOR_HIDDEN_PREFIX, DisplayMonitor, MOUSEKEYS_TEMP_PREFIX, MouseKeys, MouseKeysRecovery,
+        TemporaryMouseKeysPlan, VirtualDesktop, clear_recovery_marker, dpi_pair_to_scale_milli,
+        encode_mouse_keys_marker, plan_temporary_mouse_keys, raw_mouse_desktop,
+        recovered_mouse_keys_flags, recovery_state_dir, sort_monitors, write_recovery_marker,
+        write_recovery_marker_contents,
     };
 
     /// Pixel rectangle used to decode a raw absolute mouse report.
@@ -674,7 +799,7 @@ mod win32 {
         }
     }
 
-    fn cursor_recovery_marker() -> Option<(std::path::PathBuf, u32)> {
+    fn recovery_marker_scope() -> Option<(std::path::PathBuf, u32)> {
         let mut session = 0u32;
         // SAFETY: ProcessIdToSessionId writes one u32 into the provided slot.
         if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
@@ -684,13 +809,13 @@ mod win32 {
     }
 
     fn mark_cursor_hidden() {
-        if let Some((state_dir, session)) = cursor_recovery_marker() {
+        if let Some((state_dir, session)) = recovery_marker_scope() {
             let _ = write_recovery_marker(&state_dir, session, CURSOR_HIDDEN_PREFIX);
         }
     }
 
     fn clear_cursor_hidden_marker() {
-        if let Some((state_dir, session)) = cursor_recovery_marker() {
+        if let Some((state_dir, session)) = recovery_marker_scope() {
             let _ = clear_recovery_marker(&state_dir, session, CURSOR_HIDDEN_PREFIX);
         }
     }
@@ -854,7 +979,12 @@ mod win32 {
         unsafe { GetSystemMetrics(SM_MOUSEPRESENT) != 0 }
     }
 
-    pub fn mouse_keys_enabled() -> bool {
+    pub fn is_remote_desktop_session() -> bool {
+        // SAFETY: GetSystemMetrics has no pointer arguments.
+        unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+    }
+
+    fn read_mouse_keys() -> Option<MouseKeys> {
         let mut keys = MouseKeys::default();
         // SAFETY: keys is a valid MOUSEKEYS output buffer.
         let ok = unsafe {
@@ -865,34 +995,24 @@ mod win32 {
                 0,
             )
         };
-        ok != 0 && keys.dw_flags & MKF_MOUSEKEYSON != 0
+        (ok != 0).then_some(keys)
     }
 
-    /// Enable or disable the native Mouse Keys accessibility feature for the
-    /// current session only. `SPIF_UPDATEINIFILE` is intentionally omitted:
-    /// the helper restores the user's setting when inbound operation ends.
-    pub fn set_mouse_keys(enabled: bool) -> bool {
-        let mut keys = MouseKeys::default();
+    pub fn mouse_keys_flags() -> Option<u32> {
+        read_mouse_keys().map(|keys| keys.dw_flags)
+    }
+
+    /// Replace only `MOUSEKEYS.dw_flags`, preserving the user's timing and
+    /// speed fields. `SPIF_UPDATEINIFILE` is intentionally omitted so the
+    /// change stays scoped to the current session.
+    pub fn set_mouse_keys_flags(flags: u32) -> bool {
         // SPI_SETMOUSEKEYS replaces the whole structure. Read the user's current
-        // timing/speed values first and change only the enable bit. If the
-        // read fails, do not overwrite the user's settings with defaults.
-        // SAFETY: keys is a valid MOUSEKEYS output buffer.
-        let read = unsafe {
-            SystemParametersInfoW(
-                SPI_GETMOUSEKEYS,
-                keys.cb_size,
-                &mut keys as *mut MouseKeys as *mut _,
-                0,
-            )
-        };
-        if read == 0 {
+        // timing/speed values first and change only the flags. If the read
+        // fails, do not overwrite the user's settings with defaults.
+        let Some(mut keys) = read_mouse_keys() else {
             return false;
-        }
-        keys.dw_flags = if enabled {
-            keys.dw_flags | MKF_MOUSEKEYSON
-        } else {
-            keys.dw_flags & !MKF_MOUSEKEYSON
         };
+        keys.dw_flags = flags;
         // SAFETY: keys is a valid 28-byte MOUSEKEYS buffer; flags are standard
         // SPIF values. Omitting SPIF_UPDATEINIFILE avoids registry persistence.
         unsafe {
@@ -904,12 +1024,74 @@ mod win32 {
             ) != 0
         }
     }
+
+    /// Snapshot the user's `dw_flags` into the crash marker, then enable Mouse
+    /// Keys for this session with `MKF_REPLACENUMBERS` cleared. Returns
+    /// `Ok(None)` without touching the marker when the user already enabled
+    /// Mouse Keys.
+    pub fn enable_temporary_mouse_keys() -> std::io::Result<Option<u32>> {
+        let current_flags =
+            mouse_keys_flags().ok_or_else(|| std::io::Error::other("SPI_GETMOUSEKEYS failed"))?;
+        let TemporaryMouseKeysPlan::Enable {
+            saved_flags,
+            applied_flags,
+        } = plan_temporary_mouse_keys(current_flags)
+        else {
+            return Ok(None);
+        };
+        let (state_dir, session) = recovery_marker_scope().ok_or_else(|| {
+            std::io::Error::other("current session unavailable for MouseKeys marker")
+        })?;
+        let marker = encode_mouse_keys_marker(saved_flags);
+        write_recovery_marker_contents(
+            &state_dir,
+            session,
+            MOUSEKEYS_TEMP_PREFIX,
+            marker.as_bytes(),
+        )?;
+        if !set_mouse_keys_flags(applied_flags) {
+            return Err(std::io::Error::other(
+                "SPI_SETMOUSEKEYS failed while enabling temporary MouseKeys",
+            ));
+        }
+        Ok(Some(saved_flags))
+    }
+
+    /// Restore the exact saved `dw_flags` and clear the crash marker only
+    /// after the system accepted the restore.
+    pub fn restore_mouse_keys(saved_flags: u32) -> std::io::Result<()> {
+        if !set_mouse_keys_flags(saved_flags) {
+            return Err(std::io::Error::other(
+                "SPI_SETMOUSEKEYS failed while restoring MouseKeys",
+            ));
+        }
+        clear_mouse_keys_marker()
+    }
+
+    pub fn clear_mouse_keys_marker() -> std::io::Result<()> {
+        let (state_dir, session) = recovery_marker_scope().ok_or_else(|| {
+            std::io::Error::other("current session unavailable for MouseKeys marker")
+        })?;
+        clear_recovery_marker(&state_dir, session, MOUSEKEYS_TEMP_PREFIX)
+    }
+
+    /// Crash recovery path: restore an exact snapshot, or clear only the
+    /// enable bit for legacy empty and malformed markers.
+    pub fn recover_mouse_keys(recovery: MouseKeysRecovery) -> bool {
+        let Some(current_flags) = mouse_keys_flags() else {
+            return false;
+        };
+        let flags = recovered_mouse_keys_flags(recovery, current_flags);
+        set_mouse_keys_flags(flags)
+    }
 }
 
 #[cfg(target_os = "windows")]
 pub use win32::{
-    clip_cursor, cursor_position, cursor_visible, hide_cursor, monitors, mouse_keys_enabled,
-    mouse_present, move_cursor, raw_input_desktop, restore_cursor_visibility, set_mouse_keys,
+    clear_mouse_keys_marker, clip_cursor, cursor_position, cursor_visible,
+    enable_temporary_mouse_keys, hide_cursor, is_remote_desktop_session, monitors,
+    mouse_keys_flags, mouse_present, move_cursor, raw_input_desktop, recover_mouse_keys,
+    restore_cursor_visibility, restore_mouse_keys, set_mouse_keys_flags,
 };
 
 #[cfg(target_os = "windows")]
@@ -1345,6 +1527,102 @@ mod tests {
         assert_eq!(keys.dw_reserved2, 0);
     }
 
+    #[test]
+    fn temporary_mouse_keys_clear_replace_numbers_then_restore_exact_snapshot() {
+        let original = MKF_REPLACENUMBERS | 0x3e;
+        let TemporaryMouseKeysPlan::Enable {
+            saved_flags,
+            applied_flags,
+        } = plan_temporary_mouse_keys(original)
+        else {
+            panic!("disabled Mouse Keys must plan a temporary enable");
+        };
+        assert_eq!(saved_flags, original);
+        assert_ne!(applied_flags & MKF_MOUSEKEYSON, 0);
+        assert_eq!(applied_flags & MKF_REPLACENUMBERS, 0);
+        assert_eq!(
+            applied_flags,
+            (original | MKF_MOUSEKEYSON) & !MKF_REPLACENUMBERS
+        );
+        assert_eq!(temporary_mouse_keys_flags(original), applied_flags);
+        assert_eq!(
+            recovered_mouse_keys_flags(MouseKeysRecovery::RestoreFlags(saved_flags), applied_flags),
+            original,
+            "restore must write the exact original flags, including REPLACENUMBERS"
+        );
+    }
+
+    #[test]
+    fn user_enabled_mouse_keys_is_a_noop_plan() {
+        let user_flags = MKF_MOUSEKEYSON | MKF_REPLACENUMBERS | 0x20;
+        assert_eq!(
+            plan_temporary_mouse_keys(user_flags),
+            TemporaryMouseKeysPlan::AlreadyEnabled
+        );
+    }
+
+    #[test]
+    fn mouse_keys_marker_round_trips_hex() {
+        for flags in [0u32, 0x3e, MKF_REPLACENUMBERS, 0xbe, u32::MAX] {
+            let encoded = encode_mouse_keys_marker(flags);
+            assert_eq!(encoded.len(), 10);
+            assert!(encoded.starts_with("0x"));
+            assert_eq!(encoded, encoded.to_ascii_lowercase());
+            assert_eq!(
+                parse_mouse_keys_marker(encoded.as_bytes()),
+                MouseKeysMarker::Snapshot(flags)
+            );
+            assert_eq!(
+                parse_mouse_keys_marker(&encoded.as_bytes()[2..]),
+                MouseKeysMarker::Snapshot(flags)
+            );
+            assert_eq!(
+                MouseKeysMarker::Snapshot(flags).recovery(),
+                MouseKeysRecovery::RestoreFlags(flags)
+            );
+        }
+    }
+
+    #[test]
+    fn empty_mouse_keys_marker_clears_only_the_enable_bit() {
+        assert_eq!(parse_mouse_keys_marker(b""), MouseKeysMarker::LegacyEmpty);
+        assert_eq!(
+            MouseKeysMarker::LegacyEmpty.recovery(),
+            MouseKeysRecovery::ClearEnableBit
+        );
+        let current = MKF_MOUSEKEYSON | 0x3e;
+        assert_eq!(
+            recovered_mouse_keys_flags(MouseKeysMarker::LegacyEmpty.recovery(), current),
+            current & !MKF_MOUSEKEYSON
+        );
+        assert_ne!(
+            recovered_mouse_keys_flags(MouseKeysRecovery::ClearEnableBit, current),
+            0
+        );
+    }
+
+    #[test]
+    fn malformed_mouse_keys_marker_never_restores_zero_flags() {
+        for bytes in [
+            b" ".as_slice(),
+            b"not-hex".as_slice(),
+            b"0x".as_slice(),
+            b"0x000000001".as_slice(),
+            &[0xff, 0xfe],
+        ] {
+            assert_eq!(parse_mouse_keys_marker(bytes), MouseKeysMarker::Malformed);
+            assert_eq!(
+                MouseKeysMarker::Malformed.recovery(),
+                MouseKeysRecovery::ClearEnableBit
+            );
+            let current = MKF_MOUSEKEYSON | 0x20;
+            let recovered =
+                recovered_mouse_keys_flags(MouseKeysMarker::Malformed.recovery(), current);
+            assert_eq!(recovered, 0x20);
+            assert_ne!(recovered, 0);
+        }
+    }
+
     #[derive(Default)]
     struct FakeCursor {
         position: Option<(i32, i32)>,
@@ -1427,16 +1705,36 @@ mod tests {
             Some("mousekeys-temp.session-7")
         );
         write_recovery_marker(&dir, session, CURSOR_HIDDEN_PREFIX).expect("cursor marker");
-        write_recovery_marker(&dir, session, MOUSEKEYS_TEMP_PREFIX).expect("mousekeys marker");
+        let original = MKF_REPLACENUMBERS | 0x3e;
+        write_recovery_marker_contents(
+            &dir,
+            session,
+            MOUSEKEYS_TEMP_PREFIX,
+            encode_mouse_keys_marker(original).as_bytes(),
+        )
+        .expect("mousekeys marker");
         write_recovery_marker(&dir, session + 1, CURSOR_HIDDEN_PREFIX).expect("other session");
 
-        let recovered = recover_session_sentinels(&dir, session, || true, || true);
+        let mut seen_mouse_keys = None;
+        let recovered = recover_session_sentinels(
+            &dir,
+            session,
+            || true,
+            |recovery| {
+                seen_mouse_keys = Some(recovery);
+                true
+            },
+        );
         assert_eq!(
             recovered,
             SentinelRecovery {
                 cursor: true,
                 mouse_keys: true,
             }
+        );
+        assert_eq!(
+            seen_mouse_keys,
+            Some(MouseKeysRecovery::RestoreFlags(original))
         );
         assert!(!recovery_marker_present(
             &dir,
@@ -1455,20 +1753,102 @@ mod tests {
 
         // A failed restore must keep its marker so the next helper retries.
         write_recovery_marker(&dir, session, CURSOR_HIDDEN_PREFIX).expect("cursor marker");
-        let recovered = recover_session_sentinels(&dir, session, || false, || false);
+        write_recovery_marker_contents(
+            &dir,
+            session,
+            MOUSEKEYS_TEMP_PREFIX,
+            encode_mouse_keys_marker(original).as_bytes(),
+        )
+        .expect("mousekeys marker");
+        let recovered = recover_session_sentinels(&dir, session, || false, |_| false);
         assert_eq!(recovered, SentinelRecovery::default());
         assert!(recovery_marker_present(&dir, session, CURSOR_HIDDEN_PREFIX));
+        assert!(recovery_marker_present(
+            &dir,
+            session,
+            MOUSEKEYS_TEMP_PREFIX
+        ));
 
-        // A restoration whose marker cannot be deleted must not report
-        // success: the next helper startup still needs to retry it.
-        write_recovery_marker(&dir, session, MOUSEKEYS_TEMP_PREFIX).expect("mousekeys marker");
+        // An unreadable marker must not report success or guess flags; the
+        // marker stays for the next helper startup to retry.
         let blocker = dir.join("blocked");
         write_recovery_marker(&blocker, session, MOUSEKEYS_TEMP_PREFIX).expect("nested marker");
         let nested = blocker.join("mousekeys-temp.session-7");
         let _ = std::fs::remove_file(&nested);
         std::fs::create_dir(&nested).expect("directory in place of marker");
-        let recovered = recover_session_sentinels(&blocker, session, || true, || true);
+        let mut restored_unreadable = false;
+        let recovered = recover_session_sentinels(
+            &blocker,
+            session,
+            || true,
+            |_| {
+                restored_unreadable = true;
+                true
+            },
+        );
+        assert!(!restored_unreadable);
         assert!(!recovered.mouse_keys);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_passes_legacy_and_malformed_mouse_keys_modes() {
+        let dir = std::env::temp_dir().join(format!(
+            "limina-display-mousekeys-marker-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let session = 9u32;
+
+        write_recovery_marker(&dir, session, MOUSEKEYS_TEMP_PREFIX).expect("legacy marker");
+        let mut seen = None;
+        let recovered = recover_session_sentinels(
+            &dir,
+            session,
+            || true,
+            |recovery| {
+                seen = Some(recovery);
+                true
+            },
+        );
+        assert!(recovered.mouse_keys);
+        assert_eq!(seen, Some(MouseKeysRecovery::ClearEnableBit));
+        assert!(!recovery_marker_present(
+            &dir,
+            session,
+            MOUSEKEYS_TEMP_PREFIX
+        ));
+
+        write_recovery_marker_contents(
+            &dir,
+            session,
+            MOUSEKEYS_TEMP_PREFIX,
+            b"not-a-flags-snapshot",
+        )
+        .expect("malformed marker");
+        let mut seen = None;
+        let recovered = recover_session_sentinels(
+            &dir,
+            session,
+            || true,
+            |recovery| {
+                seen = Some(recovery);
+                true
+            },
+        );
+        assert!(recovered.mouse_keys);
+        assert_eq!(seen, Some(MouseKeysRecovery::ClearEnableBit));
+
+        // A malformed marker whose recovery fails stays for the next startup.
+        write_recovery_marker_contents(&dir, session, MOUSEKEYS_TEMP_PREFIX, &[0xff])
+            .expect("malformed marker");
+        let recovered = recover_session_sentinels(&dir, session, || true, |_| false);
+        assert!(!recovered.mouse_keys);
+        assert!(recovery_marker_present(
+            &dir,
+            session,
+            MOUSEKEYS_TEMP_PREFIX
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
