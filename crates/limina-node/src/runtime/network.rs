@@ -1,5 +1,6 @@
 use super::*;
 use crate::pairing::lock_recover;
+use limina_proto::PeerErrorCode;
 
 /// A persistence failure carrying an optional machine-readable rejection code.
 /// The code is used by snapshot handling; command handlers map the message to
@@ -1568,6 +1569,15 @@ impl Runtime {
                     .map(ToOwned::to_owned);
                 if active.as_deref().is_some_and(|active| active != network) {
                     tracing::debug!(?peer, %network, "ignoring stale mesh handshake failure");
+                    return;
+                }
+                if error.code == PeerErrorCode::TlsHandshake && error.peer_id.is_some() {
+                    tracing::debug!(
+                        ?peer,
+                        %network,
+                        code = ?error.code,
+                        "mesh handshake timed out for unreachable peer"
+                    );
                     return;
                 }
                 tracing::warn!(
@@ -4182,6 +4192,11 @@ mod tests {
         let (input_tx, input_rx) = mpsc::channel(16);
         let (clipboard_gate_tx, _clipboard_gate_rx) =
             tokio::sync::watch::channel(crate::bulk::ClipboardGateState::opened());
+        let active_network = network_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active()
+            .map(ToOwned::to_owned);
         let settings = LocalSettings::default();
         let mut watchdog = tokio::time::interval(Duration::from_secs(5));
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -4201,6 +4216,7 @@ mod tests {
                 peer_outputs: HashMap::new(),
                 discovery_announcement: None,
                 away_network: None,
+                active_network,
                 network_presence: NetworkPresence::Left,
                 connected: HashSet::new(),
                 outputs_revision: 0,
@@ -4282,13 +4298,15 @@ mod tests {
     }
 
     fn create_active(runtime: &mut Runtime, name: &str) -> String {
-        runtime
+        let network = runtime
             .network
             .network_state
             .lock()
             .expect("network state mutex")
             .create_active(name)
-            .expect("active network")
+            .expect("active network");
+        runtime.network.sync_active_network();
+        network
     }
 
     #[tokio::test]
@@ -4648,6 +4666,93 @@ mod tests {
         let alignment =
             limina_config::AlignmentStore::load(alignment_path).expect("alignment store");
         assert_eq!(alignment.network_id(), network);
+    }
+
+    #[tokio::test]
+    async fn offline_handshake_timeout_does_not_pollute_last_peer_error() {
+        let TestNode { mut runtime, .. } = test_node().await;
+        let peer = PeerId([0x47; 16]);
+        let timeout = limina_proto::LastPeerError {
+            code: PeerErrorCode::TlsHandshake,
+            peer_id: Some(hex(&peer.0)),
+            peer_version: None,
+            local_version: limina_mesh::APP_VERSION.to_owned(),
+            timestamp_ms: 1,
+        };
+        runtime
+            .on_mesh_event(MeshEvent::HandshakeFailed {
+                peer: Some(peer),
+                network: "net".to_owned(),
+                error: timeout,
+            })
+            .await;
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status mutex")
+                .last_peer_error
+                .is_none(),
+            "offline timeout must not populate last_peer_error"
+        );
+        let previous = limina_proto::LastPeerError {
+            code: PeerErrorCode::VersionMismatch,
+            peer_id: Some(hex(&peer.0)),
+            peer_version: Some("0.5.0".to_owned()),
+            local_version: limina_mesh::APP_VERSION.to_owned(),
+            timestamp_ms: 2,
+        };
+        runtime
+            .shared_status
+            .lock()
+            .expect("status mutex")
+            .last_peer_error = Some(previous.clone());
+        let retry_timeout = limina_proto::LastPeerError {
+            code: PeerErrorCode::TlsHandshake,
+            peer_id: Some(hex(&peer.0)),
+            peer_version: None,
+            local_version: limina_mesh::APP_VERSION.to_owned(),
+            timestamp_ms: 3,
+        };
+        runtime
+            .on_mesh_event(MeshEvent::HandshakeFailed {
+                peer: Some(peer),
+                network: "net".to_owned(),
+                error: retry_timeout,
+            })
+            .await;
+        assert_eq!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status mutex")
+                .last_peer_error,
+            Some(previous),
+            "offline retries must not overwrite the previous real peer error"
+        );
+        let version_error = limina_proto::LastPeerError {
+            code: PeerErrorCode::VersionMismatch,
+            peer_id: Some(hex(&peer.0)),
+            peer_version: Some("0.4.0".to_owned()),
+            local_version: limina_mesh::APP_VERSION.to_owned(),
+            timestamp_ms: 4,
+        };
+        runtime
+            .on_mesh_event(MeshEvent::HandshakeFailed {
+                peer: Some(peer),
+                network: "net".to_owned(),
+                error: version_error.clone(),
+            })
+            .await;
+        assert_eq!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status mutex")
+                .last_peer_error,
+            Some(version_error),
+            "real handshake errors still update last_peer_error"
+        );
     }
 
     #[tokio::test]

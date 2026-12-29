@@ -104,6 +104,28 @@ impl StatusFeed {
         self.watch.subscribe()
     }
 
+    /// Compare snapshots while ignoring lease/notice countdown fields, which
+    /// change on every refresh and must not by themselves trigger a JSON push.
+    fn changed_for_publish(published: &Status, current: &Status) -> bool {
+        if published == current {
+            return false;
+        }
+        let mut published = published.clone();
+        let mut current = current.clone();
+        for status in [&mut published, &mut current] {
+            if let Some(lease) = status.outbound.as_mut() {
+                lease.remaining_ms = 0;
+            }
+            for lease in &mut status.inbounds {
+                lease.remaining_ms = 0;
+            }
+            if let Some(notice) = status.edge_suppress_notice.as_mut() {
+                notice.remaining_ms = 0;
+            }
+        }
+        published != current
+    }
+
     /// Request a debounced republish. This is O(1) and never inspects or
     /// clones the status; unchanged publishes are suppressed by `run`.
     pub(crate) fn mark_dirty(&self) {
@@ -128,11 +150,11 @@ impl StatusFeed {
             self.dirty.store(false, Ordering::Release);
             let current = self.snapshot();
             let _ = self.watch.send_if_modified(|published| {
-                if *published == current {
-                    false
-                } else {
+                if Self::changed_for_publish(published, &current) {
                     *published = current;
                     true
+                } else {
+                    false
                 }
             });
         }
@@ -243,6 +265,68 @@ mod tests {
                 break;
             }
         }
+        publisher.abort();
+    }
+
+    #[tokio::test]
+    async fn countdown_only_changes_do_not_publish_status() {
+        use limina_ipc::{EdgeSuppressNotice, LeaseView};
+
+        let lease = |remaining_ms| LeaseView {
+            target: "02".repeat(16),
+            source: "01".repeat(16),
+            epoch: 1,
+            remaining_ms,
+            policy: "local_priority".to_owned(),
+            state: "active".to_owned(),
+        };
+        let status = Status {
+            outbound: Some(lease(5_000)),
+            inbounds: vec![lease(4_000)],
+            edge_suppress_notice: Some(EdgeSuppressNotice {
+                sequence: 1,
+                enabled: true,
+                remaining_ms: 2_000,
+                remote: false,
+            }),
+            ..Status::default()
+        };
+        let feed = Arc::new(StatusFeed::new(status));
+        let mut rx = feed.subscribe();
+        let publisher = tokio::spawn(feed.clone().run());
+        {
+            let mut guard = feed.lock().expect("status lock");
+            guard.outbound.as_mut().expect("outbound").remaining_ms = 4_999;
+            guard.inbounds[0].remaining_ms = 3_999;
+            guard
+                .edge_suppress_notice
+                .as_mut()
+                .expect("suppress notice")
+                .remaining_ms = 1_999;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rx.changed())
+                .await
+                .is_err(),
+            "countdown-only refresh must not publish a new status snapshot"
+        );
+        {
+            let mut guard = feed.lock().expect("status lock");
+            guard.outbound.as_mut().expect("outbound").state = "provisional".to_owned();
+        }
+        tokio::time::timeout(Duration::from_millis(500), rx.changed())
+            .await
+            .expect("a real status change must still publish")
+            .expect("watch channel open");
+        let published = rx.borrow_and_update();
+        assert_eq!(
+            published.outbound.as_ref().expect("outbound").state,
+            "provisional"
+        );
+        assert_eq!(
+            published.outbound.as_ref().expect("outbound").remaining_ms,
+            4_999
+        );
         publisher.abort();
     }
 }

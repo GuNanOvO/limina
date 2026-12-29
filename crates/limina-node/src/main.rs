@@ -11,6 +11,7 @@
 mod alignment_store;
 mod audit;
 mod bulk;
+mod calibration_state;
 mod cli;
 mod clipboard;
 mod clipboard_runtime;
@@ -24,6 +25,7 @@ mod layout_projection;
 mod pairing;
 mod platform;
 mod runtime;
+mod runtime_support;
 mod status_feed;
 mod status_view;
 #[cfg(target_os = "windows")]

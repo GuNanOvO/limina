@@ -14,6 +14,7 @@ const SAS_DELETE: u16 = 111;
 const LOCK_LEFT_SUPER: u16 = 125;
 const LOCK_RIGHT_SUPER: u16 = 126;
 const LOCK_KEY_L: u16 = 38;
+const EDGE_PREPARE_COOLDOWN: Duration = Duration::from_secs(5);
 
 fn lock_chord_held(held: &HeldInput) -> bool {
     (held.contains_key(LOCK_LEFT_SUPER) || held.contains_key(LOCK_RIGHT_SUPER))
@@ -1017,13 +1018,24 @@ impl Runtime {
     pub(super) async fn on_edge_prepare(&mut self) {
         // Edge suppression only blocks edge-triggered crossing; manual
         // Operate/TakeFocus remain available.
+        let now = Instant::now();
         if self.edge_state.suppress.active()
             || self.edge_state.warp_pending
             || self
                 .edge_state
                 .edge_suppressed_until
-                .is_some_and(|until| Instant::now() < until)
+                .is_some_and(|until| now < until)
         {
+            return;
+        }
+        if self
+            .edge_state
+            .last_edge_prepare_at
+            .is_some_and(|last| now.saturating_duration_since(last) < EDGE_PREPARE_COOLDOWN)
+        {
+            return;
+        }
+        if self.network.active_network().is_none() || self.network.connected.is_empty() {
             return;
         }
         if self
@@ -1032,17 +1044,9 @@ impl Runtime {
             .session_enabled(self.network.network_presence)
             && self.focus_state.focus == self.local
         {
-            let active = self
-                .network
-                .network_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .active()
-                .is_some();
-            if active {
-                tracing::info!(target: "limina_node::runtime", "edge approach: preparing local devices");
-                send_helper(&self.helper, HelperCommand::PrepareLocal).await;
-            }
+            self.edge_state.last_edge_prepare_at = Some(now);
+            tracing::debug!(target: "limina_node::runtime", "edge approach: preparing local devices");
+            send_helper(&self.helper, HelperCommand::PrepareLocal).await;
         }
     }
 
@@ -1159,6 +1163,7 @@ impl Runtime {
         self.apply_capture(desired).await;
         self.clear_rejection();
         for lease in &leases {
+            invalidate_input_reorder(self, lease.source);
             self.reject_input(lease.source, lease.epoch, 0, RejectReason::LocalInput)
                 .await;
         }
@@ -1999,13 +2004,7 @@ impl Runtime {
         pointer_seq: u64,
         events: Vec<InputEvent>,
     ) {
-        let active_matches = self
-            .network
-            .network_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active()
-            == Some(network);
+        let active_matches = self.network.active_network() == Some(network);
         if !active_matches || !self.network.connected.contains(&peer) {
             return;
         }

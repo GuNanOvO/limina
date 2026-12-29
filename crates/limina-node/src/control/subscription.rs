@@ -27,7 +27,7 @@ pub(super) async fn status_subscription(
     status: Arc<StatusFeed>,
 ) -> io::Result<()> {
     let mut rx = status.subscribe();
-    let current = rx.borrow_and_update().clone();
+    let current = status.snapshot();
     connection
         .write_json_line(&Reply::ok("status subscribed", Some(current)))
         .await?;

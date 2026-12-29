@@ -80,16 +80,32 @@ pub(crate) struct NetworkRuntimeState {
     pub(super) peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)>,
     pub(super) discovery_announcement: Option<Arc<Mutex<limina_discovery::Announcement>>>,
     pub(super) away_network: Option<String>,
+    /// Cached from `network_state.active()` so the per-event pointer and edge
+    /// paths do not take the network-state mutex.
+    pub(super) active_network: Option<String>,
     pub(crate) network_presence: NetworkPresence,
     pub(super) connected: HashSet<PeerId>,
     pub(super) outputs_revision: u64,
 }
 
 impl NetworkRuntimeState {
-    pub(super) fn refresh_discovery_announcement(&self) {
-        let Some(shared) = self.discovery_announcement.as_ref() else {
-            return;
-        };
+    /// Refresh the cached active network from the shared network state.
+    /// Call after any mutation that activates, joins, leaves, or closes a
+    /// network when not already followed by `refresh_discovery_announcement`.
+    pub(super) fn sync_active_network(&mut self) {
+        self.active_network = self
+            .network_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active()
+            .map(ToOwned::to_owned);
+    }
+
+    pub(super) fn active_network(&self) -> Option<&str> {
+        self.active_network.as_deref()
+    }
+
+    pub(super) fn refresh_discovery_announcement(&mut self) {
         let (network_id, network_name) = {
             let state = self
                 .network_state
@@ -104,6 +120,10 @@ impl NetworkRuntimeState {
             });
             (network_id, network_name)
         };
+        self.active_network = network_id.clone();
+        let Some(shared) = self.discovery_announcement.as_ref() else {
+            return;
+        };
         if let Ok(mut announcement) = shared.lock() {
             announcement.name = self.name.clone();
             announcement.network_id = network_id;
@@ -111,7 +131,8 @@ impl NetworkRuntimeState {
         }
     }
 
-    pub(super) fn clear_discovery_announcement_network(&self) {
+    pub(super) fn clear_discovery_announcement_network(&mut self) {
+        self.sync_active_network();
         let Some(shared) = self.discovery_announcement.as_ref() else {
             return;
         };

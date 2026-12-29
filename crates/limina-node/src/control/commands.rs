@@ -372,13 +372,13 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
             Err(message) => Outcome::Reply(Reply::error(message)),
         },
         Command::CancelTransfer { transfer_id } => {
+            let _ = context
+                .clipboard_events
+                .send(ClipboardEvent::TransferCancelled { transfer_id });
             context
                 .bulk
                 .cancel_transfer(transfer_id, limina_mesh::CLOSE_USER_CANCELLED)
                 .await;
-            let _ = context
-                .clipboard_events
-                .send(ClipboardEvent::TransferCancelled { transfer_id });
             Outcome::Reply(Reply::ok("transfer cancelled", None))
         }
 

@@ -4,8 +4,8 @@
 //! only replace its own side range. Every node keeps a complete draft table
 //! for local overlay rendering; the session opener relays owner edits and is
 //! the only node that commits, resets, or cancels the session.
-use super::calibration_state::{CalibrationState, DraftFrame};
 use super::*;
+use crate::calibration_state::{CalibrationState, DraftFrame};
 use limina_ipc::{
     CalibrationErrorView, CalibrationPointerView, CalibrationSeamDraftView, CalibrationSessionView,
 };
@@ -242,7 +242,7 @@ fn current_saved_calibrations(runtime: &Runtime, network: &str) -> Vec<SeamCalib
 }
 async fn broadcast_calibration_snapshot(runtime: &mut Runtime, wire: CalibrationSessionId) {
     let network = active_network(runtime);
-    let drafts: Vec<(SeamKey, super::calibration_state::Draft)> = runtime
+    let drafts: Vec<(SeamKey, crate::calibration_state::Draft)> = runtime
         .calibration
         .global
         .drafts()
@@ -282,7 +282,7 @@ pub(super) async fn refresh_after_connectivity(runtime: &mut Runtime) {
     let edges = runtime.topology_edges();
     let valid_seams: std::collections::HashSet<SeamKey> = edges
         .iter()
-        .filter_map(super::calibration_state::seam_key_for_edge)
+        .filter_map(crate::calibration_state::seam_key_for_edge)
         .collect();
     let invalid = runtime
         .calibration
@@ -299,7 +299,7 @@ pub(super) async fn refresh_after_connectivity(runtime: &mut Runtime) {
     let missing: Vec<TopologyEdge> = edges
         .into_iter()
         .filter(|edge| {
-            super::calibration_state::seam_key_for_edge(edge)
+            crate::calibration_state::seam_key_for_edge(edge)
                 .is_some_and(|key| !runtime.calibration.global.drafts().contains_key(&key))
         })
         .collect();
@@ -308,7 +308,7 @@ pub(super) async fn refresh_after_connectivity(runtime: &mut Runtime) {
     }
     let missing_keys: std::collections::HashSet<SeamKey> = missing
         .iter()
-        .filter_map(super::calibration_state::seam_key_for_edge)
+        .filter_map(crate::calibration_state::seam_key_for_edge)
         .collect();
     let saved: Vec<SeamCalibration> = current_saved_calibrations(runtime, &network)
         .into_iter()
@@ -1046,7 +1046,7 @@ impl Runtime {
         session: CalibrationSessionId,
     ) -> Result<u64, CalibrationCloseError> {
         let network = active_network(self);
-        let drafts: Vec<(SeamKey, super::calibration_state::Draft)> = self
+        let drafts: Vec<(SeamKey, crate::calibration_state::Draft)> = self
             .calibration
             .global
             .drafts()
