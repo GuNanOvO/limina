@@ -87,6 +87,15 @@ pub(super) async fn direct_file_subscription(
     }
 }
 
+fn receive_event_offer_id(event: &DirectFileReceiveEvent) -> Option<[u8; 16]> {
+    match event {
+        DirectFileReceiveEvent::Offer { offer } => Some(offer.offer_id),
+        DirectFileReceiveEvent::DownloadGranted { offer } => Some(offer.offer_id),
+        DirectFileReceiveEvent::Revoke { offer_id } => Some(*offer_id),
+        DirectFileReceiveEvent::Shutdown => None,
+    }
+}
+
 pub(super) async fn direct_file_receive_subscription(
     mut connection: ControlConnection,
     reply: Reply,
@@ -112,6 +121,11 @@ pub(super) async fn direct_file_receive_subscription(
                         replayed.remove(index);
                     } else {
                         write.write_json_line(&event).await?;
+                    }
+                    if let Some(offer_id) = receive_event_offer_id(&event) {
+                        replayed.retain(|seen| {
+                            receive_event_offer_id(seen) != Some(offer_id)
+                        });
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -582,6 +596,28 @@ mod tests {
             event,
             DirectFileReceiveEvent::Revoke { offer_id } if offer_id == offer.offer_id
         ));
+        events_tx
+            .send(DirectFileReceiveEvent::Offer {
+                offer: offer.clone(),
+            })
+            .expect("broadcast replacement offer");
+        line.clear();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), client.read_line(&mut line))
+                .await
+                .expect("replacement offer timeout")
+                .expect("replacement offer line")
+                > 0
+        );
+        let event: DirectFileReceiveEvent =
+            serde_json::from_str(line.trim()).expect("replacement offer json");
+        assert!(
+            matches!(
+                event,
+                DirectFileReceiveEvent::Offer { offer: got } if got.offer_id == offer.offer_id
+            ),
+            "stale replay must not swallow a new offer with the same id and summary"
+        );
         drop(client);
         task.await
             .expect("subscription task")
