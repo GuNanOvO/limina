@@ -7,9 +7,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
 use crate::model::{
-    Action, Model, TrayAction, clipboard_transfer_label, service_online, tray_attention,
-    tray_can_toggle_presence, tray_icon_state, tray_inactive_networks, tray_presence_away,
-    tray_status_text, tray_tooltip_text,
+    Action, Model, TrayAction, can_toggle_game_mode as game_mode_toggle_available,
+    clipboard_transfer_label, service_online, tray_attention, tray_can_toggle_presence,
+    tray_icon_state, tray_inactive_networks, tray_presence_away, tray_status_text,
+    tray_tooltip_text,
 };
 use crate::tray::icons;
 
@@ -102,7 +103,7 @@ impl Tray for AgentTray {
                         .clone()
                         .filter(|transfer| transfer.error.is_none() && !transfer.completed),
                     model.server.status.game_mode_active,
-                    model.server.status.game_mode_active || model.server.status.outbound.is_some(),
+                    game_mode_toggle_available(&model),
                 )
             })
             .unwrap_or_else(|_| {

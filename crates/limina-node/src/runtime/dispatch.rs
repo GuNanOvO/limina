@@ -141,6 +141,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .map(|status| status.inhibit_idle_active)
                 .unwrap_or(false);
             let _ = send_helper(&runtime.helper, HelperCommand::SetIdleInhibit(idle)).await;
+            sync_action_side_buttons(&runtime.helper, &runtime.settings.action_hotkeys).await;
             let desired = runtime
                 .session_state
                 .session

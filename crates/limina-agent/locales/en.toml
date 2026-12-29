@@ -24,7 +24,7 @@ service_offline = "Limina is not running"
 [tray]
 game_mode_enable = "Turn on relative pointer mode"
 game_mode_disable = "Turn off relative pointer mode"
-status_game_mode = "{status} · Relative pointer mode"
+status_game_mode = "{status} · Relative pointer mode ({shortcut} exits)"
 unavailable = "Limina unavailable"
 show = "Open Limina"
 stop_capture = "Pause sharing"
@@ -97,7 +97,7 @@ remove_from_network = "Remove from network"
 
 [status]
 game_mode_enable = "Relative pointer mode"
-game_mode_active = "Relative pointer mode is on"
+game_mode_active = "Relative pointer mode is on — {shortcut} exits"
 game_mode_disable = "Turn off"
 input_conflict_warning = "Simulated input is looping. Input has returned to this device."
 firewall_hint = "Allow Limina in this device’s firewall, then try connecting again."

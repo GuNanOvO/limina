@@ -24,7 +24,7 @@ service_offline = "Limina 未运行"
 [tray]
 game_mode_enable = "开启游戏防脱屏模式"
 game_mode_disable = "关闭游戏防脱屏模式"
-status_game_mode = "{status} · 游戏防脱屏模式"
+status_game_mode = "{status} · 游戏防脱屏模式（按 {shortcut} 退出）"
 unavailable = "Limina 不可用"
 show = "打开 Limina"
 stop_capture = "暂停共享"
@@ -97,7 +97,7 @@ remove_from_network = "移出网络"
 
 [status]
 game_mode_enable = "游戏防脱屏模式"
-game_mode_active = "游戏防脱屏模式已开启"
+game_mode_active = "游戏防脱屏模式已开启 — 按 {shortcut} 退出"
 game_mode_disable = "关闭"
 input_conflict_warning = "检测到模拟输入回环，输入已退回本机。"
 firewall_hint = "请在本机防火墙放行 Limina，然后重新连接。"

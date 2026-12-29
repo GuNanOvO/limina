@@ -116,6 +116,8 @@ pub trait HelperBackend {
     async fn query_cursor_position(&mut self) -> Reply;
     /// Arm or disarm relative displacement reporting for shake detection.
     async fn set_shake_tracking(&mut self, enabled: bool) -> Reply;
+    /// Swallow configured mouse side buttons while input stays local.
+    async fn set_action_side_buttons(&mut self, mouse_back: bool, mouse_forward: bool) -> Reply;
     async fn apply(&mut self, batch: &InputBatch) -> Reply;
     async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply>;
 
@@ -168,6 +170,14 @@ pub async fn handle<B: HelperBackend>(request: Request, backend: &mut B) -> Opti
         Request::PushTrack { enabled } => Some(backend.push_track(enabled).await),
         Request::QueryCursorPosition => Some(backend.query_cursor_position().await),
         Request::SetShakeTracking { enabled } => Some(backend.set_shake_tracking(enabled).await),
+        Request::SetActionSideButtons {
+            mouse_back,
+            mouse_forward,
+        } => Some(
+            backend
+                .set_action_side_buttons(mouse_back, mouse_forward)
+                .await,
+        ),
         Request::Apply { batch } => Some(backend.apply(&batch).await),
         Request::ApplyFast { batch } => {
             drop(backend.apply_fast(&batch).await);
@@ -212,6 +222,7 @@ mod tests {
         touchpad: Option<(bool, bool, bool)>,
         cursor_position: Option<(i32, i32)>,
         shake_tracking: Option<bool>,
+        action_side_buttons: Option<(bool, bool)>,
     }
 
     impl HelperBackend for FakeBackend {
@@ -283,6 +294,16 @@ mod tests {
             self.calls.push("set_shake_tracking");
             self.shake_tracking = Some(enabled);
             Reply::ok("shake tracking updated")
+        }
+
+        async fn set_action_side_buttons(
+            &mut self,
+            mouse_back: bool,
+            mouse_forward: bool,
+        ) -> Reply {
+            self.calls.push("set_action_side_buttons");
+            self.action_side_buttons = Some((mouse_back, mouse_forward));
+            Reply::ok("action side buttons updated")
         }
 
         async fn apply(&mut self, batch: &InputBatch) -> Reply {
@@ -445,6 +466,24 @@ mod tests {
         );
         assert_eq!(backend.calls, ["configure_touchpad"]);
         assert_eq!(backend.touchpad, Some((false, true, true)));
+    }
+
+    #[tokio::test]
+    async fn action_side_buttons_route_to_the_backend() {
+        let mut backend = FakeBackend::default();
+        assert_eq!(
+            handle(
+                Request::SetActionSideButtons {
+                    mouse_back: true,
+                    mouse_forward: false,
+                },
+                &mut backend
+            )
+            .await,
+            Some(Reply::ok("action side buttons updated"))
+        );
+        assert_eq!(backend.calls, ["set_action_side_buttons"]);
+        assert_eq!(backend.action_side_buttons, Some((true, false)));
     }
 
     #[tokio::test]

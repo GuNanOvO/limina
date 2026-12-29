@@ -333,6 +333,7 @@ impl Runtime {
         }
         let previous_push_px = self.settings.edge_push_px;
         let previous_injection_policy = self.settings.ignore_third_party_injected_input;
+        let action_hotkeys_changed = self.settings.action_hotkeys != settings.action_hotkeys;
         let touchpad_patch = patch.capture_linux_touchpad;
         self.settings = settings.clone();
         self.pointer_scaler = next_scaler;
@@ -343,6 +344,9 @@ impl Runtime {
                 HelperCommand::SetInjectionPolicy(self.settings.ignore_third_party_injected_input),
             )
             .await;
+        }
+        if action_hotkeys_changed {
+            sync_action_side_buttons(&self.helper, &self.settings.action_hotkeys).await;
         }
         let touchpad_prefs = self
             .input_telemetry

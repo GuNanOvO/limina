@@ -7,7 +7,9 @@ use limina_ipc::{Command, PairingInfo, Reply, ReplyCode, SettingsPatch, Status};
 use limina_proto::{ActionHotkeyBinding, ClipboardMode, HotkeyAction, MAX_ACTION_HOTKEYS, PeerId};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use limina_input::shortcuts::{Shortcut, is_safe_single_key, parse_shortcut, shortcuts_conflict};
+use limina_input::shortcuts::{
+    Shortcut, is_modifier_key, is_safe_single_key, parse_shortcut, shortcuts_conflict,
+};
 
 use crate::i18n::{self, Key, t};
 use crate::platform::setup::SetupError;
@@ -1066,6 +1068,8 @@ impl ReceiverSettings {
                     Key::SettingsShortcutReserved,
                     &[("reason", &shortcut_reason_text(reason))],
                 ))
+            } else if shortcut.keys.iter().all(|code| is_modifier_key(*code)) {
+                Some(t(Key::SettingsShortcutReasonNeedChord).to_owned())
             } else if shortcut.keys.len() == 1 && !is_safe_single_key(&shortcut) {
                 Some(t(Key::SettingsShortcutsSingleKeyForbidden).to_owned())
             } else if emergency
@@ -2081,6 +2085,18 @@ pub fn service_online(model: &Model) -> bool {
     model.link_error.is_none() && !model.server.status.local_peer_id.is_empty()
 }
 
+pub fn outbound_active(status: &Status) -> bool {
+    status
+        .outbound
+        .as_ref()
+        .is_some_and(|lease| lease.state == "active")
+}
+
+pub fn can_toggle_game_mode(model: &Model) -> bool {
+    service_online(model)
+        && (model.server.status.game_mode_active || outbound_active(&model.server.status))
+}
+
 pub fn pending_action_for(action: &Action) -> Option<PendingAction> {
     match action {
         Action::Away => Some(PendingAction::Away),
@@ -2472,7 +2488,11 @@ pub fn tray_status_label(status: &Status) -> String {
         )
     };
     if status.game_mode_active {
-        i18n::format(Key::TrayStatusGameMode, &[("status", &base)])
+        let shortcut = emergency_shortcut_label(status);
+        i18n::format(
+            Key::TrayStatusGameMode,
+            &[("status", &base), ("shortcut", &shortcut)],
+        )
     } else {
         base
     }
@@ -5872,6 +5892,8 @@ mod tests {
         receiver.action_hotkeys[1].action = HotkeyAction::ToggleCapture;
         receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("BTN_LEFT");
         assert!(receiver.action_hotkeys_settings_error().is_some());
+        receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("LCtrl+LAlt");
+        assert!(receiver.action_hotkeys_settings_error().is_some());
         receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("MouseForward");
         assert!(receiver.action_hotkeys_settings_error().is_none());
 
@@ -5894,7 +5916,32 @@ mod tests {
         };
         assert_eq!(
             tray_status_label(&status),
-            "Studio · Sharing keyboard and mouse · Relative pointer mode"
+            "Studio · Sharing keyboard and mouse · Relative pointer mode (LCtrl + LAlt + LShift + F12 exits)"
         );
+    }
+
+    #[test]
+    fn game_mode_toggle_requires_active_outbound_and_online_service() {
+        let active = limina_ipc::LeaseView {
+            target: "02".repeat(16),
+            source: "01".repeat(16),
+            epoch: 1,
+            remaining_ms: 1000,
+            policy: String::new(),
+            state: "active".to_owned(),
+        };
+        let mut model = Model::default();
+        assert!(!can_toggle_game_mode(&model));
+        model.server.status.local_peer_id = "01".repeat(16);
+        model.server.status.outbound = Some(limina_ipc::LeaseView {
+            state: "provisional".to_owned(),
+            ..active.clone()
+        });
+        assert!(!can_toggle_game_mode(&model));
+        model.server.status.outbound = Some(active);
+        assert!(can_toggle_game_mode(&model));
+        model.server.status.game_mode_active = true;
+        model.link_error = Some("offline".to_owned());
+        assert!(!can_toggle_game_mode(&model));
     }
 }

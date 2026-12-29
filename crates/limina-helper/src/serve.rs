@@ -430,6 +430,13 @@ mod tests {
         async fn set_shake_tracking(&mut self, _enabled: bool) -> limina_helper::dispatch::Reply {
             limina_helper::dispatch::Reply::ok("ok")
         }
+        async fn set_action_side_buttons(
+            &mut self,
+            _mouse_back: bool,
+            _mouse_forward: bool,
+        ) -> limina_helper::dispatch::Reply {
+            limina_helper::dispatch::Reply::ok("ok")
+        }
         async fn configure_touchpad(
             &mut self,
             _enabled: bool,

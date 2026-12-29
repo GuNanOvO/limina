@@ -10,8 +10,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::display::{CursorPark, SystemCursor};
 use super::hook::{
-    EVENT_CHANNEL_CAPACITY, Shared, WindowsMonitorEvent, await_resume, clear_preheld,
-    clear_raw_absolute_state, request_resume, reset_conflict_state, run_hook_thread,
+    EVENT_CHANNEL_CAPACITY, Shared, WindowsMonitorEvent, action_side_button_mask, await_resume,
+    clear_preheld, clear_raw_absolute_state, request_resume, reset_conflict_state, run_hook_thread,
 };
 use crate::InputCapture;
 use limina_proto::InputEvent as WireEvent;
@@ -118,6 +118,14 @@ impl Capture {
     /// Arm or disarm raw relative displacement for shake detection.
     pub fn set_shake_tracking(&self, enabled: bool) {
         self.shared.shake_track.store(enabled, Ordering::Release);
+    }
+
+    /// Swallow configured mouse side buttons while input stays local.
+    pub fn set_action_side_buttons(&self, mouse_back: bool, mouse_forward: bool) {
+        self.shared.action_side_buttons.store(
+            action_side_button_mask(mouse_back, mouse_forward),
+            Ordering::Release,
+        );
     }
 
     /// Enable or disable strict isolation of third-party injected input while

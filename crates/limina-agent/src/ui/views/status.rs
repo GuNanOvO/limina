@@ -7,8 +7,9 @@ use crate::i18n::{self, Key, t};
 use crate::model::{
     Action, ConnectionIssueFingerprint, DeviceDirectory, DismissedConnectionIssue, Model,
     OfflinePrimaryAction, PeerErrorIdentity, StatusHomeState, SyncErrorIdentity, action_enabled,
-    editable_local_device_name, emergency_summary_label, local_device_label,
-    normalized_device_name, offline_primary_action, paired_device_count, status_home_state,
+    can_toggle_game_mode, editable_local_device_name, emergency_shortcut_label,
+    emergency_summary_label, local_device_label, normalized_device_name, offline_primary_action,
+    paired_device_count, status_home_state,
 };
 
 use super::super::AgentApp;
@@ -659,11 +660,15 @@ fn game_mode_capsule(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender
         .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_1 as i8))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                let shortcut = emergency_shortcut_label(&model.server.status);
                 ui.label(
-                    egui::RichText::new(t(Key::StatusGameModeActive))
-                        .family(semibold_family())
-                        .size(LABEL_SIZE)
-                        .color(ink()),
+                    egui::RichText::new(i18n::format(
+                        Key::StatusGameModeActive,
+                        &[("shortcut", &shortcut)],
+                    ))
+                    .family(semibold_family())
+                    .size(LABEL_SIZE)
+                    .color(ink()),
                 );
                 if AgentApp::secondary_button_width_enabled(
                     ui,
@@ -775,10 +780,17 @@ fn status_controls(
             let _ = actions.send(Action::SetEdgeSuppress(!suppressed));
         }
         let game_mode_active = model.server.status.game_mode_active;
-        if (model.server.status.outbound.is_some() || game_mode_active)
+        if can_toggle_game_mode(model)
             && AgentApp::secondary_button_width_enabled(
                 ui,
-                icons::with_text(Glyph::Crosshair, t(Key::StatusGameModeEnable)),
+                icons::with_text(
+                    Glyph::Crosshair,
+                    if game_mode_active {
+                        t(Key::StatusGameModeDisable)
+                    } else {
+                        t(Key::StatusGameModeEnable)
+                    },
+                ),
                 ControlWidth::Regular,
                 true,
             )
@@ -2858,7 +2870,11 @@ mod tests {
             },
         );
         let text = status_text(&output);
-        assert!(text.contains(t(Key::StatusGameModeActive)), "{text}");
+        let active = i18n::format(
+            Key::StatusGameModeActive,
+            &[("shortcut", "LCtrl + LAlt + LShift + F12")],
+        );
+        assert!(text.contains(&active), "{text}");
         assert!(text.contains(t(Key::StatusGameModeDisable)), "{text}");
     }
 }

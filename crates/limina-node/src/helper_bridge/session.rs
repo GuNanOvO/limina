@@ -469,6 +469,27 @@ impl HelperSession {
                         }
                         Flow::Continue
                     }
+                    HelperCommand::SetActionSideButtons {
+                        mouse_back,
+                        mouse_forward,
+                    } => {
+                        if let Err(err) = self
+                            .client
+                            .set_action_side_buttons(mouse_back, mouse_forward)
+                            .await
+                        {
+                            tracing::debug!(
+                                %err,
+                                mouse_back,
+                                mouse_forward,
+                                "helper action side-button update failed"
+                            );
+                            if self.client.is_poisoned() {
+                                return Flow::Reconnect;
+                            }
+                        }
+                        Flow::Continue
+                    }
                     HelperCommand::Shutdown => {
                         let _ = self.client.shutdown().await;
                         // The normal queue ends the task; a shutdown routed
@@ -1228,6 +1249,58 @@ mod tests {
             .expect("release request timeout")
             .expect("observed request channel closed");
         assert!(matches!(second, Request::ReleaseAll));
+    }
+
+    #[tokio::test]
+    async fn action_side_button_command_sends_helper_request() {
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<Request>();
+        let (mut session, _fake) = connected_session(
+            spawn_fake_helper(move |request| {
+                let _ = observed_tx.send(request.clone());
+                match request {
+                    Request::Version => (true, wire_version()),
+                    _ => (true, String::new()),
+                }
+            })
+            .await,
+            false,
+        )
+        .await;
+        let (node_tx, _node_rx) = mpsc::channel(8);
+        session
+            .start(&node_tx, TouchpadPrefs::default())
+            .await
+            .expect("start fake session");
+        for _ in 0..5 {
+            tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+                .await
+                .expect("startup request timeout")
+                .expect("startup request channel closed");
+        }
+        let (_commands_tx, mut commands_rx) = mpsc::channel(1);
+        let flow = session
+            .handle_command(
+                HelperCommand::SetActionSideButtons {
+                    mouse_back: true,
+                    mouse_forward: false,
+                },
+                false,
+                &mut commands_rx,
+                &node_tx,
+            )
+            .await;
+        assert_eq!(flow, Flow::Continue);
+        let request = tokio::time::timeout(Duration::from_secs(1), observed_rx.recv())
+            .await
+            .expect("side-button request timeout")
+            .expect("observed request channel closed");
+        assert!(matches!(
+            request,
+            Request::SetActionSideButtons {
+                mouse_back: true,
+                mouse_forward: false,
+            }
+        ));
     }
 
     #[tokio::test]

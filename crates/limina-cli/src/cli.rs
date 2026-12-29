@@ -22,7 +22,8 @@ const HELP_EXAMPLES: &str = "EXAMPLES
   limina remote-unlock on
   limina remote-sas on
   limina visual-cues on
-  limina capture off";
+  limina capture off
+  limina game-mode on";
 
 const HELP_TEMPLATE: &str = "{about-with-newline}\n{usage-heading} {usage}\n\n{before-help}Options:\n{options}{after-help}\n";
 
@@ -244,6 +245,16 @@ pub(crate) enum CommandLine {
     #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
     Capture {
         /// Turn capture on or off.
+        #[arg(value_enum)]
+        action: ToggleAction,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable or disable relative pointer mode for the active remote target.
+    #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
+    GameMode {
+        /// Enable (`on`) or disable (`off`) relative pointer mode.
         #[arg(value_enum)]
         action: ToggleAction,
         /// Emit machine-readable JSON.
@@ -940,6 +951,7 @@ impl CommandLine {
             | Self::Peers { json }
             | Self::Reconnect { json }
             | Self::Capture { json, .. }
+            | Self::GameMode { json, .. }
             | Self::Away { json }
             | Self::ResumeNetwork { json }
             | Self::RemoteUnlock { json, .. }
@@ -1599,6 +1611,20 @@ mod tests {
             parse_cli(&["limina", "capture", "on", "--json"]),
             CommandLine::Capture {
                 action: ToggleAction::On,
+                json: true
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "game-mode", "on"]),
+            CommandLine::GameMode {
+                action: ToggleAction::On,
+                json: false
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "game-mode", "off", "--json"]),
+            CommandLine::GameMode {
+                action: ToggleAction::Off,
                 json: true
             }
         ));

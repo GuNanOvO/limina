@@ -1542,6 +1542,7 @@ mod tests {
             peer_natural_scroll: std::collections::BTreeMap::from([(with_ui_peer, true)]),
             ..LocalSettings::default()
         };
+        assert!(uppercase.validate().is_err());
         uppercase
             .save(&path)
             .expect("save uppercase peer scroll settings");

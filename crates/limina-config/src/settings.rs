@@ -203,6 +203,20 @@ pub fn normalize_legacy_shortcut(input: &str) -> String {
         .join("+")
 }
 
+fn action_hotkey_key_codes(input: &str) -> Option<Vec<u16>> {
+    let mut keys = Vec::new();
+    for part in input.split('+') {
+        keys.push(limina_proto::keymap::evdev_from_name(part.trim())?);
+    }
+    Some(keys)
+}
+
+fn action_hotkey_identity(input: &str) -> Option<Vec<u16>> {
+    let mut keys = action_hotkey_key_codes(input)?;
+    keys.sort_unstable();
+    Some(keys)
+}
+
 /// Default corner deadzone. Covers the usual 24–32 px window controls and
 /// taskbar corner target without making edges feel sticky.
 pub const DEFAULT_CORNER_DEADZONE_PX: u16 = 28;
@@ -383,6 +397,13 @@ impl Default for LocalSettings {
     }
 }
 
+fn valid_peer_key(peer: &str) -> bool {
+    peer.len() == 32
+        && peer
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl LocalSettings {
     fn migrate_legacy_shortcuts(&mut self) -> bool {
         let mut changed = false;
@@ -500,9 +521,9 @@ impl LocalSettings {
             ));
         }
         for (peer, milli) in &self.peer_pointer_scales {
-            if peer.len() != 32 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if !valid_peer_key(peer) {
                 return Err(ConfigError::InvalidSettings(
-                    "peer_pointer_scales keys must be 32 hex characters".to_owned(),
+                    "peer_pointer_scales keys must be 32 lowercase hex characters".to_owned(),
                 ));
             }
             if !(200..=5000).contains(milli) {
@@ -512,9 +533,9 @@ impl LocalSettings {
             }
         }
         for (peer, milli) in &self.peer_scroll_scales {
-            if peer.len() != 32 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if !valid_peer_key(peer) {
                 return Err(ConfigError::InvalidSettings(
-                    "peer_scroll_scales keys must be 32 hex characters".to_owned(),
+                    "peer_scroll_scales keys must be 32 lowercase hex characters".to_owned(),
                 ));
             }
             if !(200..=5000).contains(milli) {
@@ -524,9 +545,9 @@ impl LocalSettings {
             }
         }
         for peer in self.peer_natural_scroll.keys() {
-            if peer.len() != 32 || !peer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if !valid_peer_key(peer) {
                 return Err(ConfigError::InvalidSettings(
-                    "peer_natural_scroll keys must be 32 hex characters".to_owned(),
+                    "peer_natural_scroll keys must be 32 lowercase hex characters".to_owned(),
                 ));
             }
         }
@@ -587,7 +608,18 @@ impl LocalSettings {
                     "action hotkey jump_peer peer_id must be 32 hex characters".to_owned(),
                 ));
             }
-            let normalized = shortcut.to_ascii_lowercase();
+            if let Some(keys) = action_hotkey_key_codes(shortcut)
+                && keys
+                    .iter()
+                    .all(|code| matches!(*code, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126))
+            {
+                return Err(ConfigError::InvalidSettings(
+                    "action hotkey must include a non-modifier key".to_owned(),
+                ));
+            }
+            let normalized = action_hotkey_identity(shortcut)
+                .map(|keys| format!("keys:{keys:?}"))
+                .unwrap_or_else(|| format!("text:{}", shortcut.to_ascii_lowercase()));
             if seen_chords.contains(&normalized) {
                 return Err(ConfigError::InvalidSettings(
                     "action hotkey shortcuts must be unique".to_owned(),
@@ -807,6 +839,39 @@ mod tests {
             LocalSettings::load(&path).expect("load action hotkeys"),
             persisted
         );
+    }
+
+    #[test]
+    fn legacy_action_hotkeys_migrate_and_reject_canonical_aliases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let settings = LocalSettings {
+            action_hotkeys: vec![ActionHotkeyBinding {
+                shortcut: "Ctrl+MouseBack".to_owned(),
+                action: HotkeyAction::ToggleGameMode,
+            }],
+            ..LocalSettings::default()
+        };
+        settings.save(&path).expect("save legacy action hotkey");
+        let migrated = LocalSettings::load(&path).expect("migrate legacy action hotkey");
+        assert_eq!(migrated.action_hotkeys[0].shortcut, "LCtrl+MouseBack");
+        let rewritten = std::fs::read_to_string(&path).expect("rewritten settings");
+        assert!(rewritten.contains("LCtrl+MouseBack"), "{rewritten}");
+
+        let aliases = LocalSettings {
+            action_hotkeys: vec![
+                ActionHotkeyBinding {
+                    shortcut: "Ctrl+MouseBack".to_owned(),
+                    action: HotkeyAction::ToggleGameMode,
+                },
+                ActionHotkeyBinding {
+                    shortcut: "MouseBack+LCtrl".to_owned(),
+                    action: HotkeyAction::NextPeer,
+                },
+            ],
+            ..LocalSettings::default()
+        };
+        assert!(aliases.validate().is_err());
     }
 
     #[test]

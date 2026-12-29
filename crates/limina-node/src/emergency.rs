@@ -229,6 +229,16 @@ impl EmergencyGesture {
         }
     }
 
+    pub fn in_progress(&self, now: Instant) -> bool {
+        if self.chord_active || self.chord_started.is_some() {
+            return true;
+        }
+        self.tap_progress > 0
+            && self
+                .last_press
+                .is_some_and(|last| now.saturating_duration_since(last) <= self.config.double_tap)
+    }
+
     pub fn reset(&mut self) {
         self.held.clear();
         self.chord_started = None;
@@ -304,6 +314,10 @@ impl EmergencyRouter {
 
     pub fn consumes(&self, event: &InputEvent) -> bool {
         self.gesture.consumes(event)
+    }
+
+    pub fn in_progress(&self, now: Instant) -> bool {
+        self.gesture.in_progress(now)
     }
 
     pub fn reset(&mut self) {
@@ -498,6 +512,36 @@ mod tests {
         assert!(!gesture.observe(key(29, 1), now));
         assert!(!gesture.observe(key(56, 1), now));
         assert!(gesture.observe(key(37, 1), now + Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn in_progress_tracks_pending_hold_and_multi_tap_progress() {
+        let mut hold = settings("Ctrl+Alt+K");
+        hold.emergency_trigger_mode = EmergencyTriggerMode::Hold;
+        hold.emergency_hold_ms = 1000;
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&hold).expect("config"));
+        let now = Instant::now();
+        assert!(!gesture.in_progress(now));
+        assert!(!gesture.observe(key(29, 1), now));
+        assert!(!gesture.observe(key(56, 1), now));
+        assert!(!gesture.observe(key(37, 1), now));
+        assert!(gesture.in_progress(now + Duration::from_millis(500)));
+        assert!(!gesture.observe(key(37, 0), now + Duration::from_millis(600)));
+        assert!(!gesture.in_progress(now + Duration::from_millis(600)));
+
+        let mut taps = settings("F12");
+        taps.emergency_single_key = true;
+        taps.emergency_trigger_mode = EmergencyTriggerMode::MultiTap;
+        taps.emergency_tap_count = 2;
+        taps.emergency_double_tap_ms = 350;
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&taps).expect("config"));
+        let now = Instant::now();
+        assert!(!gesture.observe(key(88, 1), now));
+        assert!(!gesture.observe(key(88, 0), now));
+        assert!(gesture.in_progress(now + Duration::from_millis(100)));
+        assert!(!gesture.in_progress(now + Duration::from_millis(500)));
     }
 
     #[test]

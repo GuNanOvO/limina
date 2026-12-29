@@ -19,7 +19,9 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use limina_input::shortcuts::{Shortcut, is_safe_single_key, parse_shortcut, shortcuts_conflict};
+use limina_input::shortcuts::{
+    Shortcut, is_modifier_key, is_safe_single_key, parse_shortcut, shortcuts_conflict,
+};
 use limina_layout::Topology;
 use limina_proto::{
     ActionHotkeyBinding, HotkeyAction, InputEvent, MAX_ACTION_HOTKEYS, NodePresence, PeerId,
@@ -33,6 +35,7 @@ const EVENT_KEY: u16 = 1;
 pub(crate) struct LocalChordToggle {
     held: BTreeSet<u16>,
     blocked: BTreeSet<u16>,
+    duplicate_release: BTreeSet<u16>,
     fired: bool,
 }
 
@@ -40,6 +43,7 @@ impl LocalChordToggle {
     pub(crate) fn reset(&mut self) {
         self.held.clear();
         self.blocked.clear();
+        self.duplicate_release.clear();
         self.fired = false;
     }
 
@@ -50,15 +54,21 @@ impl LocalChordToggle {
         }
         if event.value == 0 {
             self.held.remove(&event.code);
-            let consumed = self.blocked.remove(&event.code);
-            if consumed && self.blocked.is_empty() {
-                self.fired = false;
-            }
+            let consumed = if self.blocked.remove(&event.code) {
+                self.duplicate_release.insert(event.code);
+                if self.blocked.is_empty() {
+                    self.fired = false;
+                }
+                true
+            } else {
+                self.duplicate_release.remove(&event.code)
+            };
             return (consumed, false);
         }
         if event.value != 1 {
             return (self.blocked.contains(&event.code), false);
         }
+        self.duplicate_release.remove(&event.code);
         if !self.held.insert(event.code) {
             return (self.blocked.contains(&event.code), false);
         }
@@ -106,6 +116,11 @@ impl ActionHotkeyRules {
                 .map_err(|err| format!("action hotkey shortcut is invalid: {err}"))?;
             if let Some(reason) = shortcut.reserved_reason() {
                 return Err(format!("action hotkey `{input}` is reserved: {reason}"));
+            }
+            if shortcut.keys.iter().all(|code| is_modifier_key(*code)) {
+                return Err(format!(
+                    "action hotkey `{input}` must include a non-modifier key"
+                ));
             }
             if shortcut.keys.len() == 1 && !is_safe_single_key(&shortcut) {
                 return Err(format!(
@@ -168,9 +183,12 @@ pub struct HotkeyMatch {
 #[derive(Debug, Default)]
 pub struct ActionHotkeyDetector {
     rules: Vec<(Shortcut, HotkeyAction)>,
-    held: BTreeSet<u16>,
+    monitor_held: BTreeSet<u16>,
+    capture_held: BTreeSet<u16>,
     blocked: BTreeSet<u16>,
     duplicate_release: BTreeSet<u16>,
+    buffered: Vec<InputEvent>,
+    buffered_keys: BTreeSet<u16>,
 }
 
 impl ActionHotkeyDetector {
@@ -180,84 +198,218 @@ impl ActionHotkeyDetector {
     }
 
     pub fn reset(&mut self) {
-        self.held.clear();
+        self.monitor_held.clear();
+        self.capture_held.clear();
         self.blocked.clear();
         self.duplicate_release.clear();
+        self.buffered.clear();
+        self.buffered_keys.clear();
     }
 
-    pub fn observe(&mut self, event: &InputEvent) -> HotkeyMatch {
-        if event.kind != EVENT_KEY {
-            return HotkeyMatch {
-                consumed: false,
-                action: None,
-            };
+    fn matching_rule(&self, code: u16, held: &BTreeSet<u16>) -> Option<(Vec<u16>, HotkeyAction)> {
+        if is_modifier_key(code) {
+            return None;
         }
-        if event.value == 1 {
-            self.duplicate_release.remove(&event.code);
+        self.rules
+            .iter()
+            .filter(|(shortcut, _)| {
+                shortcut.keys.contains(&code)
+                    && shortcut.matches_held(|required| held.contains(&required))
+            })
+            .max_by_key(|(shortcut, _)| shortcut.keys.len())
+            .map(|(shortcut, action)| (shortcut.keys.clone(), action.clone()))
+    }
+
+    fn modifier_in_rules(&self, code: u16) -> bool {
+        is_modifier_key(code)
+            && self
+                .rules
+                .iter()
+                .any(|(shortcut, _)| shortcut.keys.contains(&code))
+    }
+
+    fn block_chord(&mut self, keys: &[u16]) {
+        self.blocked.extend(keys.iter().copied());
+        self.buffered
+            .retain(|event| !self.blocked.contains(&event.code));
+        self.buffered_keys
+            .retain(|code| !self.blocked.contains(code));
+    }
+
+    fn release(&mut self, capture: bool, code: u16) -> (HotkeyMatch, bool) {
+        if capture {
+            self.capture_held.remove(&code);
+        } else {
+            self.monitor_held.remove(&code);
         }
-        if event.value == 0 {
-            self.held.remove(&event.code);
-            let was_blocked = self.blocked.remove(&event.code);
-            if was_blocked {
-                self.duplicate_release.insert(event.code);
-                return HotkeyMatch {
+        let was_buffered = self.buffered_keys.remove(&code);
+        if self.blocked.remove(&code) {
+            self.duplicate_release.insert(code);
+            return (
+                HotkeyMatch {
                     consumed: true,
                     action: None,
-                };
-            }
-            return HotkeyMatch {
-                consumed: self.duplicate_release.remove(&event.code),
+                },
+                false,
+            );
+        }
+        (
+            HotkeyMatch {
+                consumed: self.duplicate_release.remove(&code),
                 action: None,
-            };
-        }
-        if event.value != 1 {
-            return HotkeyMatch {
-                consumed: self.blocked.contains(&event.code),
-                action: None,
-            };
-        }
-        if !self.held.insert(event.code) {
-            return HotkeyMatch {
-                consumed: self.blocked.contains(&event.code),
-                action: None,
-            };
-        }
-        if self.blocked.contains(&event.code) {
-            return HotkeyMatch {
-                consumed: true,
-                action: None,
-            };
-        }
-        let action = self
-            .rules
-            .iter()
-            .find(|(shortcut, _)| {
-                shortcut.keys.contains(&event.code)
-                    && shortcut.matches_held(|code| self.held.contains(&code))
-            })
-            .map(|(_, action)| action.clone());
-        if action.is_some() {
-            self.blocked.insert(event.code);
-        }
-        HotkeyMatch {
-            consumed: action.is_some(),
-            action,
-        }
+            },
+            was_buffered && !self.buffered.is_empty(),
+        )
     }
 
-    /// Remove consumed physical events from a frame and return triggered
-    /// actions in event order.
+    fn press(&mut self, event: &InputEvent, capture: bool) -> (HotkeyMatch, bool) {
+        self.duplicate_release.remove(&event.code);
+        let newly_held = if capture {
+            self.capture_held.insert(event.code)
+        } else {
+            self.monitor_held.insert(event.code)
+        };
+        if self.blocked.contains(&event.code) {
+            return (
+                HotkeyMatch {
+                    consumed: true,
+                    action: None,
+                },
+                false,
+            );
+        }
+        if !newly_held {
+            return (
+                HotkeyMatch {
+                    consumed: capture && self.buffered_keys.contains(&event.code),
+                    action: None,
+                },
+                false,
+            );
+        }
+        let matched = if capture {
+            self.matching_rule(event.code, &self.capture_held)
+        } else {
+            self.matching_rule(event.code, &self.monitor_held)
+        };
+        if let Some((keys, action)) = matched {
+            self.block_chord(&keys);
+            return (
+                HotkeyMatch {
+                    consumed: true,
+                    action: Some(action),
+                },
+                false,
+            );
+        }
+        if capture && self.modifier_in_rules(event.code) {
+            if self.buffered_keys.insert(event.code) {
+                self.buffered.push(*event);
+            }
+            return (
+                HotkeyMatch {
+                    consumed: true,
+                    action: None,
+                },
+                false,
+            );
+        }
+        (
+            HotkeyMatch {
+                consumed: false,
+                action: None,
+            },
+            capture && !self.buffered.is_empty(),
+        )
+    }
+
+    fn observe_stream(&mut self, event: &InputEvent, capture: bool) -> (HotkeyMatch, bool) {
+        if event.kind != EVENT_KEY {
+            return (
+                HotkeyMatch {
+                    consumed: false,
+                    action: None,
+                },
+                false,
+            );
+        }
+        if event.value == 0 {
+            return self.release(capture, event.code);
+        }
+        if event.value != 1 {
+            return (
+                HotkeyMatch {
+                    consumed: self.blocked.contains(&event.code),
+                    action: None,
+                },
+                false,
+            );
+        }
+        self.press(event, capture)
+    }
+
+    /// Observe one physical event from the local monitor stream.
+    pub fn observe(&mut self, event: &InputEvent) -> HotkeyMatch {
+        self.observe_stream(event, false).0
+    }
+
+    /// Remove consumed/buffered physical events from a capture frame and
+    /// return triggered actions in event order.
     pub fn filter_events(&mut self, events: &mut Vec<InputEvent>) -> Vec<HotkeyAction> {
+        let input = std::mem::take(events);
+        let mut output = Vec::with_capacity(input.len() + self.buffered.len());
         let mut actions = Vec::new();
-        events.retain_mut(|event| {
-            let observed = self.observe(event);
+        for event in input {
+            let (observed, flush) = self.observe_stream(&event, true);
+            if flush {
+                output.append(&mut self.buffered);
+                self.buffered_keys.clear();
+            }
             if let Some(action) = observed.action {
                 actions.push(action);
             }
-            !observed.consumed
-        });
+            if !observed.consumed {
+                output.push(event);
+            }
+        }
+        if output.iter().all(|event| event.kind == 0) {
+            output.clear();
+        }
+        *events = output;
         actions
     }
+}
+
+const MOUSE_BACK: u16 = 0x113;
+const MOUSE_FORWARD: u16 = 0x114;
+
+/// Mouse side buttons that local action bindings consume while input stays
+/// local on Windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActionSideButtons {
+    pub mouse_back: bool,
+    pub mouse_forward: bool,
+}
+
+pub fn configured_side_buttons(bindings: &[ActionHotkeyBinding]) -> ActionSideButtons {
+    let mut buttons = ActionSideButtons::default();
+    for binding in bindings {
+        let Ok(shortcut) = parse_shortcut(binding.shortcut.trim()) else {
+            continue;
+        };
+        let [code] = shortcut.keys.as_slice() else {
+            continue;
+        };
+        if is_modifier_key(*code) {
+            continue;
+        }
+        match *code {
+            MOUSE_BACK => buttons.mouse_back = true,
+            MOUSE_FORWARD => buttons.mouse_forward = true,
+            _ => {}
+        }
+    }
+    buttons
 }
 
 /// Deterministic sorted online peers excluding the local node. A peer must be
@@ -462,6 +614,212 @@ mod tests {
         let actions = detector.filter_events(&mut events);
         assert_eq!(actions, vec![HotkeyAction::ToggleGameMode]);
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn modifier_chord_leaks_no_press_or_release_and_non_match_flushes_in_order() {
+        let emergency = shortcut("LCtrl+LAlt+LShift+F12");
+        let suppress = shortcut("LCtrl+LAlt+LShift+Pause");
+        let rules = must(ActionHotkeyRules::parse(
+            &[ActionHotkeyBinding {
+                shortcut: "LCtrl+MouseBack".to_owned(),
+                action: HotkeyAction::ToggleEdgeSuppress,
+            }],
+            &emergency,
+            &suppress,
+        ));
+        let mut detector = ActionHotkeyDetector::default();
+        detector.configure(rules);
+        let syn = InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        };
+        let mut frame = vec![key(29, 1), syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert!(
+            frame.is_empty(),
+            "modifier press must be buffered: {frame:?}"
+        );
+
+        let mut frame = vec![key(0x113, 1), syn];
+        assert_eq!(
+            detector.filter_events(&mut frame),
+            vec![HotkeyAction::ToggleEdgeSuppress]
+        );
+        assert!(frame.is_empty(), "matched chord must not leak: {frame:?}");
+
+        let mut frame = vec![key(0x113, 0), syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert!(
+            frame.is_empty(),
+            "chord release must be swallowed: {frame:?}"
+        );
+        let mut frame = vec![key(29, 0), syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert!(
+            frame.is_empty(),
+            "modifier release must be swallowed: {frame:?}"
+        );
+
+        let mut frame = vec![key(29, 1), syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert!(frame.is_empty());
+        let mut frame = vec![key(30, 1), syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert_eq!(frame, vec![key(29, 1), key(30, 1), syn]);
+        let mut frame = vec![key(30, 0), key(29, 0), syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert_eq!(frame, vec![key(30, 0), key(29, 0), syn]);
+    }
+
+    #[test]
+    fn overlapping_action_chords_choose_the_most_specific_in_either_order() {
+        let emergency = shortcut("LCtrl+LAlt+LShift+F12");
+        let suppress = shortcut("LCtrl+LAlt+LShift+Pause");
+        for reversed in [false, true] {
+            let mut bindings = vec![
+                ActionHotkeyBinding {
+                    shortcut: "MouseBack".to_owned(),
+                    action: HotkeyAction::ToggleGameMode,
+                },
+                ActionHotkeyBinding {
+                    shortcut: "LAlt+MouseBack".to_owned(),
+                    action: HotkeyAction::NextPeer,
+                },
+            ];
+            if reversed {
+                bindings.reverse();
+            }
+            let rules = must(ActionHotkeyRules::parse(&bindings, &emergency, &suppress));
+            let mut detector = ActionHotkeyDetector::default();
+            detector.configure(rules);
+            let syn = InputEvent {
+                kind: 0,
+                code: 0,
+                value: 0,
+            };
+            let mut modifier = vec![key(56, 1), syn];
+            assert!(detector.filter_events(&mut modifier).is_empty());
+            assert!(modifier.is_empty());
+            let mut chord = vec![key(0x113, 1), syn];
+            assert_eq!(
+                detector.filter_events(&mut chord),
+                vec![HotkeyAction::NextPeer],
+                "reversed={reversed}"
+            );
+            assert!(chord.is_empty());
+            let mut releases = vec![key(0x113, 0), key(56, 0), syn];
+            assert!(detector.filter_events(&mut releases).is_empty());
+            assert!(releases.is_empty());
+        }
+    }
+
+    #[test]
+    fn duplicate_monitor_and_capture_observations_fire_once_and_swallow_releases() {
+        let emergency = shortcut("LCtrl+LAlt+LShift+F12");
+        let suppress = shortcut("LCtrl+LAlt+LShift+Pause");
+        let rules = must(ActionHotkeyRules::parse(
+            &[ActionHotkeyBinding {
+                shortcut: "LCtrl+MouseBack".to_owned(),
+                action: HotkeyAction::ToggleGameMode,
+            }],
+            &emergency,
+            &suppress,
+        ));
+        let mut detector = ActionHotkeyDetector::default();
+        detector.configure(rules);
+        let syn = InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        };
+        assert!(detector.observe(&key(29, 1)).action.is_none());
+        let mut capture = vec![key(29, 1), syn];
+        assert!(detector.filter_events(&mut capture).is_empty());
+        assert!(capture.is_empty(), "{capture:?}");
+        assert_eq!(
+            detector.observe(&key(0x113, 1)).action,
+            Some(HotkeyAction::ToggleGameMode)
+        );
+        let mut capture = vec![key(0x113, 1), syn];
+        assert!(detector.filter_events(&mut capture).is_empty());
+        assert!(capture.is_empty(), "{capture:?}");
+        assert!(detector.observe(&key(0x113, 0)).consumed);
+        let mut capture = vec![key(0x113, 0), syn];
+        assert!(detector.filter_events(&mut capture).is_empty());
+        assert!(capture.is_empty(), "{capture:?}");
+        assert!(detector.observe(&key(29, 0)).consumed);
+        let mut capture = vec![key(29, 0), syn];
+        assert!(detector.filter_events(&mut capture).is_empty());
+        assert!(capture.is_empty(), "{capture:?}");
+    }
+
+    #[test]
+    fn local_chord_toggle_swallows_duplicate_press_and_release_observation() {
+        let shortcut = shortcut("LCtrl+MouseBack");
+        let mut local = LocalChordToggle::default();
+        assert_eq!(local.observe(&key(29, 1), &shortcut), (false, false));
+        assert_eq!(local.observe(&key(29, 1), &shortcut), (false, false));
+        assert_eq!(local.observe(&key(0x113, 1), &shortcut), (true, true));
+        assert_eq!(local.observe(&key(0x113, 1), &shortcut), (true, false));
+        assert_eq!(local.observe(&key(0x113, 0), &shortcut), (true, false));
+        assert_eq!(
+            local.observe(&key(0x113, 0), &shortcut),
+            (true, false),
+            "duplicate release from the second observation stream stays local"
+        );
+        assert_eq!(local.observe(&key(0x113, 0), &shortcut), (false, false));
+        assert_eq!(local.observe(&key(29, 0), &shortcut), (false, false));
+    }
+
+    #[test]
+    fn configured_action_side_buttons_only_match_single_button_bindings() {
+        let bindings = vec![
+            ActionHotkeyBinding {
+                shortcut: "MouseBack".to_owned(),
+                action: HotkeyAction::ToggleGameMode,
+            },
+            ActionHotkeyBinding {
+                shortcut: "LAlt+MouseForward".to_owned(),
+                action: HotkeyAction::ReturnHome,
+            },
+        ];
+        assert_eq!(
+            configured_side_buttons(&bindings),
+            ActionSideButtons {
+                mouse_back: true,
+                mouse_forward: false,
+            }
+        );
+        let forward = vec![ActionHotkeyBinding {
+            shortcut: "MouseForward".to_owned(),
+            action: HotkeyAction::ToggleCapture,
+        }];
+        assert_eq!(
+            configured_side_buttons(&forward),
+            ActionSideButtons {
+                mouse_back: false,
+                mouse_forward: true,
+            }
+        );
+    }
+
+    #[test]
+    fn modifier_only_action_bindings_are_rejected() {
+        let emergency = shortcut("RShift");
+        let suppress = shortcut("LCtrl+LAlt+LShift+Pause");
+        for bad in ["LCtrl", "Ctrl", "Ctrl+Shift", "LCtrl+LAlt+LShift"] {
+            let result = ActionHotkeyRules::parse(
+                &[ActionHotkeyBinding {
+                    shortcut: bad.to_owned(),
+                    action: HotkeyAction::NextPeer,
+                }],
+                &emergency,
+                &suppress,
+            );
+            assert!(result.is_err(), "{bad} must be rejected as modifier-only");
+        }
     }
 
     #[test]

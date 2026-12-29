@@ -408,6 +408,10 @@ impl HelperBackend for UnixBackend {
         handle_set_shake_tracking(&mut self.state, enabled).await
     }
 
+    async fn set_action_side_buttons(&mut self, _mouse_back: bool, _mouse_forward: bool) -> Reply {
+        Reply::ok("action side buttons updated")
+    }
+
     async fn configure_touchpad(
         &mut self,
         enabled: bool,

@@ -4,31 +4,6 @@
 
 use super::*;
 
-fn lease_release_message(target: PeerId, source: PeerId, epoch: u64) -> MeshMessage {
-    MeshMessage::LeaseRelease {
-        target: hex(&target.0),
-        source: hex(&source.0),
-        epoch,
-    }
-}
-
-fn lease_return_message(
-    target: PeerId,
-    source: PeerId,
-    epoch: u64,
-    exit: LeaseExit,
-) -> MeshMessage {
-    MeshMessage::LeaseReturn {
-        target: hex(&target.0),
-        source: hex(&source.0),
-        epoch,
-        side: exit.side,
-        along: exit.along.min(1000),
-        global_x: exit.global_x,
-        global_y: exit.global_y,
-    }
-}
-
 /// Flat state owned by the lease and handoff handlers.
 #[derive(Default)]
 pub(super) struct HandoffState {
@@ -104,6 +79,7 @@ impl Runtime {
     }
 
     pub(super) async fn clear_leases_and_reject_inbounds(&mut self, reason: RejectReason) {
+        super::input::exit_game_mode(self).await;
         let inbounds = self.leases.clear_inbounds();
         for lease in &inbounds {
             super::input::invalidate_input_reorder(self, lease.source);
@@ -216,6 +192,7 @@ impl Runtime {
     pub(super) async fn cancel_pending_lease(&mut self, message: &str) {
         self.input_telemetry.reset_scroll_scaler();
         if let Some(pending) = self.pending_lease.take() {
+            super::input::exit_game_mode(self).await;
             self.edge_state.clear_warp_state();
             self.leases.clear_outbound_if(pending.target, pending.epoch);
             self.focus_state.sync_projection(&self.leases);
@@ -244,6 +221,7 @@ impl Runtime {
     }
 
     async fn commit_pending_lease(&mut self, pending: PendingLease, elapsed: Duration) {
+        super::input::exit_game_mode(self).await;
         self.input_telemetry.reset_scroll_scaler();
         self.edge_state.pending_edge = None;
         self.edge_state.clear_warp_state();
@@ -442,6 +420,14 @@ impl Runtime {
                 ReplyCode::EntryEdgeSuppressed,
                 "inbound lease expired",
             ));
+            return;
+        }
+        let policy = self
+            .edge_state
+            .inbound_policy(lease.source, lease.epoch)
+            .unwrap_or_default();
+        if crate::game_mode::edges_suppressed_for_target(policy) {
+            reject_game_mode_edge(reply);
             return;
         }
         // Best-effort attribution: an `Edge` report alone cannot prove the
@@ -701,6 +687,7 @@ impl Runtime {
     async fn commit_handoff(&mut self, handoff: PendingHandoff) {
         self.edge_state.handoff.last_resolved =
             Some((handoff.from, handoff.from_epoch, handoff.handoff_id));
+        super::input::exit_game_mode(self).await;
         match self.leases.replace_outbound(
             handoff.next,
             handoff.next_epoch,
@@ -1021,6 +1008,11 @@ impl Runtime {
             .filter(|lease| !lease.is_expired(now_ms))
             .map(|lease| lease.source);
         let focus_before = self.focus_state.focus;
+        if self.input_telemetry.game_mode.is_active()
+            && reciprocal_claim_cancels_outbound(self.leases.outbound(), peer, self.local, now_ms)
+        {
+            super::input::exit_game_mode(self).await;
+        }
         let accepted = match self.leases.accept_claim_with_mode(
             self.local,
             source,
@@ -1187,6 +1179,13 @@ impl Runtime {
         {
             return;
         }
+        let old_policy = self.edge_state.inbound_policy(peer, epoch);
+        if policy_suppression_started(old_policy, policy) {
+            if self.edge_state.handoff_probe.is_some() {
+                self.edge_state.handoff_probe_cancelled = true;
+            }
+            self.edge_state.cancel_target_handoff_for_lease(peer, epoch);
+        }
         self.edge_state.set_inbound_policy(peer, epoch, policy);
         if let Some(pending) = self.edge_state.pending_remote_push.as_mut()
             && pending.source == peer
@@ -1287,8 +1286,8 @@ impl Runtime {
                 format!("lease rejected: {reason}"),
             ));
         }
+        super::input::exit_game_mode(self).await;
         self.leases.clear_outbound_if(peer, epoch);
-        self.input_telemetry.game_mode.disable();
         self.input_telemetry.reset_scroll_scaler();
         suppress::clear(self);
         self.edge_state.clear_warp_state();
@@ -1441,11 +1440,17 @@ impl Runtime {
                 }
                 warp_candidate = false;
             }
+            let releases_current = self
+                .leases
+                .outbound()
+                .is_some_and(|lease| lease.target == peer && lease.epoch == epoch);
+            if releases_current {
+                super::input::exit_game_mode(self).await;
+            }
             let released = self.leases.clear_outbound_if(peer, epoch);
             if released.is_none() {
                 return;
             }
-            self.input_telemetry.game_mode.disable();
             self.input_telemetry.reset_scroll_scaler();
             suppress::clear(self);
             self.edge_state.clear_warp_state();

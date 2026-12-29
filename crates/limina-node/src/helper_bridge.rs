@@ -93,6 +93,10 @@ pub(crate) enum HelperCommand {
         tap_to_click: bool,
         natural_scroll: bool,
     },
+    SetActionSideButtons {
+        mouse_back: bool,
+        mouse_forward: bool,
+    },
     Shutdown,
     Warp {
         side: String,
@@ -2246,6 +2250,7 @@ mod helper_loop_ordering_tests {
                         Request::ConfigureTouchpad { .. } => ("configure_touchpad", None),
                         Request::QueryCursorPosition => ("query_cursor_position", None),
                         Request::SetShakeTracking { .. } => ("set_shake_tracking", None),
+                        Request::SetActionSideButtons { .. } => ("set_action_side_buttons", None),
                     };
                     let _ = observed.send(Observed {
                         kind,

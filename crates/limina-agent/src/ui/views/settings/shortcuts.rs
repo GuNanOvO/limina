@@ -842,6 +842,7 @@ fn add_blocked_row(model: &mut Model) {
 fn action_options(
     model: &Model,
     current: &limina_proto::HotkeyAction,
+    used: &[limina_proto::HotkeyAction],
 ) -> Vec<limina_proto::HotkeyAction> {
     let mut ids: BTreeSet<String> = model
         .server
@@ -865,7 +866,20 @@ fn action_options(
         ids.into_iter()
             .map(|peer_id| limina_proto::HotkeyAction::JumpPeer { peer_id }),
     );
+    options.retain(|candidate| !used.iter().any(|existing| existing.same_action(candidate)));
     options
+}
+
+fn used_actions_except(model: &Model, skip: Option<usize>) -> Vec<limina_proto::HotkeyAction> {
+    model
+        .draft
+        .receiver
+        .action_hotkeys
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != skip)
+        .map(|(_, entry)| entry.action.clone())
+        .collect()
 }
 
 fn select_action_row(model: &mut Model, row: usize) {
@@ -880,23 +894,15 @@ fn select_action_row(model: &mut Model, row: usize) {
 
 fn add_action_row(model: &mut Model) {
     reset_capture_runtime(model);
-    let used: Vec<limina_proto::HotkeyAction> = model
-        .draft
-        .receiver
-        .action_hotkeys
+    let used = used_actions_except(model, None);
+    let options = action_options(model, &limina_proto::HotkeyAction::NextPeer, &used);
+    let preferred = options
         .iter()
-        .map(|entry| entry.action.clone())
-        .collect();
-    let action = [
-        limina_proto::HotkeyAction::ToggleGameMode,
-        limina_proto::HotkeyAction::NextPeer,
-        limina_proto::HotkeyAction::ReturnHome,
-        limina_proto::HotkeyAction::ToggleEdgeSuppress,
-        limina_proto::HotkeyAction::ToggleCapture,
-    ]
-    .into_iter()
-    .find(|candidate| !used.iter().any(|existing| existing.same_action(candidate)))
-    .unwrap_or(limina_proto::HotkeyAction::ToggleGameMode);
+        .position(|action| *action == limina_proto::HotkeyAction::ToggleGameMode)
+        .unwrap_or(0);
+    let Some(action) = options.get(preferred).cloned() else {
+        return;
+    };
     let row = model.draft.receiver.action_hotkeys.len();
     model.draft.receiver.action_hotkeys.push(ActionHotkeyRow {
         shortcut: ShortcutRow::from_chord(""),
@@ -936,13 +942,15 @@ fn draw_action_hotkey_rows(ui: &mut egui::Ui, model: &mut Model) {
         let tokens = target_tokens(model, ShortcutTarget::Actions(row));
         let current = model.draft.receiver.action_hotkeys[row].action.clone();
         let current_label = action_hotkey_label(&current, &names);
-        let options: Vec<(limina_proto::HotkeyAction, String)> = action_options(model, &current)
-            .into_iter()
-            .map(|action| {
-                let label = action_hotkey_label(&action, &names);
-                (action, label)
-            })
-            .collect();
+        let used = used_actions_except(model, Some(row));
+        let options: Vec<(limina_proto::HotkeyAction, String)> =
+            action_options(model, &current, &used)
+                .into_iter()
+                .map(|action| {
+                    let label = action_hotkey_label(&action, &names);
+                    (action, label)
+                })
+                .collect();
         let mut chosen = current.clone();
         let highlighted = active_row == Some(row);
         egui::Frame::new()
@@ -1006,7 +1014,10 @@ fn draw_action_hotkey_rows(ui: &mut egui::Ui, model: &mut Model) {
     } else if let Some(row) = edit_row {
         select_action_row(model, row);
     }
-    if count < limina_proto::MAX_ACTION_HOTKEYS
+    let used = used_actions_except(model, None);
+    let can_add = count < limina_proto::MAX_ACTION_HOTKEYS
+        && !action_options(model, &limina_proto::HotkeyAction::NextPeer, &used).is_empty();
+    if can_add
         && AgentApp::secondary_button_width_enabled(
             ui,
             icons::with_text(Glyph::Add, t(Key::SettingsShortcutsAddAction)),
@@ -3080,6 +3091,58 @@ mod tests {
         assert!(!model.shortcuts_window_open);
         let action = received.try_recv().expect("UpdateSettings action");
         assert!(matches!(action, Action::UpdateSettings(_)));
+    }
+
+    #[test]
+    fn action_picker_skips_used_actions_and_uses_peer_fallback() {
+        let fixed = [
+            limina_proto::HotkeyAction::ToggleGameMode,
+            limina_proto::HotkeyAction::NextPeer,
+            limina_proto::HotkeyAction::ReturnHome,
+            limina_proto::HotkeyAction::ToggleEdgeSuppress,
+            limina_proto::HotkeyAction::ToggleCapture,
+        ];
+        let mut model = Model::default();
+        model.draft.receiver.action_hotkeys = fixed
+            .iter()
+            .map(|action| ActionHotkeyRow {
+                shortcut: ShortcutRow::default(),
+                action: action.clone(),
+            })
+            .collect();
+        let used = used_actions_except(&model, None);
+        assert!(
+            action_options(&model, &limina_proto::HotkeyAction::NextPeer, &used).is_empty(),
+            "no used action may be offered again"
+        );
+        let before = model.draft.receiver.action_hotkeys.len();
+        add_action_row(&mut model);
+        assert_eq!(model.draft.receiver.action_hotkeys.len(), before);
+
+        model.server.status.peers.push(limina_ipc::PeerView {
+            peer_id: "02".repeat(16),
+            name: "Desk".to_owned(),
+            address: None,
+            connected: true,
+            app_version: None,
+            rtt_ms: None,
+            rttvar_ms: None,
+        });
+        let used = used_actions_except(&model, None);
+        assert_eq!(
+            action_options(&model, &limina_proto::HotkeyAction::NextPeer, &used),
+            vec![limina_proto::HotkeyAction::JumpPeer {
+                peer_id: "02".repeat(16),
+            }]
+        );
+        add_action_row(&mut model);
+        assert_eq!(model.draft.receiver.action_hotkeys.len(), before + 1);
+        assert_eq!(
+            model.draft.receiver.action_hotkeys[before].action,
+            limina_proto::HotkeyAction::JumpPeer {
+                peer_id: "02".repeat(16),
+            }
+        );
     }
 
     #[test]

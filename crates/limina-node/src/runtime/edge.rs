@@ -77,6 +77,7 @@ pub(crate) struct EdgeCoordinator {
     pub(super) warp_deadline: Option<Instant>,
     pub(crate) handoff_probe: Option<(PeerId, u64, u16, Side)>,
     pub(crate) handoff_probe_edge: Option<(u16, Side, u16, Option<i32>)>,
+    pub(crate) handoff_probe_cancelled: bool,
     pub(super) deferred_pointer: Vec<InputEvent>,
     pub(super) early_pointer: Vec<(u64, PeerId, Instant, Vec<InputEvent>)>,
     pub(super) emergency: Option<EmergencyRouter>,
@@ -122,6 +123,7 @@ impl EdgeCoordinator {
             warp_deadline: None,
             handoff_probe: None,
             handoff_probe_edge: None,
+            handoff_probe_cancelled: false,
             deferred_pointer: Vec::new(),
             early_pointer: Vec::new(),
             emergency,
@@ -331,10 +333,7 @@ fn game_mode_edge_reject(
     edge_state: &mut EdgeCoordinator,
     reply: oneshot::Sender<Reply>,
 ) {
-    let _ = reply.send(Reply::coded(
-        ReplyCode::EdgeSuppressed,
-        "relative pointer mode suppresses edge returns",
-    ));
+    reject_game_mode_edge(reply);
     if helper_edge {
         edge_state.helper_edge_held = true;
     }
@@ -1191,6 +1190,7 @@ impl Runtime {
                     let key = (lease.source, lease.epoch, output, side);
                     self.edge_state.handoff_probe = Some(key);
                     self.edge_state.handoff_probe_edge = Some((output, side, along, position));
+                    self.edge_state.handoff_probe_cancelled = false;
                     // Hold the reply while the same physical motion's
                     // LocalActivity reaches the daemon, then re-check the
                     // attribution, session, target, and connectivity.
@@ -1244,6 +1244,7 @@ impl Runtime {
             return;
         }
         if let Some(expired) = self.leases.outbound().filter(|lease| lease.is_expired(now)) {
+            super::input::exit_game_mode(self).await;
             self.leases.clear_outbound_if(expired.target, expired.epoch);
             self.input_telemetry.reset_scroll_scaler();
             self.mesh

@@ -861,6 +861,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_stored_action_hotkeys_fail_bootstrap() {
+        use clap::Parser as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_dir = dir.path().join("config");
+        let runtime_dir = dir.path().join("runtime");
+        fs::create_dir_all(&config_dir).expect("config dir");
+        fs::create_dir_all(&runtime_dir).expect("runtime dir");
+        let paths = limina_config::Paths::from_dirs(&config_dir, &runtime_dir);
+        let mut settings = LocalSettings::default();
+        settings
+            .action_hotkeys
+            .push(limina_proto::ActionHotkeyBinding {
+                shortcut: "NotAKey".to_owned(),
+                action: limina_proto::HotkeyAction::NextPeer,
+            });
+        settings
+            .save(paths.settings_path())
+            .expect("write invalid stored action hotkey");
+        let args = crate::cli::Args::try_parse_from([
+            "liminad",
+            "--config-dir",
+            config_dir.to_str().expect("config path"),
+            "--runtime-dir",
+            runtime_dir.to_str().expect("runtime path"),
+        ])
+        .expect("parse args");
+        let error = match prepare_bootstrap(&args) {
+            Ok(_) => panic!("invalid stored action hotkeys must fail bootstrap"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("action hotkey"),
+            "bootstrap error must identify action hotkey: {error}"
+        );
+    }
+
+    #[test]
     fn invalid_emergency_gesture_is_repaired_and_persisted() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");

@@ -73,7 +73,11 @@ mod suppress;
 mod visual;
 
 pub(crate) use crate::runtime_support::{
-    InboundShortcutFilter, in_corner_deadzone, local_outputs, parse_peer, pointer_only_events,
+    InboundShortcutFilter, calibration_seam_sort_key, calibration_session_order,
+    emergency_gesture_pending, filter_action_hotkeys, in_corner_deadzone, lease_release_message,
+    lease_return_message, local_outputs, observe_action_hotkey, parse_calibration_action,
+    parse_peer, pointer_only_events, policy_suppression_started, pure_pointer_batch,
+    reciprocal_claim_cancels_outbound, reject_game_mode_edge, sync_action_side_buttons,
     valid_outputs, validated_return_warp_side,
 };
 
@@ -11741,6 +11745,8 @@ mod runtime_event_tests {
             .activate_outbound(target, 9, now, LEASE_TTL_MS)
             .expect("active outbound");
         runtime.focus_state.sync_projection(&runtime.leases);
+        runtime.network.connected.insert(target);
+        assert!(input::set_game_mode(runtime, true).await.is_ok());
         let generation = runtime.focus_state.generation as u32;
         runtime.edge_state.arm_warp(
             generation,
@@ -11786,7 +11792,9 @@ mod runtime_event_tests {
             let status = runtime.shared_status.lock().expect("status mutex");
             assert!(status.enabled);
             assert!(!status.capture_effective);
+            assert!(!status.game_mode_active);
         }
+        assert!(!runtime.input_telemetry.game_mode.is_active());
 
         // Reconnect explicitly reconciles desired capture; it never relies
         // on the helper having preserved its previous capture request.
@@ -11802,6 +11810,16 @@ mod runtime_event_tests {
         assert!(
             matches!(critical.try_recv(), Ok(HelperCommand::SetIdleInhibit(_))),
             "HelperConnected must apply idle inhibition state"
+        );
+        assert!(
+            matches!(
+                critical.try_recv(),
+                Ok(HelperCommand::SetActionSideButtons {
+                    mouse_back: false,
+                    mouse_forward: false,
+                })
+            ),
+            "HelperConnected must apply action side-button swallowing"
         );
         assert!(
             matches!(critical.try_recv(), Ok(HelperCommand::GrabLocal)),
@@ -12126,6 +12144,7 @@ mod runtime_event_tests {
             .activate_outbound(old, 5, now, 1)
             .expect("old active");
         runtime.focus_state.sync_projection(&runtime.leases);
+        assert!(runtime.input_telemetry.game_mode.enable(old));
         let mut warm = vec![rel_event(11, 1)];
         super::input::scale_outbound_scroll(runtime, old, 5, &mut warm);
         assert_eq!(runtime.input_telemetry.scroll_owner, Some((old, 5)));
@@ -12133,6 +12152,14 @@ mod runtime_event_tests {
         let _reply = operate(runtime, new).await;
         assert_eq!(runtime.input_telemetry.scroll_owner, None);
         assert!(runtime.released_outbounds.contains(&(old, 5)));
+        assert!(!runtime.input_telemetry.game_mode.is_active());
+        assert!(
+            !runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .game_mode_active
+        );
         assert!(runtime.edge_state.warp_pending || runtime.pending_lease.is_some());
         assert_eq!(
             runtime.pending_lease.as_ref().map(|pending| pending.target),
@@ -12190,6 +12217,8 @@ mod runtime_event_tests {
             .activate_outbound(old, 5, now, 1)
             .expect("old active");
         runtime.focus_state.sync_projection(&runtime.leases);
+        runtime.network.connected.insert(old);
+        assert!(runtime.input_telemetry.game_mode.enable(old));
         let mut warm = vec![rel_event(11, 1)];
         super::input::scale_outbound_scroll(runtime, old, 5, &mut warm);
         assert_eq!(runtime.input_telemetry.scroll_owner, Some((old, 5)));
@@ -12200,6 +12229,14 @@ mod runtime_event_tests {
             .await;
         assert_eq!(runtime.input_telemetry.scroll_owner, None);
         assert!(runtime.released_outbounds.contains(&(old, 5)));
+        assert!(!runtime.input_telemetry.game_mode.is_active());
+        assert!(
+            !runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .game_mode_active
+        );
         assert_eq!(
             runtime.pending_lease.as_ref().map(|pending| pending.target),
             Some(new)
@@ -16125,6 +16162,16 @@ mod runtime_event_tests {
             .activate_outbound(target, 7, Runtime::now_ms(), LEASE_TTL_MS)
             .expect("outbound active");
         runtime.focus_state.sync_projection(&runtime.leases);
+        runtime
+            .on_input_batch(vec![rel_event(0, 8), syn_event()])
+            .await;
+        runtime
+            .on_input_batch(vec![rel_event(0, 9), syn_event()])
+            .await;
+        assert!(
+            runtime.input_telemetry.pointer.has_pending(),
+            "pre-mode motion must still be coalesced before entering game mode"
+        );
         assert!(
             input::set_game_mode(runtime, true).await.is_ok(),
             "game mode enables with an active outbound target"
@@ -16139,8 +16186,22 @@ mod runtime_event_tests {
         );
 
         let policy = async {
+            let mut flushed_dx = 0i32;
+            let mut game_policy = None;
             loop {
+                if flushed_dx >= 17
+                    && let Some((scale, suppress)) = game_policy
+                {
+                    break (flushed_dx, scale, suppress);
+                }
                 match remote_events.recv().await {
+                    Some(MeshEvent::Pointer { events, .. }) => {
+                        flushed_dx += events
+                            .iter()
+                            .filter(|event| event.kind == 2 && event.code == 0)
+                            .map(|event| event.value)
+                            .sum::<i32>();
+                    }
                     Some(MeshEvent::Message {
                         message:
                             MeshMessage::LeasePolicy {
@@ -16149,16 +16210,22 @@ mod runtime_event_tests {
                                 ..
                             },
                         ..
-                    }) => return (pointer_scale_milli, suppress_edges),
+                    }) if game_policy.is_none() => {
+                        game_policy = Some((pointer_scale_milli, suppress_edges));
+                    }
                     Some(_) => {}
                     None => panic!("remote mesh closed"),
                 }
             }
         };
-        let policy = tokio::time::timeout(Duration::from_secs(2), policy)
+        let (flushed_dx, scale, suppress) = tokio::time::timeout(Duration::from_secs(2), policy)
             .await
             .expect("game policy delivered");
-        assert_eq!(policy, (Some(1000), Some(true)));
+        assert!(
+            flushed_dx >= 17,
+            "pending pre-mode pointer motion must flush when entering game mode: {flushed_dx}"
+        );
+        assert_eq!((scale, suppress), (Some(1000), Some(true)));
 
         runtime
             .on_input_batch(vec![
@@ -16324,5 +16391,619 @@ mod runtime_event_tests {
             runtime.leases.inbound_for(source).is_some(),
             "suppressed game-mode edge must not clear the inbound lease"
         );
+    }
+
+    async fn remote_action_runtime(
+        name: &str,
+        bindings: Vec<limina_proto::ActionHotkeyBinding>,
+    ) -> (TestNode, RemoteMesh, PeerId) {
+        let local_listen = free_loopback_addr();
+        let mut node = test_node_with_network(None, name, &local_listen).await;
+        let runtime = &mut node.runtime;
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .create_active(name)
+            .expect("active network");
+        runtime.network.sync_active_network();
+        let remote = start_remote_mesh(runtime, local_listen, name).await;
+        let target = remote.peer;
+        allow_session(runtime);
+        runtime.network.connected.insert(target);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime
+            .leases
+            .begin_outbound(target, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound begin");
+        runtime
+            .leases
+            .activate_outbound(target, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound active");
+        runtime.focus_state.sync_projection(&runtime.leases);
+        runtime.settings.action_hotkeys = bindings;
+        settings::configure_initial_action_hotkeys(runtime);
+        (node, remote, target)
+    }
+
+    #[tokio::test]
+    async fn modifier_action_chord_leaks_zero_remote_frames() {
+        let (
+            mut node,
+            RemoteMesh {
+                mut events,
+                handle: _remote_mesh,
+                _dir: _remote_dir,
+                ..
+            },
+            _,
+        ) = remote_action_runtime(
+            "hotkey-modifier-leak",
+            vec![limina_proto::ActionHotkeyBinding {
+                shortcut: "LCtrl+MouseBack".to_owned(),
+                action: limina_proto::HotkeyAction::ToggleEdgeSuppress,
+            }],
+        )
+        .await;
+        let runtime = &mut node.runtime;
+        runtime
+            .on_input_batch(vec![
+                InputEvent {
+                    kind: 1,
+                    code: 29,
+                    value: 1,
+                },
+                InputEvent {
+                    kind: 1,
+                    code: 0x113,
+                    value: 1,
+                },
+                syn_event(),
+            ])
+            .await;
+        runtime
+            .on_input_batch(vec![
+                InputEvent {
+                    kind: 1,
+                    code: 0x113,
+                    value: 0,
+                },
+                InputEvent {
+                    kind: 1,
+                    code: 29,
+                    value: 0,
+                },
+                syn_event(),
+            ])
+            .await;
+        let mut saw_toggle = false;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            let wait = if saw_toggle {
+                Duration::from_millis(50)
+            } else {
+                deadline.saturating_duration_since(Instant::now())
+            };
+            match tokio::time::timeout(wait, events.recv()).await {
+                Ok(Some(MeshEvent::Message {
+                    message: MeshMessage::ToggleEdgeSuppress { .. },
+                    ..
+                })) => saw_toggle = true,
+                Ok(Some(MeshEvent::Message {
+                    message: MeshMessage::Input { .. },
+                    ..
+                }))
+                | Ok(Some(MeshEvent::Pointer { .. })) => {
+                    panic!("modifier action chord leaked remote input")
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("remote mesh closed"),
+                Err(_) if saw_toggle => break,
+                Err(_) => panic!("action toggle was not delivered"),
+            }
+        }
+        assert!(saw_toggle, "modifier chord must execute its action");
+    }
+
+    #[tokio::test]
+    async fn action_residual_events_are_forwarded_after_trigger() {
+        let (
+            mut node,
+            RemoteMesh {
+                mut events,
+                handle: _remote_mesh,
+                _dir: _remote_dir,
+                ..
+            },
+            _,
+        ) = remote_action_runtime(
+            "hotkey-residual",
+            vec![limina_proto::ActionHotkeyBinding {
+                shortcut: "MouseBack".to_owned(),
+                action: limina_proto::HotkeyAction::ToggleEdgeSuppress,
+            }],
+        )
+        .await;
+        let runtime = &mut node.runtime;
+        let release = InputEvent {
+            kind: 1,
+            code: 30,
+            value: 0,
+        };
+        let motion = rel_event(0, 7);
+        runtime
+            .on_input_batch(vec![
+                release,
+                motion,
+                InputEvent {
+                    kind: 1,
+                    code: 0x113,
+                    value: 1,
+                },
+                syn_event(),
+            ])
+            .await;
+        let mut saw_action = false;
+        let mut saw_input = false;
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline && !(saw_action && saw_input) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Some(MeshEvent::Message {
+                    message: MeshMessage::ToggleEdgeSuppress { .. },
+                    ..
+                })) => saw_action = true,
+                Ok(Some(MeshEvent::Message {
+                    message: MeshMessage::Input { events, .. },
+                    ..
+                })) => {
+                    assert!(events.contains(&release), "{events:?}");
+                    assert!(events.contains(&motion), "{events:?}");
+                    assert!(
+                        !events
+                            .iter()
+                            .any(|event| event.kind == 1 && event.code == 0x113),
+                        "trigger leaked: {events:?}"
+                    );
+                    saw_input = true;
+                }
+                Ok(Some(MeshEvent::Pointer { events, .. })) => {
+                    assert!(
+                        !events
+                            .iter()
+                            .any(|event| event.kind == 1 && event.code == 0x113),
+                        "trigger leaked: {events:?}"
+                    );
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("remote mesh closed"),
+                Err(_) => break,
+            }
+        }
+        assert!(saw_action && saw_input, "action or residual input missing");
+    }
+
+    #[tokio::test]
+    async fn emergency_pending_suppresses_action_hotkeys_without_resetting_gesture() {
+        for trigger in [
+            limina_config::EmergencyTriggerMode::Hold,
+            limina_config::EmergencyTriggerMode::MultiTap,
+        ] {
+            let mut node = test_node(None).await;
+            let runtime = &mut node.runtime;
+            allow_session(runtime);
+            runtime.session_state.session.capture_intent = CaptureIntent::On;
+            runtime.settings.emergency_shortcut = "Ctrl+Alt+K".to_owned();
+            runtime.settings.emergency_trigger_mode = trigger;
+            runtime.settings.emergency_hold_ms = 1000;
+            runtime.settings.emergency_tap_count = 2;
+            runtime.settings.emergency_double_tap_ms = 350;
+            runtime.settings.action_hotkeys = vec![limina_proto::ActionHotkeyBinding {
+                shortcut: "MouseBack".to_owned(),
+                action: limina_proto::HotkeyAction::ToggleCapture,
+            }];
+            runtime.edge_state.emergency = Some(EmergencyRouter::new(
+                EmergencyConfig::from_settings(&runtime.settings).expect("emergency config"),
+            ));
+            settings::configure_initial_action_hotkeys(runtime);
+            let key = |code| InputEvent {
+                kind: 1,
+                code,
+                value: 1,
+            };
+            let up = |code| InputEvent {
+                kind: 1,
+                code,
+                value: 0,
+            };
+            for code in [29, 56, 37] {
+                runtime.on_local_key(key(code)).await;
+            }
+            if trigger == limina_config::EmergencyTriggerMode::MultiTap {
+                for code in [37, 56, 29] {
+                    runtime.on_local_key(up(code)).await;
+                }
+            }
+            assert!(
+                runtime
+                    .edge_state
+                    .emergency
+                    .as_ref()
+                    .expect("emergency")
+                    .in_progress(Instant::now())
+            );
+            runtime.on_local_key(key(0x113)).await;
+            runtime.on_local_key(up(0x113)).await;
+            assert_eq!(
+                runtime.session_state.session.capture_intent,
+                CaptureIntent::On
+            );
+            assert!(
+                runtime
+                    .edge_state
+                    .emergency
+                    .as_ref()
+                    .expect("emergency")
+                    .in_progress(Instant::now()),
+                "action must not reset a pending emergency gesture"
+            );
+            runtime.edge_state.reset_emergency_gesture();
+            runtime.on_local_key(key(0x113)).await;
+            runtime.on_local_key(up(0x113)).await;
+            assert_eq!(
+                runtime.session_state.session.capture_intent,
+                CaptureIntent::Off,
+                "action works after the emergency gesture is gone"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_commit_exits_game_mode_and_restores_old_target_policy() {
+        let local_listen = free_loopback_addr();
+        let mut node = test_node_with_network(None, "game-handoff", &local_listen).await;
+        let runtime = &mut node.runtime;
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .create_active("game-handoff")
+            .expect("active network");
+        runtime.network.sync_active_network();
+        let RemoteMesh {
+            peer: old,
+            events: mut old_events,
+            handle: _old_mesh,
+            _dir: _old_dir,
+        } = start_remote_mesh(runtime, local_listen, "game-handoff").await;
+        allow_session(runtime);
+        runtime.network.connected.insert(old);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.settings.pointer_scale = 1.5;
+        runtime
+            .leases
+            .begin_outbound(old, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound begin");
+        runtime
+            .leases
+            .activate_outbound(old, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound active");
+        runtime.focus_state.sync_projection(&runtime.leases);
+        assert!(input::set_game_mode(runtime, true).await.is_ok());
+        let enabled_policy = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match old_events.recv().await {
+                    Some(MeshEvent::Message {
+                        message:
+                            MeshMessage::LeasePolicy {
+                                pointer_scale_milli,
+                                suppress_edges,
+                                ..
+                            },
+                        ..
+                    }) => return (pointer_scale_milli, suppress_edges),
+                    Some(_) => {}
+                    None => panic!("old remote mesh closed"),
+                }
+            }
+        })
+        .await
+        .expect("enabled policy delivered");
+        assert_eq!(enabled_policy, (Some(1000), Some(true)));
+        let next = PeerId([0xba; 16]);
+        runtime.network.connected.insert(next);
+        runtime.edge_state.handoff.pending = Some(PendingHandoff {
+            from: old,
+            from_epoch: 7,
+            next,
+            next_epoch: 8,
+            handoff_id: 1,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        runtime
+            .on_lease_ack(next, hex(&next.0), hex(&runtime.local.0), 8)
+            .await;
+        assert!(!runtime.input_telemetry.game_mode.is_active());
+        assert!(
+            !runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .game_mode_active
+        );
+        assert_eq!(
+            runtime.leases.outbound().map(|lease| lease.target),
+            Some(next)
+        );
+        let restored = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match old_events.recv().await {
+                    Some(MeshEvent::Message {
+                        message:
+                            MeshMessage::LeasePolicy {
+                                pointer_scale_milli,
+                                suppress_edges,
+                                ..
+                            },
+                        ..
+                    }) => return (pointer_scale_milli, suppress_edges),
+                    Some(_) => {}
+                    None => panic!("old remote mesh closed"),
+                }
+            }
+        })
+        .await
+        .expect("restored policy delivered");
+        assert_eq!(restored, (Some(1500), Some(false)));
+    }
+
+    #[tokio::test]
+    async fn reciprocal_claim_cancels_game_mode_and_clears_status() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let source = PeerId([0; 16]);
+        assert!(source.0 < runtime.local.0);
+        manual_ready(runtime, source);
+        runtime
+            .leases
+            .begin_outbound(source, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound begin");
+        runtime
+            .leases
+            .activate_outbound(source, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound active");
+        runtime.focus_state.sync_projection(&runtime.leases);
+        assert!(input::set_game_mode(runtime, true).await.is_ok());
+        runtime
+            .on_lease_claim(
+                source,
+                hex(&runtime.local.0),
+                hex(&source.0),
+                5,
+                None,
+                500,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        assert!(!runtime.input_telemetry.game_mode.is_active());
+        assert!(
+            !runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .game_mode_active
+        );
+        assert!(runtime.leases.outbound().is_none());
+        assert!(runtime.leases.inbound_for(source).is_some());
+    }
+
+    #[tokio::test]
+    async fn game_mode_edge_suppression_cancels_probe_and_rejects_handoff() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .create_active("game-probe")
+            .expect("active network");
+        runtime.network.sync_active_network();
+        let source = PeerId([0xb1; 16]);
+        let next = PeerId([0xb2; 16]);
+        runtime.network.connected.insert(source);
+        runtime.network.connected.insert(next);
+        runtime.session_state.local_monitor_available = true;
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        runtime.edge_state.set_inbound_policy(
+            source,
+            7,
+            PointerLeasePolicy {
+                suppress_edges: Some(false),
+                ..PointerLeasePolicy::default()
+            },
+        );
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: next,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout edge");
+        runtime.last_remote_pointer_at = Some(Instant::now());
+        runtime.edge_state.handoff_probe = Some((source, 7, 0, Side::Right));
+        runtime.edge_state.handoff_probe_edge = Some((0, Side::Right, 500, None));
+        runtime.on_lease_policy(
+            source,
+            hex(&runtime.local.0),
+            hex(&source.0),
+            7,
+            PointerLeasePolicy {
+                suppress_edges: Some(true),
+                ..PointerLeasePolicy::default()
+            },
+        );
+        assert!(runtime.edge_state.handoff_probe_cancelled);
+        runtime.on_lease_policy(
+            source,
+            hex(&runtime.local.0),
+            hex(&source.0),
+            7,
+            PointerLeasePolicy {
+                suppress_edges: Some(false),
+                ..PointerLeasePolicy::default()
+            },
+        );
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_edge_handoff_probe(
+                0,
+                Side::Right,
+                super::input::EdgePosition {
+                    along: 500,
+                    position: None,
+                },
+                source,
+                7,
+                reply_tx,
+            )
+            .await;
+        let reply = reply_rx.await.expect("probe reply");
+        assert_eq!(reply.code, Some(ReplyCode::EdgeSuppressed));
+        assert!(
+            reply.message.contains("relative pointer mode"),
+            "{}",
+            reply.message
+        );
+
+        runtime.on_lease_policy(
+            source,
+            hex(&runtime.local.0),
+            hex(&source.0),
+            7,
+            PointerLeasePolicy {
+                suppress_edges: Some(true),
+                ..PointerLeasePolicy::default()
+            },
+        );
+        let lease = runtime.leases.inbound_for(source).expect("lease");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .request_target_handoff(reply_tx, lease, next, 0, 0, Side::Right, 500, None)
+            .await;
+        let reply = reply_rx.await.expect("handoff reject");
+        assert_eq!(reply.code, Some(ReplyCode::EdgeSuppressed));
+        assert!(!runtime.edge_state.handoff.target.is_pending());
+
+        runtime.on_lease_policy(
+            source,
+            hex(&runtime.local.0),
+            hex(&source.0),
+            7,
+            PointerLeasePolicy {
+                suppress_edges: Some(false),
+                ..PointerLeasePolicy::default()
+            },
+        );
+        let (held_tx, mut held_rx) = oneshot::channel();
+        runtime.edge_state.pending_handoff_source = Some(source);
+        runtime
+            .edge_state
+            .handoff
+            .target
+            .begin(
+                TargetHandoff {
+                    next,
+                    epoch: 7,
+                    handoff_id: 9,
+                    deadline_ms: Runtime::now_ms().saturating_add(5_000),
+                },
+                held_tx,
+            )
+            .expect("target handoff pending");
+        runtime.on_lease_policy(
+            source,
+            hex(&runtime.local.0),
+            hex(&source.0),
+            7,
+            PointerLeasePolicy {
+                suppress_edges: Some(true),
+                ..PointerLeasePolicy::default()
+            },
+        );
+        let cancelled = held_rx.try_recv().expect("pending handoff rejected");
+        assert!(!cancelled.ok);
+        assert_eq!(cancelled.code, Some(ReplyCode::EntryEdgeSuppressed));
+        assert!(!runtime.edge_state.handoff.target.is_pending());
+        assert!(
+            runtime
+                .edge_state
+                .inbound_policy(source, 7)
+                .is_some_and(crate::game_mode::edges_suppressed_for_target),
+            "suppression policy must survive pending-handoff cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_hotkey_update_sends_side_button_mask_to_helper() {
+        let FakeHelper {
+            handle,
+            mut critical,
+            ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_update_settings(
+                SettingsPatch {
+                    action_hotkeys: Some(vec![limina_proto::ActionHotkeyBinding {
+                        shortcut: "MouseBack".to_owned(),
+                        action: limina_proto::HotkeyAction::ToggleGameMode,
+                    }]),
+                    ..SettingsPatch::default()
+                },
+                reply_tx,
+            )
+            .await;
+        assert!(reply_rx.await.expect("settings reply").ok);
+        let mut sent = false;
+        while let Ok(command) = critical.try_recv() {
+            if matches!(
+                command,
+                HelperCommand::SetActionSideButtons {
+                    mouse_back: true,
+                    mouse_forward: false,
+                }
+            ) {
+                sent = true;
+            }
+        }
+        assert!(sent, "settings change must update helper side-button mask");
     }
 }

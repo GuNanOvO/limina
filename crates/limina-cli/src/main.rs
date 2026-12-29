@@ -118,6 +118,13 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
             },
             json,
         ),
+        CommandLine::GameMode { action, json } => send_reply(
+            &socket,
+            &Command::SetGameMode {
+                enabled: matches!(action, ToggleAction::On),
+            },
+            json,
+        ),
         CommandLine::Away { json } => send_reply(&socket, &Command::Away, json),
         CommandLine::ResumeNetwork { json } => send_reply(&socket, &Command::ResumeNetwork, json),
         CommandLine::RemoteUnlock { action, json } => {

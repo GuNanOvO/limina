@@ -43,8 +43,8 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
 /// value rather than interpreting an incompatible request stream. Version 16
-/// adds Linux touchpad translation configuration, cursor position queries, and
-/// shake tracking. Version 15 adds
+/// adds Linux touchpad translation configuration, cursor position queries,
+/// shake tracking, and action side-button swallowing. Version 15 adds
 /// display-sleep inhibition, session-info reporting, injection-conflict
 /// reporting, and the third-party injection policy. Version 14 widened
 /// `InputBatch.epoch` to `u64`; version 13 added `PushTrack`, batched helper
@@ -108,6 +108,11 @@ pub enum Request {
     /// detection.
     SetShakeTracking {
         enabled: bool,
+    },
+    /// Swallow configured mouse side buttons while input stays local.
+    SetActionSideButtons {
+        mouse_back: bool,
+        mouse_forward: bool,
     },
     Release,
     ReleaseKeepKeys,
@@ -962,6 +967,19 @@ impl HelperClient {
             .map(|_| ())
     }
 
+    pub async fn set_action_side_buttons(
+        &mut self,
+        mouse_back: bool,
+        mouse_forward: bool,
+    ) -> io::Result<()> {
+        self.request(Request::SetActionSideButtons {
+            mouse_back,
+            mouse_forward,
+        })
+        .await
+        .map(|_| ())
+    }
+
     pub async fn stop_local_monitor(&mut self) -> io::Result<()> {
         self.request(Request::MonitorStop).await.map(|_| ())
     }
@@ -1247,6 +1265,26 @@ mod protocol_version_tests {
                 Request::SetShakeTracking { enabled: decoded } if decoded == enabled
             ));
         }
+    }
+
+    #[test]
+    fn action_side_button_request_round_trips() {
+        let line = serde_json::to_string(&Request::SetActionSideButtons {
+            mouse_back: true,
+            mouse_forward: false,
+        })
+        .expect("encode action side buttons");
+        assert_eq!(
+            line,
+            r#"{"cmd":"set_action_side_buttons","mouse_back":true,"mouse_forward":false}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<Request>(&line).expect("decode action side buttons"),
+            Request::SetActionSideButtons {
+                mouse_back: true,
+                mouse_forward: false,
+            }
+        ));
     }
 
     #[test]

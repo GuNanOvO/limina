@@ -1324,6 +1324,13 @@ impl HelperBackend for WindowsState {
         })
     }
 
+    async fn set_action_side_buttons(&mut self, mouse_back: bool, mouse_forward: bool) -> Reply {
+        if let Some(capture) = self.capture.as_ref() {
+            capture.set_action_side_buttons(mouse_back, mouse_forward);
+        }
+        Reply::ok("action side buttons updated")
+    }
+
     async fn apply(&mut self, batch: &InputBatch) -> Reply {
         if batch_resets_edge_latch(batch) {
             self.reset_edge_latch();

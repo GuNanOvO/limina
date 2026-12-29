@@ -2,11 +2,117 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use limina_input::HeldInput;
 use limina_input::shortcuts::{Shortcut, ShortcutFilter};
-use limina_layout::Layout;
-use limina_proto::{InputEvent, OutputAnnounce, PeerId, Side};
+use limina_ipc::{Reply, ReplyCode};
+use limina_layout::{Layout, SeamEnd, SeamKey};
+use limina_mesh::{CalibrationCloseAction, CalibrationSessionId, LeaseExit, MeshMessage};
+use limina_node::emergency::EmergencyRouter;
+use limina_node::hex;
+use limina_node::input_state::{OutboundLease, PointerLeasePolicy};
+use limina_proto::{ActionHotkeyBinding, HotkeyAction, InputEvent, OutputAnnounce, PeerId, Side};
+use tokio::sync::oneshot;
+
+use crate::action_hotkeys::{ActionHotkeyDetector, configured_side_buttons};
+use crate::helper_bridge::{HelperCommand, HelperHandle, send_helper};
+
+pub(crate) fn emergency_gesture_pending(router: Option<&EmergencyRouter>, now: Instant) -> bool {
+    router.is_some_and(|router| router.in_progress(now))
+}
+
+pub(crate) fn filter_action_hotkeys(
+    detector: &mut ActionHotkeyDetector,
+    events: &mut Vec<InputEvent>,
+    emergency_pending: bool,
+) -> Vec<HotkeyAction> {
+    if emergency_pending {
+        detector.reset();
+        Vec::new()
+    } else {
+        detector.filter_events(events)
+    }
+}
+
+pub(crate) fn observe_action_hotkey(
+    detector: &mut ActionHotkeyDetector,
+    event: &InputEvent,
+    emergency_pending: bool,
+) -> Option<HotkeyAction> {
+    if emergency_pending {
+        detector.reset();
+        None
+    } else {
+        detector.observe(event).action
+    }
+}
+
+pub(crate) fn reject_game_mode_edge(reply: oneshot::Sender<Reply>) {
+    let _ = reply.send(Reply::coded(
+        ReplyCode::EdgeSuppressed,
+        "relative pointer mode suppresses edge returns",
+    ));
+}
+
+pub(crate) async fn sync_action_side_buttons(
+    helper: &Option<HelperHandle>,
+    bindings: &[ActionHotkeyBinding],
+) {
+    let side_buttons = configured_side_buttons(bindings);
+    let _ = send_helper(
+        helper,
+        HelperCommand::SetActionSideButtons {
+            mouse_back: side_buttons.mouse_back,
+            mouse_forward: side_buttons.mouse_forward,
+        },
+    )
+    .await;
+}
+
+pub(crate) fn reciprocal_claim_cancels_outbound(
+    lease: Option<OutboundLease>,
+    peer: PeerId,
+    local: PeerId,
+    now_ms: u64,
+) -> bool {
+    lease.is_some_and(|lease| {
+        lease.is_expired(now_ms)
+            || (!lease.is_expired(now_ms) && lease.target == peer && peer.0 < local.0)
+    })
+}
+
+pub(crate) fn policy_suppression_started(
+    old: Option<PointerLeasePolicy>,
+    new: PointerLeasePolicy,
+) -> bool {
+    !old.is_some_and(PointerLeasePolicy::suppress_edges) && new.suppress_edges()
+}
+
+pub(crate) fn lease_release_message(target: PeerId, source: PeerId, epoch: u64) -> MeshMessage {
+    MeshMessage::LeaseRelease {
+        target: hex(&target.0),
+        source: hex(&source.0),
+        epoch,
+    }
+}
+
+pub(crate) fn lease_return_message(
+    target: PeerId,
+    source: PeerId,
+    epoch: u64,
+    exit: LeaseExit,
+) -> MeshMessage {
+    MeshMessage::LeaseReturn {
+        target: hex(&target.0),
+        source: hex(&source.0),
+        epoch,
+        side: exit.side,
+        along: exit.along.min(1000),
+        global_x: exit.global_x,
+        global_y: exit.global_y,
+    }
+}
 
 pub(crate) fn valid_outputs(outputs: &[OutputAnnounce]) -> bool {
     outputs.len() <= 16
@@ -24,6 +130,44 @@ pub(crate) fn valid_outputs(outputs: &[OutputAnnounce]) -> bool {
             ids.dedup();
             ids.len() == outputs.len()
         }
+}
+
+pub(crate) fn pure_pointer_batch(events: &[InputEvent]) -> bool {
+    !events.is_empty()
+        && events
+            .iter()
+            .all(|event| event.kind == 0 || (event.kind == 2 && matches!(event.code, 0 | 1)))
+}
+
+pub(crate) fn parse_calibration_action(action: &str) -> Option<CalibrationCloseAction> {
+    match action {
+        "save" => Some(CalibrationCloseAction::Save),
+        "reset" => Some(CalibrationCloseAction::Reset),
+        "cancel" => Some(CalibrationCloseAction::Cancel),
+        _ => None,
+    }
+}
+
+pub(crate) fn calibration_session_order(id: &CalibrationSessionId) -> (u64, u64, [u8; 16]) {
+    (id.boot, id.counter, id.opened_by.0)
+}
+
+pub(crate) fn calibration_seam_sort_key(seam: &SeamKey) -> (u128, u16, u8, u128, u16, u8) {
+    let end_key = |end: SeamEnd| {
+        (
+            u128::from_be_bytes(end.peer.0),
+            end.output,
+            match end.side {
+                Side::Left => 0,
+                Side::Right => 1,
+                Side::Top => 2,
+                Side::Bottom => 3,
+            },
+        )
+    };
+    let first = end_key(seam.first);
+    let second = end_key(seam.second);
+    (first.0, first.1, first.2, second.0, second.1, second.2)
 }
 
 pub(crate) fn pointer_only_events(events: &[InputEvent]) -> bool {

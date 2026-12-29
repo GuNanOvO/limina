@@ -55,13 +55,6 @@ impl Drop for RemoteLockTestTarget {
     }
 }
 
-fn pure_pointer_batch(events: &[InputEvent]) -> bool {
-    !events.is_empty()
-        && events
-            .iter()
-            .all(|event| event.kind == 0 || (event.kind == 2 && matches!(event.code, 0 | 1)))
-}
-
 pub(super) fn scale_outbound_scroll(
     runtime: &mut Runtime,
     target: PeerId,
@@ -427,6 +420,9 @@ pub(super) async fn enable_game_mode(runtime: &mut Runtime) -> Result<(), &'stat
         return Err("game mode is unavailable while away");
     }
     if runtime.input_telemetry.game_mode.enable(lease.target) {
+        runtime
+            .flush_outbound_pointer(true, lease.target, lease.epoch)
+            .await;
         runtime.send_lease_policy(lease.target, lease.epoch).await;
         runtime.refresh_runtime_status();
         tracing::info!(
@@ -996,6 +992,10 @@ impl Runtime {
             })
             .map(|(_, _, along, position)| EdgePosition { along, position })
             .unwrap_or(edge);
+        if std::mem::take(&mut self.edge_state.handoff_probe_cancelled) {
+            reject_game_mode_edge(reply);
+            return;
+        }
         if self.edge_state.suppress.active() {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EdgeSuppressed,
@@ -1050,6 +1050,10 @@ impl Runtime {
             .edge_state
             .inbound_policy(lease.source, lease.epoch)
             .unwrap_or_default();
+        if crate::game_mode::edges_suppressed_for_target(policy) {
+            reject_game_mode_edge(reply);
+            return;
+        }
         if limina_node::edge_policy::edge_paused_by_modifiers(
             policy.pause_edge_while_modifier_held(),
             self.edge_state.local_modifiers,
@@ -1418,11 +1422,14 @@ impl Runtime {
             }
             _ => {}
         }
-        if !emergency_handled {
-            let observed = self.input_telemetry.action_hotkeys.observe(&event);
-            if let Some(action) = observed.action {
-                execute_action_hotkey(self, action).await;
-            }
+        if !emergency_handled
+            && let Some(action) = observe_action_hotkey(
+                &mut self.input_telemetry.action_hotkeys,
+                &event,
+                emergency_gesture_pending(self.edge_state.emergency.as_ref(), now),
+            )
+        {
+            execute_action_hotkey(self, action).await;
         }
         if self.edge_state.suppress.observe_local_monitor(&event) {
             if self.focus_state.focus == self.local && self.pending_lease.is_none() {
@@ -1557,12 +1564,20 @@ impl Runtime {
             if suppress::filter_local_events(self, &mut events) {
                 suppress::toggle_local(self, false);
             }
-            let actions = self
-                .input_telemetry
-                .action_hotkeys
-                .filter_events(&mut events);
+            let actions = filter_action_hotkeys(
+                &mut self.input_telemetry.action_hotkeys,
+                &mut events,
+                emergency_gesture_pending(self.edge_state.emergency.as_ref(), Instant::now()),
+            );
             if !actions.is_empty() {
                 execute_action_hotkeys(self, actions).await;
+                if events.is_empty() {
+                    return;
+                }
+                Box::pin(self.on_input_batch(events)).await;
+                return;
+            }
+            if events.is_empty() {
                 return;
             }
             send_local_helper_batch(self, events).await;
@@ -1610,12 +1625,20 @@ impl Runtime {
             if consumed {
                 return;
             }
-            let actions = self
-                .input_telemetry
-                .action_hotkeys
-                .filter_events(&mut events);
+            let actions = filter_action_hotkeys(
+                &mut self.input_telemetry.action_hotkeys,
+                &mut events,
+                emergency_gesture_pending(self.edge_state.emergency.as_ref(), now),
+            );
             if !actions.is_empty() {
                 execute_action_hotkeys(self, actions).await;
+                if events.is_empty() {
+                    return;
+                }
+                Box::pin(self.on_input_batch(events)).await;
+                return;
+            }
+            if events.is_empty() {
                 return;
             }
             self.leases
@@ -1672,12 +1695,20 @@ impl Runtime {
         if suppress::filter_local_events(self, &mut events) {
             suppress::toggle_local(self, false);
         }
-        let actions = self
-            .input_telemetry
-            .action_hotkeys
-            .filter_events(&mut events);
+        let actions = filter_action_hotkeys(
+            &mut self.input_telemetry.action_hotkeys,
+            &mut events,
+            emergency_gesture_pending(self.edge_state.emergency.as_ref(), Instant::now()),
+        );
         if !actions.is_empty() {
             execute_action_hotkeys(self, actions).await;
+            if events.is_empty() {
+                return;
+            }
+            Box::pin(self.on_input_batch(events)).await;
+            return;
+        }
+        if events.is_empty() {
             return;
         }
         send_local_helper_batch(self, events).await;
