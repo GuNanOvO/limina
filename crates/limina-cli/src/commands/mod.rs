@@ -9,3 +9,4 @@ pub(crate) mod settings;
 pub(crate) mod setup;
 pub(crate) mod status;
 pub(crate) mod topology;
+pub(crate) mod watch;

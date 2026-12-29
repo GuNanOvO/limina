@@ -15,6 +15,7 @@ const HELP_GROUP_ORDER: [&str; 4] = [
 
 const HELP_EXAMPLES: &str = "EXAMPLES
   limina status
+  limina watch --json
   limina pair start --wait
   limina pair join 12345678
   limina topology move desk --x 1920 --y 0
@@ -137,6 +138,19 @@ pub(crate) enum CommandLine {
         /// Include detailed role, field, and ID information.
         #[arg(long)]
         verbose: bool,
+    },
+    /// Stream status changes as structured newline-delimited JSON events.
+    #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
+    Watch {
+        /// Emit newline-delimited JSON events.
+        #[arg(long)]
+        json: bool,
+        /// Emit complete status snapshots instead of incremental events.
+        #[arg(long, requires = "json")]
+        raw: bool,
+        /// Reconnect with exponential backoff when the service restarts.
+        #[arg(long)]
+        reconnect: bool,
     },
     /// List this device's ID and known devices.
     #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
@@ -922,6 +936,7 @@ impl CommandLine {
     pub(crate) fn json_requested(&self) -> bool {
         match self {
             Self::Status { json, .. }
+            | Self::Watch { json, .. }
             | Self::Peers { json }
             | Self::Reconnect { json }
             | Self::Capture { json, .. }
