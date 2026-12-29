@@ -406,14 +406,14 @@ fn stream_headers_are_big_endian_and_validate_flags_and_meta() {
 }
 
 #[test]
-fn legacy_message_map_covers_all_mesh_variants_once() {
+fn legacy_message_map_maps_each_entry_once_and_exempts_locate_cursor() {
     assert_eq!(LEGACY_MESSAGE_MAP.len(), 32);
     assert_eq!(MESSAGE_SPECS.len(), 32);
     let names: BTreeSet<&str> = LEGACY_MESSAGE_MAP
         .iter()
         .map(|entry| entry.legacy_name)
         .collect();
-    assert_eq!(names.len(), 32);
+    assert_eq!(names.len(), LEGACY_MESSAGE_MAP.len());
     let mut mapped_frames = BTreeSet::new();
     let mut lane0 = None;
     for entry in &LEGACY_MESSAGE_MAP {
@@ -431,12 +431,18 @@ fn legacy_message_map_covers_all_mesh_variants_once() {
         }
     }
     assert_eq!(lane0, Some(0x02));
+    assert_eq!(mapped_frames.len(), 31);
+    // LocateCursor is a new LWP control frame with no legacy MeshMessage
+    // mapping; it is the only intentional message-spec exemption here.
     let unmapped: BTreeSet<u16> = MESSAGE_SPECS
         .iter()
         .map(|spec| spec.msg_type)
         .filter(|msg_type| !mapped_frames.contains(msg_type))
         .collect();
     assert_eq!(unmapped, BTreeSet::from([MSG_LOCATE_CURSOR]));
+    for spec in MESSAGE_SPECS {
+        assert_eq!(message_spec(spec.msg_type), Some(spec));
+    }
     let types: BTreeSet<u16> = MESSAGE_SPECS.iter().map(|spec| spec.msg_type).collect();
     assert_eq!(types.len(), MESSAGE_SPECS.len());
 }

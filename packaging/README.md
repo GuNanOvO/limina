@@ -57,15 +57,20 @@ asset. Detection, RPM layering, and refusal paths are covered by
 
 All mesh traffic (control, input, leases, clipboard messages, and Lane 0
 pointer/calibration datagrams) runs over QUIC/TLS 1.3 on **UDP 29381**.
-Pairing uses **TCP 29382**, and LAN discovery uses **UDP 29383**. When the
-default mesh port is unavailable, the node falls back to `29384..=29390`
-(then an ephemeral port) and never uses the discovery port; pairing falls
-back over the same TCP range. Explicit custom ports do not fall back. Allow
-**UDP 29381**, **TCP 29382**, and **UDP 29383** on the local firewall; to
-cover fallback ports on Linux allow `29384..=29390` for UDP mesh and TCP
-pairing (or a program-path rule where the firewall supports it). The Windows
-MSI includes Domain/Private program rules for the node executable as well as
-port rules. When a node is behind port forwarding, pass
+Pairing uses **TCP 29382**. LAN broadcast discovery uses **UDP 29383**, and
+optional mDNS/DNS-SD discovery uses **UDP 5353** multicast on trusted
+LAN/VPN interfaces. When the default mesh port is unavailable, the node
+falls back to `29384..=29390` (then an ephemeral port) and never uses the
+discovery port; pairing falls back over the same TCP range. Explicit custom
+ports do not fall back. Allow **UDP 29381**, **TCP 29382**, **UDP 29383**,
+and **UDP 5353** on the local firewall; on Linux allow UDP 5353 alongside
+29381-29383 as needed. To cover fallback ports on Linux allow
+`29384..=29390` for UDP mesh and TCP pairing (or a program-path rule where
+the firewall supports it). The Windows MSI includes Domain/Private port
+rules for UDP 29381, TCP 29382, UDP 29383, and UDP 5353, plus program rules
+for the node executable; mDNS discovery is not required for explicit pairing
+and the Public profile is never opened. When a node is behind port
+forwarding, pass
 `--advertise-port <public-port>` so discovery, pairing, and `SessionHello`
 advertise the forwarded UDP port.
 
@@ -346,7 +351,9 @@ does not register a service. The MSI template installs `limina-node` as the
 `LiminaNode` service, selects Start Menu/Autostart/Clipboard by default,
 leaves Desktop optional in the feature tree, adds the install directory to
 the system PATH, writes per-machine autostart under HKLM Run, and groups
-Domain/Private firewall rules as `Limina`. Clipboard sharing is enabled by default;
+Domain/Private firewall rules as `Limina` for UDP 29381, TCP 29382, UDP 29383,
+and UDP 5353 mDNS discovery (not required for explicit pairing; Public
+profiles stay closed). Clipboard sharing is enabled by default;
 `install-service.ps1 -NoClipboard` appends `--no-clipboard` to disable it. The four Windows
 binaries embed English and Simplified Chinese `VERSIONINFO` descriptions;
 `tools/check_windows_resources.py` verifies the built `.exe` resources. UAC/UIPI

@@ -1,3 +1,18 @@
+//! Follow status stream changes as NDJSON or human-readable lines.
+
+#![deny(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::wildcard_enum_match_arm,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason
+)]
+
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::Path;
@@ -516,6 +531,10 @@ fn write_line(out: &mut impl Write, line: &str) -> Result<(), WatchFailure> {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::indexing_slicing,
+        reason = "test assertions index fixture JSON and output lines"
+    )]
     use super::*;
     use crate::cli::{Cli, CommandLine};
     use crate::test_support::parse_cli;

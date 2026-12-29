@@ -252,6 +252,8 @@
       <fw:FirewallException Id="FwTcpPairPrivate" Name="Limina pairing (TCP 29382, private)" Grouping="Limina" Protocol="tcp" Port="29382" Profile="private" Scope="any" />
       <fw:FirewallException Id="FwUdpDiscoveryDomain" Name="Limina discovery (UDP 29383, domain)" Grouping="Limina" Protocol="udp" Port="29383" Profile="domain" Scope="any" />
       <fw:FirewallException Id="FwUdpDiscoveryPrivate" Name="Limina discovery (UDP 29383, private)" Grouping="Limina" Protocol="udp" Port="29383" Profile="private" Scope="any" />
+      <fw:FirewallException Id="FwUdpMdnsDomain" Name="Limina mDNS discovery (UDP 5353, domain)" Grouping="Limina" Protocol="udp" Port="5353" Profile="domain" Scope="any" />
+      <fw:FirewallException Id="FwUdpMdnsPrivate" Name="Limina mDNS discovery (UDP 5353, private)" Grouping="Limina" Protocol="udp" Port="5353" Profile="private" Scope="any" />
       <fw:FirewallException Id="FwMeshProgramDomain" Name="Limina node program rule (fallback ports, domain)" Grouping="Limina" Program="[APPLICATIONFOLDER]limina-node.exe" Profile="domain" Scope="any" />
       <fw:FirewallException Id="FwMeshProgramPrivate" Name="Limina node program rule (fallback ports, private)" Grouping="Limina" Program="[APPLICATIONFOLDER]limina-node.exe" Profile="private" Scope="any" />
     </Component>

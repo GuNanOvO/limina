@@ -370,7 +370,11 @@ pub struct LegacyMessageMapping {
     pub target: LegacyTarget,
 }
 
-/// One-to-one mapping of every pre-LWP mesh message variant.
+/// Legacy mesh message names and their LWP frame or Lane 0 datagram targets.
+///
+/// `LocateCursor` is intentionally absent: it is a new native LWP control
+/// frame `MSG_LOCATE_CURSOR` with no legacy `MeshMessage` mapping to preserve.
+/// `CalibrationPointer` maps to a Lane 0 datagram.
 pub const LEGACY_MESSAGE_MAP: [LegacyMessageMapping; 32] = [
     LegacyMessageMapping {
         legacy_name: "Hello",
