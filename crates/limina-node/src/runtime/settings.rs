@@ -81,6 +81,22 @@ pub(super) fn apply_settings_patch_for(
     if let Some(shortcut) = patch.edge_suppress_shortcut.as_ref() {
         settings.edge_suppress_shortcut = shortcut.trim().to_owned();
     }
+    if let Some(bindings) = patch.action_hotkeys.as_ref() {
+        settings.action_hotkeys = bindings
+            .iter()
+            .map(|binding| limina_proto::ActionHotkeyBinding {
+                shortcut: binding.shortcut.trim().to_owned(),
+                action: match &binding.action {
+                    limina_proto::HotkeyAction::JumpPeer { peer_id } => {
+                        limina_proto::HotkeyAction::JumpPeer {
+                            peer_id: peer_id.trim().to_ascii_lowercase(),
+                        }
+                    }
+                    other => other.clone(),
+                },
+            })
+            .collect();
+    }
     if let Some(allow_admin_windows) = patch.allow_admin_windows {
         settings.allow_admin_windows = allow_admin_windows;
         if windows && !allow_admin_windows {
@@ -176,6 +192,11 @@ pub(super) fn apply_settings_patch_for(
             "edge suppress shortcut cannot match or override the emergency shortcut".to_owned(),
         );
     }
+    crate::action_hotkeys::ActionHotkeyRules::parse(
+        &settings.action_hotkeys,
+        &emergency_rule,
+        &suppress_rule,
+    )?;
     let mut rules = Vec::with_capacity(settings.blocked_shortcuts.len());
     for shortcut in &settings.blocked_shortcuts {
         let rule = parse_shortcut(shortcut).map_err(|err| err.to_string())?;
@@ -207,6 +228,22 @@ pub(super) fn apply_settings_patch_for(
         rules.push(rule);
     }
     Ok((settings, rules))
+}
+
+pub(super) fn configure_initial_action_hotkeys(runtime: &mut Runtime) {
+    let Ok(emergency) = EmergencyConfig::from_settings(&runtime.settings) else {
+        return;
+    };
+    let Ok(suppress_rule) = suppress::parse_shortcut_setting(&runtime.settings) else {
+        return;
+    };
+    if let Ok(rules) = crate::action_hotkeys::ActionHotkeyRules::parse(
+        &runtime.settings.action_hotkeys,
+        &emergency.shortcut,
+        &suppress_rule,
+    ) {
+        runtime.input_telemetry.action_hotkeys.configure(rules);
+    }
 }
 
 impl Runtime {
@@ -269,6 +306,17 @@ impl Runtime {
                     ReplyCode::InvalidSettings,
                     format!("emergency gesture rejected: {err}"),
                 ));
+                return;
+            }
+        };
+        let action_rules = match crate::action_hotkeys::ActionHotkeyRules::parse(
+            &settings.action_hotkeys,
+            &emergency.config().shortcut,
+            &suppress_rule,
+        ) {
+            Ok(rules) => rules,
+            Err(err) => {
+                let _ = reply.send(Reply::coded(ReplyCode::InvalidSettings, err));
                 return;
             }
         };
@@ -336,6 +384,7 @@ impl Runtime {
         self.pending_input_ack = None;
         self.edge_state.emergency = Some(emergency);
         self.edge_state.suppress.configure(suppress_rule);
+        self.input_telemetry.action_hotkeys.configure(action_rules);
         self.focus_state.focus_watchdog.configure(
             settings.watchdog_enabled,
             settings.watchdog_timeout_ms,

@@ -137,6 +137,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             runtime.refresh_runtime_status();
         }
         Event::HelperDisconnected => {
+            input::exit_game_mode(runtime).await;
             suppress::clear(runtime);
             // The old helper can no longer report ready for a blocked
             // generation. Drop the high-water mark and re-derive the
@@ -332,6 +333,16 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             suppress::set_explicit(runtime, suppressed, false);
             let state = if suppressed { "paused" } else { "resumed" };
             let _ = reply.send(Reply::ok(format!("edge switching {state}"), None));
+        }
+        Event::SetGameMode { enabled, reply } => {
+            let response = match input::set_game_mode(runtime, enabled).await {
+                Ok(()) => {
+                    let state = if enabled { "enabled" } else { "disabled" };
+                    Reply::ok(format!("game mode {state}"), None)
+                }
+                Err(message) => Reply::coded(ReplyCode::CaptureSuspended, message),
+            };
+            let _ = reply.send(response);
         }
         Event::ExpireVisualCue { sequence } => {
             let mut cleared = false;

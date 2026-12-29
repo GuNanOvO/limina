@@ -3256,6 +3256,7 @@ impl Runtime {
                 corner_deadzone_px,
                 pointer_scale_milli,
                 pause_edge_while_modifier_held,
+                suppress_edges,
             } => {
                 self.on_lease_claim_with_policy(
                     peer,
@@ -3275,6 +3276,7 @@ impl Runtime {
                         pointer_scale_milli,
                         pause_edge_while_modifier_held: pause_edge_while_modifier_held
                             .unwrap_or(false),
+                        suppress_edges,
                     },
                 )
                 .await
@@ -3288,6 +3290,7 @@ impl Runtime {
                 corner_deadzone_px,
                 pointer_scale_milli,
                 pause_edge_while_modifier_held,
+                suppress_edges,
             } => {
                 self.on_lease_policy(
                     peer,
@@ -3301,6 +3304,7 @@ impl Runtime {
                         pointer_scale_milli,
                         pause_edge_while_modifier_held: pause_edge_while_modifier_held
                             .unwrap_or(false),
+                        suppress_edges,
                     },
                 );
             }
@@ -3510,7 +3514,9 @@ impl Runtime {
             MeshMessage::Ping { .. }
             | MeshMessage::Pong { .. }
             | MeshMessage::Hello { .. }
-            | MeshMessage::Reject { .. } => {}
+            | MeshMessage::Reject { .. }
+            | MeshMessage::DirectFileOffer { .. }
+            | MeshMessage::DirectFileDecision { .. } => {}
         }
         crate::clipboard_runtime::enforce_clipboard_gate(self).await;
     }

@@ -159,6 +159,7 @@ pub struct PointerLeasePolicy {
     pub corner_deadzone_px: Option<u16>,
     pub pointer_scale_milli: Option<u16>,
     pub pause_edge_while_modifier_held: bool,
+    pub suppress_edges: Option<bool>,
 }
 
 impl PointerLeasePolicy {
@@ -192,6 +193,10 @@ impl PointerLeasePolicy {
 
     pub fn pause_edge_while_modifier_held(self) -> bool {
         self.pause_edge_while_modifier_held
+    }
+
+    pub fn suppress_edges(self) -> bool {
+        self.suppress_edges == Some(true)
     }
 }
 

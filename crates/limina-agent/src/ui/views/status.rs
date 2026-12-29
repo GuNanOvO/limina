@@ -647,6 +647,38 @@ fn take_focus_button(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender
     }
 }
 
+fn game_mode_capsule(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
+    if !model.server.status.game_mode_active {
+        return;
+    }
+    ui.add_space(SPACE_2);
+    egui::Frame::new()
+        .fill(accent_soft())
+        .stroke(egui::Stroke::new(1.0_f32, accent()))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_1 as i8))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(t(Key::StatusGameModeActive))
+                        .family(semibold_family())
+                        .size(LABEL_SIZE)
+                        .color(ink()),
+                );
+                if AgentApp::secondary_button_width_enabled(
+                    ui,
+                    t(Key::StatusGameModeDisable),
+                    ControlWidth::Narrow,
+                    true,
+                )
+                .clicked()
+                {
+                    let _ = actions.send(Action::SetGameMode(false));
+                }
+            });
+        });
+}
+
 fn status_controls(
     ui: &mut egui::Ui,
     model: &mut Model,
@@ -741,6 +773,18 @@ fn status_controls(
         .clicked()
         {
             let _ = actions.send(Action::SetEdgeSuppress(!suppressed));
+        }
+        let game_mode_active = model.server.status.game_mode_active;
+        if (model.server.status.outbound.is_some() || game_mode_active)
+            && AgentApp::secondary_button_width_enabled(
+                ui,
+                icons::with_text(Glyph::Crosshair, t(Key::StatusGameModeEnable)),
+                ControlWidth::Regular,
+                true,
+            )
+            .clicked()
+        {
+            let _ = actions.send(Action::SetGameMode(!game_mode_active));
         }
         let enabled = action_enabled(model, &Action::Reconnect);
         if AgentApp::secondary_button_width_enabled(
@@ -1214,6 +1258,7 @@ fn single_device_status_view(
         &status_sentence(model),
         actions,
     );
+    game_mode_capsule(ui, model, actions);
     ui.add_space(SPACE_3);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1315,6 +1360,7 @@ fn multi_device_status_view(
         &status_sentence(model),
         actions,
     );
+    game_mode_capsule(ui, model, actions);
     ui.add_space(SPACE_3);
     AgentApp::focus_map(ui, model);
     ui.add_space(SPACE_3);
@@ -2780,5 +2826,34 @@ mod tests {
         assert_eq!(mesh_port_label(&status).as_deref(), Some("29384"));
         status.listen_port = 0;
         assert!(mesh_port_label(&status).is_none());
+    }
+
+    #[test]
+    fn game_mode_capsule_is_visible_and_toggle_action_is_wired() {
+        set_lang(Lang::En);
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let (actions, _sent) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = Model::default();
+        model.server.status.local_peer_id = "01".repeat(16);
+        model.server.status.capture = "on".to_owned();
+        model.server.status.game_mode_active = true;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(620.0, 760.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    single_device_status_view(ui, &mut model, &actions);
+                });
+            },
+        );
+        let text = status_text(&output);
+        assert!(text.contains(t(Key::StatusGameModeActive)), "{text}");
+        assert!(text.contains(t(Key::StatusGameModeDisable)), "{text}");
     }
 }

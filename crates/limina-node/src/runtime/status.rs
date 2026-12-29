@@ -117,6 +117,8 @@ impl Runtime {
             status.edge_suppressed = self.edge_state.suppress.active();
             status.edge_suppress_shortcut = self.settings.effective_edge_suppress_shortcut();
             status.edge_suppress_notice = self.edge_state.suppress.notice(Instant::now());
+            status.action_hotkeys = self.settings.action_hotkeys.clone();
+            status.game_mode_active = self.input_telemetry.game_mode.is_active();
             status.pause_edge_while_modifier_held = self.settings.pause_edge_while_modifier_held;
             status.ignore_third_party_injected_input =
                 self.settings.ignore_third_party_injected_input;

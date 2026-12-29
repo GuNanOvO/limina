@@ -72,6 +72,7 @@ const TAKE_FOCUS_ID: usize = 9;
 const PENDING_ACCEPT_ID: usize = 10;
 const PENDING_DECLINE_ID: usize = 11;
 const TRANSFER_CANCEL_ID: usize = 12;
+const GAME_MODE_ID: usize = 13;
 const NETWORK_SWITCH_BASE_ID: usize = 100;
 
 /// Platform-neutral handle used by the model worker to refresh the menu.
@@ -835,8 +836,28 @@ fn dispatch_clipboard_menu_id(id: usize) -> bool {
     true
 }
 
+fn dispatch_game_mode_menu_id(id: usize) -> bool {
+    if id != GAME_MODE_ID {
+        return false;
+    }
+    let Some(context) = current_context() else {
+        return true;
+    };
+    let Ok(model) = context.model.lock() else {
+        return true;
+    };
+    let active = model.server.status.game_mode_active;
+    if service_online(&model) && (active || model.server.status.outbound.is_some()) {
+        send_action(Action::SetGameMode(!active));
+    }
+    true
+}
+
 fn dispatch_current_menu_id(id: usize) {
     if dispatch_clipboard_menu_id(id) {
+        return;
+    }
+    if dispatch_game_mode_menu_id(id) {
         return;
     }
     let Some(context) = current_context() else {
@@ -871,6 +892,8 @@ fn show_menu(window: HWND) {
         networks,
         pending_offer,
         transfer,
+        game_mode_active,
+        can_toggle_game_mode,
     ) = context
         .model
         .lock()
@@ -889,6 +912,10 @@ fn show_menu(window: HWND) {
                     .clipboard_transfer
                     .clone()
                     .filter(|transfer| transfer.error.is_none() && !transfer.completed),
+                model.server.status.game_mode_active,
+                service_online(&model)
+                    && (model.server.status.game_mode_active
+                        || model.server.status.outbound.is_some()),
             )
         })
         .unwrap_or_else(|_| {
@@ -901,6 +928,8 @@ fn show_menu(window: HWND) {
                 Vec::new(),
                 None,
                 None,
+                false,
+                false,
             )
         });
     // SAFETY: creating an empty popup menu has no preconditions.
@@ -947,6 +976,16 @@ fn show_menu(window: HWND) {
         };
         append_item_state(menu, id, label, action.enabled(online));
     }
+    append_item_state(
+        menu,
+        GAME_MODE_ID,
+        t(if game_mode_active {
+            Key::TrayGameModeDisable
+        } else {
+            Key::TrayGameModeEnable
+        }),
+        can_toggle_game_mode,
+    );
     append_item_state(
         menu,
         NETWORK_TOGGLE_ID,
@@ -1007,7 +1046,9 @@ fn show_menu(window: HWND) {
         PostMessageW(window, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }
-    if !dispatch_clipboard_menu_id(selected as usize) {
+    if !dispatch_clipboard_menu_id(selected as usize)
+        && !dispatch_game_mode_menu_id(selected as usize)
+    {
         dispatch_menu_selection(
             selected as usize,
             online,

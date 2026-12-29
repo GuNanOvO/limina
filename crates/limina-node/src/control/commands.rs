@@ -104,6 +104,13 @@ async fn execute_inner(command: Command, context: &CommandContext) -> Outcome {
             })
             .await,
         ),
+        Command::SetGameMode { enabled } => Outcome::Reply(
+            request(&context.events, |reply| Event::SetGameMode {
+                enabled,
+                reply,
+            })
+            .await,
+        ),
         // Status and output reporting.
         Command::Status => Outcome::Reply(status(context)),
         Command::ReportOutputs { outputs } => {

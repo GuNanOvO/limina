@@ -4,8 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use limina_ipc::{Command, PairingInfo, Reply, ReplyCode, SettingsPatch, Status};
-use limina_proto::ClipboardMode;
-use limina_proto::PeerId;
+use limina_proto::{ActionHotkeyBinding, ClipboardMode, HotkeyAction, MAX_ACTION_HOTKEYS, PeerId};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use limina_input::shortcuts::{Shortcut, is_safe_single_key, parse_shortcut, shortcuts_conflict};
@@ -419,6 +418,7 @@ pub(crate) struct DismissedConnectionIssue {
 pub enum ShortcutSettingsTab {
     Emergency,
     Suppress,
+    Actions,
     Blocked,
 }
 
@@ -586,6 +586,8 @@ pub(crate) fn pretty_key(name: &str) -> String {
         "prevsong" | "previoustrack" => "Prev".to_owned(),
         "nextsong" | "nexttrack" => "Next".to_owned(),
         "stopcd" => "Stop".to_owned(),
+        "mouseback" => "Mouse Back".to_owned(),
+        "mouseforward" => "Mouse Forward".to_owned(),
         "102nd" | "iso102" => "<>".to_owned(),
         other if other.chars().count() == 1 => other.to_ascii_uppercase(),
         other => {
@@ -627,6 +629,20 @@ pub fn edge_suppress_shortcut_label(status: &Status) -> String {
         .map(|part| pretty_key(part.trim()))
         .collect::<Vec<_>>()
         .join(" + ")
+}
+
+pub fn action_hotkey_label(action: &HotkeyAction, names: &DeviceDirectory) -> String {
+    match action {
+        HotkeyAction::JumpPeer { peer_id } => i18n::format(
+            Key::SettingsActionJumpPeer,
+            &[("device", &names.label(peer_id))],
+        ),
+        HotkeyAction::NextPeer => t(Key::SettingsActionNextPeer).to_owned(),
+        HotkeyAction::ReturnHome => t(Key::SettingsActionReturnHome).to_owned(),
+        HotkeyAction::ToggleEdgeSuppress => t(Key::SettingsActionToggleEdgeSuppress).to_owned(),
+        HotkeyAction::ToggleCapture => t(Key::SettingsActionToggleCapture).to_owned(),
+        HotkeyAction::ToggleGameMode => t(Key::SettingsActionToggleGameMode).to_owned(),
+    }
 }
 
 pub fn emergency_shortcut_label(status: &Status) -> String {
@@ -747,6 +763,13 @@ pub fn shortcut_is_single_key(chord: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// One editable action shortcut row in the shortcut editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionHotkeyRow {
+    pub shortcut: ShortcutRow,
+    pub action: HotkeyAction,
+}
+
 /// Editable copy of the receiver-local preferences shown in Settings.
 /// The daemon's status is authoritative, but the periodic refresh must not
 /// overwrite a value while it is being edited, so the view works on this
@@ -754,6 +777,7 @@ pub fn shortcut_is_single_key(chord: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiverSettings {
     pub blocked_shortcuts: Vec<ShortcutRow>,
+    pub action_hotkeys: Vec<ActionHotkeyRow>,
     pub emergency_shortcut: ShortcutRow,
     pub edge_suppress_shortcut: ShortcutRow,
     pub emergency_single_key: bool,
@@ -830,6 +854,7 @@ impl Default for ReceiverSettings {
     fn default() -> Self {
         Self {
             blocked_shortcuts: Vec::new(),
+            action_hotkeys: Vec::new(),
             emergency_shortcut: ShortcutRow::from_chord("LCtrl+LAlt+LShift+F12"),
             edge_suppress_shortcut: ShortcutRow::from_chord(DEFAULT_EDGE_SUPPRESS_SHORTCUT),
             emergency_single_key: false,
@@ -866,6 +891,14 @@ impl ReceiverSettings {
                 .blocked_shortcuts
                 .iter()
                 .map(|shortcut| ShortcutRow::from_chord(shortcut))
+                .collect(),
+            action_hotkeys: status
+                .action_hotkeys
+                .iter()
+                .map(|binding| ActionHotkeyRow {
+                    shortcut: ShortcutRow::from_chord(&binding.shortcut),
+                    action: binding.action.clone(),
+                })
                 .collect(),
             emergency_shortcut: ShortcutRow::from_chord(&effective_emergency_shortcut_input(
                 status,
@@ -986,6 +1019,87 @@ impl ReceiverSettings {
         None
     }
 
+    pub fn action_hotkeys_bindings(&self) -> Vec<ActionHotkeyBinding> {
+        self.action_hotkeys
+            .iter()
+            .map(|row| ActionHotkeyBinding {
+                shortcut: row.shortcut.chord(),
+                action: row.action.clone(),
+            })
+            .collect()
+    }
+
+    pub fn action_hotkey_row_errors(&self) -> Vec<Option<String>> {
+        let emergency = parse_shortcut(&self.emergency_shortcut.chord()).ok();
+        let suppress = parse_shortcut(&self.edge_suppress_shortcut.chord()).ok();
+        let mut seen_chords: Vec<Shortcut> = Vec::new();
+        let mut seen_actions: Vec<HotkeyAction> = Vec::new();
+        let mut errors = Vec::with_capacity(self.action_hotkeys.len());
+        for row in &self.action_hotkeys {
+            let slots = row.shortcut.effective_slots();
+            if slots.is_empty() || slots.iter().any(|slot| slot.is_empty()) {
+                errors.push(Some(t(Key::SettingsShortcutIncomplete).to_owned()));
+                continue;
+            }
+            let input = slots.join("+");
+            let shortcut = match parse_shortcut(&input) {
+                Ok(shortcut) => shortcut,
+                Err(err) => {
+                    errors.push(Some(i18n::format(
+                        Key::SettingsShortcutInvalid,
+                        &[("error", &shortcut_reason_text(err.reason))],
+                    )));
+                    continue;
+                }
+            };
+            let error = if let Some(reason) = shortcut.reserved_reason() {
+                Some(i18n::format(
+                    Key::SettingsShortcutReserved,
+                    &[("reason", &shortcut_reason_text(reason))],
+                ))
+            } else if shortcut.keys.len() == 1 && !is_safe_single_key(&shortcut) {
+                Some(t(Key::SettingsShortcutsSingleKeyForbidden).to_owned())
+            } else if emergency
+                .as_ref()
+                .is_some_and(|emergency| shortcuts_conflict(&shortcut, emergency))
+            {
+                Some(t(Key::SettingsActionHotkeyEmergencyConflict).to_owned())
+            } else if suppress
+                .as_ref()
+                .is_some_and(|suppress| shortcuts_conflict(&shortcut, suppress))
+            {
+                Some(t(Key::SettingsActionHotkeySuppressConflict).to_owned())
+            } else if seen_chords
+                .iter()
+                .any(|existing| existing.same_chord(&shortcut))
+            {
+                Some(t(Key::SettingsShortcutDuplicate).to_owned())
+            } else if seen_actions
+                .iter()
+                .any(|existing| existing.same_action(&row.action))
+            {
+                Some(t(Key::SettingsActionHotkeyDuplicateAction).to_owned())
+            } else {
+                None
+            };
+            if error.is_none() {
+                seen_chords.push(shortcut);
+                seen_actions.push(row.action.clone());
+            }
+            errors.push(error);
+        }
+        errors
+    }
+
+    pub fn action_hotkeys_settings_error(&self) -> Option<String> {
+        if self.action_hotkeys.len() > MAX_ACTION_HOTKEYS {
+            return Some(t(Key::SettingsActionHotkeyLimit).to_owned());
+        }
+        self.action_hotkey_row_errors()
+            .into_iter()
+            .find_map(|error| error)
+    }
+
     pub fn emergency_patch(&self) -> Result<SettingsPatch, String> {
         if let Some(error) = self.emergency_settings_error() {
             return Err(error);
@@ -993,7 +1107,11 @@ impl ReceiverSettings {
         if let Some(error) = self.edge_suppress_settings_error() {
             return Err(error);
         }
+        if let Some(error) = self.action_hotkeys_settings_error() {
+            return Err(error);
+        }
         Ok(SettingsPatch {
+            action_hotkeys: Some(self.action_hotkeys_bindings()),
             emergency_shortcut: Some(self.emergency_shortcut.chord()),
             edge_suppress_shortcut: Some(self.edge_suppress_shortcut.chord()),
             emergency_single_key: Some(self.emergency_single_key),
@@ -1127,6 +1245,11 @@ impl ReceiverSettings {
                 self.blocked_shortcuts = fresh.blocked_shortcuts;
             }
         }
+        if let Some(bindings) = &patch.action_hotkeys
+            && &self.action_hotkeys_bindings() == bindings
+        {
+            self.action_hotkeys = fresh.action_hotkeys;
+        }
         if patch
             .corner_deadzone_px
             .is_some_and(|value| self.corner_deadzone_px == value)
@@ -1257,6 +1380,7 @@ impl ReceiverSettings {
             };
         }
         sync!(blocked_shortcuts);
+        sync!(action_hotkeys);
         sync!(emergency_shortcut);
         sync!(edge_suppress_shortcut);
         sync!(emergency_single_key);
@@ -1520,6 +1644,7 @@ pub enum Action {
         action: String,
     },
     SetEdgeSuppress(bool),
+    SetGameMode(bool),
     SetTopology {
         topology: limina_proto::TopologyAnnounce,
         expected_network_id: String,
@@ -2276,7 +2401,7 @@ pub fn tray_status_label(status: &Status) -> String {
         return t(Key::TrayStatusOffline).to_owned();
     }
     let device = local_device_label(status);
-    if status.capture == "on"
+    let base = if status.capture == "on"
         && let Some(target) = status
             .outbound
             .as_ref()
@@ -2288,20 +2413,26 @@ pub fn tray_status_label(status: &Status) -> String {
             .eq_ignore_ascii_case(status.local_peer_id.trim())
     {
         let peer = DeviceDirectory::from_status(status).label(target);
-        return i18n::format(
+        i18n::format(
             Key::TrayStatusControlling,
             &[("device", &device), ("peer", &peer)],
-        );
-    }
-    let state = if status.capture == "on" {
-        t(Key::TrayStatusActive)
+        )
     } else {
-        t(Key::TrayStatusPaused)
+        let state = if status.capture == "on" {
+            t(Key::TrayStatusActive)
+        } else {
+            t(Key::TrayStatusPaused)
+        };
+        i18n::format(
+            Key::TrayStatusSummary,
+            &[("device", &device), ("state", state)],
+        )
     };
-    i18n::format(
-        Key::TrayStatusSummary,
-        &[("device", &device), ("state", state)],
-    )
+    if status.game_mode_active {
+        i18n::format(Key::TrayStatusGameMode, &[("status", &base)])
+    } else {
+        base
+    }
 }
 
 pub fn tray_status_text(model: &Model) -> String {
@@ -5536,5 +5667,82 @@ mod tests {
         assert!(commute_candidate(&model).is_none());
         model.server.status.active_network = None;
         assert!(commute_candidate(&model).is_none());
+    }
+
+    #[test]
+    fn action_hotkeys_round_trip_localize_and_reject_conflicts() {
+        set_lang(Lang::En);
+        let status = Status {
+            emergency_shortcut: "LCtrl+LAlt+LShift+F12".to_owned(),
+            emergency_hold_ms: 1200,
+            emergency_double_tap_ms: 350,
+            emergency_trigger_mode: "press".to_owned(),
+            emergency_tap_count: 2,
+            action_hotkeys: vec![
+                ActionHotkeyBinding {
+                    shortcut: "MouseBack".to_owned(),
+                    action: HotkeyAction::ToggleGameMode,
+                },
+                ActionHotkeyBinding {
+                    shortcut: "Alt+MouseForward".to_owned(),
+                    action: HotkeyAction::JumpPeer {
+                        peer_id: "02".repeat(16),
+                    },
+                },
+            ],
+            ..Status::default()
+        };
+        let mut receiver = ReceiverSettings::from_status(&status);
+        assert_eq!(receiver.action_hotkeys.len(), 2);
+        assert!(receiver.action_hotkeys_settings_error().is_none());
+        let patch = receiver.emergency_patch().expect("action hotkeys patch");
+        assert_eq!(
+            patch.action_hotkeys.as_ref().map(Vec::len),
+            Some(2),
+            "shortcut saves carry action bindings"
+        );
+        let names = DeviceDirectory::from_status(&status);
+        assert_eq!(
+            action_hotkey_label(&HotkeyAction::ToggleGameMode, &names),
+            "Toggle relative pointer mode"
+        );
+        assert!(action_hotkey_label(&receiver.action_hotkeys[1].action, &names).contains("02"));
+
+        receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("LCtrl+LAlt+LShift+F12");
+        assert!(receiver.action_hotkeys_settings_error().is_some());
+        assert!(receiver.emergency_patch().is_err());
+
+        receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("MouseBack");
+        receiver.action_hotkeys[1].action = HotkeyAction::ToggleGameMode;
+        assert!(receiver.action_hotkeys_settings_error().is_some());
+        assert!(receiver.emergency_patch().is_err());
+
+        receiver.action_hotkeys[1].action = HotkeyAction::ToggleCapture;
+        receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("BTN_LEFT");
+        assert!(receiver.action_hotkeys_settings_error().is_some());
+        receiver.action_hotkeys[0].shortcut = ShortcutRow::from_chord("MouseForward");
+        assert!(receiver.action_hotkeys_settings_error().is_none());
+
+        let mut updated = status.clone();
+        updated.action_hotkeys = receiver.action_hotkeys_bindings();
+        let patch = receiver.emergency_patch().expect("valid patch");
+        receiver.sync_after_patch(&updated, &patch);
+        assert_eq!(receiver.action_hotkeys_bindings(), updated.action_hotkeys);
+    }
+
+    #[test]
+    fn tray_status_includes_game_mode_capsule_text() {
+        set_lang(Lang::En);
+        let status = Status {
+            local_peer_id: "01".repeat(16),
+            local_name: Some("Studio".to_owned()),
+            capture: "on".to_owned(),
+            game_mode_active: true,
+            ..Status::default()
+        };
+        assert_eq!(
+            tray_status_label(&status),
+            "Studio · Sharing keyboard and mouse · Relative pointer mode"
+        );
     }
 }

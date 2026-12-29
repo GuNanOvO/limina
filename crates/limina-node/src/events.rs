@@ -143,6 +143,11 @@ pub(crate) enum Event {
         suppressed: bool,
         reply: oneshot::Sender<Reply>,
     },
+    /// Explicit local control of transient relative/game pointer mode.
+    SetGameMode {
+        enabled: bool,
+        reply: oneshot::Sender<Reply>,
+    },
     PairDone,
     PeerPaired {
         peer: PeerId,

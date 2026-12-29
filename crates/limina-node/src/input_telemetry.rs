@@ -36,6 +36,8 @@ pub(crate) struct InputTelemetry {
     pub(crate) last_lease_activity_ms: Option<u64>,
     pub(crate) rdp_session_active: bool,
     pub(crate) input_conflict_warning: Option<String>,
+    pub(crate) action_hotkeys: crate::action_hotkeys::ActionHotkeyDetector,
+    pub(crate) game_mode: crate::game_mode::GameModeState,
 }
 
 impl InputTelemetry {

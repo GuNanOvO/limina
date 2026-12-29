@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clipboard_policy;
+pub mod hotkeys;
 pub mod keymap;
 pub mod monitor;
 pub mod pairing_input;
@@ -13,6 +14,7 @@ pub mod pairing_input;
 pub mod wire;
 
 pub use clipboard_policy::*;
+pub use hotkeys::*;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

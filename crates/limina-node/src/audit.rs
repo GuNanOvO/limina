@@ -266,6 +266,7 @@ pub(crate) fn command_kind(command: &Command) -> Option<&'static str> {
         Command::SetTopology { .. } => Some("set_topology"),
         Command::SetDeviceName { .. } => Some("set_device_name"),
         Command::SetEdgeSuppress { .. } => Some("set_edge_suppress"),
+        Command::SetGameMode { .. } => Some("set_game_mode"),
         Command::ClipboardSubscribe => Some("clipboard_subscribe"),
         Command::OpenBulkStream { .. } => Some("open_bulk_stream"),
         Command::CancelTransfer { .. } => Some("cancel_transfer"),

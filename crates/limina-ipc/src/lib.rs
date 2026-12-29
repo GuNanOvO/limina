@@ -3,9 +3,9 @@
 #![deny(unsafe_code)]
 
 use limina_proto::{
-    CLIPBOARD_AUTO_FILE_MIB_DEFAULT, CLIPBOARD_MAX_FILE_MIB_DEFAULT, ClipboardAnnounce,
-    ClipboardMode, ClipboardRevoke, LastPeerError, LayoutAnnounce, OutputAnnounce, PeerId, SeamKey,
-    Side, TopologyAnnounce,
+    ActionHotkeyBinding, CLIPBOARD_AUTO_FILE_MIB_DEFAULT, CLIPBOARD_MAX_FILE_MIB_DEFAULT,
+    ClipboardAnnounce, ClipboardMode, ClipboardRevoke, LastPeerError, LayoutAnnounce,
+    OutputAnnounce, PeerId, SeamKey, Side, TopologyAnnounce,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -444,6 +444,10 @@ pub enum Command {
     SetEdgeSuppress {
         suppressed: bool,
     },
+    /// Explicitly enter or leave transient relative/game pointer mode.
+    SetGameMode {
+        enabled: bool,
+    },
 }
 
 /// Receiver-local preference changes. This is deliberately separate from
@@ -468,6 +472,9 @@ pub struct SettingsPatch {
     pub peer_pointer_scales: Option<std::collections::BTreeMap<String, u16>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_suppress_shortcut: Option<String>,
+    /// Local physical action hotkey bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_hotkeys: Option<Vec<ActionHotkeyBinding>>,
     /// Allow the current focus owner to inject input into this target user's
     /// locked session. Local-only and off by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -966,6 +973,12 @@ pub struct Status {
     /// Short-lived notice for UI overlays after an explicit toggle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_suppress_notice: Option<EdgeSuppressNotice>,
+    /// Local physical action hotkey bindings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_hotkeys: Vec<ActionHotkeyBinding>,
+    /// Whether transient relative/game pointer mode is active.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub game_mode_active: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub pause_edge_while_modifier_held: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1083,6 +1096,8 @@ impl Default for Status {
             edge_suppressed: false,
             edge_suppress_shortcut: String::new(),
             edge_suppress_notice: None,
+            action_hotkeys: Vec::new(),
+            game_mode_active: false,
             pause_edge_while_modifier_held: false,
             inhibit_idle_active: false,
             ignore_third_party_injected_input: false,
@@ -1538,6 +1553,8 @@ mod tests {
                     remaining_ms: 1200,
                     remote: false,
                 }),
+                action_hotkeys: Vec::new(),
+                game_mode_active: true,
                 pause_edge_while_modifier_held: true,
                 inhibit_idle_active: true,
                 ignore_third_party_injected_input: true,
@@ -1745,6 +1762,10 @@ mod tests {
                 r#"{"cmd":"pair_connect","connect":"peer.example:29382","code":"12345678"}"#,
             ),
             (
+                Command::SetGameMode { enabled: true },
+                r#"{"cmd":"set_game_mode","enabled":true}"#,
+            ),
+            (
                 Command::NetworkCreate { name: None },
                 r#"{"cmd":"network_create","name":null}"#,
             ),
@@ -1831,6 +1852,7 @@ mod tests {
                 edge_push_px: Some(120),
                 pointer_scale_milli: Some(1250),
                 edge_suppress_shortcut: Some("Ctrl+Alt+Shift+F11".to_owned()),
+                action_hotkeys: None,
                 remote_unlock: Some(true),
                 allow_admin_windows: Some(false),
                 visual_cues: None,
@@ -1868,6 +1890,46 @@ mod tests {
                 patch: SettingsPatch::default()
             }
         );
+    }
+
+    #[test]
+    fn action_hotkeys_and_game_mode_fields_round_trip() {
+        let patch = SettingsPatch {
+            action_hotkeys: Some(vec![limina_proto::ActionHotkeyBinding {
+                shortcut: "MouseBack".to_owned(),
+                action: limina_proto::HotkeyAction::ToggleGameMode,
+            }]),
+            ..SettingsPatch::default()
+        };
+        let command = Command::UpdateSettings {
+            patch: patch.clone(),
+        };
+        let json = serde_json::to_string(&command).expect("encode settings");
+        assert!(
+            json.contains(
+                r#""action_hotkeys":[{"shortcut":"MouseBack","action":{"action":"toggle_game_mode"}}]"#
+            ),
+            "{json}"
+        );
+        let decoded: Command = serde_json::from_str(&json).expect("decode settings");
+        assert_eq!(decoded, command);
+
+        let status = Status {
+            action_hotkeys: vec![limina_proto::ActionHotkeyBinding {
+                shortcut: "MouseBack".to_owned(),
+                action: limina_proto::HotkeyAction::JumpPeer {
+                    peer_id: "02".repeat(16),
+                },
+            }],
+            game_mode_active: true,
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&status).expect("encode status");
+        assert!(json.contains(r#""action":{"action":"jump_peer""#), "{json}");
+        assert!(json.contains(r#""game_mode_active":true"#), "{json}");
+        let decoded: Status = serde_json::from_str(&json).expect("decode status");
+        assert_eq!(decoded.action_hotkeys, status.action_hotkeys);
+        assert!(decoded.game_mode_active);
     }
 
     #[test]

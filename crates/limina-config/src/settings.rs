@@ -1,8 +1,9 @@
 use super::*;
 use crate::identity::write_private;
 use limina_proto::{
-    CLIPBOARD_AUTO_FILE_MIB_DEFAULT, CLIPBOARD_AUTO_FILE_MIB_MAX, CLIPBOARD_MAX_FILE_MIB_DEFAULT,
-    CLIPBOARD_MAX_FILE_MIB_LIMIT, CLIPBOARD_MAX_FILE_MIB_MIN, ClipboardMode,
+    ActionHotkeyBinding, CLIPBOARD_AUTO_FILE_MIB_DEFAULT, CLIPBOARD_AUTO_FILE_MIB_MAX,
+    CLIPBOARD_MAX_FILE_MIB_DEFAULT, CLIPBOARD_MAX_FILE_MIB_LIMIT, CLIPBOARD_MAX_FILE_MIB_MIN,
+    ClipboardMode, HotkeyAction, MAX_ACTION_HOTKEYS,
 };
 use std::collections::BTreeMap;
 
@@ -86,6 +87,9 @@ pub struct LocalSettings {
     /// memory-only and is never persisted in this file.
     #[serde(default = "default_edge_suppress_shortcut")]
     pub edge_suppress_shortcut: String,
+    /// Local physical shortcuts that trigger actions on this node.
+    #[serde(default)]
+    pub action_hotkeys: Vec<ActionHotkeyBinding>,
     /// User-owned device display name. `None` derives from the host name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
@@ -331,6 +335,7 @@ impl Default for LocalSettings {
             pointer_scale: default_pointer_scale(),
             peer_pointer_scales: BTreeMap::new(),
             edge_suppress_shortcut: default_edge_suppress_shortcut(),
+            action_hotkeys: Vec::new(),
             device_name: None,
             remote_unlock: false,
             allow_admin_windows: false,
@@ -373,6 +378,9 @@ impl LocalSettings {
         migrate(&mut self.emergency_shortcut);
         for shortcut in &mut self.blocked_shortcuts {
             migrate(shortcut);
+        }
+        for binding in &mut self.action_hotkeys {
+            migrate(&mut binding.shortcut);
         }
         changed
     }
@@ -481,6 +489,45 @@ impl LocalSettings {
             return Err(ConfigError::InvalidSettings(
                 "edge_suppress_shortcut must be <= 128 visible characters".to_owned(),
             ));
+        }
+        if self.action_hotkeys.len() > MAX_ACTION_HOTKEYS {
+            return Err(ConfigError::InvalidSettings(format!(
+                "at most {MAX_ACTION_HOTKEYS} action hotkeys are allowed"
+            )));
+        }
+        let mut seen_chords: Vec<String> = Vec::with_capacity(self.action_hotkeys.len());
+        let mut seen_actions: Vec<&HotkeyAction> = Vec::with_capacity(self.action_hotkeys.len());
+        for binding in &self.action_hotkeys {
+            let shortcut = binding.shortcut.trim();
+            if shortcut.is_empty() || shortcut.len() > 128 || shortcut.chars().any(char::is_control)
+            {
+                return Err(ConfigError::InvalidSettings(
+                    "action hotkey shortcut must be 1..=128 visible characters".to_owned(),
+                ));
+            }
+            if let HotkeyAction::JumpPeer { peer_id } = &binding.action
+                && (peer_id.len() != 32 || !peer_id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                return Err(ConfigError::InvalidSettings(
+                    "action hotkey jump_peer peer_id must be 32 hex characters".to_owned(),
+                ));
+            }
+            let normalized = shortcut.to_ascii_lowercase();
+            if seen_chords.contains(&normalized) {
+                return Err(ConfigError::InvalidSettings(
+                    "action hotkey shortcuts must be unique".to_owned(),
+                ));
+            }
+            if seen_actions
+                .iter()
+                .any(|existing| existing.same_action(&binding.action))
+            {
+                return Err(ConfigError::InvalidSettings(
+                    "action hotkey actions must be unique".to_owned(),
+                ));
+            }
+            seen_chords.push(normalized);
+            seen_actions.push(&binding.action);
         }
         if !(300..=3000).contains(&self.emergency_hold_ms) {
             return Err(ConfigError::InvalidSettings(
@@ -618,6 +665,73 @@ mod tests {
         assert_eq!(edge_push_level_name(EDGE_PUSH_MEDIUM_PX + 1), None);
         assert_eq!(edge_push_level_px("Medium"), Some(60));
         assert_eq!(edge_push_level_px("MAX"), None);
+    }
+
+    #[test]
+    fn action_hotkeys_default_empty_and_validate_structure() {
+        let defaults = LocalSettings::default();
+        assert!(defaults.action_hotkeys.is_empty());
+        let mut settings = LocalSettings::default();
+        settings.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "MouseBack".to_owned(),
+            action: HotkeyAction::ToggleGameMode,
+        });
+        settings.validate().expect("valid binding");
+
+        let mut duplicate = settings.clone();
+        duplicate.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "mouseback".to_owned(),
+            action: HotkeyAction::NextPeer,
+        });
+        assert!(duplicate.validate().is_err());
+
+        let mut same_action = settings.clone();
+        same_action.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "MouseForward".to_owned(),
+            action: HotkeyAction::ToggleGameMode,
+        });
+        assert!(same_action.validate().is_err());
+
+        let mut bad_peer = LocalSettings::default();
+        bad_peer.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "F8".to_owned(),
+            action: HotkeyAction::JumpPeer {
+                peer_id: "not-a-peer".to_owned(),
+            },
+        });
+        assert!(bad_peer.validate().is_err());
+
+        let too_many = LocalSettings {
+            action_hotkeys: (0..=MAX_ACTION_HOTKEYS)
+                .map(|index| ActionHotkeyBinding {
+                    shortcut: format!("F{}", index + 1),
+                    action: HotkeyAction::JumpPeer {
+                        peer_id: format!("{index:032x}"),
+                    },
+                })
+                .collect(),
+            ..LocalSettings::default()
+        };
+        assert!(too_many.validate().is_err());
+
+        let mut persisted = LocalSettings::default();
+        persisted.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "MouseBack".to_owned(),
+            action: HotkeyAction::ToggleGameMode,
+        });
+        persisted.action_hotkeys.push(ActionHotkeyBinding {
+            shortcut: "F8".to_owned(),
+            action: HotkeyAction::JumpPeer {
+                peer_id: "0a".repeat(16),
+            },
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        persisted.save(&path).expect("save action hotkeys");
+        assert_eq!(
+            LocalSettings::load(&path).expect("load action hotkeys"),
+            persisted
+        );
     }
 
     #[test]

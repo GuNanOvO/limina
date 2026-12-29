@@ -438,6 +438,147 @@ fn peer_scale_key<'a>(peer: &[u8; 16], buffer: &'a mut [u8; 32]) -> &'a str {
     std::str::from_utf8(&buffer[..]).unwrap_or("")
 }
 
+fn peer_is_online(runtime: &Runtime, target: PeerId) -> bool {
+    if target == runtime.local || !runtime.network.connected.contains(&target) {
+        return false;
+    }
+    let state = runtime
+        .network
+        .network_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state
+        .topology()
+        .is_none_or(|topology| topology.presence(target) == Some(NodePresence::Active))
+}
+
+async fn jump_to_peer(runtime: &mut Runtime, target: PeerId) {
+    if !peer_is_online(runtime, target) || runtime.pending_lease.is_some() {
+        return;
+    }
+    if runtime
+        .outbound_active()
+        .is_some_and(|lease| lease.target == target)
+        && runtime.leases.outbound().is_some()
+    {
+        return;
+    }
+    if runtime.leases.outbound().is_some() {
+        runtime.stop_outbound().await;
+    }
+    let (reply, _drop) = oneshot::channel();
+    runtime.on_operate(hex(&target.0), reply).await;
+}
+
+pub(super) async fn enable_game_mode(runtime: &mut Runtime) -> Result<(), &'static str> {
+    let Some(lease) = runtime
+        .outbound_active()
+        .filter(|lease| runtime.network.connected.contains(&lease.target))
+    else {
+        return Err("game mode requires an active outbound target");
+    };
+    if runtime.network.network_presence != NetworkPresence::Active {
+        return Err("game mode is unavailable while away");
+    }
+    if runtime.input_telemetry.game_mode.enable(lease.target) {
+        runtime.send_lease_policy(lease.target, lease.epoch).await;
+        runtime.refresh_runtime_status();
+        tracing::info!(
+            target: "limina_node::runtime",
+            peer = %hex(&lease.target.0),
+            "relative pointer mode enabled"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn exit_game_mode(runtime: &mut Runtime) {
+    let Some(previous) = runtime.input_telemetry.game_mode.disable() else {
+        return;
+    };
+    if let Some(lease) = runtime
+        .outbound_active()
+        .filter(|lease| lease.target == previous)
+    {
+        runtime.send_lease_policy(lease.target, lease.epoch).await;
+    }
+    runtime.refresh_runtime_status();
+    tracing::info!(
+        target: "limina_node::runtime",
+        peer = %hex(&previous.0),
+        "relative pointer mode cleared"
+    );
+}
+
+pub(super) async fn set_game_mode(
+    runtime: &mut Runtime,
+    enabled: bool,
+) -> Result<(), &'static str> {
+    if enabled {
+        enable_game_mode(runtime).await
+    } else {
+        exit_game_mode(runtime).await;
+        Ok(())
+    }
+}
+
+async fn execute_action_hotkey(runtime: &mut Runtime, action: limina_proto::HotkeyAction) {
+    match action {
+        limina_proto::HotkeyAction::JumpPeer { peer_id } => {
+            if let Some(target) = parse_peer(&peer_id) {
+                jump_to_peer(runtime, target).await;
+            }
+        }
+        limina_proto::HotkeyAction::NextPeer => {
+            let online = {
+                let state = runtime
+                    .network
+                    .network_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::action_hotkeys::online_peers(
+                    runtime.local,
+                    &runtime.network.connected,
+                    state.topology(),
+                )
+            };
+            let current = runtime.outbound_active().map(|lease| lease.target);
+            if let Some(target) = crate::action_hotkeys::next_peer(&online, current) {
+                jump_to_peer(runtime, target).await;
+            }
+        }
+        limina_proto::HotkeyAction::ReturnHome => runtime.reclaim_local_focus().await,
+        limina_proto::HotkeyAction::ToggleEdgeSuppress => {
+            if runtime.focus_state.focus == runtime.local && runtime.pending_lease.is_none() {
+                suppress::toggle_local(runtime, false);
+            } else {
+                suppress::toggle_remote_target(runtime).await;
+            }
+        }
+        limina_proto::HotkeyAction::ToggleCapture => {
+            let (reply, _drop) = oneshot::channel();
+            if runtime.session_state.session.capture_intent == CaptureIntent::On {
+                runtime.on_capture_off(reply).await;
+            } else {
+                runtime.on_capture_on(reply).await;
+            }
+        }
+        limina_proto::HotkeyAction::ToggleGameMode => {
+            if runtime.input_telemetry.game_mode.is_active() {
+                exit_game_mode(runtime).await;
+            } else {
+                let _ = enable_game_mode(runtime).await;
+            }
+        }
+    }
+}
+
+async fn execute_action_hotkeys(runtime: &mut Runtime, actions: Vec<limina_proto::HotkeyAction>) {
+    for action in actions {
+        execute_action_hotkey(runtime, action).await;
+    }
+}
+
 pub(super) fn active_inbound_modifiers(runtime: &Runtime, now_ms: u64) -> u8 {
     runtime
         .inbound_held
@@ -485,13 +626,18 @@ impl Runtime {
             .copied()
             .unwrap_or(default_milli)
             .clamp(200, 5000);
-        PointerLeasePolicy {
+        let policy = PointerLeasePolicy {
             edge_push_px: Some(self.settings.edge_push_px),
             edge_dwell_ms: Some(self.settings.edge_dwell_ms),
             corner_deadzone_px: Some(self.settings.corner_deadzone_px),
             pointer_scale_milli: Some(pointer_scale_milli),
             pause_edge_while_modifier_held: self.settings.pause_edge_while_modifier_held,
-        }
+            suppress_edges: Some(false),
+        };
+        crate::game_mode::policy_for_target(
+            policy,
+            self.input_telemetry.game_mode.is_active_for(target),
+        )
     }
 
     pub(super) async fn send_lease_policy(&self, target: PeerId, epoch: u64) {
@@ -508,6 +654,7 @@ impl Runtime {
                     corner_deadzone_px: policy.corner_deadzone_px,
                     pointer_scale_milli: policy.pointer_scale_milli,
                     pause_edge_while_modifier_held: Some(policy.pause_edge_while_modifier_held),
+                    suppress_edges: policy.suppress_edges,
                 },
             )
             .await;
@@ -520,6 +667,9 @@ impl Runtime {
         let leased_milli = self
             .inbound_policy_for_lease(source)
             .map(PointerLeasePolicy::pointer_scale_milli);
+        if let Some(1000) = leased_milli {
+            return;
+        }
         if let Some(milli) = leased_milli {
             let scale = f64::from(milli) / 1000.0;
             let scaler = self.peer_pointer_scalers.entry(source).or_default();
@@ -1313,6 +1463,7 @@ impl Runtime {
                 lease_active,
             )
         });
+        let emergency_handled = outcome.is_some_and(|outcome| outcome != EmergencyOutcome::Ignored);
         match outcome {
             Some(EmergencyOutcome::Reclaimed) => self.trigger_local_emergency().await,
             Some(EmergencyOutcome::Local) => suppress::clear(self),
@@ -1320,6 +1471,12 @@ impl Runtime {
                 tracing::info!(target: "limina_node::runtime", "emergency gesture refused while inactive or rate-limited")
             }
             _ => {}
+        }
+        if !emergency_handled {
+            let observed = self.input_telemetry.action_hotkeys.observe(&event);
+            if let Some(action) = observed.action {
+                execute_action_hotkey(self, action).await;
+            }
         }
         if self.edge_state.suppress.observe_local_monitor(&event) {
             if self.focus_state.focus == self.local && self.pending_lease.is_none() {
@@ -1454,6 +1611,14 @@ impl Runtime {
             if suppress::filter_local_events(self, &mut events) {
                 suppress::toggle_local(self, false);
             }
+            let actions = self
+                .input_telemetry
+                .action_hotkeys
+                .filter_events(&mut events);
+            if !actions.is_empty() {
+                execute_action_hotkeys(self, actions).await;
+                return;
+            }
             send_local_helper_batch(self, events).await;
             return;
         }
@@ -1499,6 +1664,14 @@ impl Runtime {
             if consumed {
                 return;
             }
+            let actions = self
+                .input_telemetry
+                .action_hotkeys
+                .filter_events(&mut events);
+            if !actions.is_empty() {
+                execute_action_hotkeys(self, actions).await;
+                return;
+            }
             self.leases
                 .refresh_outbound(target, lease_epoch, Self::now_ms(), LEASE_TTL_MS);
             let pointer_only = pointer_only_events(&events);
@@ -1509,6 +1682,22 @@ impl Runtime {
                 self.flush_outbound_pointer(true, target, lease_epoch).await;
             }
             if pointer_only {
+                if self.input_telemetry.game_mode.is_active_for(target) {
+                    self.input_telemetry.pointer.clear();
+                    self.input_telemetry.pointer_owner = None;
+                    let seq = next_pointer_sequence(self, lease_epoch);
+                    self.mesh
+                        .send_pointer(
+                            target,
+                            InputBatch {
+                                epoch: lease_epoch,
+                                seq,
+                                events,
+                            },
+                        )
+                        .await;
+                    return;
+                }
                 self.queue_outbound_pointer(target, lease_epoch, &events)
                     .await;
                 return;
@@ -1535,6 +1724,14 @@ impl Runtime {
         // edge-suppress toggle is consumed locally so it never reaches a game.
         if suppress::filter_local_events(self, &mut events) {
             suppress::toggle_local(self, false);
+        }
+        let actions = self
+            .input_telemetry
+            .action_hotkeys
+            .filter_events(&mut events);
+        if !actions.is_empty() {
+            execute_action_hotkeys(self, actions).await;
+            return;
         }
         send_local_helper_batch(self, events).await;
     }

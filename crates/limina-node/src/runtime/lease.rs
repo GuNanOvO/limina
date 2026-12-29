@@ -121,6 +121,7 @@ impl Runtime {
     /// Stop using the current target. The target clears its inbound lease;
     /// this node returns to local input immediately.
     pub(super) async fn stop_outbound(&mut self) {
+        super::input::exit_game_mode(self).await;
         suppress::clear(self);
         self.edge_state.clear_warp_state();
         self.edge_state.early_pointer.clear();
@@ -163,6 +164,7 @@ impl Runtime {
     /// recovery, shutdown, and network teardown. This is a direct release,
     /// never a global focus takeover broadcast.
     pub(super) async fn release_all_leases(&mut self, reason: RejectReason) {
+        super::input::exit_game_mode(self).await;
         suppress::clear(self);
         let focus_before = self.focus_state.focus;
         let inbounds = self.leases.clear_inbounds();
@@ -623,6 +625,7 @@ impl Runtime {
                     corner_deadzone_px: policy.corner_deadzone_px,
                     pointer_scale_milli: policy.pointer_scale_milli,
                     pause_edge_while_modifier_held: Some(policy.pause_edge_while_modifier_held),
+                    suppress_edges: policy.suppress_edges,
                 },
             )
             .await;
@@ -1275,6 +1278,7 @@ impl Runtime {
             ));
         }
         self.leases.clear_outbound_if(peer, epoch);
+        self.input_telemetry.game_mode.disable();
         suppress::clear(self);
         self.edge_state.clear_warp_state();
         self.edge_state.early_pointer.clear();
@@ -1430,6 +1434,7 @@ impl Runtime {
             if released.is_none() {
                 return;
             }
+            self.input_telemetry.game_mode.disable();
             suppress::clear(self);
             self.edge_state.clear_warp_state();
             self.edge_state.early_pointer.clear();

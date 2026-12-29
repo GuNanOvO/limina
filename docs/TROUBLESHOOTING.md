@@ -32,6 +32,28 @@ target, so enable the expected layout and input method on the target itself.
   on the target, and place the cursor in the intended field before switching
   windows or crossing edges.
 
+## Action shortcuts and mouse side buttons
+
+Action shortcuts run on this device and are never forwarded to the machine
+currently receiving input. While this device controls another machine, a
+matched shortcut and its trigger release are consumed locally, so no part of
+the hit reaches the remote peer.
+
+- **Linux local focus cannot swallow bare side buttons.** The local monitor is a
+  read-only listener (no exclusive `EVIOCGRAB`), so a standalone `MouseBack` or
+  `MouseForward` action shortcut still reaches the foreground application when
+  focus is local. Prefer a chord such as `Alt+MouseBack` for actions you also
+  want to trigger while working on this machine; the chord works everywhere
+  and does not steal the bare side-button from applications.
+- **Windows local focus.** Side buttons configured as action shortcuts are
+  consumed automatically while Limina is forwarding input to another device.
+  When focus is local, a bare side button can also reach the foreground
+  application (for example browser back/forward); use a modifier chord if that
+  matters.
+- **Emergency shortcut priority.** The emergency pull-input-back gesture is
+  always evaluated first. Settings reject any action shortcut that matches or
+  overrides the emergency shortcut or the edge-pause shortcut.
+
 ## Connection and firewall
 
 Limina uses UDP 29381 for mesh sessions and input, TCP 29382 for pairing, and

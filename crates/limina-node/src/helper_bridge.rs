@@ -2230,6 +2230,7 @@ mod helper_loop_ordering_tests {
                         Request::PushTrack { .. } => ("push_track", None),
                         Request::SetIdleInhibit { .. } => ("set_idle_inhibit", None),
                         Request::SetInjectionPolicy { .. } => ("set_injection_policy", None),
+                        Request::ConfigureTouchpad { .. } => ("configure_touchpad", None),
                     };
                     let _ = observed.send(Observed {
                         kind,

@@ -307,6 +307,39 @@ pub(super) struct ResolvedSeam {
     pub(super) target_extent: Option<f64>,
 }
 
+async fn reject_corner_deadzone(runtime: &mut Runtime, reply: oneshot::Sender<Reply>) {
+    // The Windows helper latches an edge until it leaves the edge. An empty
+    // ApplyFast batch is a side-effect-free reset so the same edge can report
+    // again after sliding out of the corner deadzone.
+    send_helper(
+        &runtime.helper,
+        HelperCommand::ApplyNow(InputBatch {
+            epoch: 0,
+            seq: 0,
+            events: Vec::new(),
+        }),
+    )
+    .await;
+    let _ = reply.send(Reply::coded(
+        ReplyCode::EdgeDeadzone,
+        "edge crossing is inside a corner deadzone",
+    ));
+}
+
+fn game_mode_edge_reject(
+    helper_edge: bool,
+    edge_state: &mut EdgeCoordinator,
+    reply: oneshot::Sender<Reply>,
+) {
+    let _ = reply.send(Reply::coded(
+        ReplyCode::EdgeSuppressed,
+        "relative pointer mode suppresses edge returns",
+    ));
+    if helper_edge {
+        edge_state.helper_edge_held = true;
+    }
+}
+
 impl Runtime {
     /// Resolve one output side with the stored seam calibrations. A
     /// calibration only selects a target while its geometry fingerprint still
@@ -979,22 +1012,7 @@ impl Runtime {
             return;
         }
         if self.corner_deadzone_hit(output, side, along) {
-            // The Windows helper latches an edge until it leaves the edge. An
-            // empty ApplyFast batch is a side-effect-free reset so the same
-            // edge can report again after sliding out of the corner deadzone.
-            send_helper(
-                &self.helper,
-                HelperCommand::ApplyNow(InputBatch {
-                    epoch: 0,
-                    seq: 0,
-                    events: Vec::new(),
-                }),
-            )
-            .await;
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EdgeDeadzone,
-                "edge crossing is inside a corner deadzone",
-            ));
+            reject_corner_deadzone(self, reply).await;
             return;
         }
         let Some(resolved) = self.resolve_seam(output, side, position, along) else {
@@ -1063,6 +1081,10 @@ impl Runtime {
                 .edge_state
                 .inbound_policy(lease.source, lease.epoch)
                 .unwrap_or_default();
+            if crate::game_mode::edges_suppressed_for_target(policy) {
+                game_mode_edge_reject(helper_edge, &mut self.edge_state, reply);
+                return;
+            }
             let inbound_modifiers = super::input::active_inbound_modifiers(self, now);
             if limina_node::edge_policy::edge_paused_by_modifiers(
                 policy.pause_edge_while_modifier_held(),
@@ -1430,6 +1452,7 @@ impl Runtime {
                     corner_deadzone_px: policy.corner_deadzone_px,
                     pointer_scale_milli: policy.pointer_scale_milli,
                     pause_edge_while_modifier_held: Some(policy.pause_edge_while_modifier_held),
+                    suppress_edges: policy.suppress_edges,
                 },
             )
             .await;

@@ -8,6 +8,7 @@
 // every other target keeps the daemon unsafe-free.
 #![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
+mod action_hotkeys;
 mod alignment_store;
 mod audit;
 mod bulk;
@@ -19,9 +20,11 @@ mod consts;
 mod control;
 mod edge_position;
 mod events;
+mod game_mode;
 mod helper_bridge;
 mod input_telemetry;
 mod layout_projection;
+mod mdns_discovery;
 mod pairing;
 mod platform;
 mod runtime;

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -5,7 +6,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
 use crate::model::{
-    Action, Model, ReceiverSettings, ShortcutCapture, ShortcutRow, ShortcutSettingsTab, pretty_key,
+    Action, ActionHotkeyRow, DeviceDirectory, Model, ReceiverSettings, ShortcutCapture,
+    ShortcutRow, ShortcutSettingsTab, action_hotkey_label, pretty_key,
     shortcut_row_errors_with_emergency,
 };
 use crate::ui::AgentApp;
@@ -100,6 +102,8 @@ pub(crate) fn keycap_legend(name: &str) -> &'static str {
         "enter" | "return" => "Enter",
         "space" => "Space",
         "printscreen" | "print" | "sysrq" => "Prt",
+        "mouseback" => "Back",
+        "mouseforward" => "Fwd",
         "scrolllock" => "Scr",
         "pause" => "Pau",
         "insert" | "ins" => "Ins",
@@ -459,7 +463,7 @@ fn build_standard_layout() -> Vec<VirtualKey> {
 }
 
 fn build_auxiliary_layout() -> Vec<VirtualKey> {
-    let mut keys = Vec::with_capacity(19);
+    let mut keys = Vec::with_capacity(21);
     let mut x = 0.0;
     row(
         &mut keys,
@@ -474,6 +478,14 @@ fn build_auxiliary_layout() -> Vec<VirtualKey> {
             ("prevsong", 1.5),
             ("nextsong", 1.5),
         ],
+        KeyBlock::Media,
+    );
+    let mut x = 0.0;
+    row(
+        &mut keys,
+        2.0,
+        &mut x,
+        &[("mouseback", 1.5), ("mouseforward", 1.5)],
         KeyBlock::Media,
     );
     let mut x = 0.0;
@@ -519,6 +531,7 @@ pub(crate) fn is_reserved_key(name: &str) -> bool {
 enum ShortcutTarget {
     Emergency,
     Suppress,
+    Actions(usize),
     Blocked(usize),
 }
 
@@ -527,7 +540,7 @@ impl ShortcutTarget {
         match self {
             Self::Suppress => 1,
             Self::Emergency => 0,
-            Self::Blocked(row) => row,
+            Self::Actions(row) | Self::Blocked(row) => row,
         }
     }
 
@@ -535,7 +548,7 @@ impl ShortcutTarget {
         let chord = match self {
             Self::Emergency => "LCtrl+LAlt+LShift+F12",
             Self::Suppress => crate::model::DEFAULT_EDGE_SUPPRESS_SHORTCUT,
-            Self::Blocked(_) => "",
+            Self::Actions(_) | Self::Blocked(_) => "",
         };
         chord
             .split('+')
@@ -568,6 +581,13 @@ fn target_tokens(model: &Model, target: ShortcutTarget) -> Vec<String> {
     match target {
         ShortcutTarget::Emergency => row_tokens(&model.draft.receiver.emergency_shortcut),
         ShortcutTarget::Suppress => row_tokens(&model.draft.receiver.edge_suppress_shortcut),
+        ShortcutTarget::Actions(row) => model
+            .draft
+            .receiver
+            .action_hotkeys
+            .get(row)
+            .map(|entry| row_tokens(&entry.shortcut))
+            .unwrap_or_default(),
         ShortcutTarget::Blocked(row) => model
             .draft
             .receiver
@@ -589,6 +609,11 @@ fn apply_target_tokens(model: &mut Model, target: ShortcutTarget, tokens: &[Stri
         ShortcutTarget::Suppress => {
             model.draft.receiver.edge_suppress_shortcut = row;
         }
+        ShortcutTarget::Actions(index) => {
+            if let Some(entry) = model.draft.receiver.action_hotkeys.get_mut(index) {
+                entry.shortcut = row;
+            }
+        }
         ShortcutTarget::Blocked(index) => {
             if let Some(entry) = model.draft.receiver.blocked_shortcuts.get_mut(index) {
                 *entry = row;
@@ -599,7 +624,11 @@ fn apply_target_tokens(model: &mut Model, target: ShortcutTarget, tokens: &[Stri
 
 fn active_target(model: &Model) -> Option<ShortcutTarget> {
     if let Some(capture) = model.shortcut_capture.as_ref() {
-        Some(ShortcutTarget::Blocked(capture.row))
+        if model.shortcuts_tab == ShortcutSettingsTab::Actions {
+            Some(ShortcutTarget::Actions(capture.row))
+        } else {
+            Some(ShortcutTarget::Blocked(capture.row))
+        }
     } else if let Some(capture) = model.emergency_capture.as_ref() {
         if capture.row == 1 {
             Some(ShortcutTarget::Suppress)
@@ -626,7 +655,7 @@ fn open_capture_state(model: &mut Model, target: ShortcutTarget, tokens: Vec<Str
             model.shortcut_capture = None;
             model.emergency_capture = Some(capture);
         }
-        ShortcutTarget::Blocked(_) => {
+        ShortcutTarget::Actions(_) | ShortcutTarget::Blocked(_) => {
             model.emergency_capture = None;
             model.shortcut_capture = Some(capture);
         }
@@ -755,18 +784,34 @@ fn switch_shortcut_tab(model: &mut Model, tab: ShortcutSettingsTab) {
         model.shortcut_edit_backup = None;
     }
     model.shortcuts_tab = tab;
-    if tab == ShortcutSettingsTab::Blocked {
-        let len = model.draft.receiver.blocked_shortcuts.len();
-        model.shortcut_blocked_row = if len == 0 {
-            None
-        } else {
-            Some(
-                model
-                    .shortcut_blocked_row
-                    .filter(|&row| row < len)
-                    .unwrap_or(0),
-            )
-        };
+    match tab {
+        ShortcutSettingsTab::Blocked => {
+            let len = model.draft.receiver.blocked_shortcuts.len();
+            model.shortcut_blocked_row = if len == 0 {
+                None
+            } else {
+                Some(
+                    model
+                        .shortcut_blocked_row
+                        .filter(|&row| row < len)
+                        .unwrap_or(0),
+                )
+            };
+        }
+        ShortcutSettingsTab::Actions => {
+            let len = model.draft.receiver.action_hotkeys.len();
+            model.shortcut_blocked_row = if len == 0 {
+                None
+            } else {
+                Some(
+                    model
+                        .shortcut_blocked_row
+                        .filter(|&row| row < len)
+                        .unwrap_or(0),
+                )
+            };
+        }
+        _ => {}
     }
 }
 
@@ -794,6 +839,186 @@ fn add_blocked_row(model: &mut Model) {
     }
 }
 
+fn action_options(
+    model: &Model,
+    current: &limina_proto::HotkeyAction,
+) -> Vec<limina_proto::HotkeyAction> {
+    let mut ids: BTreeSet<String> = model
+        .server
+        .status
+        .peers
+        .iter()
+        .map(|peer| peer.peer_id.trim().to_ascii_lowercase())
+        .filter(|peer_id| !peer_id.is_empty())
+        .collect();
+    if let limina_proto::HotkeyAction::JumpPeer { peer_id } = current {
+        ids.insert(peer_id.trim().to_ascii_lowercase());
+    }
+    let mut options = vec![
+        limina_proto::HotkeyAction::NextPeer,
+        limina_proto::HotkeyAction::ReturnHome,
+        limina_proto::HotkeyAction::ToggleEdgeSuppress,
+        limina_proto::HotkeyAction::ToggleCapture,
+        limina_proto::HotkeyAction::ToggleGameMode,
+    ];
+    options.extend(
+        ids.into_iter()
+            .map(|peer_id| limina_proto::HotkeyAction::JumpPeer { peer_id }),
+    );
+    options
+}
+
+fn select_action_row(model: &mut Model, row: usize) {
+    if row >= model.draft.receiver.action_hotkeys.len() {
+        return;
+    }
+    if model.shortcut_blocked_row != Some(row) {
+        reset_capture_runtime(model);
+        model.shortcut_blocked_row = Some(row);
+    }
+}
+
+fn add_action_row(model: &mut Model) {
+    reset_capture_runtime(model);
+    let used: Vec<limina_proto::HotkeyAction> = model
+        .draft
+        .receiver
+        .action_hotkeys
+        .iter()
+        .map(|entry| entry.action.clone())
+        .collect();
+    let action = [
+        limina_proto::HotkeyAction::ToggleGameMode,
+        limina_proto::HotkeyAction::NextPeer,
+        limina_proto::HotkeyAction::ReturnHome,
+        limina_proto::HotkeyAction::ToggleEdgeSuppress,
+        limina_proto::HotkeyAction::ToggleCapture,
+    ]
+    .into_iter()
+    .find(|candidate| !used.iter().any(|existing| existing.same_action(candidate)))
+    .unwrap_or(limina_proto::HotkeyAction::ToggleGameMode);
+    let row = model.draft.receiver.action_hotkeys.len();
+    model.draft.receiver.action_hotkeys.push(ActionHotkeyRow {
+        shortcut: ShortcutRow::from_chord(""),
+        action,
+    });
+    model.shortcut_blocked_row = Some(row);
+    if model.shortcut_snapshot.is_some() {
+        model.shortcut_edit_backup = None;
+    }
+    open_capture_state(model, ShortcutTarget::Actions(row), Vec::new());
+}
+
+fn remove_action_row(model: &mut Model, row: usize) {
+    if model.shortcut_edit_backup.is_some() {
+        close_capture(model);
+    } else {
+        reset_capture_runtime(model);
+    }
+    if row < model.draft.receiver.action_hotkeys.len() {
+        model.draft.receiver.action_hotkeys.remove(row);
+    }
+    let len = model.draft.receiver.action_hotkeys.len();
+    model.shortcut_blocked_row = if len == 0 {
+        None
+    } else {
+        Some(row.min(len - 1))
+    };
+}
+
+fn draw_action_hotkey_rows(ui: &mut egui::Ui, model: &mut Model) {
+    let count = model.draft.receiver.action_hotkeys.len();
+    let active_row = model.shortcut_blocked_row;
+    let names = DeviceDirectory::from_status(&model.server.status);
+    let mut edit_row: Option<usize> = None;
+    let mut remove_row: Option<usize> = None;
+    for row in 0..count {
+        let tokens = target_tokens(model, ShortcutTarget::Actions(row));
+        let current = model.draft.receiver.action_hotkeys[row].action.clone();
+        let current_label = action_hotkey_label(&current, &names);
+        let options: Vec<(limina_proto::HotkeyAction, String)> = action_options(model, &current)
+            .into_iter()
+            .map(|action| {
+                let label = action_hotkey_label(&action, &names);
+                (action, label)
+            })
+            .collect();
+        let mut chosen = current.clone();
+        let highlighted = active_row == Some(row);
+        egui::Frame::new()
+            .fill(if highlighted {
+                accent_soft()
+            } else {
+                card_bg()
+            })
+            .stroke(egui::Stroke::new(
+                if highlighted { 2.0_f32 } else { 1.0_f32 },
+                if highlighted { accent() } else { border() },
+            ))
+            .corner_radius(CORNER_RADIUS)
+            .inner_margin(egui::Margin::symmetric(SPACE_3 as i8, SPACE_2 as i8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    if tokens.is_empty() {
+                        ui.label(type_text(
+                            TypeRole::BodyMuted,
+                            t(Key::SettingsShortcutNoSelection),
+                        ));
+                    } else {
+                        for token in &tokens {
+                            let label = pretty_key(token);
+                            if draw_keycap_pill(ui, &label, true).clicked() {
+                                edit_row = Some(row);
+                            }
+                        }
+                    }
+                    egui::ComboBox::from_id_salt(("action-hotkey-action", row))
+                        .selected_text(current_label.clone())
+                        .show_ui(ui, |ui| {
+                            for (option, label) in &options {
+                                if ui.selectable_label(chosen == *option, label).clicked() {
+                                    chosen = option.clone();
+                                }
+                            }
+                        });
+                    if AgentApp::icon_button(ui, Glyph::Wrench, t(Key::SettingsShortcutsEdit))
+                        .clicked()
+                    {
+                        edit_row = Some(row);
+                    }
+                    if AgentApp::icon_button(ui, Glyph::Trash, t(Key::SettingsShortcutRemove))
+                        .clicked()
+                    {
+                        remove_row = Some(row);
+                    }
+                });
+            });
+        if chosen != current
+            && let Some(entry) = model.draft.receiver.action_hotkeys.get_mut(row)
+        {
+            entry.action = chosen;
+        }
+        ui.add_space(SPACE_1);
+    }
+    if let Some(row) = remove_row {
+        remove_action_row(model, row);
+    } else if let Some(row) = edit_row {
+        select_action_row(model, row);
+    }
+    if count < limina_proto::MAX_ACTION_HOTKEYS
+        && AgentApp::secondary_button_width_enabled(
+            ui,
+            icons::with_text(Glyph::Add, t(Key::SettingsShortcutsAddAction)),
+            ControlWidth::Wide,
+            true,
+        )
+        .clicked()
+    {
+        add_action_row(model);
+    }
+}
+
 fn remove_blocked_row(model: &mut Model, row: usize) {
     if model.shortcut_edit_backup.is_some() {
         close_capture(model);
@@ -815,6 +1040,19 @@ fn ensure_session_capture(model: &mut Model) -> Option<ShortcutTarget> {
     let target = match model.shortcuts_tab {
         ShortcutSettingsTab::Emergency => ShortcutTarget::Emergency,
         ShortcutSettingsTab::Suppress => ShortcutTarget::Suppress,
+        ShortcutSettingsTab::Actions => {
+            let len = model.draft.receiver.action_hotkeys.len();
+            if len == 0 {
+                model.shortcut_blocked_row = None;
+                return None;
+            }
+            let row = model
+                .shortcut_blocked_row
+                .filter(|&row| row < len)
+                .unwrap_or(0);
+            model.shortcut_blocked_row = Some(row);
+            ShortcutTarget::Actions(row)
+        }
         ShortcutSettingsTab::Blocked => {
             let len = model.draft.receiver.blocked_shortcuts.len();
             if len == 0 {
@@ -840,7 +1078,7 @@ fn ensure_session_capture(model: &mut Model) -> Option<ShortcutTarget> {
 fn take_capture(model: &mut Model, target: ShortcutTarget) -> Option<ShortcutCapture> {
     match target {
         ShortcutTarget::Emergency | ShortcutTarget::Suppress => model.emergency_capture.take(),
-        ShortcutTarget::Blocked(_) => model.shortcut_capture.take(),
+        ShortcutTarget::Actions(_) | ShortcutTarget::Blocked(_) => model.shortcut_capture.take(),
     }
 }
 
@@ -849,7 +1087,7 @@ fn store_capture(model: &mut Model, target: ShortcutTarget, capture: ShortcutCap
         ShortcutTarget::Emergency | ShortcutTarget::Suppress => {
             model.emergency_capture = Some(capture);
         }
-        ShortcutTarget::Blocked(_) => {
+        ShortcutTarget::Actions(_) | ShortcutTarget::Blocked(_) => {
             model.shortcut_capture = Some(capture);
         }
     }
@@ -859,6 +1097,13 @@ fn candidate_error(model: &Model, target: ShortcutTarget) -> Option<String> {
     match target {
         ShortcutTarget::Emergency => model.draft.receiver.emergency_settings_error(),
         ShortcutTarget::Suppress => model.draft.receiver.edge_suppress_settings_error(),
+        ShortcutTarget::Actions(index) => model
+            .draft
+            .receiver
+            .action_hotkey_row_errors()
+            .get(index)
+            .cloned()
+            .flatten(),
         ShortcutTarget::Blocked(index) => {
             let emergency = model.draft.receiver.emergency_shortcut.chord();
             let row_error = shortcut_row_errors_with_emergency(
@@ -1546,6 +1791,10 @@ fn shortcut_editor_tabs(ui: &mut egui::Ui, model: &mut Model) -> Option<egui::Id
                 Key::SettingsShortcutsTabSuppress,
             ),
             (
+                ShortcutSettingsTab::Actions,
+                Key::SettingsShortcutsTabActions,
+            ),
+            (
                 ShortcutSettingsTab::Blocked,
                 Key::SettingsShortcutsTabBlocked,
             ),
@@ -1633,6 +1882,9 @@ fn shortcut_tab_options(ui: &mut egui::Ui, model: &mut Model) -> bool {
                 ))
                 .wrap(),
             );
+        }
+        ShortcutSettingsTab::Actions => {
+            draw_action_hotkey_rows(ui, model);
         }
         ShortcutSettingsTab::Blocked => {
             let count = model.draft.receiver.blocked_shortcuts.len();
@@ -1735,6 +1987,7 @@ fn shortcut_editor_body(ui: &mut egui::Ui, model: &mut Model, id_salt: &str) {
 struct ShortcutValidation {
     emergency_error: Option<String>,
     suppress_error: Option<String>,
+    action_error: Option<String>,
     blocked_error: Option<String>,
     blocked_ok: bool,
 }
@@ -1748,6 +2001,9 @@ impl ShortcutValidation {
         if let Some(error) = self.suppress_error.as_deref() {
             messages.push(error);
         }
+        if let Some(error) = self.action_error.as_deref() {
+            messages.push(error);
+        }
         if let Some(error) = self.blocked_error.as_deref() {
             messages.push(error);
         }
@@ -1755,7 +2011,10 @@ impl ShortcutValidation {
     }
 
     fn can_save(&self) -> bool {
-        self.emergency_error.is_none() && self.suppress_error.is_none() && self.blocked_ok
+        self.emergency_error.is_none()
+            && self.suppress_error.is_none()
+            && self.action_error.is_none()
+            && self.blocked_ok
     }
 }
 
@@ -1773,9 +2032,11 @@ fn shortcut_validation(model: &Model) -> ShortcutValidation {
     } else {
         Some(t(Key::SettingsShortcutFixBeforeSave).to_owned())
     };
+    let action_error = model.draft.receiver.action_hotkeys_settings_error();
     ShortcutValidation {
         emergency_error: model.draft.receiver.emergency_settings_error(),
         suppress_error: model.draft.receiver.edge_suppress_settings_error(),
+        action_error,
         blocked_error,
         blocked_ok,
     }
@@ -1783,6 +2044,7 @@ fn shortcut_validation(model: &Model) -> ShortcutValidation {
 
 fn restore_shortcut_fields(target: &mut ReceiverSettings, source: &ReceiverSettings) {
     target.blocked_shortcuts = source.blocked_shortcuts.clone();
+    target.action_hotkeys = source.action_hotkeys.clone();
     target.emergency_shortcut = source.emergency_shortcut.clone();
     target.edge_suppress_shortcut = source.edge_suppress_shortcut.clone();
     target.emergency_single_key = source.emergency_single_key;
@@ -2292,7 +2554,7 @@ mod tests {
     #[test]
     fn auxiliary_keyboard_covers_media_and_f13_to_f24() {
         let keys = auxiliary_keyboard();
-        assert_eq!(keys.len(), 19);
+        assert_eq!(keys.len(), 21);
         for key in keys {
             limina_input::shortcuts::parse_shortcut(key.name)
                 .unwrap_or_else(|_| panic!("unparseable auxiliary key {}", key.name));
@@ -2302,7 +2564,16 @@ mod tests {
                 key.name
             );
         }
-        for required in ["mute", "volumedown", "volumeup", "playpause", "f13", "f24"] {
+        for required in [
+            "mute",
+            "volumedown",
+            "volumeup",
+            "playpause",
+            "f13",
+            "f24",
+            "mouseback",
+            "mouseforward",
+        ] {
             assert!(keys.iter().any(|key| key.name == required), "{required}");
         }
         for name in [
@@ -2572,7 +2843,7 @@ mod tests {
                 expected.push((key, rect));
             }
         }
-        assert_eq!(expected.len(), 123);
+        assert_eq!(expected.len(), 125);
         for (key, rect) in &expected {
             let matched = texts.iter().find(|(text, center, _, _)| {
                 text == key.legend && (*center - rect.center()).length() < 2.0
@@ -2809,5 +3080,67 @@ mod tests {
         assert!(!model.shortcuts_window_open);
         let action = received.try_recv().expect("UpdateSettings action");
         assert!(matches!(action, Action::UpdateSettings(_)));
+    }
+
+    #[test]
+    fn auxiliary_keyboard_exposes_mouse_side_buttons() {
+        let names: Vec<&str> = auxiliary_keyboard().iter().map(|key| key.name).collect();
+        assert!(names.contains(&"mouseback"));
+        assert!(names.contains(&"mouseforward"));
+        assert_eq!(keycap_legend("MouseBack"), "Back");
+        assert_eq!(keycap_legend("MouseForward"), "Fwd");
+    }
+
+    #[test]
+    fn actions_tab_supports_action_rows_and_renders_at_minimum_width() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = Model {
+            view: View::Settings,
+            shortcuts_window_open: true,
+            shortcuts_tab: ShortcutSettingsTab::Actions,
+            shortcut_snapshot: Some(ReceiverSettings::default()),
+            shortcut_window_available: false,
+            ..Default::default()
+        };
+        add_action_row(&mut model);
+        assert_eq!(model.draft.receiver.action_hotkeys.len(), 1);
+        let target = ShortcutTarget::Actions(0);
+        apply_target_tokens(&mut model, target, &["MouseForward".to_owned()]);
+        assert_eq!(
+            model.draft.receiver.action_hotkeys[0].shortcut.chord(),
+            "MouseForward"
+        );
+        assert!(candidate_error(&model, target).is_none());
+        let mut output = None;
+        for _ in 0..2 {
+            output = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(540.0, 560.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    shortcut_settings_modal(ctx, &mut model, &actions);
+                },
+            ));
+        }
+        crate::ui::assert_text_fits_horizontally(
+            output.as_ref().expect("actions modal frame"),
+            "actions tab 540",
+        );
+        assert!(save_shortcut_window(&mut model, &actions));
+        let action = received.try_recv().expect("UpdateSettings action");
+        match action {
+            Action::UpdateSettings(patch) => {
+                let bindings = patch.action_hotkeys.expect("action hotkeys persisted");
+                assert_eq!(bindings.len(), 1);
+                assert_eq!(bindings[0].shortcut, "MouseForward");
+            }
+            _ => panic!("expected UpdateSettings"),
+        }
     }
 }

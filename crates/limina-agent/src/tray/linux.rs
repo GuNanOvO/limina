@@ -81,6 +81,8 @@ impl Tray for AgentTray {
             networks,
             pending_offer,
             transfer,
+            game_mode_active,
+            can_toggle_game_mode,
         ) = self
             .model
             .lock()
@@ -99,6 +101,8 @@ impl Tray for AgentTray {
                         .clipboard_transfer
                         .clone()
                         .filter(|transfer| transfer.error.is_none() && !transfer.completed),
+                    model.server.status.game_mode_active,
+                    model.server.status.game_mode_active || model.server.status.outbound.is_some(),
                 )
             })
             .unwrap_or_else(|_| {
@@ -111,6 +115,8 @@ impl Tray for AgentTray {
                     Vec::new(),
                     None,
                     None,
+                    false,
+                    false,
                 )
             });
         let mut items = Vec::with_capacity(16);
@@ -215,6 +221,28 @@ impl Tray for AgentTray {
                 .into(),
             );
         }
+        let game_mode_sender = self.actions.clone();
+        items.push(
+            StandardItem {
+                label: t(if game_mode_active {
+                    Key::TrayGameModeDisable
+                } else {
+                    Key::TrayGameModeEnable
+                })
+                .to_owned(),
+                enabled: online && can_toggle_game_mode,
+                icon_name: if game_mode_active {
+                    "media-playback-pause".to_owned()
+                } else {
+                    "media-playback-start".to_owned()
+                },
+                activate: Box::new(move |_| {
+                    let _ = game_mode_sender.send(Action::SetGameMode(!game_mode_active));
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         let presence_action = if presence_away {
             Action::ResumeNetwork
         } else {
