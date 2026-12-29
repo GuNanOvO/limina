@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
+pub mod firewall;
+
 pub const DISCOVERY_PORT: u16 = 29383;
 /// Default pairing TCP port advertised in discovery announcements.
 pub const DEFAULT_PAIR_PORT: u16 = 29382;
