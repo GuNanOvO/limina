@@ -25,6 +25,7 @@ use limina_proto::wire as lw;
 use limina_proto::{InputBatch, InputEvent, LastPeerError, PeerErrorCode, PeerId};
 use limina_tls::TrustedPeerTable;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 
 use crate::handle::{Command, DeferredCommands, MeshHandle};
 use crate::lwp;
@@ -51,6 +52,12 @@ const REJECT_FLUSH_DELAY: Duration = Duration::from_millis(15);
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// Poll interval for refreshing trust and dialing peers.
 const DIAL_TICK: Duration = Duration::from_millis(250);
+/// Happy-Eyeballs delay between starting additional candidates for one peer.
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+/// Maximum simultaneous candidate connection attempts for one peer.
+const MAX_CONCURRENT_DIAL_ATTEMPTS: usize = 2;
+/// Upper bound for one candidate hostname resolution attempt.
+const DIAL_DNS_TIMEOUT: Duration = Duration::from_secs(3);
 /// Non-preferred (higher-id) side delays its dial so the deterministic
 /// lower-id outgoing connection usually wins without a replace race.
 const NON_PREFERRED_DIAL_DELAY: Duration = Duration::from_millis(300);
@@ -2690,7 +2697,203 @@ async fn enqueue_to_peer(shared: &Shared, target: PeerId, message: MeshMessage) 
     }
 }
 
-async fn dial_peer(shared: Arc<Shared>, target: PeerId, address: String) {
+#[derive(Debug, Clone)]
+struct DialScheduler {
+    addresses: Vec<String>,
+    next_index: usize,
+    active: usize,
+    max_concurrent: usize,
+    stagger: Duration,
+    next_launch_at: Duration,
+    succeeded: bool,
+}
+
+impl DialScheduler {
+    fn new(addresses: Vec<String>, stagger: Duration, max_concurrent: usize) -> Self {
+        Self {
+            addresses,
+            next_index: 0,
+            active: 0,
+            max_concurrent: max_concurrent.max(1),
+            stagger,
+            next_launch_at: Duration::ZERO,
+            succeeded: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.active
+    }
+
+    fn is_finished(&self) -> bool {
+        self.succeeded || (self.next_index >= self.addresses.len() && self.active == 0)
+    }
+
+    fn take_ready(&mut self, now: Duration) -> Option<String> {
+        if self.succeeded || self.active >= self.max_concurrent || now < self.next_launch_at {
+            return None;
+        }
+        let address = self.addresses.get(self.next_index)?.clone();
+        self.next_index = self.next_index.saturating_add(1);
+        self.active = self.active.saturating_add(1);
+        self.next_launch_at = now.saturating_add(self.stagger);
+        Some(address)
+    }
+
+    fn next_deadline(&self) -> Option<Duration> {
+        if self.succeeded
+            || self.next_index >= self.addresses.len()
+            || self.active >= self.max_concurrent
+        {
+            None
+        } else {
+            Some(self.next_launch_at)
+        }
+    }
+
+    fn complete_failure(&mut self, now: Duration) {
+        if self.succeeded {
+            return;
+        }
+        self.active = self.active.saturating_sub(1);
+        if self.active < self.max_concurrent && self.next_index < self.addresses.len() {
+            self.next_launch_at = self.next_launch_at.min(now);
+        }
+    }
+
+    fn complete_success(&mut self) {
+        self.succeeded = true;
+        self.active = 0;
+    }
+}
+
+async fn connect_dial_candidate(
+    transport: Arc<PeerTransport>,
+    target: PeerId,
+    address: String,
+) -> Result<(quinn::Connection, SocketAddr), PeerErrorCode> {
+    let resolved =
+        match tokio::time::timeout(DIAL_DNS_TIMEOUT, tokio::net::lookup_host(address.as_str()))
+            .await
+        {
+            Ok(Ok(resolved)) => resolved,
+            Ok(Err(err)) => {
+                tracing::debug!(%address, %err, "mesh peer hostname resolution failed");
+                return Err(PeerErrorCode::TlsHandshake);
+            }
+            Err(_) => {
+                tracing::debug!(%address, "mesh peer hostname resolution timed out");
+                return Err(PeerErrorCode::TlsHandshake);
+            }
+        };
+    let mut last_error = None;
+    for candidate in resolved {
+        match transport.connect(candidate, limina_tls::SERVER_NAME).await {
+            Ok(connection) => {
+                let peer = match crate::transport::peer_id_from_connection(&connection) {
+                    Ok(peer) => peer,
+                    Err(err) => {
+                        tracing::warn!(expected = %lwp::peer_hex(target), %err, "mesh dial certificate invalid");
+                        connection.close(
+                            quinn::VarInt::from_u32(CLOSE_UNTRUSTED_OR_REMOVED),
+                            b"invalid certificate",
+                        );
+                        return Err(PeerErrorCode::CertificateMismatch);
+                    }
+                };
+                if peer != target {
+                    tracing::warn!(
+                        expected = %lwp::peer_hex(target),
+                        actual = %lwp::peer_hex(peer),
+                        "mesh dial peer identity mismatch"
+                    );
+                    connection.close(
+                        quinn::VarInt::from_u32(CLOSE_UNTRUSTED_OR_REMOVED),
+                        b"unexpected peer identity",
+                    );
+                    return Err(PeerErrorCode::CertificateMismatch);
+                }
+                return Ok((connection, candidate));
+            }
+            Err(err) => {
+                tracing::debug!(
+                    address = %candidate,
+                    %err,
+                    "mesh QUIC connect failed; trying next resolved address"
+                );
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error.map_or(PeerErrorCode::TlsHandshake, |err| {
+        transport_failure_code(&err)
+    }))
+}
+
+async fn race_dial_candidates<F, Fut, T>(
+    candidates: Vec<String>,
+    stagger: Duration,
+    max_concurrent: usize,
+    mut launch: F,
+) -> (Option<(String, T)>, Option<PeerErrorCode>)
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<T, PeerErrorCode>> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut scheduler = DialScheduler::new(candidates, stagger, max_concurrent);
+    let started = Instant::now();
+    let mut tasks: JoinSet<(String, Result<T, PeerErrorCode>)> = JoinSet::new();
+    let mut last_error = None;
+    loop {
+        let now = started.elapsed();
+        while let Some(address) = scheduler.take_ready(now) {
+            let future = launch(address.clone());
+            tasks.spawn(async move { (address, future.await) });
+        }
+        if tasks.is_empty() && scheduler.is_finished() {
+            return (None, last_error);
+        }
+        let deadline = scheduler.next_deadline();
+        let joined = if let Some(deadline) = deadline {
+            let delay = deadline.saturating_sub(started.elapsed());
+            if tasks.is_empty() {
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            tokio::select! {
+                biased;
+                joined = tasks.join_next() => joined,
+                _ = tokio::time::sleep(delay) => None,
+            }
+        } else if tasks.is_empty() {
+            continue;
+        } else {
+            tasks.join_next().await
+        };
+        let Some(joined) = joined else {
+            continue;
+        };
+        match joined {
+            Ok((_address, Ok(winner))) => {
+                tasks.abort_all();
+                scheduler.complete_success();
+                return (Some((_address, winner)), None);
+            }
+            Ok((_address, Err(code))) => {
+                last_error = Some(code);
+                scheduler.complete_failure(started.elapsed());
+            }
+            Err(_) => {
+                last_error = Some(PeerErrorCode::TlsHandshake);
+                scheduler.complete_failure(started.elapsed());
+            }
+        }
+    }
+}
+
+async fn dial_peer(shared: Arc<Shared>, target: PeerId, addresses: Vec<String>) {
     let record_failure = |code: PeerErrorCode| {
         let delay = shared
             .handshake_backoff
@@ -2704,46 +2907,31 @@ async fn dial_peer(shared: Arc<Shared>, target: PeerId, address: String) {
             "mesh dial failed; backing off peer"
         );
     };
-    let resolved = match tokio::net::lookup_host(&address).await {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            tracing::debug!(%address, %err, "mesh peer hostname resolution failed");
-            record_failure(PeerErrorCode::TlsHandshake);
-            return;
-        }
-    };
-    let mut connected = None;
-    let mut last_error = None;
-    for candidate in resolved {
-        match shared
-            .transport
-            .connect(candidate, limina_tls::SERVER_NAME)
-            .await
-        {
-            Ok(connection) => {
-                connected = Some((connection, candidate));
-                break;
-            }
-            Err(err) => {
-                tracing::debug!(address = %candidate, %err, "mesh QUIC connect failed; trying next address");
-                last_error = Some(err);
-            }
-        }
-    }
-    let Some((connection, remote_addr)) = connected else {
-        if let Some(err) = last_error {
-            let code = transport_failure_code(&err);
+    let (winner, last_error) = race_dial_candidates(
+        addresses,
+        HAPPY_EYEBALLS_STAGGER,
+        MAX_CONCURRENT_DIAL_ATTEMPTS,
+        |address| {
+            let transport = shared.transport.clone();
+            async move { connect_dial_candidate(transport, target, address).await }
+        },
+    )
+    .await;
+    let Some((_address, (connection, remote_addr))) = winner else {
+        let code = last_error.unwrap_or(PeerErrorCode::TlsHandshake);
+        if last_error.is_some() {
             let network = shared
                 .network
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             emit_handshake_failure(&shared.events, Some(target), &network, code, None).await;
-            record_failure(code);
-        } else {
-            record_failure(PeerErrorCode::TlsHandshake);
         }
-        tracing::debug!(peer = %lwp::peer_hex(target), "mesh peer has no reachable resolved address");
+        record_failure(code);
+        tracing::debug!(
+            peer = %lwp::peer_hex(target),
+            "mesh peer has no reachable dial candidate"
+        );
         return;
     };
     let failure = handle_connection(
@@ -2861,24 +3049,16 @@ async fn run_dial_loop(shared: Arc<Shared>) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let targets: Vec<(PeerId, String)> = {
+        let targets: Vec<(PeerId, Vec<String>)> = {
             let store = shared
                 .store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store
-                .targets_network(&active)
-                .filter_map(|record| {
-                    record
-                        .address
-                        .as_ref()
-                        .map(|address| (record.peer_id, address.clone()))
-                })
-                .collect()
+            store.dial_targets_network(&active)
         };
         let now = Instant::now();
         non_preferred_seen.retain(|peer, _| targets.iter().any(|(target, _)| target == peer));
-        for (target, address) in targets {
+        for (target, addresses) in targets {
             if shared
                 .sessions
                 .lock()
@@ -2915,7 +3095,7 @@ async fn run_dial_loop(shared: Arc<Shared>) {
             let shared = shared.clone();
             let in_flight_task = in_flight.clone();
             tokio::spawn(async move {
-                dial_peer(shared, target, address).await;
+                dial_peer(shared, target, addresses).await;
                 in_flight_task
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3214,6 +3394,163 @@ mod tests {
         assert!(backoff.retry_allowed(peer, now));
         assert!(backoff.retry_allowed(other, now));
         assert_eq!(backoff.record_failure(other, now), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dial_scheduler_staggers_and_caps_two_concurrent_attempts() {
+        let mut scheduler = DialScheduler::new(
+            vec![
+                "192.0.2.10:1".to_owned(),
+                "192.0.2.11:1".to_owned(),
+                "192.0.2.12:1".to_owned(),
+                "192.0.2.13:1".to_owned(),
+            ],
+            HAPPY_EYEBALLS_STAGGER,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+        );
+        assert_eq!(
+            scheduler.take_ready(Duration::ZERO).as_deref(),
+            Some("192.0.2.10:1")
+        );
+        assert_eq!(scheduler.active_count(), 1);
+        assert_eq!(scheduler.next_deadline(), Some(Duration::from_millis(250)));
+        assert!(scheduler.take_ready(Duration::from_millis(249)).is_none());
+
+        assert_eq!(
+            scheduler.take_ready(Duration::from_millis(250)).as_deref(),
+            Some("192.0.2.11:1")
+        );
+        assert_eq!(scheduler.active_count(), 2);
+        assert_eq!(scheduler.next_deadline(), None);
+        assert!(scheduler.take_ready(Duration::from_secs(1)).is_none());
+        assert_eq!(scheduler.active_count(), 2);
+    }
+
+    #[test]
+    fn dial_scheduler_falls_back_immediately_after_pinned_failure() {
+        let mut scheduler = DialScheduler::new(
+            vec![
+                "203.0.113.10:1".to_owned(),
+                "203.0.113.11:1".to_owned(),
+                "203.0.113.12:1".to_owned(),
+            ],
+            HAPPY_EYEBALLS_STAGGER,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+        );
+        assert_eq!(
+            scheduler.take_ready(Duration::ZERO).as_deref(),
+            Some("203.0.113.10:1")
+        );
+        scheduler.complete_failure(Duration::from_millis(10));
+        assert_eq!(scheduler.active_count(), 0);
+        assert_eq!(scheduler.next_deadline(), Some(Duration::from_millis(10)));
+        assert_eq!(
+            scheduler.take_ready(Duration::from_millis(10)).as_deref(),
+            Some("203.0.113.11:1")
+        );
+        scheduler.complete_failure(Duration::from_millis(20));
+        assert_eq!(
+            scheduler.take_ready(Duration::from_millis(20)).as_deref(),
+            Some("203.0.113.12:1")
+        );
+        scheduler.complete_failure(Duration::from_millis(30));
+        assert!(scheduler.is_finished());
+        assert!(scheduler.next_deadline().is_none());
+        assert!(scheduler.take_ready(Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn dial_scheduler_success_stops_scheduling_further_attempts() {
+        let mut scheduler = DialScheduler::new(
+            vec![
+                "192.0.2.20:1".to_owned(),
+                "192.0.2.21:1".to_owned(),
+                "192.0.2.22:1".to_owned(),
+            ],
+            HAPPY_EYEBALLS_STAGGER,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+        );
+        assert!(scheduler.take_ready(Duration::ZERO).is_some());
+        assert!(scheduler.take_ready(Duration::from_millis(250)).is_some());
+        scheduler.complete_success();
+        assert!(scheduler.is_finished());
+        assert_eq!(scheduler.active_count(), 0);
+        assert!(scheduler.next_deadline().is_none());
+        assert!(scheduler.take_ready(Duration::from_secs(1)).is_none());
+    }
+
+    #[tokio::test]
+    async fn dial_race_first_success_aborts_losing_attempts() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_task = dropped.clone();
+        let (winner, last_error) = race_dial_candidates(
+            vec!["192.0.2.30:1".to_owned(), "192.0.2.31:1".to_owned()],
+            Duration::ZERO,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+            move |address| {
+                let dropped = dropped_task.clone();
+                async move {
+                    if address.starts_with("192.0.2.30") {
+                        struct DropFlag(Arc<AtomicBool>);
+                        impl Drop for DropFlag {
+                            fn drop(&mut self) {
+                                self.0.store(true, AtomicOrdering::SeqCst);
+                            }
+                        }
+                        let _guard = DropFlag(dropped);
+                        std::future::pending::<Result<u8, PeerErrorCode>>().await
+                    } else {
+                        Ok::<u8, PeerErrorCode>(7)
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(winner.map(|(_, value)| value), Some(7));
+        assert_eq!(last_error, None);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !dropped.load(AtomicOrdering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("losing candidate attempt must be cancelled");
+    }
+
+    #[tokio::test]
+    async fn dial_race_all_candidates_fail_reports_one_backoff_step() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_task = attempts.clone();
+        let (winner, last_error) = race_dial_candidates(
+            vec![
+                "192.0.2.40:1".to_owned(),
+                "192.0.2.41:1".to_owned(),
+                "192.0.2.42:1".to_owned(),
+            ],
+            Duration::ZERO,
+            MAX_CONCURRENT_DIAL_ATTEMPTS,
+            move |_address| {
+                let attempts = attempts_task.clone();
+                async move {
+                    attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                    Err::<u8, PeerErrorCode>(PeerErrorCode::TlsHandshake)
+                }
+            },
+        )
+        .await;
+        assert!(winner.is_none());
+        assert_eq!(last_error, Some(PeerErrorCode::TlsHandshake));
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 3);
+
+        let peer = PeerId([0x41; 16]);
+        let mut backoff = HandshakeBackoff::default();
+        let now = Instant::now();
+        assert_eq!(backoff.record_failure(peer, now), Duration::from_secs(2));
+        assert_eq!(backoff.failures.get(&peer), Some(&1));
+        assert!(!backoff.retry_allowed(peer, now + Duration::from_millis(1999)));
+        assert!(backoff.retry_allowed(peer, now + Duration::from_secs(2)));
     }
 
     #[tokio::test]
