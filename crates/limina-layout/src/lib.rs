@@ -147,6 +147,7 @@ mod tests {
                     y: 0,
 
                     presence: Default::default(),
+                    hidden_outputs: Vec::new(),
                 },
                 TopologyNode {
                     peer: b,
@@ -155,6 +156,7 @@ mod tests {
                     y: 0,
 
                     presence: Default::default(),
+                    hidden_outputs: Vec::new(),
                 },
             ],
             edges: vec![TopologyEdge {
@@ -886,6 +888,7 @@ mod failover_tests {
                     x: 0,
                     y: 0,
                     presence: NodePresence::Active,
+                    hidden_outputs: Vec::new(),
                 },
                 TopologyNode {
                     peer: b,
@@ -893,6 +896,7 @@ mod failover_tests {
                     x: 1920,
                     y: 0,
                     presence: NodePresence::Away,
+                    hidden_outputs: Vec::new(),
                 },
                 TopologyNode {
                     peer: c,
@@ -900,6 +904,7 @@ mod failover_tests {
                     x: 3840,
                     y: 0,
                     presence: NodePresence::Unreachable,
+                    hidden_outputs: Vec::new(),
                 },
             ],
             edges: vec![

@@ -658,6 +658,7 @@ mod tests {
                 y: 0,
 
                 presence: Default::default(),
+                hidden_outputs: Vec::new(),
             }],
             edges: Vec::new(),
             aligned: false,

@@ -46,7 +46,9 @@ impl LayoutErrorCode {
             Error::StaleRevision | Error::RevisionOverflow | Error::TopologyRevisionOverflow => {
                 Self::Outdated
             }
-            Error::DuplicateOutput(_) | Error::UnknownOutput(_) => Self::ScreenMissing,
+            Error::DuplicateOutput(_) | Error::UnknownOutput(_) | Error::InvalidHiddenOutputs => {
+                Self::ScreenMissing
+            }
             Error::DuplicateEdge { .. } => Self::EdgeConflict,
             Error::TooManyNodes => Self::TooManyDevices,
             Error::EmptyNodeName | Error::NodeNameTooLong => Self::NameInvalid,

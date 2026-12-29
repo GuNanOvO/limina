@@ -4660,6 +4660,7 @@ mod tests {
                     x: 0,
                     y: 0,
                     presence: Default::default(),
+                    hidden_outputs: Vec::new(),
                 },
                 limina_proto::TopologyNode {
                     peer: limina_proto::PeerId([2; 16]),
@@ -4667,6 +4668,7 @@ mod tests {
                     x: 100,
                     y: 0,
                     presence: Default::default(),
+                    hidden_outputs: Vec::new(),
                 },
             ],
             edges: Vec::new(),

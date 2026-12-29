@@ -16,6 +16,35 @@ use geometry::canvas_viewport;
 use interaction::{CanvasRelease, commit_positions, drag_nodes};
 use state::{CanvasState, observe_topology};
 
+fn toggle_hidden_output_action(
+    topology: &limina_layout::Topology,
+    local: Option<limina_proto::PeerId>,
+    network: &str,
+    peer: limina_proto::PeerId,
+    output: u16,
+    was_hidden: bool,
+) -> Result<Option<Action>, limina_layout::LayoutError> {
+    let base_revision = topology.revision();
+    let Some(node) = topology.nodes().iter().find(|node| node.peer == peer) else {
+        return Err(limina_layout::LayoutError::UnknownNode(peer));
+    };
+    let mut hidden: Vec<u16> = node
+        .hidden_outputs
+        .iter()
+        .copied()
+        .filter(|id| *id != output)
+        .collect();
+    if !was_hidden {
+        hidden.push(output);
+        hidden.sort_unstable();
+        hidden.dedup();
+    }
+    let mut edited = topology.clone();
+    Ok(edited
+        .set_hidden_outputs(local.unwrap_or(peer), peer, &hidden)?
+        .map(|announce| crate::model::topology_edit_action(announce, network, base_revision)))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CanvasResetTarget<'a> {
     pub(crate) network: &'a str,
@@ -236,6 +265,20 @@ pub(crate) fn topology_canvas_with_reset(
     );
     paint::paint_seams(&painter, &seams, &positions, &shapes, &viewport);
     paint::paint_guides(&painter, rect, &viewport, outcome.guide_x, outcome.guide_y);
+    if drag.is_none()
+        && let Some((peer, output, hidden)) =
+            paint::paint_eye_controls(ui, &painter, &nodes, &shapes, &positions, &viewport)
+    {
+        match toggle_hidden_output_action(topology, local, network, peer, output, hidden) {
+            Ok(Some(action)) => {
+                let _ = actions.send(action);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                *error = Some(crate::ui::views::layout::layout_error_message(&err).to_owned());
+            }
+        }
+    }
     if drag.is_none() && undo_after.is_some() {
         paint::undo_button(
             ui,
@@ -571,6 +614,63 @@ mod canvas_drag_tests {
             "rearranged cards did not derive an edge: {:?}",
             announce.edges
         );
+    }
+
+    #[test]
+    fn hidden_output_toggle_sends_topology_edits_for_both_directions() {
+        let local = PeerId([1; 16]);
+        let remote = PeerId([2; 16]);
+        let mut topology = limina_layout::Topology::empty(local, "local");
+        topology.upsert_node(remote, "remote").expect("remote");
+        let base = topology.revision();
+        let hide = toggle_hidden_output_action(&topology, Some(local), "home", remote, 2, false)
+            .expect("hide plan")
+            .expect("hide action");
+        let announce = match hide {
+            crate::model::Action::SetTopology {
+                topology,
+                expected_network_id,
+                expected_revision,
+            } => {
+                assert_eq!(expected_network_id, "home");
+                assert_eq!(expected_revision, base);
+                topology
+            }
+            _ => panic!("hide action was not a topology edit"),
+        };
+        assert_eq!(
+            announce
+                .nodes
+                .iter()
+                .find(|node| node.peer == remote)
+                .expect("remote node")
+                .hidden_outputs,
+            vec![2]
+        );
+        let shown = limina_layout::Topology::from_announcement(announce).expect("valid topology");
+        let show_base = shown.revision();
+        let show = toggle_hidden_output_action(&shown, Some(local), "home", remote, 2, true)
+            .expect("show plan")
+            .expect("show action");
+        match show {
+            crate::model::Action::SetTopology {
+                topology,
+                expected_revision,
+                ..
+            } => {
+                assert_eq!(expected_revision, show_base);
+                assert!(
+                    topology
+                        .nodes
+                        .iter()
+                        .find(|node| node.peer == remote)
+                        .expect("remote node")
+                        .hidden_outputs
+                        .is_empty()
+                );
+            }
+            _ => panic!("show action was not a topology edit"),
+        }
     }
 
     #[test]

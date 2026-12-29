@@ -3925,6 +3925,7 @@ fn merge_same_epoch_topology(
             x: 0,
             y: 0,
             presence: NodePresence::Active,
+            hidden_outputs: Vec::new(),
         });
     }
     if let Some(local) = nodes.get_mut(&local_peer) {
@@ -3939,6 +3940,7 @@ fn merge_same_epoch_topology(
                 x: 0,
                 y: 0,
                 presence: local_presence,
+                hidden_outputs: Vec::new(),
             },
         );
     }
@@ -4740,5 +4742,49 @@ mod tests {
                 .expect("peer store mutex")
                 .contains_in(&network, peer)
         );
+    }
+
+    #[test]
+    fn same_epoch_merge_preserves_winner_hidden_outputs() {
+        let local = PeerId([1; 16]);
+        let remote = PeerId([2; 16]);
+        let mut winner = limina_layout::Topology::empty(local, "local");
+        winner.upsert_node(remote, "desk").expect("remote");
+        winner
+            .set_hidden_outputs(local, local, &[0])
+            .expect("hide local")
+            .expect("changed");
+        winner
+            .set_hidden_outputs(local, remote, &[2, 1])
+            .expect("hide remote")
+            .expect("changed");
+        let winner = winner.announcement();
+
+        let mut loser = limina_layout::Topology::empty(local, "local");
+        loser.upsert_node(remote, "desk").expect("remote");
+        let loser = loser.announcement();
+        assert!(winner.revision > loser.revision);
+
+        let merged = merge_same_epoch_topology(
+            Some(&winner),
+            Some(&loser),
+            &std::collections::HashMap::new(),
+            local,
+            "local",
+            NodePresence::Active,
+        )
+        .expect("merged topology");
+        let local_node = merged
+            .nodes
+            .iter()
+            .find(|node| node.peer == local)
+            .expect("local node");
+        assert_eq!(local_node.hidden_outputs, vec![0]);
+        let remote_node = merged
+            .nodes
+            .iter()
+            .find(|node| node.peer == remote)
+            .expect("remote node");
+        assert_eq!(remote_node.hidden_outputs, vec![1, 2]);
     }
 }

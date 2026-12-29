@@ -226,6 +226,7 @@ mod tests {
             x: 0,
             y: 0,
             presence: NodePresence::Active,
+            hidden_outputs: Vec::new(),
         }
     }
 

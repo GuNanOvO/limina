@@ -1232,6 +1232,7 @@ mod tests {
                 y: 0,
 
                 presence: Default::default(),
+                hidden_outputs: Vec::new(),
             }],
             edges: vec![limina_proto::TopologyEdge {
                 from: limina_proto::PeerId([1; 16]),
@@ -1937,6 +1938,7 @@ mod tests {
             x: 1920,
             y: 0,
             presence: Default::default(),
+            hidden_outputs: Vec::new(),
         });
         let view = NetworkView {
             id: "network".to_owned(),

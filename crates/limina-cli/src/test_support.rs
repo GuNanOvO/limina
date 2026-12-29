@@ -67,6 +67,7 @@ pub(crate) fn topology_graph() -> TopologyAnnounce {
                 y: 0,
 
                 presence: Default::default(),
+                hidden_outputs: Vec::new(),
             },
             TopologyNode {
                 peer: peer(2),
@@ -75,6 +76,7 @@ pub(crate) fn topology_graph() -> TopologyAnnounce {
                 y: 0,
 
                 presence: Default::default(),
+                hidden_outputs: Vec::new(),
             },
             TopologyNode {
                 peer: peer(0xab),
@@ -83,6 +85,7 @@ pub(crate) fn topology_graph() -> TopologyAnnounce {
                 y: 1080,
 
                 presence: Default::default(),
+                hidden_outputs: Vec::new(),
             },
             TopologyNode {
                 peer: peer(0xac),
@@ -91,6 +94,7 @@ pub(crate) fn topology_graph() -> TopologyAnnounce {
                 y: 2160,
 
                 presence: Default::default(),
+                hidden_outputs: Vec::new(),
             },
         ],
         edges: Vec::new(),

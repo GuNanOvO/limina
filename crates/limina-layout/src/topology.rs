@@ -11,6 +11,7 @@ use crate::edge::perpendicular_overlap;
 
 const MAX_TOPOLOGY_NODES: usize = 64;
 const MAX_TOPOLOGY_NAME: usize = 128;
+const MAX_HIDDEN_OUTPUTS: usize = 16;
 pub const MAX_STORED_ALIGNMENTS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub enum LayoutError {
     MissingReciprocal(PeerId, Side),
     DuplicateNeighbour(PeerId, PeerId),
     InvalidCalibration,
+    InvalidHiddenOutputs,
     TopologyRevisionOverflow,
 }
 
@@ -101,6 +103,7 @@ impl Topology {
                     x: 0,
                     y: 0,
                     presence: NodePresence::Active,
+                    hidden_outputs: Vec::new(),
                 }],
                 edges: Vec::new(),
                 aligned: false,
@@ -322,6 +325,7 @@ impl Topology {
                 x: 0,
                 y: 0,
                 presence: NodePresence::Active,
+                hidden_outputs: Vec::new(),
             });
             self.announce.nodes.sort_by_key(|node| node.peer.0);
         }
@@ -356,8 +360,18 @@ impl Topology {
             return Ok(None);
         }
         use std::collections::HashMap;
+        let visible_peers: Vec<PeerId> = self
+            .announce
+            .nodes
+            .iter()
+            .filter(|node| !node.hidden_outputs.contains(&0))
+            .map(|node| node.peer)
+            .collect();
         let mut rectangles: HashMap<PeerId, (i32, i32, i32, i32)> = HashMap::new();
         for node in &self.announce.nodes {
+            if node.hidden_outputs.contains(&0) {
+                continue;
+            }
             let (width, height) = sizes
                 .iter()
                 .find(|(peer, _, _)| *peer == node.peer)
@@ -367,23 +381,11 @@ impl Topology {
         }
 
         let mut chosen: HashMap<(PeerId, Side), (PeerId, i64, i64)> = HashMap::new();
-        for &from in &self
-            .announce
-            .nodes
-            .iter()
-            .map(|node| node.peer)
-            .collect::<Vec<_>>()
-        {
+        for &from in &visible_peers {
             let Some(&(ax, ay, aw, ah)) = rectangles.get(&from) else {
                 continue;
             };
-            for &to in &self
-                .announce
-                .nodes
-                .iter()
-                .map(|node| node.peer)
-                .collect::<Vec<_>>()
-            {
+            for &to in &visible_peers {
                 if from == to {
                     continue;
                 }
@@ -485,6 +487,7 @@ impl Topology {
                     output.height = 1;
                 }
             }
+            node_outputs.retain(|output| !node.hidden_outputs.contains(&output.id));
             geometry.insert(node.peer, node_outputs);
         }
 
@@ -814,6 +817,36 @@ impl Topology {
             return Ok(None);
         }
         node.presence = presence;
+        self.bump()?;
+        Ok(Some(self.announcement()))
+    }
+
+    pub fn set_hidden_outputs(
+        &mut self,
+        local: PeerId,
+        peer: PeerId,
+        hidden_outputs: &[u16],
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.ensure_revision_room()?;
+        let mut hidden = hidden_outputs.to_vec();
+        hidden.sort_unstable();
+        hidden.dedup();
+        if hidden.len() > MAX_HIDDEN_OUTPUTS {
+            return Err(LayoutError::InvalidHiddenOutputs);
+        }
+        let Some(node) = self
+            .announce
+            .nodes
+            .iter_mut()
+            .find(|node| node.peer == peer)
+        else {
+            return Err(LayoutError::UnknownNode(peer));
+        };
+        if node.hidden_outputs == hidden {
+            return Ok(None);
+        }
+        node.hidden_outputs = hidden;
+        self.announce.author = local;
         self.bump()?;
         Ok(Some(self.announcement()))
     }
@@ -1164,6 +1197,18 @@ impl Topology {
             )
         });
         edges.dedup();
+        edges.retain(|edge| {
+            let Some(from) = online_nodes.iter().find(|node| node.peer == edge.from) else {
+                return false;
+            };
+            let Some(to) = online_nodes.iter().find(|node| node.peer == edge.to) else {
+                return false;
+            };
+            node_has_visible_output(from, outputs_by_peer)
+                && node_has_visible_output(to, outputs_by_peer)
+                && !from.hidden_outputs.contains(&edge.from_output)
+                && !to.hidden_outputs.contains(&edge.to_output)
+        });
         edges
     }
 
@@ -1190,6 +1235,7 @@ impl Topology {
                     output.height = 1;
                 }
             }
+            node_outputs.retain(|output| !node.hidden_outputs.contains(&output.id));
             geometry.insert(node.peer, node_outputs);
         }
         let mut directed: std::collections::HashSet<(PeerId, u16, Side, PeerId, u16)> =
@@ -1480,6 +1526,21 @@ fn relative_output() -> OutputAnnounce {
     }
 }
 
+fn node_has_visible_output(
+    node: &TopologyNode,
+    outputs_by_peer: &std::collections::HashMap<PeerId, Vec<OutputAnnounce>>,
+) -> bool {
+    match outputs_by_peer
+        .get(&node.peer)
+        .filter(|outputs| !outputs.is_empty())
+    {
+        Some(outputs) => outputs
+            .iter()
+            .any(|output| !node.hidden_outputs.contains(&output.id)),
+        None => !node.hidden_outputs.contains(&0),
+    }
+}
+
 fn node_output(node: &TopologyNode) -> OutputAnnounce {
     OutputAnnounce {
         id: 0,
@@ -1528,6 +1589,14 @@ fn validate_topology(announce: &TopologyAnnounce) -> Result<(), LayoutError> {
         }
         if !nodes.insert(node.peer) {
             return Err(LayoutError::DuplicateNode(node.peer));
+        }
+        if node.hidden_outputs.len() > MAX_HIDDEN_OUTPUTS
+            || node
+                .hidden_outputs
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(LayoutError::InvalidHiddenOutputs);
         }
     }
     let mut directed = std::collections::HashSet::new();
@@ -2134,5 +2203,158 @@ mod tests {
                 0xee, 0xff
             ])
         );
+    }
+
+    fn hidden_pair() -> (
+        Topology,
+        PeerId,
+        PeerId,
+        std::collections::HashMap<PeerId, Vec<OutputAnnounce>>,
+    ) {
+        let a = PeerId([1; 16]);
+        let b = PeerId([2; 16]);
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.set_position(a, a, 0, 0).expect("a");
+        topology.set_position(a, b, 1920, 0).expect("b");
+        let mut outputs = std::collections::HashMap::new();
+        outputs.insert(a, vec![fixture_output(a, 0, 0, 0)]);
+        outputs.insert(b, vec![fixture_output(b, 0, 0, 0)]);
+        (topology, a, b, outputs)
+    }
+
+    #[test]
+    fn hidden_only_output_does_not_resurrect_fallback_output_zero() {
+        let (mut topology, a, b, outputs) = hidden_pair();
+        topology
+            .set_hidden_outputs(a, a, &[0])
+            .expect("hide local output")
+            .expect("changed");
+        let online: std::collections::HashSet<PeerId> = [a, b].into_iter().collect();
+        assert!(
+            topology
+                .effective_edges_for_online(&online, &outputs)
+                .is_empty()
+        );
+        let node_outputs: Vec<(PeerId, Vec<OutputAnnounce>)> = outputs.into_iter().collect();
+        let synced = topology
+            .sync_edges_from_outputs(a, &node_outputs)
+            .expect("sync outputs");
+        assert_eq!(synced, None);
+        assert!(topology.edges().is_empty());
+        topology
+            .set_hidden_outputs(a, a, &[])
+            .expect("show local output")
+            .expect("changed");
+        assert!(
+            topology
+                .sync_edges_from_outputs(a, &node_outputs)
+                .expect("sync restored")
+                .is_some()
+        );
+        assert_eq!(topology.edges().len(), 2);
+    }
+
+    #[test]
+    fn dragging_skips_nodes_with_all_known_outputs_hidden() {
+        let (mut topology, a, b, _) = hidden_pair();
+        let sizes = [(a, 1920, 1080), (b, 1920, 1080)];
+        topology
+            .set_hidden_outputs(a, a, &[0])
+            .expect("hide output")
+            .expect("changed");
+        assert_eq!(
+            topology
+                .sync_edges_from_positions(a, &sizes)
+                .expect("position sync"),
+            None
+        );
+        assert!(topology.edges().is_empty());
+        topology
+            .set_hidden_outputs(a, a, &[])
+            .expect("unhide output")
+            .expect("changed");
+        topology
+            .sync_edges_from_positions(a, &sizes)
+            .expect("position sync")
+            .expect("edges rebuilt");
+        assert_eq!(topology.edges().len(), 2);
+    }
+
+    #[test]
+    fn restoring_hidden_output_rebuilds_seam_and_keeps_calibration() {
+        let (mut topology, a, b, outputs) = hidden_pair();
+        let key = SeamKey::new(
+            SeamEnd {
+                peer: a,
+                output: 0,
+                side: Side::Right,
+            },
+            SeamEnd {
+                peer: b,
+                output: 0,
+                side: Side::Left,
+            },
+        );
+        let node_outputs: Vec<(PeerId, Vec<OutputAnnounce>)> = outputs
+            .iter()
+            .map(|(peer, outputs)| (*peer, outputs.clone()))
+            .collect();
+        topology
+            .sync_edges_from_outputs(a, &node_outputs)
+            .expect("initial sync")
+            .expect("edges");
+        topology
+            .set_calibration(a, fixture_calibration(key.clone()))
+            .expect("calibration");
+        topology
+            .set_hidden_outputs(b, b, &[0])
+            .expect("hide remote output")
+            .expect("changed");
+        topology
+            .sync_edges_from_outputs(a, &node_outputs)
+            .expect("hidden sync");
+        assert!(topology.edges().is_empty());
+        assert!(topology.calibration(&key).is_some());
+        let online: std::collections::HashSet<PeerId> = [a, b].into_iter().collect();
+        assert!(
+            topology
+                .effective_edges_for_online(&online, &outputs)
+                .is_empty()
+        );
+
+        topology
+            .set_hidden_outputs(b, b, &[])
+            .expect("unhide remote output")
+            .expect("changed");
+        topology
+            .sync_edges_from_outputs(a, &node_outputs)
+            .expect("restored sync")
+            .expect("edges rebuilt");
+        assert_eq!(topology.edges().len(), 2);
+        assert!(topology.calibration(&key).is_some());
+        let restored = topology.effective_edges_for_online(&online, &outputs);
+        assert!(
+            restored
+                .iter()
+                .any(|edge| edge.from == a && edge.side == Side::Right && edge.to == b)
+        );
+    }
+
+    #[test]
+    fn validate_topology_enforces_hidden_output_bounds_and_order() {
+        let local = PeerId([1; 16]);
+        let base = Topology::empty(local, "local").announcement();
+        for invalid in [vec![1, 1], vec![2, 1], (0..=16).collect::<Vec<u16>>()] {
+            let mut announce = base.clone();
+            announce.nodes[0].hidden_outputs = invalid;
+            assert!(matches!(
+                Topology::from_announcement(announce),
+                Err(LayoutError::InvalidHiddenOutputs)
+            ));
+        }
+        let mut valid = base;
+        valid.nodes[0].hidden_outputs = (0..16).collect();
+        assert!(Topology::from_announcement(valid).is_ok());
     }
 }

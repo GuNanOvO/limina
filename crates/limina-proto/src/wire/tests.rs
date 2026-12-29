@@ -67,6 +67,7 @@ fn sample_topology() -> TopologyAnnounce {
                 x: 0,
                 y: 0,
                 presence: crate::NodePresence::Active,
+                hidden_outputs: Vec::new(),
             },
             TopologyNode {
                 peer: second,
@@ -74,6 +75,7 @@ fn sample_topology() -> TopologyAnnounce {
                 x: 1920,
                 y: 0,
                 presence: crate::NodePresence::Away,
+                hidden_outputs: Vec::new(),
             },
         ],
         edges: vec![TopologyEdge {

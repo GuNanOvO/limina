@@ -40,11 +40,13 @@ pub(crate) enum Glyph {
     Download,
     FolderOpen,
     Info,
+    Eye,
+    EyeSlash,
 }
 
 impl Glyph {
     pub(crate) fn from_ch(ch: char) -> Option<Self> {
-        const ALL: [Glyph; 30] = [
+        const ALL: [Glyph; 32] = [
             Glyph::Status,
             Glyph::Layout,
             Glyph::Networks,
@@ -75,6 +77,8 @@ impl Glyph {
             Glyph::Download,
             Glyph::FolderOpen,
             Glyph::Info,
+            Glyph::Eye,
+            Glyph::EyeSlash,
         ];
         ALL.into_iter().find(|glyph| glyph.ch().starts_with(ch))
     }
@@ -112,6 +116,8 @@ impl Glyph {
             Self::Download => p::DOWNLOAD,
             Self::FolderOpen => p::FOLDER_OPEN,
             Self::Info => p::INFO,
+            Self::Eye => p::EYE,
+            Self::EyeSlash => p::EYE_SLASH,
         }
     }
 }

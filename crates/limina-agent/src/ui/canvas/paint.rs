@@ -132,7 +132,7 @@ pub(super) fn paint_nodes(
         if !placed || dimmed {
             dashed_rect(painter, card.shrink(3.0), divider());
         }
-        for (ox, oy, ow, oh) in &shape.outputs {
+        for ((ox, oy, ow, oh), output_id) in shape.outputs.iter().zip(shape.ids.iter()) {
             let output_rect = egui::Rect::from_min_size(
                 card.min + egui::vec2(*ox as f32 * viewport.scale(), *oy as f32 * viewport.scale()),
                 egui::vec2(
@@ -141,6 +141,11 @@ pub(super) fn paint_nodes(
                 ),
             )
             .shrink(4.0_f32.min(card.width() / 5.0).min(card.height() / 5.0));
+            if node.hidden_outputs.contains(output_id) {
+                painter.rect_filled(output_rect, 1.0, disabled_bg().gamma_multiply(0.45));
+                dashed_rect(painter, output_rect, muted_tone());
+                continue;
+            }
             painter.rect_filled(
                 output_rect,
                 1.0,
@@ -251,6 +256,74 @@ pub(super) fn show_card_resolution(
     card_height >= 54.0
         && resolution_size.x + 8.0 <= inner_width
         && resolution_top >= name_bottom + 2.0
+}
+
+pub(super) fn paint_eye_controls(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    nodes: &[limina_proto::TopologyNode],
+    shapes: &BTreeMap<[u8; 16], DeviceShape>,
+    positions: &BTreeMap<[u8; 16], egui::Pos2>,
+    viewport: &CanvasViewport,
+) -> Option<(limina_proto::PeerId, u16, bool)> {
+    let mut toggled = None;
+    for node in nodes {
+        let Some(shape) = shapes.get(&node.peer.0) else {
+            continue;
+        };
+        let Some(position) = positions.get(&node.peer.0).copied() else {
+            continue;
+        };
+        let card = viewport.card_rect(position, shape);
+        let inset = 4.0_f32.min(card.width() / 5.0).min(card.height() / 5.0);
+        for ((ox, oy, ow, oh), output_id) in shape.outputs.iter().zip(shape.ids.iter()) {
+            let output_rect = egui::Rect::from_min_size(
+                card.min + egui::vec2(*ox as f32 * viewport.scale(), *oy as f32 * viewport.scale()),
+                egui::vec2(
+                    f32::from(*ow) * viewport.scale(),
+                    f32::from(*oh) * viewport.scale(),
+                ),
+            )
+            .shrink(inset);
+            let button_size = 16.0_f32.min(output_rect.width()).min(output_rect.height());
+            if button_size < 10.0 {
+                continue;
+            }
+            let button_rect = egui::Rect::from_min_size(
+                output_rect.right_top() + egui::vec2(-button_size - 2.0, 2.0),
+                egui::vec2(button_size, button_size),
+            );
+            let response = ui.interact(
+                button_rect,
+                egui::Id::new(("output-eye", node.peer.0, *output_id)),
+                egui::Sense::click(),
+            );
+            if response.hovered() || response.has_focus() {
+                painter.rect_filled(button_rect, 2.0, disabled_bg());
+            }
+            let hidden = node.hidden_outputs.contains(output_id);
+            let color = if response.hovered() || response.has_focus() {
+                accent_dark()
+            } else {
+                muted_tone()
+            };
+            crate::ui::icons::paint(
+                painter,
+                button_rect.center(),
+                if hidden {
+                    crate::ui::icons::Glyph::EyeSlash
+                } else {
+                    crate::ui::icons::Glyph::Eye
+                },
+                crate::ui::icons::SMALL,
+                color,
+            );
+            if response.clicked() {
+                toggled = Some((node.peer, *output_id, hidden));
+            }
+        }
+    }
+    toggled
 }
 
 pub(super) fn seam_edges(
