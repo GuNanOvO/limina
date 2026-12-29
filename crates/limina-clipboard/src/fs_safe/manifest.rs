@@ -938,4 +938,40 @@ mod tests {
         };
         assert!(validate_received_manifest(&mismatched_ancestor, 1).is_err());
     }
+
+    #[test]
+    fn received_manifest_rejects_bidi_control_paths() {
+        for rel_path in [
+            "invoice\u{202E}txt.exe".to_owned(),
+            "dir/invoice\u{2066}txt.exe".to_owned(),
+            "dir/\u{200E}name".to_owned(),
+            "dir/\u{200F}name".to_owned(),
+            "dir/\u{061C}name".to_owned(),
+        ] {
+            let manifest = BulkManifest {
+                offer_id: [6; 16],
+                entries: vec![BulkEntry {
+                    rel_path,
+                    entry_kind: BulkEntryKind::File,
+                    size: 1,
+                    mtime_unix: 0,
+                    executable: false,
+                }],
+                skipped_symlinks: 0,
+            };
+            assert!(validate_received_manifest(&manifest, 1).is_err());
+        }
+        let legitimate = BulkManifest {
+            offer_id: [6; 16],
+            entries: vec![BulkEntry {
+                rel_path: "图像 1.png".to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 1,
+                mtime_unix: 0,
+                executable: false,
+            }],
+            skipped_symlinks: 0,
+        };
+        assert!(validate_received_manifest(&legitimate, 1).is_ok());
+    }
 }

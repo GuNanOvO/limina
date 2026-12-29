@@ -107,10 +107,34 @@ pub struct FileOfferSummary {
     pub preview_names: Vec<String>,
 }
 
+/// Unicode bidirectional formatting controls (the full `Bidi_Control`
+/// property). Untrusted display names and paths must reject these so a peer
+/// cannot visually reorder or spoof a name.
+pub const fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// True when `character` is a control character or a bidirectional control.
+pub fn is_control_or_bidi(character: char) -> bool {
+    character.is_control() || is_bidi_control(character)
+}
+
+/// True when `text` contains any control or bidirectional control character.
+pub fn contains_control_or_bidi(text: &str) -> bool {
+    text.chars().any(is_control_or_bidi)
+}
+
 fn valid_preview_name(name: &str) -> bool {
     !name.trim().is_empty()
         && name.len() <= FILE_OFFER_PREVIEW_NAME_MAX_BYTES
-        && !name.chars().any(char::is_control)
+        && !contains_control_or_bidi(name)
 }
 
 /// Bound and trim display names for inclusion in a file offer announcement.
@@ -122,7 +146,7 @@ where
         .into_iter()
         .filter_map(|name| {
             let trimmed = name.trim();
-            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            if trimmed.is_empty() || contains_control_or_bidi(trimmed) {
                 return None;
             }
             let mut bounded = String::new();
@@ -539,6 +563,47 @@ mod tests {
         assert_eq!(
             text.visible_in_mode(ClipboardMode::TextAndImage),
             Some(text.clone())
+        );
+    }
+
+    #[test]
+    fn bidi_control_characters_are_rejected_in_preview_names() {
+        const BIDI: [char; 12] = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        for character in BIDI {
+            assert!(is_bidi_control(character));
+            let evil = format!("invoice{character}txt.exe");
+            let summary = FileOfferSummary {
+                entries: 1,
+                total_bytes: 1,
+                skipped_symlinks: 0,
+                preview_names: vec![evil.clone()],
+            };
+            assert!(
+                !summary.validate(),
+                "U+{:04X} must be rejected",
+                u32::from(character)
+            );
+            let encoded = serde_json::to_string(&summary).expect("serialize summary");
+            let decoded: FileOfferSummary = serde_json::from_str(&encoded).expect("decode summary");
+            assert!(!decoded.validate());
+            assert_eq!(
+                sanitize_file_preview_names(vec![evil, "ok.bin".to_owned()]),
+                vec!["ok.bin".to_owned()]
+            );
+        }
+        let legitimate = FileOfferSummary {
+            entries: 1,
+            total_bytes: 1,
+            skipped_symlinks: 0,
+            preview_names: vec!["图像 1 (final).bin".to_owned()],
+        };
+        assert!(legitimate.validate());
+        assert_eq!(
+            sanitize_file_preview_names(vec!["图像 1 (final).bin".to_owned()]),
+            vec!["图像 1 (final).bin".to_owned()]
         );
     }
 

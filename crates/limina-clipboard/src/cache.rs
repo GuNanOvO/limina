@@ -20,6 +20,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::fs_safe::is_link_or_reparse;
+
 pub const MIN_CACHE_QUOTA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const PART_RETENTION: Duration = Duration::from_secs(5 * 60);
 const PARTIAL_SUFFIX: &str = ".partial";
@@ -144,10 +146,22 @@ fn set_dir_mode(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn is_real_dir(metadata: &fs::Metadata) -> bool {
+    !is_link_or_reparse(metadata) && metadata.is_dir()
+}
+
+fn is_real_file(metadata: &fs::Metadata) -> bool {
+    !is_link_or_reparse(metadata) && metadata.is_file()
+}
+
+fn entry_metadata(entry: &fs::DirEntry) -> io::Result<fs::Metadata> {
+    fs::symlink_metadata(entry.path())
+}
+
 fn ensure_real_dir(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            if !is_real_dir(&metadata) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "cache directory component is not a real directory",
@@ -158,7 +172,7 @@ fn ensure_real_dir(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(path)?;
             let metadata = fs::symlink_metadata(path)?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            if !is_real_dir(&metadata) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "created cache directory is not a real directory",
@@ -198,13 +212,17 @@ fn count_files(dir: &Path) -> io::Result<usize> {
     };
     for entry in entries {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
+        let metadata = match entry_metadata(&entry) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if is_link_or_reparse(&metadata) {
             continue;
         }
-        if file_type.is_dir() {
+        if is_real_dir(&metadata) {
             count = count.saturating_add(count_files(&entry.path())?);
-        } else if file_type.is_file() {
+        } else if is_real_file(&metadata) {
             count = count.saturating_add(1);
         }
     }
@@ -217,10 +235,54 @@ fn remove_tree(dir: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if is_link_or_reparse(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cache directory is a symlink or reparse point",
+        ));
+    }
+    if !metadata.is_dir() {
         return Ok(());
     }
-    fs::remove_dir_all(dir)
+    remove_dir_contents(dir)?;
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_dir_contents(dir: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if is_link_or_reparse(&metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cache directory contains a symlink or reparse point",
+            ));
+        }
+        if metadata.is_dir() {
+            remove_tree(&path)?;
+        } else {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn remove_partial_tree(dir: &Path) -> io::Result<usize> {
@@ -229,7 +291,7 @@ fn remove_partial_tree(dir: &Path) -> io::Result<usize> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if !is_real_dir(&metadata) {
         return Ok(0);
     }
     let count = count_files(dir)?;
@@ -248,7 +310,7 @@ pub fn remove_offer_dir_in(root: &Path, offer_id: &[u8; 16]) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if !is_real_dir(&metadata) {
         return Ok(());
     }
     remove_tree(&dir)
@@ -263,8 +325,12 @@ pub fn remove_all_parts_in(root: &Path) -> io::Result<usize> {
     let mut removed = 0usize;
     for entry in entries {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() || !file_type.is_dir() {
+        let metadata = match entry_metadata(&entry) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !is_real_dir(&metadata) {
             continue;
         }
         let name = entry.file_name();
@@ -287,8 +353,12 @@ pub fn clear_cache_root(root: &Path) -> io::Result<()> {
     };
     for entry in entries {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() || !file_type.is_dir() {
+        let metadata = match entry_metadata(&entry) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !is_real_dir(&metadata) {
             continue;
         }
         if let Err(error) = remove_tree(&entry.path())
@@ -313,8 +383,12 @@ pub fn cleanup_orphan_parts(
     let mut removed = 0usize;
     for entry in entries {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() || !file_type.is_dir() {
+        let metadata = match entry_metadata(&entry) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !is_real_dir(&metadata) {
             continue;
         }
         let name = entry.file_name();
@@ -336,19 +410,23 @@ fn cleanup_partial_dir(dir: &Path, now: SystemTime) -> io::Result<usize> {
     };
     for entry in entries {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if is_link_or_reparse(&metadata) {
             continue;
         }
-        let path = entry.path();
-        if file_type.is_dir() {
+        if metadata.is_dir() {
             removed = removed.saturating_add(cleanup_partial_dir(&path, now)?);
             continue;
         }
-        if !file_type.is_file() {
+        if !is_real_file(&metadata) {
             continue;
         }
-        let stale = part_is_older_than(&entry.metadata()?, now, PART_RETENTION);
+        let stale = part_is_older_than(&metadata, now, PART_RETENTION);
         if stale && fs::remove_file(&path).is_ok() {
             removed = removed.saturating_add(1);
         }
@@ -381,8 +459,12 @@ pub fn enforce_quota(
     let mut total = 0u64;
     for entry in entries {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if !file_type.is_dir() || file_type.is_symlink() {
+        let metadata = match entry_metadata(&entry) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !is_real_dir(&metadata) {
             continue;
         }
         let name = entry.file_name();
@@ -416,14 +498,18 @@ fn directory_size(dir: &Path) -> io::Result<u64> {
     let mut total = 0u64;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
+        let metadata = match entry_metadata(&entry) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if is_link_or_reparse(&metadata) {
             continue;
         }
-        if file_type.is_dir() {
+        if is_real_dir(&metadata) {
             total = total.saturating_add(directory_size(&entry.path())?);
-        } else if file_type.is_file() {
-            total = total.saturating_add(entry.metadata()?.len());
+        } else if is_real_file(&metadata) {
+            total = total.saturating_add(metadata.len());
         }
     }
     Ok(total)
@@ -446,10 +532,10 @@ fn clear_legacy_clipboard_root(legacy: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if !is_real_dir(&metadata) {
         return Ok(());
     }
-    fs::remove_dir_all(legacy)
+    remove_tree(legacy)
 }
 
 pub fn startup_maintenance_for(root: &Path, max_file_mib: u32) -> io::Result<()> {
@@ -665,5 +751,107 @@ mod tests {
         fs::write(legacy.join("old-offer/file"), b"old").expect("legacy file");
         clear_legacy_clipboard_root(&legacy).expect("clear legacy");
         assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn prepare_root_rejects_regular_file_components() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("not-a-dir");
+        fs::write(&file, b"file").expect("write");
+        let err = prepare_root(&file).expect_err("file root rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_cache_dirs_are_rejected_and_never_traversed_or_removed() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("received");
+        fs::create_dir(&root).expect("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).expect("outside");
+        fs::write(outside.join("keep.bin"), b"keep").expect("outside file");
+
+        let linked_root = temp.path().join("linked-root");
+        symlink(&root, &linked_root).expect("root link");
+        let err = prepare_root(&linked_root).expect_err("symlink root rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let linked_offer = offer_dir(&root, &offer(10));
+        symlink(&outside, &linked_offer).expect("offer link");
+        let err = prepare_offer_dir(&root, &offer(10)).expect_err("symlink offer rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        remove_offer_dir_in(&root, &offer(10)).expect("symlink offer skipped");
+        assert!(fs::symlink_metadata(&linked_offer).is_ok());
+        assert!(outside.join("keep.bin").exists());
+
+        let nested_offer = prepare_offer_dir(&root, &offer(11)).expect("offer dir");
+        symlink(&outside, nested_offer.join("nested")).expect("nested link");
+        let err = remove_offer_dir_in(&root, &offer(11)).expect_err("nested link rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(nested_offer.join("nested")).is_ok());
+        assert!(outside.join("keep.bin").exists());
+
+        let err = clear_cache_root(&root).expect_err("clear rejects nested link");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(outside.join("keep.bin").exists());
+    }
+
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_cache_dirs_are_rejected_and_never_traversed_or_removed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("received");
+        fs::create_dir(&root).expect("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).expect("outside");
+        fs::write(outside.join("keep.bin"), b"keep").expect("outside file");
+
+        let junction_root = temp.path().join("junction-root");
+        if !create_junction(&junction_root, &outside) {
+            return;
+        }
+        let err = prepare_root(&junction_root).expect_err("junction root rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = remove_tree(&junction_root).expect_err("junction removal rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(outside.join("keep.bin").exists());
+        let _ = fs::remove_dir(&junction_root);
+
+        let junction_offer = offer_dir(&root, &offer(20));
+        if !create_junction(&junction_offer, &outside) {
+            return;
+        }
+        let err = prepare_offer_dir(&root, &offer(20)).expect_err("junction offer rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        remove_offer_dir_in(&root, &offer(20)).expect("junction offer skipped");
+        assert!(fs::symlink_metadata(&junction_offer).is_ok());
+        assert!(outside.join("keep.bin").exists());
+        let _ = fs::remove_dir(&junction_offer);
+
+        let nested_offer = prepare_offer_dir(&root, &offer(21)).expect("offer dir");
+        let nested_junction = nested_offer.join("nested-junction");
+        if !create_junction(&nested_junction, &outside) {
+            let _ = fs::remove_dir_all(&nested_offer);
+            return;
+        }
+        let err = remove_offer_dir_in(&root, &offer(21)).expect_err("nested junction rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&nested_junction).is_ok());
+        assert!(outside.join("keep.bin").exists());
+        let _ = fs::remove_dir(&nested_junction);
+        let _ = fs::remove_dir(&nested_offer);
     }
 }

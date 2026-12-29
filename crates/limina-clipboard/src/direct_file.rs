@@ -259,7 +259,7 @@ pub fn validate_downloads_base(path: PathBuf) -> Option<PathBuf> {
         return None;
     }
     let text = path.to_str()?;
-    if text.is_empty() || text.chars().any(char::is_control) {
+    if text.is_empty() || limina_proto::contains_control_or_bidi(text) {
         return None;
     }
     let mut has_normal = false;
@@ -1463,6 +1463,14 @@ mod tests {
             xdg_download_dir_from_user_dirs("XDG_DOWNLOAD_DIR=\"/\"\n", None),
             None
         );
+    }
+
+    #[test]
+    fn downloads_base_rejects_bidi_control_characters() {
+        let base = std::env::temp_dir().join("limina-downloads");
+        assert!(validate_downloads_base(base.clone()).is_some());
+        let bidi = base.with_file_name("limina\u{202E}downloads");
+        assert_eq!(validate_downloads_base(bidi), None);
     }
 
     #[test]

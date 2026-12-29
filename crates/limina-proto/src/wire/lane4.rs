@@ -161,9 +161,9 @@ fn valid_relative_path(path: &str) -> bool {
         return false;
     }
     if path.contains(':')
-        || path
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
+        || path.chars().any(|ch| {
+            crate::is_control_or_bidi(ch) || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')
+        })
     {
         return false;
     }
@@ -588,4 +588,43 @@ pub fn verify_resumed_file(
     hasher.update(prefix)?;
     hasher.update(suffix)?;
     hasher.verify(expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_manifest(rel_path: &str) -> BulkManifest {
+        BulkManifest {
+            offer_id: [0x11; 16],
+            entries: vec![BulkEntry {
+                rel_path: rel_path.to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 1,
+                mtime_unix: 0,
+                executable: false,
+            }],
+            skipped_symlinks: 0,
+        }
+    }
+
+    #[test]
+    fn manifest_paths_reject_bidi_control_characters() {
+        const BIDI: [char; 12] = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        for character in BIDI {
+            let manifest = file_manifest(&format!("dir/invoice{character}txt.exe"));
+            assert!(
+                matches!(
+                    validate_bulk_manifest(&manifest),
+                    Err(WireReject::InvalidManifest("invalid relative path"))
+                ),
+                "U+{:04X} must be rejected",
+                u32::from(character)
+            );
+        }
+        assert!(validate_bulk_manifest(&file_manifest("图像 1.png")).is_ok());
+    }
 }
