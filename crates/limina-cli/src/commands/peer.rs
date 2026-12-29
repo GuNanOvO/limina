@@ -7,18 +7,9 @@ use crate::cli::PeerCommand;
 use crate::support::{fail_for, fetch_status_detailed, resolve_peer_target, send_reply};
 
 fn pinned_address(value: &str) -> Result<String, String> {
-    let address = value.trim();
-    if address.is_empty()
-        || address.len() > 256
-        || address.chars().any(char::is_control)
-        || address.chars().any(char::is_whitespace)
-    {
-        return Err(
-            "connection address must be 1..=256 characters without spaces or control characters"
-                .to_owned(),
-        );
-    }
-    Ok(address.to_owned())
+    limina_config::normalize_peer_address(value).map_err(|_| {
+        "connection address must be host:port or [IPv6]:port with a port from 1 to 65535".to_owned()
+    })
 }
 
 fn pin_request(status: &Status, peer: &str, address: &str) -> Result<Command, String> {
@@ -108,6 +99,36 @@ mod tests {
         let json = serde_json::to_value(&unpinned).expect("clear command JSON");
         assert_eq!(json["cmd"], "set_peer_pinned_address");
         assert!(json.get("address").is_none());
+    }
+
+    #[test]
+    fn pinned_address_matches_config_validation() {
+        assert_eq!(
+            pinned_address(" [2001:db8::1]:29381 ").expect("IPv6 host port"),
+            "[2001:db8::1]:29381"
+        );
+        assert_eq!(
+            pinned_address("203.0.113.10:65535").expect("maximum port"),
+            "203.0.113.10:65535"
+        );
+        for invalid in [
+            "   ",
+            "desk",
+            "desk:",
+            "desk:0",
+            "desk:65536",
+            "desk:99999",
+            "2001:db8::1:29381",
+            "[2001:db8::1]",
+            "bad address:1",
+            "bad\taddress:1",
+            "bad\naddress:1",
+        ] {
+            assert!(
+                pinned_address(invalid).is_err(),
+                "accepted invalid connection address {invalid:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

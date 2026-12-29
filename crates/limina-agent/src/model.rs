@@ -2672,13 +2672,9 @@ pub fn validate_pinned_address(raw: &str) -> Result<Option<String>, String> {
     if address.is_empty() {
         return Ok(None);
     }
-    if address.len() > 256
-        || address.chars().any(char::is_control)
-        || address.chars().any(char::is_whitespace)
-    {
-        return Err(t(Key::ErrorPinnedAddressInvalid).to_owned());
-    }
-    Ok(Some(address.to_owned()))
+    limina_config::normalize_peer_address(address)
+        .map(Some)
+        .map_err(|_| t(Key::ErrorPinnedAddressInvalid).to_owned())
 }
 
 pub fn network_name_error(raw: &str) -> Option<String> {
@@ -4239,6 +4235,13 @@ mod tests {
         );
         assert_eq!(validate_pinned_address("   ").expect("empty clears"), None);
         for invalid in [
+            "desk".to_owned(),
+            "desk:".to_owned(),
+            "desk:0".to_owned(),
+            "desk:65536".to_owned(),
+            "desk:99999".to_owned(),
+            "2001:db8::1:29381".to_owned(),
+            "[2001:db8::1]".to_owned(),
             "bad address:1".to_owned(),
             "bad\taddress:1".to_owned(),
             "bad\naddress:1".to_owned(),
