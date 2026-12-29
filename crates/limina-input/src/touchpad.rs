@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::windows_convert::{REL_X, REL_Y};
 use crate::{
     BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_ABS, EV_KEY, EV_SYN, REL_HWHEEL_HI_RES, REL_WHEEL_HI_RES,
-    SYN_REPORT,
+    SYN_DROPPED, SYN_REPORT,
 };
 use limina_proto::InputEvent;
 
@@ -148,6 +148,7 @@ pub struct TouchpadTranslator {
     dragging: bool,
     drag_arm_until_ms: Option<u64>,
     held_buttons: BTreeSet<u16>,
+    drop_until_sync: bool,
 }
 
 impl TouchpadTranslator {
@@ -180,6 +181,7 @@ impl TouchpadTranslator {
             dragging: false,
             drag_arm_until_ms: None,
             held_buttons: BTreeSet::new(),
+            drop_until_sync: false,
         }
     }
 
@@ -235,6 +237,7 @@ impl TouchpadTranslator {
         self.dragging = false;
         self.drag_arm_until_ms = None;
         self.held_buttons.clear();
+        self.drop_until_sync = false;
     }
 
     fn emit_key(&mut self, code: u16, value: i32, output: &mut Vec<InputEvent>) {
@@ -249,26 +252,52 @@ impl TouchpadTranslator {
     /// Translate one or more `SYN_REPORT`-delimited evdev frames.
     ///
     /// Each frame that produces translated events ends with `EV_SYN/SYN_REPORT`.
+    /// `SYN_DROPPED` resets in-flight state and emits releases for held
+    /// translated buttons; subsequent events are ignored until the next
+    /// `SYN_REPORT`.
     pub fn translate(&mut self, now_ms: u64, events: &[InputEvent]) -> Vec<InputEvent> {
         let mut output = Vec::with_capacity(events.len());
         let mut frame_start = 0usize;
         let mut dirty = false;
         for event in events {
-            if event.kind == EV_SYN && event.code == SYN_REPORT {
-                if dirty {
-                    self.finish_frame(now_ms, &mut output);
-                    if output.len() > frame_start {
-                        output.push(syn_report());
+            if event.kind == EV_SYN {
+                if event.code == SYN_DROPPED {
+                    if dirty {
+                        self.finish_frame(now_ms, &mut output);
+                        if output.len() > frame_start {
+                            output.push(syn_report());
+                        }
+                        dirty = false;
                     }
+                    output.extend(self.reset_with_releases());
+                    self.drop_until_sync = true;
                     frame_start = output.len();
-                    dirty = false;
+                    continue;
                 }
+                if event.code == SYN_REPORT {
+                    if self.drop_until_sync {
+                        self.drop_until_sync = false;
+                        dirty = false;
+                        continue;
+                    }
+                    if dirty {
+                        self.finish_frame(now_ms, &mut output);
+                        if output.len() > frame_start {
+                            output.push(syn_report());
+                        }
+                        frame_start = output.len();
+                        dirty = false;
+                    }
+                    continue;
+                }
+            }
+            if self.drop_until_sync {
                 continue;
             }
             dirty = true;
             self.process_event(now_ms, event, &mut output);
         }
-        if dirty {
+        if dirty && !self.drop_until_sync {
             self.finish_frame(now_ms, &mut output);
             if output.len() > frame_start {
                 output.push(syn_report());
@@ -1057,6 +1086,46 @@ mod tests {
         assert!(out.is_empty());
         let lift_frame = translator.translate(40, &lift(0));
         assert!(lift_frame.is_empty());
+    }
+
+    #[test]
+    fn syn_dropped_releases_held_buttons_and_ignores_until_syn_report() {
+        let mut translator = plain();
+        let _ = translator.translate(0, &contact(0, 1, 1000, 1000));
+        let down = translator.translate(20, &[key(BTN_LEFT, 1), syn()]);
+        assert_eq!(only_key(&down), vec![(BTN_LEFT, 1)]);
+
+        let dropped = translator.translate(
+            30,
+            &[InputEvent {
+                kind: EV_SYN,
+                code: crate::SYN_DROPPED,
+                value: 0,
+            }],
+        );
+        assert_eq!(only_key(&dropped), vec![(BTN_LEFT, 0)]);
+        assert_eq!(pairs(&dropped).last(), Some(&(EV_SYN, SYN_REPORT, 0)));
+
+        let ignored = translator.translate(40, &move_to(0, 1400, 1000));
+        assert!(
+            ignored.is_empty(),
+            "events before SYN_REPORT must be dropped"
+        );
+        let ignored_tail = translator.translate(
+            45,
+            &[InputEvent {
+                kind: EV_SYN,
+                code: crate::SYN_DROPPED,
+                value: 0,
+            }],
+        );
+        assert!(ignored_tail.is_empty());
+        let _ = translator.translate(50, &move_to(0, 1000, 1000));
+
+        let mut fresh = translator.translate(60, &contact(0, 2, 1000, 1000));
+        assert!(fresh.is_empty());
+        fresh = translator.translate(70, &lift(0));
+        assert_eq!(only_key(&fresh), vec![(BTN_LEFT, 1), (BTN_LEFT, 0)]);
     }
 
     #[test]

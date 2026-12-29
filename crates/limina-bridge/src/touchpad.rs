@@ -14,9 +14,11 @@
 )]
 
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -25,6 +27,8 @@ use crate::control::{ControlLink, REQUEST_TIMEOUT};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(400);
+const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_KDE_CONFIG_BYTES: u64 = 256 * 1024;
 const GNOME_TOUCHPAD_SCHEMA: &str = "org.gnome.desktop.peripherals.touchpad";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,11 +124,28 @@ fn kde_config_path_from(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -
         .map(|home| PathBuf::from(home).join(".config").join("kcminputrc"))
 }
 
+fn read_kde_config(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_KDE_CONFIG_BYTES {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_KDE_CONFIG_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_KDE_CONFIG_BYTES.saturating_add(1))
+        .read_to_string(&mut text)
+        .ok()?;
+    (u64::try_from(text.len()).unwrap_or(u64::MAX) <= MAX_KDE_CONFIG_BYTES).then_some(text)
+}
+
 fn read_kde_prefs() -> Option<TouchpadPrefs> {
     let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
     let home = std::env::var_os("HOME");
     let path = kde_config_path_from(xdg_config_home.as_deref(), home.as_deref())?;
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_kde_config(&path)?;
     parse_kcminputrc(&text)
 }
 
@@ -185,16 +206,32 @@ fn parse_gsettings_bool(output: &str) -> Option<bool> {
 }
 
 fn run_command_with_timeout(command: &mut Command, timeout: Duration) -> Option<String> {
-    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let (output_tx, output_rx) = mpsc::channel();
+    let _reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        let limit = u64::try_from(MAX_COMMAND_OUTPUT_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+        let mut limited = stdout.take(limit);
+        if limited.read_to_string(&mut output).is_ok() {
+            let _ = output_tx.send(output);
+        }
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let mut output = String::new();
-                let mut stdout = child.stdout.take()?;
-                let _ = stdout.read_to_string(&mut output);
-                return status.success().then_some(output);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let output = output_rx.recv_timeout(remaining).ok();
+                return status
+                    .success()
+                    .then_some(output)
+                    .flatten()
+                    .filter(|text| text.len() <= MAX_COMMAND_OUTPUT_BYTES);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -295,6 +332,35 @@ mod tests {
         assert_eq!(reporter.observe(Some(b)), Some(b));
         assert_eq!(reporter.observe(Some(b)), Some(b));
         assert_eq!(reporter.observe(None), None);
+    }
+
+    #[test]
+    fn kde_config_reader_bounds_size_and_rejects_non_regular_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(read_kde_config(dir.path()), None);
+        let oversized = dir.path().join("oversized");
+        std::fs::write(
+            &oversized,
+            "a".repeat(usize::try_from(MAX_KDE_CONFIG_BYTES).unwrap_or(0) + 1),
+        )
+        .expect("write oversized");
+        assert_eq!(read_kde_config(&oversized), None);
+        let valid = dir.path().join("kcminputrc");
+        std::fs::write(&valid, "[Touchpad]\nTapToClick=true\nNaturalScroll=false\n")
+            .expect("write valid");
+        assert!(read_kde_config(&valid).is_some_and(|text| text.contains("TapToClick")));
+    }
+
+    #[test]
+    fn command_timeout_returns_promptly_for_slow_commands() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 1"]);
+        let started = Instant::now();
+        assert_eq!(
+            run_command_with_timeout(&mut command, Duration::from_millis(40)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

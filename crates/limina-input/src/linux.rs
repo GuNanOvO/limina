@@ -87,6 +87,10 @@ impl TouchpadLiveOptions {
         }
     }
 
+    fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
     fn config(&self) -> TouchpadConfig {
         TouchpadConfig {
             tap_to_click: self.tap_to_click.load(Ordering::Acquire),
@@ -219,25 +223,35 @@ fn classify_capabilities_with_properties(
     let has_relative = relative.is_some_and(|axes| {
         axes.contains(RelativeAxisCode::REL_X) && axes.contains(RelativeAxisCode::REL_Y)
     });
-    // A pure absolute multi-touch touchpad (or a button-only touchpad that
-    // reports BTN_TOOL_FINGER) has no relative pointer axes to forward. The
-    // class stays monitor-only; touchpad translation opts in through
-    // `CaptureTouchpadOptions` rather than changing normal capture semantics.
-    let is_touchpad = has_key(KeyCode::BTN_TOOL_FINGER)
-        || has_key(KeyCode::BTN_TOUCH)
-        || absolute.is_some_and(|axes| {
-            axes.contains(AbsoluteAxisCode::ABS_MT_POSITION_X)
-                || axes.contains(AbsoluteAxisCode::ABS_MT_POSITION_Y)
-                || axes.contains(AbsoluteAxisCode::ABS_X)
-                || axes.contains(AbsoluteAxisCode::ABS_Y)
-        });
+    let has_absolute = absolute.is_some();
+    let has_mt_touchpad_axes = absolute.is_some_and(|axes| {
+        axes.contains(AbsoluteAxisCode::ABS_MT_POSITION_X)
+            && axes.contains(AbsoluteAxisCode::ABS_MT_POSITION_Y)
+    });
+    let is_stylus = keys.is_some_and(|keys| {
+        [
+            KeyCode::BTN_TOOL_PEN,
+            KeyCode::BTN_TOOL_RUBBER,
+            KeyCode::BTN_TOOL_BRUSH,
+            KeyCode::BTN_TOOL_PENCIL,
+            KeyCode::BTN_TOOL_AIRBRUSH,
+            KeyCode::BTN_STYLUS,
+            KeyCode::BTN_STYLUS2,
+        ]
+        .into_iter()
+        .any(|code| keys.contains(code))
+    });
+    // Only real multi-touch touchpads are eligible for touchpad capture.
+    // DIRECT devices (touchscreens), stylus/tablet tools, and single-axis
+    // ABS_X/ABS_Y devices must never enter the translated touchpad path.
+    let is_touchpad = !is_stylus && has_mt_touchpad_axes;
     if is_touchpad && !has_relative {
         return DeviceClass::Touchpad;
     }
     if keys.is_some_and(|keys| keys.iter().any(|code| is_consumer_control_key(code.0))) {
         return DeviceClass::Keyboard;
     }
-    if has_key(KeyCode::BTN_LEFT) || has_relative {
+    if has_relative || (has_key(KeyCode::BTN_LEFT) && !has_absolute) {
         DeviceClass::Pointer
     } else {
         DeviceClass::Other
@@ -1356,6 +1370,8 @@ struct CaptureShared {
     physical_key_ms: Arc<AtomicU64>,
     touchpad: Arc<TouchpadLiveOptions>,
     touchpad_paths: Arc<StdMutex<BTreeSet<PathBuf>>>,
+    touchpad_pending: Arc<StdMutex<BTreeSet<PathBuf>>>,
+    touchpad_gate: Arc<StdMutex<()>>,
 }
 
 enum CaptureCommand {
@@ -1589,6 +1605,7 @@ fn release_all_pressed(
     release_key_events(codes)
 }
 
+#[cfg(test)]
 fn exit_release_events(
     observed: &mut BTreeSet<u16>,
     delivered: &mut BTreeSet<u16>,
@@ -1645,8 +1662,35 @@ async fn send_releases_best_effort(
     observed: &mut BTreeSet<u16>,
     delivered: &mut BTreeSet<u16>,
 ) {
-    for event in exit_release_events(observed, delivered) {
-        let _ = tokio::time::timeout(RELEASE_SEND_TIMEOUT, event_tx.send(event)).await;
+    let codes: BTreeSet<u16> = observed.union(delivered).copied().collect();
+    observed.clear();
+    let mut released_any = false;
+    for code in codes {
+        let event = WireEvent {
+            kind: EV_KEY,
+            code,
+            value: 0,
+        };
+        if matches!(
+            tokio::time::timeout(RELEASE_SEND_TIMEOUT, event_tx.send(event)).await,
+            Ok(Ok(()))
+        ) {
+            delivered.remove(&code);
+            released_any = true;
+        } else {
+            delivered.insert(code);
+        }
+    }
+    if released_any {
+        let _ = tokio::time::timeout(
+            RELEASE_SEND_TIMEOUT,
+            event_tx.send(WireEvent {
+                kind: EV_SYN,
+                code: SYN_REPORT,
+                value: 0,
+            }),
+        )
+        .await;
     }
 }
 
@@ -1675,9 +1719,21 @@ async fn send_touchpad_releases_best_effort(
     delivered: &mut BTreeSet<u16>,
 ) {
     for event in translator.reset_with_releases() {
-        note_delivered_key(delivered, &event);
-        let _ = tokio::time::timeout(RELEASE_SEND_TIMEOUT, event_tx.send(event)).await;
+        if matches!(
+            tokio::time::timeout(RELEASE_SEND_TIMEOUT, event_tx.send(event)).await,
+            Ok(Ok(()))
+        ) {
+            note_delivered_key(delivered, &event);
+        }
     }
+}
+
+fn pause_should_teardown(ungrab: &io::Result<()>) -> bool {
+    ungrab.is_err()
+}
+
+fn touchpad_attach_allowed(shared: &CaptureShared, kind: CaptureDeviceKind) -> bool {
+    !matches!(kind, CaptureDeviceKind::Touchpad(_)) || shared.touchpad.enabled()
 }
 
 fn cleanup_capture_reader(shared: &CaptureShared, path: &PathBuf, token: u64) {
@@ -1697,6 +1753,7 @@ fn cleanup_capture_reader(shared: &CaptureShared, path: &PathBuf, token: u64) {
         }
     }
     lock_recover(&shared.touchpad_paths).remove(path);
+    lock_recover(&shared.touchpad_pending).remove(path);
     shared.active.fetch_sub(1, Ordering::AcqRel);
     shared.rescan.notify_one();
 }
@@ -1736,6 +1793,9 @@ fn spawn_capture_reader(
         let mut touchpad_frame: Vec<WireEvent> = Vec::new();
         'outer: loop {
             if shared.closed.load(Ordering::Acquire) {
+                break 'outer;
+            }
+            if touchpad.is_some() && !shared.touchpad.enabled() {
                 break 'outer;
             }
             while let Some(event) = pending.pop_front() {
@@ -1820,6 +1880,7 @@ fn spawn_capture_reader(
                             Some(CaptureCommand::Pause(ack)) => {
                                 clear_capture_buffer(&mut pending, &mut frame_has_key);
                                 touchpad_frame.clear();
+                                let _ = ack.send(());
                                 if let Some(translator) = touchpad.as_mut() {
                                     send_touchpad_releases_best_effort(
                                         &event_tx,
@@ -1828,7 +1889,6 @@ fn spawn_capture_reader(
                                     )
                                     .await;
                                 }
-                                let _ = ack.send(());
                             }
                             Some(CaptureCommand::Detach) => {
                                 touchpad_frame.clear();
@@ -1895,6 +1955,11 @@ fn spawn_capture_reader(
                         Some(CaptureCommand::Pause(ack)) => {
                             clear_capture_buffer(&mut pending, &mut frame_has_key);
                             touchpad_frame.clear();
+                            let ungrab = stream.device_mut().ungrab();
+                            let _ = ack.send(());
+                            if pause_should_teardown(&ungrab) {
+                                break 'outer;
+                            }
                             if let Some(translator) = touchpad.as_mut() {
                                 send_touchpad_releases_best_effort(
                                     &event_tx,
@@ -1903,8 +1968,6 @@ fn spawn_capture_reader(
                                 )
                                 .await;
                             }
-                            let _ = stream.device_mut().ungrab();
-                            let _ = ack.send(());
                             paused = true;
                         }
                         Some(CaptureCommand::Resume(ack)) => {
@@ -1940,6 +2003,9 @@ fn spawn_capture_reader(
                 }
                 event = stream.next_event() => {
                     let Ok(event) = event else { break 'outer };
+                    if touchpad.is_some() && !shared.touchpad.enabled() {
+                        break 'outer;
+                    }
                     let wire = to_wire(&event);
                     if let Some(translator) = touchpad.as_mut() {
                         if wire.kind == EV_SYN {
@@ -2157,7 +2223,12 @@ async fn try_attach_capture_paths(
         } else if !shared.closed.load(Ordering::Acquire)
             && !lock_recover(&shared.known).contains_key(&path)
         {
-            lock_recover(&shared.pending).insert(path);
+            let was_touchpad_pending = lock_recover(&shared.touchpad_pending).contains(&path);
+            if was_touchpad_pending && !shared.touchpad.enabled() {
+                lock_recover(&shared.touchpad_pending).remove(&path);
+            } else {
+                lock_recover(&shared.pending).insert(path);
+            }
         }
     }
     attached
@@ -2213,6 +2284,11 @@ async fn attach_capture_device(shared: &CaptureShared, path: PathBuf) -> bool {
         .next_token
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
+    let _gate = lock_recover(&shared.touchpad_gate);
+    if !touchpad_attach_allowed(shared, kind) {
+        let _ = stream.device_mut().ungrab();
+        return false;
+    }
     let Some(control_rx) = register_control(&shared.controls, &shared.paused, path.clone(), token)
     else {
         let _ = stream.device_mut().ungrab();
@@ -2222,6 +2298,7 @@ async fn attach_capture_device(shared: &CaptureShared, path: PathBuf) -> bool {
     lock_recover(&shared.known).insert(path.clone(), token);
     if matches!(kind, CaptureDeviceKind::Touchpad(_)) {
         lock_recover(&shared.touchpad_paths).insert(path.clone());
+        lock_recover(&shared.touchpad_pending).remove(&path);
     }
     shared.active.fetch_add(1, Ordering::AcqRel);
     let handle = spawn_capture_reader(stream, path, token, kind, shared.clone(), control_rx);
@@ -2253,9 +2330,28 @@ async fn rescan_capture(shared: &CaptureShared, removed: &BTreeSet<PathBuf>, rec
         }
     };
     let options = shared.touchpad.options();
+    let discovered_touchpads: BTreeSet<PathBuf> = discovered
+        .iter()
+        .filter(|info| info.class == DeviceClass::Touchpad)
+        .map(|info| info.path.clone())
+        .collect();
+    if !options.enabled && !discovered_touchpads.is_empty() {
+        lock_recover(&shared.pending).retain(|path| !discovered_touchpads.contains(path));
+        lock_recover(&shared.touchpad_pending).retain(|path| !discovered_touchpads.contains(path));
+    }
+    let disabled_touchpads = if options.enabled {
+        BTreeSet::new()
+    } else {
+        discovered_touchpads.clone()
+    };
     let discovered_capturable = select_capture_infos(&discovered, options);
     let discovered_paths: BTreeSet<PathBuf> = discovered_capturable
         .iter()
+        .map(|info| info.path.clone())
+        .collect();
+    let touchpad_candidates: BTreeSet<PathBuf> = discovered_capturable
+        .iter()
+        .filter(|info| info.class == DeviceClass::Touchpad)
         .map(|info| info.path.clone())
         .collect();
     if reconcile {
@@ -2274,7 +2370,9 @@ async fn rescan_capture(shared: &CaptureShared, removed: &BTreeSet<PathBuf>, rec
     }
     let mut candidates: BTreeSet<PathBuf> = pending_paths
         .into_iter()
-        .filter(|path| !reconcile || discovered_paths.contains(path))
+        .filter(|path| {
+            (!reconcile || discovered_paths.contains(path)) && !disabled_touchpads.contains(path)
+        })
         .collect();
     for info in discovered_capturable {
         if !lock_recover(&shared.known).contains_key(&info.path) {
@@ -2282,15 +2380,48 @@ async fn rescan_capture(shared: &CaptureShared, removed: &BTreeSet<PathBuf>, rec
         }
     }
     if shared.paused.load(Ordering::Acquire) {
+        let _gate = lock_recover(&shared.touchpad_gate);
+        let enabled = shared.touchpad.enabled();
         let mut pending = lock_recover(&shared.pending);
+        let mut pending_touchpads = lock_recover(&shared.touchpad_pending);
         for path in candidates {
             if !lock_recover(&shared.known).contains_key(&path) {
+                if !enabled && touchpad_candidates.contains(&path) {
+                    pending.remove(&path);
+                    pending_touchpads.remove(&path);
+                    continue;
+                }
+                if touchpad_candidates.contains(&path) {
+                    pending_touchpads.insert(path.clone());
+                }
                 pending.insert(path);
             }
         }
         return;
     }
+    let tracked_touchpads: BTreeSet<PathBuf> = lock_recover(&shared.touchpad_pending)
+        .iter()
+        .chain(touchpad_candidates.iter())
+        .cloned()
+        .collect();
     try_attach_capture_paths(shared, candidates).await;
+    {
+        let _gate = lock_recover(&shared.touchpad_gate);
+        let enabled = shared.touchpad.enabled();
+        let known = lock_recover(&shared.known);
+        let mut pending = lock_recover(&shared.pending);
+        let mut pending_touchpads = lock_recover(&shared.touchpad_pending);
+        for path in tracked_touchpads {
+            if known.contains_key(&path) || !pending.contains(&path) {
+                pending_touchpads.remove(&path);
+            } else if enabled {
+                pending_touchpads.insert(path);
+            } else {
+                pending.remove(&path);
+                pending_touchpads.remove(&path);
+            }
+        }
+    }
 }
 
 async fn capture_hotplug_loop(watcher: DeviceWatcher, shared: CaptureShared) {
@@ -2427,6 +2558,8 @@ impl Capture {
             physical_key_ms: Arc::new(AtomicU64::new(0)),
             touchpad: Arc::new(TouchpadLiveOptions::new(options)),
             touchpad_paths: Arc::new(StdMutex::new(BTreeSet::new())),
+            touchpad_pending: Arc::new(StdMutex::new(BTreeSet::new())),
+            touchpad_gate: Arc::new(StdMutex::new(())),
         };
         for CaptureStream { path, stream, kind } in streams {
             let token = shared
@@ -2477,20 +2610,27 @@ impl Capture {
     /// enabling attaches newly discovered touchpads and disabling detaches
     /// live touchpad readers after releasing any held translated buttons.
     pub fn set_touchpad_options(&self, options: CaptureTouchpadOptions) {
+        let _gate = lock_recover(&self.shared.touchpad_gate);
         self.shared.touchpad.set(options);
         if options.enabled {
             self.shared.rescan.notify_one();
             return;
         }
-        let paths: Vec<PathBuf> = lock_recover(&self.shared.touchpad_paths)
+        let live_paths: Vec<PathBuf> = lock_recover(&self.shared.touchpad_paths)
             .iter()
             .cloned()
             .collect();
-        for path in &paths {
+        for path in &live_paths {
             detach_capture_path(&self.shared, path);
         }
+        let pending_touchpads: Vec<PathBuf> = {
+            let mut pending_touchpads = lock_recover(&self.shared.touchpad_pending);
+            let paths = pending_touchpads.iter().cloned().collect();
+            pending_touchpads.clear();
+            paths
+        };
         let mut pending = lock_recover(&self.shared.pending);
-        for path in paths {
+        for path in live_paths.into_iter().chain(pending_touchpads) {
             pending.remove(&path);
         }
     }
@@ -3047,6 +3187,8 @@ fn test_capture_shared(
         physical_key_ms: Arc::new(AtomicU64::new(0)),
         touchpad: Arc::new(TouchpadLiveOptions::new(CaptureTouchpadOptions::default())),
         touchpad_paths: Arc::new(StdMutex::new(BTreeSet::new())),
+        touchpad_pending: Arc::new(StdMutex::new(BTreeSet::new())),
+        touchpad_gate: Arc::new(StdMutex::new(())),
     }
 }
 
@@ -3210,6 +3352,7 @@ mod tests {
         keys.insert(KeyCode::BTN_TOOL_FINGER);
         let mut absolute = AttributeSet::<AbsoluteAxisCode>::new();
         absolute.insert(AbsoluteAxisCode::ABS_MT_POSITION_X);
+        absolute.insert(AbsoluteAxisCode::ABS_MT_POSITION_Y);
         assert_eq!(
             classify_capabilities(Some(&keys), None, Some(&absolute)),
             DeviceClass::Touchpad
@@ -3239,6 +3382,7 @@ mod tests {
         keys.insert(KeyCode::BTN_TOOL_FINGER);
         let mut absolute = AttributeSet::<AbsoluteAxisCode>::new();
         absolute.insert(AbsoluteAxisCode::ABS_MT_POSITION_X);
+        absolute.insert(AbsoluteAxisCode::ABS_MT_POSITION_Y);
         let mut direct = AttributeSet::<PropType>::new();
         direct.insert(PropType::DIRECT);
         assert_eq!(
@@ -3266,6 +3410,46 @@ mod tests {
             classify_capabilities(Some(&keys), None, Some(&absolute)),
             DeviceClass::Touchpad,
             "missing properties preserve the no-DIRECT touchpad classification"
+        );
+    }
+
+    #[test]
+    fn stylus_and_single_axis_abs_devices_are_excluded_from_touchpad_capture() {
+        let mut stylus_keys = AttributeSet::<KeyCode>::new();
+        stylus_keys.insert(KeyCode::BTN_LEFT);
+        stylus_keys.insert(KeyCode::BTN_TOOL_PEN);
+        stylus_keys.insert(KeyCode::BTN_STYLUS);
+        let mut mt_axes = AttributeSet::<AbsoluteAxisCode>::new();
+        mt_axes.insert(AbsoluteAxisCode::ABS_MT_POSITION_X);
+        mt_axes.insert(AbsoluteAxisCode::ABS_MT_POSITION_Y);
+        let mut pointer = AttributeSet::<PropType>::new();
+        pointer.insert(PropType::POINTER);
+        assert_eq!(
+            classify_capabilities_with_properties(
+                Some(&stylus_keys),
+                None,
+                Some(&mt_axes),
+                Some(&pointer)
+            ),
+            DeviceClass::Other,
+            "a stylus/tablet reporting MT axes must not be grabbed as a touchpad"
+        );
+
+        let mut single_keys = AttributeSet::<KeyCode>::new();
+        single_keys.insert(KeyCode::BTN_LEFT);
+        single_keys.insert(KeyCode::BTN_TOUCH);
+        let mut single_axes = AttributeSet::<AbsoluteAxisCode>::new();
+        single_axes.insert(AbsoluteAxisCode::ABS_X);
+        single_axes.insert(AbsoluteAxisCode::ABS_Y);
+        assert_eq!(
+            classify_capabilities_with_properties(
+                Some(&single_keys),
+                None,
+                Some(&single_axes),
+                Some(&pointer)
+            ),
+            DeviceClass::Other,
+            "single-touch ABS_X/Y devices must not be grabbed as touchpads"
         );
     }
 
@@ -3348,6 +3532,19 @@ mod tests {
         let mut frame = events.to_vec();
         frame.push(event(EV_SYN, SYN_REPORT, 0));
         frame
+    }
+
+    fn held_touchpad_translator() -> TouchpadTranslator {
+        let calibration = touchpad_translation_test_calibration();
+        let mut translator = TouchpadTranslator::new(
+            calibration.x,
+            calibration.y,
+            TouchpadConfig::default(),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut press = touchpad_frame(&[event(EV_KEY, BTN_LEFT, 1)]);
+        let _ = translate_touchpad_frame(&mut translator, &mut press, 10);
+        translator
     }
 
     #[test]
@@ -3468,6 +3665,181 @@ mod tests {
             "SYN_DROPPED/pause release must release held translated button: {pending:?}"
         );
         assert_eq!(pending.last(), Some(&event(EV_SYN, SYN_REPORT, 0)));
+    }
+
+    #[test]
+    fn pause_ungrab_error_requests_reader_teardown() {
+        assert!(pause_should_teardown(&Err(io::Error::other(
+            "ungrab failed"
+        ))));
+        assert!(!pause_should_teardown(&Ok(())));
+    }
+
+    #[tokio::test]
+    async fn touchpad_release_failure_keeps_delivered_tracking_for_retry() {
+        let mut translator = held_touchpad_translator();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let mut delivered = BTreeSet::from([BTN_LEFT]);
+        send_touchpad_releases_best_effort(&tx, &mut translator, &mut delivered).await;
+        assert!(
+            delivered.contains(&BTN_LEFT),
+            "a failed release must remain tracked"
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut observed = BTreeSet::new();
+        send_releases_best_effort(&tx, &mut observed, &mut delivered).await;
+        assert!(delivered.is_empty());
+        assert_eq!(rx.recv().await, Some(event(EV_KEY, BTN_LEFT, 0)));
+        assert_eq!(rx.recv().await, Some(event(EV_SYN, SYN_REPORT, 0)));
+
+        let mut translator = held_touchpad_translator();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(event(EV_SYN, SYN_REPORT, 0))
+            .expect("fill channel");
+        let mut delivered = BTreeSet::from([BTN_LEFT]);
+        let started = Instant::now();
+        send_touchpad_releases_best_effort(&tx, &mut translator, &mut delivered).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            delivered.contains(&BTN_LEFT),
+            "a timed-out release must remain tracked"
+        );
+    }
+
+    #[test]
+    fn touchpad_attach_gate_rechecks_enabled_option() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let shared =
+            test_capture_shared(Arc::new(tokio::sync::Mutex::new(Some(tx))), BTreeSet::new());
+        let touchpad = CaptureDeviceKind::Touchpad(touchpad_translation_test_calibration());
+        shared.touchpad.set(CaptureTouchpadOptions {
+            enabled: true,
+            tap_to_click: true,
+            natural_scroll: false,
+        });
+        assert!(touchpad_attach_allowed(&shared, touchpad));
+        shared.touchpad.set(CaptureTouchpadOptions {
+            enabled: false,
+            tap_to_click: true,
+            natural_scroll: false,
+        });
+        assert!(!touchpad_attach_allowed(&shared, touchpad));
+        assert!(
+            touchpad_attach_allowed(&shared, CaptureDeviceKind::Pointer),
+            "disabling touchpads must not block regular pointer capture"
+        );
+    }
+
+    #[test]
+    fn disabling_touchpad_clears_live_and_pending_paths() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let pending_touchpad = PathBuf::from("/dev/input/event9");
+        let pending = BTreeSet::from([pending_touchpad.clone()]);
+        let shared = test_capture_shared(Arc::new(tokio::sync::Mutex::new(Some(tx))), pending);
+        let live_touchpad = PathBuf::from("/dev/input/event8");
+        shared
+            .known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(live_touchpad.clone(), 1);
+        shared
+            .touchpad_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(live_touchpad.clone());
+        shared
+            .touchpad_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pending_touchpad.clone());
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::channel(CAPTURE_CONTROL_CAPACITY);
+        shared
+            .controls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                live_touchpad.clone(),
+                CaptureControl {
+                    token: 1,
+                    sender: control_tx,
+                },
+            );
+        let capture = Capture {
+            shared: shared.clone(),
+            is_paused: true,
+            events: None,
+        };
+        capture.set_touchpad_options(CaptureTouchpadOptions {
+            enabled: false,
+            tap_to_click: true,
+            natural_scroll: false,
+        });
+        assert!(matches!(control_rx.try_recv(), Ok(CaptureCommand::Detach)));
+        assert!(
+            !shared
+                .known
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&live_touchpad)
+        );
+        assert!(
+            !shared
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&pending_touchpad)
+        );
+        assert!(
+            shared
+                .touchpad_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        assert!(!capture.touchpad_options().enabled);
+    }
+
+    #[tokio::test]
+    async fn capture_pause_timeout_does_not_block_forever() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let shared =
+            test_capture_shared(Arc::new(tokio::sync::Mutex::new(Some(tx))), BTreeSet::new());
+        shared.paused.store(false, Ordering::Release);
+        let path = PathBuf::from("/dev/input/event7");
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::channel(CAPTURE_CONTROL_CAPACITY);
+        shared
+            .controls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                path.clone(),
+                CaptureControl {
+                    token: 1,
+                    sender: control_tx,
+                },
+            );
+        let mut capture = Capture {
+            shared: shared.clone(),
+            is_paused: false,
+            events: None,
+        };
+        let pause = tokio::time::timeout(Duration::from_secs(1), capture.pause()).await;
+        assert!(matches!(pause, Ok(Ok(()))));
+        assert!(capture.is_paused());
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(CaptureCommand::Pause(_))
+        ));
+        assert!(
+            shared
+                .controls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&path),
+            "timed-out value is retained for a later resume/teardown"
+        );
     }
 
     #[tokio::test]

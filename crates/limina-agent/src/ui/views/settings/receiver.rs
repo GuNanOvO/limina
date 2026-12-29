@@ -616,6 +616,15 @@ pub(super) fn advanced_boundary_section(
                     let mut pointer_committed = None;
                     let mut scroll_committed = None;
                     let mut reset_clicked = false;
+                    let natural_label = t(Key::SettingsPeerNaturalScroll);
+                    let mut peer_natural = model
+                        .draft
+                        .receiver
+                        .peer_natural_scroll
+                        .get(&peer_id)
+                        .copied()
+                        .unwrap_or(false);
+                    let mut natural_changed = false;
                     AgentApp::setting_row(ui, &peer.name, |ui| {
                         if overridden {
                             if AgentApp::icon_button(
@@ -663,6 +672,11 @@ pub(super) fn advanced_boundary_section(
                         }
                         pointer_committed =
                             drag_value_commit(ui, &pointer_response, u64::from(peer_milli));
+                        ui.add_space(SPACE_2);
+                        natural_changed =
+                            AgentApp::compact_checkbox(ui, &mut peer_natural, natural_label)
+                                .on_hover_text(natural_label)
+                                .changed();
                     });
                     if reset_clicked {
                         model.draft.receiver.peer_pointer_scales.remove(&peer_id);
@@ -680,13 +694,18 @@ pub(super) fn advanced_boundary_section(
                             ),
                             ..Default::default()
                         }));
-                    } else if pointer_committed.is_some() || scroll_committed.is_some() {
+                    } else {
+                        let mut patch = SettingsPatch::default();
+                        let mut changed = false;
                         if let Some(committed) = pointer_committed {
                             model
                                 .draft
                                 .receiver
                                 .peer_pointer_scales
                                 .insert(peer_id.clone(), committed as u16);
+                            patch.peer_pointer_scales =
+                                Some(model.draft.receiver.peer_pointer_scales.clone());
+                            changed = true;
                         }
                         if let Some(committed) = scroll_committed {
                             model
@@ -694,42 +713,27 @@ pub(super) fn advanced_boundary_section(
                                 .receiver
                                 .peer_scroll_scales
                                 .insert(peer_id.clone(), committed as u16);
+                            patch.peer_scroll_scales =
+                                Some(model.draft.receiver.peer_scroll_scales.clone());
+                            changed = true;
                         }
-                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                            peer_pointer_scales: pointer_committed
-                                .map(|_| model.draft.receiver.peer_pointer_scales.clone()),
-                            peer_scroll_scales: scroll_committed
-                                .map(|_| model.draft.receiver.peer_scroll_scales.clone()),
-                            ..Default::default()
-                        }));
-                    }
-                    ui.add_space(SPACE_1);
-                    let natural_label = t(Key::SettingsPeerNaturalScroll);
-                    let mut peer_natural = model
-                        .draft
-                        .receiver
-                        .peer_natural_scroll
-                        .get(&peer_id)
-                        .copied()
-                        .unwrap_or(false);
-                    let natural_changed =
-                        AgentApp::checkbox(ui, &mut peer_natural, natural_label).changed();
-                    if natural_changed && !reset_clicked {
-                        if peer_natural {
-                            model
-                                .draft
-                                .receiver
-                                .peer_natural_scroll
-                                .insert(peer_id, true);
-                        } else {
-                            model.draft.receiver.peer_natural_scroll.remove(&peer_id);
+                        if natural_changed {
+                            if peer_natural {
+                                model
+                                    .draft
+                                    .receiver
+                                    .peer_natural_scroll
+                                    .insert(peer_id.clone(), true);
+                            } else {
+                                model.draft.receiver.peer_natural_scroll.remove(&peer_id);
+                            }
+                            patch.peer_natural_scroll =
+                                Some(model.draft.receiver.peer_natural_scroll.clone());
+                            changed = true;
                         }
-                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                            peer_natural_scroll: Some(
-                                model.draft.receiver.peer_natural_scroll.clone(),
-                            ),
-                            ..Default::default()
-                        }));
+                        if changed {
+                            let _ = actions.send(Action::UpdateSettings(patch));
+                        }
                     }
                     ui.add_space(SPACE_2);
                 }
@@ -1034,6 +1038,18 @@ mod tests {
         }
     }
 
+    fn collect_rects(shape: &egui::Shape, rects: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Rect(rect) => rects.push(rect.rect),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_rects(shape, rects);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
     fn per_device_speed_rows_fit_card_and_edit_without_checkbox() {
         let ctx = egui::Context::default();
@@ -1191,21 +1207,31 @@ mod tests {
         );
 
         let output = render(&ctx, &mut model, Vec::new(), 0.20);
-        let mut texts = Vec::new();
+        let mut rects = Vec::new();
         for clipped in &output.shapes {
-            collect_text_rects(&clipped.shape, &mut texts);
+            collect_rects(&clipped.shape, &mut rects);
         }
-        let mut natural_labels: Vec<_> = texts
-            .iter()
-            .filter(|(text, _, _)| text == t(Key::SettingsPeerNaturalScroll))
+        let peer_row_center_y = speeds[1].1.center().y;
+        let mut natural_toggles: Vec<_> = rects
+            .into_iter()
+            .filter(|rect| {
+                (rect.width() - 20.0).abs() < 1.5
+                    && (rect.height() - 20.0).abs() < 1.5
+                    && (rect.center().y - peer_row_center_y).abs() < 2.5
+                    && rect.left() < speeds[1].1.left()
+            })
             .collect();
-        natural_labels.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
-        assert_eq!(
-            natural_labels.len(),
-            2,
-            "one natural scroll toggle per peer"
+        natural_toggles.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!(
+            !natural_toggles.is_empty(),
+            "natural scroll toggle should sit in the peer row left of the speed fields"
         );
-        let natural_center = natural_labels[0].1.center();
+        let natural_rect = natural_toggles[0];
+        assert!(
+            natural_rect.left() >= SPACE_4 - 1.0 && natural_rect.right() <= card_inner_right + 1.0,
+            "natural toggle is clipped by the card: {natural_rect:?}"
+        );
+        let natural_center = natural_rect.center();
         let _ = render(
             &ctx,
             &mut model,

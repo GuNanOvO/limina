@@ -444,6 +444,21 @@ fn merge_receiver_changes(
         &after.edge_push_px,
     );
     merge_changed(
+        &mut real.pause_edge_while_modifier_held,
+        &before.pause_edge_while_modifier_held,
+        &after.pause_edge_while_modifier_held,
+    );
+    merge_changed(
+        &mut real.ignore_third_party_injected_input,
+        &before.ignore_third_party_injected_input,
+        &after.ignore_third_party_injected_input,
+    );
+    merge_changed(
+        &mut real.capture_linux_touchpad,
+        &before.capture_linux_touchpad,
+        &after.capture_linux_touchpad,
+    );
+    merge_changed(
         &mut real.pointer_scale_milli,
         &before.pointer_scale_milli,
         &after.pointer_scale_milli,
@@ -1255,6 +1270,31 @@ mod tests {
         real.busy = false;
         merge_ui_changes(&mut real, &before, &after);
         assert!(!real.busy, "worker completion must survive the frame merge");
+    }
+
+    #[test]
+    fn merge_commits_touchpad_and_security_toggles_and_daemon_false() {
+        let before = Model::default();
+        let mut after = before.clone();
+        after.draft.receiver.capture_linux_touchpad = false;
+        after.draft.receiver.pause_edge_while_modifier_held = true;
+        after.draft.receiver.ignore_third_party_injected_input = true;
+        let mut real = before.clone();
+        merge_ui_changes(&mut real, &before, &after);
+        assert!(!real.draft.receiver.capture_linux_touchpad);
+        assert!(real.draft.receiver.pause_edge_while_modifier_held);
+        assert!(real.draft.receiver.ignore_third_party_injected_input);
+
+        let before = Model::default();
+        let mut after = before.clone();
+        after.draft.receiver.capture_linux_touchpad = false;
+        let mut real = before.clone();
+        real.draft.receiver.capture_linux_touchpad = true;
+        merge_ui_changes(&mut real, &before, &after);
+        assert!(
+            !real.draft.receiver.capture_linux_touchpad,
+            "daemon-started false must render false"
+        );
     }
 
     #[test]
