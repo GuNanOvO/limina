@@ -27,6 +27,7 @@ use limina_proto::{
     ActionHotkeyBinding, HotkeyAction, InputEvent, MAX_ACTION_HOTKEYS, NodePresence, PeerId,
 };
 
+const EVENT_SYN: u16 = 0;
 const EVENT_KEY: u16 = 1;
 
 /// A single chord's local press/release latch shared by the edge-suppress
@@ -189,6 +190,7 @@ pub struct ActionHotkeyDetector {
     duplicate_release: BTreeSet<u16>,
     buffered: Vec<InputEvent>,
     buffered_keys: BTreeSet<u16>,
+    flushed: BTreeSet<u16>,
 }
 
 impl ActionHotkeyDetector {
@@ -204,6 +206,7 @@ impl ActionHotkeyDetector {
         self.duplicate_release.clear();
         self.buffered.clear();
         self.buffered_keys.clear();
+        self.flushed.clear();
     }
 
     fn matching_rule(&self, code: u16, held: &BTreeSet<u16>) -> Option<(Vec<u16>, HotkeyAction)> {
@@ -229,11 +232,21 @@ impl ActionHotkeyDetector {
     }
 
     fn block_chord(&mut self, keys: &[u16]) {
-        self.blocked.extend(keys.iter().copied());
+        for code in keys {
+            if !self.flushed.contains(code) {
+                self.blocked.insert(*code);
+            }
+        }
         self.buffered
             .retain(|event| !self.blocked.contains(&event.code));
         self.buffered_keys
             .retain(|code| !self.blocked.contains(code));
+    }
+
+    fn flush_buffered(&mut self, output: &mut Vec<InputEvent>) {
+        output.append(&mut self.buffered);
+        self.flushed.extend(self.buffered_keys.iter().copied());
+        self.buffered_keys.clear();
     }
 
     fn release(&mut self, capture: bool, code: u16) -> (HotkeyMatch, bool) {
@@ -243,6 +256,7 @@ impl ActionHotkeyDetector {
             self.monitor_held.remove(&code);
         }
         let was_buffered = self.buffered_keys.remove(&code);
+        self.flushed.remove(&code);
         if self.blocked.remove(&code) {
             self.duplicate_release.insert(code);
             return (
@@ -281,7 +295,9 @@ impl ActionHotkeyDetector {
         if !newly_held {
             return (
                 HotkeyMatch {
-                    consumed: capture && self.buffered_keys.contains(&event.code),
+                    consumed: capture
+                        && (self.buffered_keys.contains(&event.code)
+                            || self.flushed.contains(&event.code)),
                     action: None,
                 },
                 false,
@@ -330,7 +346,7 @@ impl ActionHotkeyDetector {
                     consumed: false,
                     action: None,
                 },
-                false,
+                capture && event.kind != EVENT_SYN && !self.buffered.is_empty(),
             );
         }
         if event.value == 0 {
@@ -362,8 +378,7 @@ impl ActionHotkeyDetector {
         for event in input {
             let (observed, flush) = self.observe_stream(&event, true);
             if flush {
-                output.append(&mut self.buffered);
-                self.buffered_keys.clear();
+                self.flush_buffered(&mut output);
             }
             if let Some(action) = observed.action {
                 actions.push(action);
@@ -671,6 +686,147 @@ mod tests {
         let mut frame = vec![key(30, 0), key(29, 0), syn];
         assert!(detector.filter_events(&mut frame).is_empty());
         assert_eq!(frame, vec![key(30, 0), key(29, 0), syn]);
+    }
+
+    #[test]
+    fn wheel_and_pointer_frames_flush_buffered_modifiers_without_orphan_taps() {
+        let emergency = shortcut("LCtrl+LAlt+LShift+F12");
+        let suppress = shortcut("LCtrl+LAlt+LShift+Pause");
+        let syn = InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        };
+        let wheel = InputEvent {
+            kind: 2,
+            code: 11,
+            value: 1,
+        };
+        let rules = must(ActionHotkeyRules::parse(
+            &[
+                ActionHotkeyBinding {
+                    shortcut: "LCtrl+MouseBack".to_owned(),
+                    action: HotkeyAction::ToggleGameMode,
+                },
+                ActionHotkeyBinding {
+                    shortcut: "LShift+MouseBack".to_owned(),
+                    action: HotkeyAction::ToggleEdgeSuppress,
+                },
+            ],
+            &emergency,
+            &suppress,
+        ));
+        for (modifier, label) in [(29u16, "LCtrl+wheel"), (42, "LShift+wheel")] {
+            let mut detector = ActionHotkeyDetector::default();
+            detector.configure(rules.clone());
+            let mut frame = vec![key(modifier, 1), syn];
+            assert!(detector.filter_events(&mut frame).is_empty(), "{label}");
+            assert!(frame.is_empty(), "{label}: modifier must stay buffered");
+            let mut frame = vec![wheel, syn];
+            assert!(detector.filter_events(&mut frame).is_empty(), "{label}");
+            assert_eq!(
+                frame,
+                vec![key(modifier, 1), wheel, syn],
+                "{label}: modifier must precede the wheel event"
+            );
+            let mut frame = vec![key(modifier, 0), syn];
+            assert!(detector.filter_events(&mut frame).is_empty(), "{label}");
+            assert_eq!(
+                frame,
+                vec![key(modifier, 0), syn],
+                "{label}: release must not replay the buffered press"
+            );
+        }
+
+        let mut same_frame = ActionHotkeyDetector::default();
+        same_frame.configure(rules);
+        let mut frame = vec![key(29, 1), wheel, syn];
+        assert!(same_frame.filter_events(&mut frame).is_empty());
+        assert_eq!(frame, vec![key(29, 1), wheel, syn]);
+        let mut release = vec![key(29, 0), syn];
+        assert!(same_frame.filter_events(&mut release).is_empty());
+        assert_eq!(release, vec![key(29, 0), syn]);
+
+        let mut pointer = ActionHotkeyDetector::default();
+        pointer.configure(must(ActionHotkeyRules::parse(
+            &[ActionHotkeyBinding {
+                shortcut: "LCtrl+MouseBack".to_owned(),
+                action: HotkeyAction::ToggleGameMode,
+            }],
+            &emergency,
+            &suppress,
+        )));
+        let dx = InputEvent {
+            kind: 2,
+            code: 0,
+            value: 5,
+        };
+        let dy = InputEvent {
+            kind: 2,
+            code: 1,
+            value: -2,
+        };
+        let mut frame = vec![key(29, 1), syn];
+        assert!(pointer.filter_events(&mut frame).is_empty());
+        assert!(frame.is_empty());
+        let mut frame = vec![dx, dy, syn];
+        assert!(pointer.filter_events(&mut frame).is_empty());
+        assert_eq!(frame, vec![key(29, 1), dx, dy, syn]);
+        let mut frame = vec![dx, syn];
+        assert!(pointer.filter_events(&mut frame).is_empty());
+        assert_eq!(
+            frame,
+            vec![dx, syn],
+            "already flushed modifier must not be re-emitted"
+        );
+        let mut frame = vec![key(29, 0), syn];
+        assert!(pointer.filter_events(&mut frame).is_empty());
+        assert_eq!(frame, vec![key(29, 0), syn]);
+    }
+
+    #[test]
+    fn chord_after_flushed_modifier_matches_and_releases_the_modifier() {
+        let emergency = shortcut("LCtrl+LAlt+LShift+F12");
+        let suppress = shortcut("LCtrl+LAlt+LShift+Pause");
+        let rules = must(ActionHotkeyRules::parse(
+            &[ActionHotkeyBinding {
+                shortcut: "LCtrl+MouseBack".to_owned(),
+                action: HotkeyAction::ToggleGameMode,
+            }],
+            &emergency,
+            &suppress,
+        ));
+        let mut detector = ActionHotkeyDetector::default();
+        detector.configure(rules);
+        let syn = InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        };
+        let wheel = InputEvent {
+            kind: 2,
+            code: 11,
+            value: 1,
+        };
+        let mut frame = vec![key(29, 1), syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        let mut frame = vec![wheel, syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert_eq!(frame, vec![key(29, 1), wheel, syn]);
+        let mut frame = vec![key(0x113, 1), syn];
+        assert_eq!(
+            detector.filter_events(&mut frame),
+            vec![HotkeyAction::ToggleGameMode],
+            "held modifier must still complete the chord"
+        );
+        assert!(frame.is_empty());
+        let mut frame = vec![key(0x113, 0), key(29, 0), syn];
+        assert!(detector.filter_events(&mut frame).is_empty());
+        assert_eq!(
+            frame,
+            vec![key(29, 0), syn],
+            "forwarded modifier must be released while the trigger stays consumed"
+        );
     }
 
     #[test]

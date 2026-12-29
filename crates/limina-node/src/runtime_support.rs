@@ -9,17 +9,65 @@ use limina_input::shortcuts::{Shortcut, ShortcutFilter};
 use limina_ipc::{Reply, ReplyCode};
 use limina_layout::{Layout, SeamEnd, SeamKey};
 use limina_mesh::{CalibrationCloseAction, CalibrationSessionId, LeaseExit, MeshMessage};
-use limina_node::emergency::EmergencyRouter;
+use limina_node::emergency::{EmergencyOutcome, EmergencyRouter};
 use limina_node::hex;
-use limina_node::input_state::{OutboundLease, PointerLeasePolicy};
+use limina_node::input_state::{
+    NetworkPresence, OutboundLease, PlatformSession, PointerLeasePolicy,
+};
 use limina_proto::{ActionHotkeyBinding, HotkeyAction, InputEvent, OutputAnnounce, PeerId, Side};
 use tokio::sync::oneshot;
 
 use crate::action_hotkeys::{ActionHotkeyDetector, configured_side_buttons};
-use crate::helper_bridge::{HelperCommand, HelperHandle, send_helper};
+use crate::helper_bridge::{HelperCommand, HelperHandle, release_all_ordered, send_helper};
 
 pub(crate) fn emergency_gesture_pending(router: Option<&EmergencyRouter>, now: Instant) -> bool {
     router.is_some_and(|router| router.in_progress(now))
+}
+
+pub(crate) struct EmergencyFrame {
+    pub(crate) consumed: bool,
+    pub(crate) reclaimed: bool,
+}
+
+/// Feed one physical input frame to the emergency router and report whether
+/// any event was consumed or the gesture reclaimed local focus.
+pub(crate) fn observe_emergency_frame(
+    router: Option<&mut EmergencyRouter>,
+    events: &[InputEvent],
+    now: Instant,
+    presence: NetworkPresence,
+    session: PlatformSession,
+    lease_active: bool,
+) -> EmergencyFrame {
+    let mut frame = EmergencyFrame {
+        consumed: false,
+        reclaimed: false,
+    };
+    let Some(router) = router else {
+        return frame;
+    };
+    for event in events {
+        frame.consumed |= router.consumes(event);
+        if router.observe(*event, now, presence, session, false, lease_active)
+            == EmergencyOutcome::Reclaimed
+        {
+            frame.reclaimed = true;
+            break;
+        }
+    }
+    frame
+}
+
+pub(crate) async fn send_sas_after_release(
+    helper: &Option<HelperHandle>,
+    send: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if !release_all_ordered(helper).await {
+        return Err(std::io::Error::other(
+            "helper did not confirm ReleaseAll before SendSAS",
+        ));
+    }
+    send()
 }
 
 pub(crate) fn filter_action_hotkeys(

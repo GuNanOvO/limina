@@ -39,8 +39,8 @@ use crate::control::{ControlMode, serve_control};
 use crate::events::{Event, HelperEdgeCandidate};
 use crate::helper_bridge::{
     HelperCommand, HelperHandle, HelperLoopChannels, HelperLoopConfig, helper_loop,
-    inbound_input_allowed, output_rect, release_all_ordered, release_local_immediate,
-    release_local_keep_keys_immediate, send_helper, set_local_capture, workspace_geometry,
+    inbound_input_allowed, output_rect, release_local_immediate, release_local_keep_keys_immediate,
+    send_helper, set_local_capture, workspace_geometry,
 };
 use crate::pairing::PairingService;
 use crate::platform::libc_getuid;
@@ -10022,6 +10022,107 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn return_warp_records_locate_cursor_on_local_source_output_id() {
+        let target = PeerId([0xe4; 16]);
+        let fake = fake_helper();
+        let FakeHelper {
+            handle, mut warp, ..
+        } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        let local = runtime.local;
+        let source_output = OutputAnnounce {
+            id: 5,
+            x: 0,
+            y: 1080,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        };
+        let target_output = OutputAnnounce {
+            id: 9,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        };
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![
+                    OutputAnnounce {
+                        id: 2,
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        scale_milli: 1000,
+                        seat: "seat-test".to_owned(),
+                    },
+                    source_output.clone(),
+                ],
+                vec![limina_proto::LayoutEdge {
+                    from_output: source_output.id,
+                    side: Side::Right,
+                    to_peer: target,
+                    to_output: target_output.id,
+                }],
+            )
+            .expect("layout");
+        runtime
+            .network
+            .peer_outputs
+            .insert(target, (1, vec![target_output.clone()]));
+        let mut topology = limina_layout::Topology::empty(local, "local");
+        topology.upsert_node(target, "remote").expect("target node");
+        topology
+            .set_position(local, target, 1920, 1080)
+            .expect("target position");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .replace_topology(topology.announcement())
+            .expect("topology");
+        runtime
+            .warp_local_return(target, Side::Left, 500, 1920, 1580)
+            .await;
+        let Some(HelperCommand::Warp {
+            output: warp_rect,
+            entry,
+            ..
+        }) = warp.try_recv().ok()
+        else {
+            panic!("return warp did not queue");
+        };
+        assert_eq!(warp_rect, (0, 1080, 1920, 1080));
+        let Some((entry_x, entry_y)) = entry else {
+            panic!("return warp entry expected");
+        };
+        let cursor = runtime
+            .input_telemetry
+            .last_local_cursor
+            .expect("local cursor recorded");
+        assert_eq!(
+            cursor.output, source_output.id,
+            "locate ring must use the local source output id, not remote output {}",
+            target_output.id
+        );
+        assert_eq!((cursor.x, cursor.y), (entry_x, entry_y));
+        assert_eq!(
+            runtime.input_telemetry.last_local_cursor_bounds,
+            Some((source_output.width, source_output.height))
+        );
+    }
+
+    #[tokio::test]
     async fn return_release_racing_handoff_does_not_warp() {
         let target = PeerId([0xd1; 16]);
         let next = PeerId([0xd2; 16]);
@@ -16905,6 +17006,59 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn modifier_wheel_frame_flushes_modifier_before_wheel_without_orphan_tap() {
+        let (
+            mut node,
+            RemoteMesh {
+                mut events,
+                handle: _remote_mesh,
+                _dir: _remote_dir,
+                ..
+            },
+            _,
+        ) = remote_action_runtime(
+            "hotkey-wheel-flush",
+            vec![limina_proto::ActionHotkeyBinding {
+                shortcut: "LCtrl+MouseBack".to_owned(),
+                action: limina_proto::HotkeyAction::ToggleEdgeSuppress,
+            }],
+        )
+        .await;
+        let runtime = &mut node.runtime;
+        let ctrl = |value| InputEvent {
+            kind: 1,
+            code: 29,
+            value,
+        };
+        let wheel = rel_event(11, 1);
+        runtime.on_input_batch(vec![ctrl(1), syn_event()]).await;
+        runtime.on_input_batch(vec![wheel, syn_event()]).await;
+        runtime.on_input_batch(vec![ctrl(0), syn_event()]).await;
+        let mut forwarded = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline && forwarded.len() < 3 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Some(MeshEvent::Message {
+                    message: MeshMessage::Input { events, .. },
+                    ..
+                }))
+                | Ok(Some(MeshEvent::Pointer { events, .. })) => {
+                    forwarded.extend(events.into_iter().filter(|event| event.kind != 0));
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("remote mesh closed"),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            forwarded,
+            vec![ctrl(1), wheel, ctrl(0)],
+            "modifier must precede the wheel event and release must not become an orphan tap"
+        );
+    }
+
+    #[tokio::test]
     async fn action_residual_events_are_forwarded_after_trigger() {
         let (
             mut node,
@@ -16980,6 +17134,183 @@ mod runtime_event_tests {
             }
         }
         assert!(saw_action && saw_input, "action or residual input missing");
+    }
+
+    #[tokio::test]
+    async fn action_hotkey_during_pending_handoff_executes_locally_and_replays_nothing() {
+        let (
+            mut node,
+            RemoteMesh {
+                mut events,
+                handle: _remote_mesh,
+                _dir: _remote_dir,
+                ..
+            },
+            old,
+        ) = remote_action_runtime(
+            "hotkey-handoff-leak",
+            vec![limina_proto::ActionHotkeyBinding {
+                shortcut: "LCtrl+MouseBack".to_owned(),
+                action: limina_proto::HotkeyAction::ToggleEdgeSuppress,
+            }],
+        )
+        .await;
+        let runtime = &mut node.runtime;
+        let next = PeerId([0xbb; 16]);
+        runtime.network.connected.insert(next);
+        runtime.edge_state.handoff.pending = Some(PendingHandoff {
+            from: old,
+            from_epoch: 7,
+            next,
+            next_epoch: 8,
+            handoff_id: 1,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        runtime.on_input_batch(vec![key(29, 1), syn_event()]).await;
+        runtime
+            .on_input_batch(vec![key(0x113, 1), key(0x113, 0), key(29, 0), syn_event()])
+            .await;
+        assert!(
+            runtime.edge_state.handoff.buffer.is_empty(),
+            "consumed chord events must never enter the replay buffer"
+        );
+        runtime
+            .on_lease_reject(
+                next,
+                hex(&next.0),
+                hex(&runtime.local.0),
+                8,
+                "test abort".to_owned(),
+            )
+            .await;
+        assert!(runtime.edge_state.handoff.pending.is_none());
+        assert!(runtime.edge_state.handoff.buffer.is_empty());
+        let mut saw_toggle = false;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            let wait = if saw_toggle {
+                Duration::from_millis(50)
+            } else {
+                deadline.saturating_duration_since(Instant::now())
+            };
+            match tokio::time::timeout(wait, events.recv()).await {
+                Ok(Some(MeshEvent::Message {
+                    message: MeshMessage::ToggleEdgeSuppress { .. },
+                    ..
+                })) => saw_toggle = true,
+                Ok(Some(MeshEvent::Message {
+                    message: MeshMessage::Input { .. },
+                    ..
+                }))
+                | Ok(Some(MeshEvent::Pointer { .. })) => {
+                    panic!("consumed hotkey leaked remote input or replay")
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("remote mesh closed"),
+                Err(_) if saw_toggle => break,
+                Err(_) => panic!("pending handoff action was not delivered locally"),
+            }
+        }
+        assert!(
+            saw_toggle,
+            "hotkey pressed during pending handoff must execute its action"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_handoff_replay_routes_residual_events_without_consumed_chord_leak() {
+        let (
+            mut node,
+            RemoteMesh {
+                mut events,
+                handle: _remote_mesh,
+                _dir: _remote_dir,
+                ..
+            },
+            old,
+        ) = remote_action_runtime(
+            "hotkey-handoff-residual",
+            vec![limina_proto::ActionHotkeyBinding {
+                shortcut: "LCtrl+MouseBack".to_owned(),
+                action: limina_proto::HotkeyAction::ToggleEdgeSuppress,
+            }],
+        )
+        .await;
+        let runtime = &mut node.runtime;
+        let next = PeerId([0xbc; 16]);
+        runtime.network.connected.insert(next);
+        runtime.edge_state.handoff.pending = Some(PendingHandoff {
+            from: old,
+            from_epoch: 7,
+            next,
+            next_epoch: 8,
+            handoff_id: 2,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        let residual = key(30, 0);
+        runtime.on_input_batch(vec![key(29, 1), syn_event()]).await;
+        runtime
+            .on_input_batch(vec![key(0x113, 1), residual, syn_event()])
+            .await;
+        assert_eq!(
+            runtime.edge_state.handoff.buffer,
+            vec![residual, syn_event()],
+            "only residual events may be replayed"
+        );
+        runtime
+            .on_lease_reject(
+                next,
+                hex(&next.0),
+                hex(&runtime.local.0),
+                8,
+                "test abort".to_owned(),
+            )
+            .await;
+        let mut saw_toggle = false;
+        let mut saw_residual = false;
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline && !(saw_toggle && saw_residual) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(Some(MeshEvent::Message {
+                    message: MeshMessage::ToggleEdgeSuppress { .. },
+                    ..
+                })) => saw_toggle = true,
+                Ok(Some(MeshEvent::Message {
+                    message: MeshMessage::Input { events, .. },
+                    ..
+                })) => {
+                    assert!(events.contains(&residual), "{events:?}");
+                    assert!(
+                        !events
+                            .iter()
+                            .any(|event| event.code == 29 || event.code == 0x113),
+                        "consumed modifier or trigger leaked on replay: {events:?}"
+                    );
+                    saw_residual = true;
+                }
+                Ok(Some(MeshEvent::Pointer { events, .. })) => {
+                    panic!("unexpected pointer frame on replay: {events:?}")
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("remote mesh closed"),
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_toggle && saw_residual,
+            "action or residual replay missing"
+        );
     }
 
     #[tokio::test]

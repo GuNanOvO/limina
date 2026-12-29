@@ -1,6 +1,7 @@
 use super::*;
 use crate::runtime_support::{
-    lock_chord_held, lock_chord_trigger, peer_scale_key, remote_lock_should_send, sas_chord_held,
+    EmergencyFrame, lock_chord_held, lock_chord_trigger, observe_emergency_frame, peer_scale_key,
+    remote_lock_should_send, sas_chord_held, send_sas_after_release,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -10,18 +11,6 @@ pub(super) struct EdgePosition {
 }
 
 const EDGE_PREPARE_COOLDOWN: Duration = Duration::from_secs(5);
-
-async fn send_sas_after_release(
-    helper: &Option<HelperHandle>,
-    send: impl FnOnce() -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    if !release_all_ordered(helper).await {
-        return Err(std::io::Error::other(
-            "helper did not confirm ReleaseAll before SendSAS",
-        ));
-    }
-    send()
-}
 
 #[cfg(test)]
 thread_local! {
@@ -536,6 +525,72 @@ pub(super) fn active_inbound_modifiers(runtime: &Runtime, now_ms: u64) -> u8 {
         })
 }
 
+enum FrameFilter {
+    Drop,
+    Forward,
+    Requeue,
+}
+
+async fn filter_remote_frame(runtime: &mut Runtime, events: &mut Vec<InputEvent>) -> FrameFilter {
+    if suppress::filter_local_events(runtime, events) {
+        suppress::toggle_remote_target(runtime).await;
+    }
+    let now = Instant::now();
+    let lease_active = runtime.leases.has_active_inbound(Runtime::now_ms());
+    let EmergencyFrame {
+        consumed,
+        reclaimed,
+    } = observe_emergency_frame(
+        runtime.edge_state.emergency.as_mut(),
+        events,
+        now,
+        runtime.network.network_presence,
+        runtime.session_state.session.platform_session,
+        lease_active,
+    );
+    if reclaimed {
+        runtime.trigger_local_emergency().await;
+        return FrameFilter::Drop;
+    }
+    if consumed {
+        return FrameFilter::Drop;
+    }
+    let actions = filter_action_hotkeys(
+        &mut runtime.input_telemetry.action_hotkeys,
+        events,
+        emergency_gesture_pending(runtime.edge_state.emergency.as_ref(), now),
+    );
+    if actions.is_empty() {
+        return if events.is_empty() {
+            FrameFilter::Drop
+        } else {
+            FrameFilter::Forward
+        };
+    }
+    execute_action_hotkeys(runtime, actions).await;
+    if events.is_empty() {
+        FrameFilter::Drop
+    } else {
+        FrameFilter::Requeue
+    }
+}
+
+async fn filter_local_frame(runtime: &mut Runtime, events: &mut Vec<InputEvent>) -> bool {
+    if suppress::filter_local_events(runtime, events) {
+        suppress::toggle_local(runtime, false);
+    }
+    let actions = filter_action_hotkeys(
+        &mut runtime.input_telemetry.action_hotkeys,
+        events,
+        emergency_gesture_pending(runtime.edge_state.emergency.as_ref(), Instant::now()),
+    );
+    if actions.is_empty() {
+        return false;
+    }
+    execute_action_hotkeys(runtime, actions).await;
+    !events.is_empty()
+}
+
 impl Runtime {
     pub(super) fn inbound_policy_for(
         &self,
@@ -881,11 +936,10 @@ impl Runtime {
             self.edge_state.warp_source = Some(target);
             self.edge_state.last_warp = Some((Instant::now(), side, warp_generation));
             if let Some((x, y)) = entry
-                && let Some(output_id) = target_output_id
                 && let Some(output) = source_output.as_ref()
             {
                 self.input_telemetry.record_local_cursor(
-                    output_id,
+                    output.id,
                     x,
                     y,
                     output.width,
@@ -1570,10 +1624,17 @@ impl Runtime {
             super::visual::shake_locate(self).await;
         }
         if self.edge_state.handoff.pending.is_some() {
-            // Physical input during a retarget belongs to neither the old nor
-            // the new target yet. Keep it ordered and bounded; the commit or
-            // abort path replays it to whichever target wins.
-            push_handoff_events(&mut self.edge_state.handoff.buffer, events);
+            // Consume local shortcuts now; replay only residual events later.
+            let pending = match filter_remote_frame(self, &mut events).await {
+                FrameFilter::Drop => return,
+                FrameFilter::Forward => true,
+                FrameFilter::Requeue => self.edge_state.handoff.pending.is_some(),
+            };
+            if pending {
+                push_handoff_events(&mut self.edge_state.handoff.buffer, events);
+            } else if !events.is_empty() {
+                Box::pin(self.on_input_batch(events)).await;
+            }
             return;
         }
         if !self
@@ -1584,19 +1645,7 @@ impl Runtime {
             return;
         }
         if self.session_state.session.capture_intent != CaptureIntent::On {
-            if suppress::filter_local_events(self, &mut events) {
-                suppress::toggle_local(self, false);
-            }
-            let actions = filter_action_hotkeys(
-                &mut self.input_telemetry.action_hotkeys,
-                &mut events,
-                emergency_gesture_pending(self.edge_state.emergency.as_ref(), Instant::now()),
-            );
-            if !actions.is_empty() {
-                execute_action_hotkeys(self, actions).await;
-                if events.is_empty() {
-                    return;
-                }
+            if filter_local_frame(self, &mut events).await {
                 Box::pin(self.on_input_batch(events)).await;
                 return;
             }
@@ -1617,52 +1666,13 @@ impl Runtime {
         if let Some(lease) = outbound {
             let target = lease.target;
             let lease_epoch = lease.epoch;
-            if suppress::filter_local_events(self, &mut events) {
-                suppress::toggle_remote_target(self).await;
-            }
-            let now = Instant::now();
-            let lease_active = self.leases.has_active_inbound(Self::now_ms());
-            let mut consumed = false;
-            let mut reclaimed = false;
-            if let Some(router) = self.edge_state.emergency.as_mut() {
-                for event in &events {
-                    consumed |= router.consumes(event);
-                    if router.observe(
-                        *event,
-                        now,
-                        self.network.network_presence,
-                        self.session_state.session.platform_session,
-                        false,
-                        lease_active,
-                    ) == EmergencyOutcome::Reclaimed
-                    {
-                        reclaimed = true;
-                        break;
-                    }
-                }
-            }
-            if reclaimed {
-                self.trigger_local_emergency().await;
-                return;
-            }
-            if consumed {
-                return;
-            }
-            let actions = filter_action_hotkeys(
-                &mut self.input_telemetry.action_hotkeys,
-                &mut events,
-                emergency_gesture_pending(self.edge_state.emergency.as_ref(), now),
-            );
-            if !actions.is_empty() {
-                execute_action_hotkeys(self, actions).await;
-                if events.is_empty() {
+            match filter_remote_frame(self, &mut events).await {
+                FrameFilter::Drop => return,
+                FrameFilter::Requeue => {
+                    Box::pin(self.on_input_batch(events)).await;
                     return;
                 }
-                Box::pin(self.on_input_batch(events)).await;
-                return;
-            }
-            if events.is_empty() {
-                return;
+                FrameFilter::Forward => {}
             }
             self.leases
                 .refresh_outbound(target, lease_epoch, Self::now_ms(), LEASE_TTL_MS);
@@ -1715,19 +1725,7 @@ impl Runtime {
         // Local physical input is never filtered by `blocked_shortcuts`; the
         // filter is applied only when remote events are injected. The explicit
         // edge-suppress toggle is consumed locally so it never reaches a game.
-        if suppress::filter_local_events(self, &mut events) {
-            suppress::toggle_local(self, false);
-        }
-        let actions = filter_action_hotkeys(
-            &mut self.input_telemetry.action_hotkeys,
-            &mut events,
-            emergency_gesture_pending(self.edge_state.emergency.as_ref(), Instant::now()),
-        );
-        if !actions.is_empty() {
-            execute_action_hotkeys(self, actions).await;
-            if events.is_empty() {
-                return;
-            }
+        if filter_local_frame(self, &mut events).await {
             Box::pin(self.on_input_batch(events)).await;
             return;
         }
