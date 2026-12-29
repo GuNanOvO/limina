@@ -20,6 +20,22 @@ use tokio::sync::oneshot;
 use crate::action_hotkeys::{ActionHotkeyDetector, configured_side_buttons};
 use crate::helper_bridge::{HelperCommand, HelperHandle, release_all_ordered, send_helper};
 
+pub(crate) fn mesh_message_allowed(
+    active: Option<&str>,
+    network: &str,
+    connected: bool,
+    message: &MeshMessage,
+) -> bool {
+    active == Some(network)
+        && (connected
+            || matches!(
+                message,
+                MeshMessage::NetworkSnapshot { .. }
+                    | MeshMessage::NetworkMemberLeft { .. }
+                    | MeshMessage::NetworkClosed { .. }
+            ))
+}
+
 pub(crate) fn emergency_gesture_pending(router: Option<&EmergencyRouter>, now: Instant) -> bool {
     router.is_some_and(|router| router.in_progress(now))
 }

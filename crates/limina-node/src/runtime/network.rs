@@ -3268,7 +3268,12 @@ impl Runtime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active()
             .map(ToOwned::to_owned);
-        if active.as_deref() != Some(network.as_str()) || !self.network.connected.contains(&peer) {
+        if !crate::runtime_support::mesh_message_allowed(
+            active.as_deref(),
+            &network,
+            self.network.connected.contains(&peer),
+            &message,
+        ) {
             return;
         }
         match message {

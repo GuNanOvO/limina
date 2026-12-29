@@ -157,6 +157,24 @@ mod tests {
     };
     use tokio::io::AsyncReadExt;
 
+    fn test_socket_path(dir: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let _ = dir;
+            PathBuf::from(format!(
+                r"\\.\pipe\limina-cli-send-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            dir.join("cli-send.sock")
+        }
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ServerMode {
         Accepted,
@@ -352,7 +370,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let file = temp.path().join("send.txt");
         std::fs::write(&file, b"payload").expect("write file");
-        let socket = temp.path().join("cli-send.sock");
+        let socket = test_socket_path(temp.path());
         let listener = limina_ipc::bind(&socket).await.expect("bind");
         let server_task = tokio::spawn(run_fake_server(
             listener,
@@ -387,7 +405,7 @@ mod tests {
     #[tokio::test]
     async fn send_command_rejects_unknown_device_before_capture() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let socket = temp.path().join("cli-send-unknown.sock");
+        let socket = test_socket_path(temp.path());
         let listener = limina_ipc::bind(&socket).await.expect("bind");
         let server = tokio::spawn(async move {
             let mut listener = listener;

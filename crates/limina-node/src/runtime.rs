@@ -6946,6 +6946,52 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn removal_snapshot_applies_after_sender_disconnect_event() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let network = join_network(runtime, "remove-after-disconnect");
+        let b_dir = tempfile::tempdir().expect("b dir");
+        let b_identity = Arc::new(Identity::load_or_create(b_dir.path()).expect("b identity"));
+        let b = b_identity.peer_id();
+        let b_cert = b_identity.tls().cert_der().to_vec();
+        let address = free_loopback_addr();
+        add_member_peer(runtime, &network, b, b_cert.clone(), &address, "node-b");
+        let local = runtime.local;
+        let epoch = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state")
+            .membership_epoch();
+        runtime.on_disconnected(b, network.clone()).await;
+        runtime
+            .on_mesh_message(
+                b,
+                network.clone(),
+                MeshMessage::NetworkSnapshot {
+                    network: network.clone(),
+                    network_name: None,
+                    removed_members: vec![local],
+                    epoch: epoch + 1,
+                    members: vec![MemberInfo {
+                        peer_id: hex(&b.0),
+                        name: "node-b".to_owned(),
+                        address: Some(address),
+                        cert: Some(hex(&b_cert)),
+                        session_port: 29381,
+                    }],
+                    topology: None,
+                },
+            )
+            .await;
+        let state = runtime.network.network_state.lock().expect("network state");
+        assert_eq!(state.active(), None);
+        assert!(runtime.network.network_presence == NetworkPresence::Left);
+        assert_eq!(runtime.mesh.network(), "__inactive__");
+    }
+
+    #[tokio::test]
     async fn three_nodes_sync_certified_membership_and_remove_online_member() {
         let addrs = [
             free_loopback_addr(),
