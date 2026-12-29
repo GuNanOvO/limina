@@ -1483,9 +1483,31 @@ impl Worker {
     fn handle_pairing_submit(&mut self, action: Action) {
         match action {
             Action::Submit { address, code } => {
+                let Ok(address) = normalize_pairing_address(&address) else {
+                    if let Ok(mut model) = self.model.lock() {
+                        model.busy = false;
+                        model.pairing_start_pending = false;
+                        model.pairing_stage = PairingStage::None;
+                        model.error = Some(i18n::format(
+                            Key::ErrorCodePairingInvalidAddress,
+                            &[("address", address.trim())],
+                        ));
+                    }
+                    wake(&self.repaint, false);
+                    return;
+                };
+                let Some(code) = limina_proto::pairing_input::normalize_pairing_code(&code) else {
+                    if let Ok(mut model) = self.model.lock() {
+                        model.busy = false;
+                        model.pairing_start_pending = false;
+                        model.pairing_stage = PairingStage::None;
+                        model.error = Some(t(Key::ErrorCodePairingCodeInvalid).to_owned());
+                    }
+                    wake(&self.repaint, false);
+                    return;
+                };
                 cancel_pair_start(&mut self.pairing_token, &mut self.pairing_start_cancel);
                 self.discovery_token = self.discovery_token.wrapping_add(1);
-                let address = normalize_pairing_address(&address);
                 let plan = self
                     .model
                     .lock()

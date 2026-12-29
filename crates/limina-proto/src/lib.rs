@@ -8,6 +8,7 @@
 pub mod clipboard_policy;
 pub mod keymap;
 pub mod monitor;
+pub mod pairing_input;
 #[cfg(feature = "wire")]
 pub mod wire;
 
