@@ -550,6 +550,135 @@ async fn recover_stale_kwin_state_with<E: KwinEffects, C: KwinConfig>(
     }
 }
 
+const KWIN_EDGE_SCRIPT_NAME: &str = "limina-edge";
+
+fn kwin_edge_script_path() -> Option<PathBuf> {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
+        })?;
+    let user_path = data_home
+        .join("kwin")
+        .join("scripts")
+        .join(KWIN_EDGE_SCRIPT_NAME)
+        .join("contents")
+        .join("code")
+        .join("main.js");
+    if user_path.is_file() {
+        return Some(user_path);
+    }
+    let system_path = PathBuf::from("/usr/share/limina/kwin")
+        .join(KWIN_EDGE_SCRIPT_NAME)
+        .join("contents")
+        .join("code")
+        .join("main.js");
+    system_path.is_file().then_some(system_path)
+}
+
+#[allow(async_fn_in_trait)]
+trait KwinScripting {
+    async fn is_script_loaded(&self, name: &str) -> Result<bool, String>;
+    async fn unload_script(&self, name: &str) -> Result<bool, String>;
+    async fn load_script(&self, path: &str, name: &str) -> Result<i32, String>;
+    async fn start_scripting(&self) -> Result<(), String>;
+}
+
+impl KwinScripting for zbus::Proxy<'_> {
+    async fn is_script_loaded(&self, name: &str) -> Result<bool, String> {
+        self.call("isScriptLoaded", &(name,))
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn unload_script(&self, name: &str) -> Result<bool, String> {
+        self.call("unloadScript", &(name,))
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn load_script(&self, path: &str, name: &str) -> Result<i32, String> {
+        self.call("loadScript", &(path, name))
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn start_scripting(&self) -> Result<(), String> {
+        let _: () = self
+            .call("start", &())
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+}
+
+async fn reload_kwin_edge_script_with<S: KwinScripting>(
+    scripting: Option<&S>,
+    path: &Path,
+) -> bool {
+    let Some(scripting) = scripting else {
+        return false;
+    };
+    match scripting.is_script_loaded(KWIN_EDGE_SCRIPT_NAME).await {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(err) => {
+            eprintln!("limina-bridge: KWin scripting query failed: {err}");
+            return false;
+        }
+    }
+    let Some(path) = path.to_str() else {
+        eprintln!("limina-bridge: KWin edge script path is not UTF-8");
+        return false;
+    };
+    match scripting.unload_script(KWIN_EDGE_SCRIPT_NAME).await {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("limina-bridge: KWin edge script was not loaded during reload");
+            return false;
+        }
+        Err(err) => {
+            eprintln!("limina-bridge: KWin edge script unload failed: {err}");
+            return false;
+        }
+    }
+    match scripting.load_script(path, KWIN_EDGE_SCRIPT_NAME).await {
+        Ok(_) => {
+            if let Err(err) = scripting.start_scripting().await {
+                eprintln!("limina-bridge: KWin scripting start failed: {err}");
+                return false;
+            }
+            eprintln!("limina-bridge: reloaded KWin edge script");
+            true
+        }
+        Err(err) => {
+            eprintln!("limina-bridge: KWin edge script reload failed: {err}");
+            false
+        }
+    }
+}
+
+async fn reload_kwin_edge_script(connection: &zbus::Connection) {
+    let Some(path) = kwin_edge_script_path() else {
+        return;
+    };
+    let proxy = match zbus::Proxy::new(
+        connection,
+        "org.kde.KWin",
+        "/Scripting",
+        "org.kde.kwin.Scripting",
+    )
+    .await
+    {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            eprintln!("limina-bridge: KWin scripting proxy failed: {err}");
+            return;
+        }
+    };
+    let _ = reload_kwin_edge_script_with(Some(&proxy), &path).await;
+}
+
 async fn recover_stale_kwin_state(connection: &zbus::Connection, path: &Path) -> bool {
     let proxy = match zbus::Proxy::new(
         connection,
@@ -637,6 +766,7 @@ pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::err
             .unwrap_or_default(),
         socket.display()
     );
+    reload_kwin_edge_script(&connection).await;
     let recovery_path = recovery_state_path();
     let mut recovery_allowed = true;
     if let Some(path) = recovery_path.as_deref() {
@@ -1286,6 +1416,82 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    struct FakeScripting {
+        loaded: bool,
+        unload_ok: bool,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeScripting {
+        fn new(loaded: bool, unload_ok: bool) -> Self {
+            Self {
+                loaded,
+                unload_ok,
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn recorded(&self) -> Vec<String> {
+            self.calls.lock().expect("calls").clone()
+        }
+    }
+
+    impl KwinScripting for FakeScripting {
+        async fn is_script_loaded(&self, name: &str) -> Result<bool, String> {
+            self.calls.lock().expect("calls").push(format!("is:{name}"));
+            Ok(self.loaded)
+        }
+
+        async fn unload_script(&self, name: &str) -> Result<bool, String> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("unload:{name}"));
+            Ok(self.unload_ok)
+        }
+
+        async fn load_script(&self, path: &str, name: &str) -> Result<i32, String> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("load:{name}:{path}"));
+            Ok(1)
+        }
+
+        async fn start_scripting(&self) -> Result<(), String> {
+            self.calls.lock().expect("calls").push("start".to_owned());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn late_bridge_start_reloads_loaded_kwin_script() {
+        let scripting = FakeScripting::new(true, true);
+        let path = Path::new("limina-edge/contents/code/main.js");
+        assert!(reload_kwin_edge_script_with(Some(&scripting), path).await);
+        assert_eq!(
+            scripting.recorded(),
+            [
+                "is:limina-edge",
+                "unload:limina-edge",
+                "load:limina-edge:limina-edge/contents/code/main.js",
+                "start",
+            ]
+        );
+
+        let not_loaded = FakeScripting::new(false, true);
+        assert!(!reload_kwin_edge_script_with(Some(&not_loaded), path).await);
+        assert_eq!(not_loaded.recorded(), ["is:limina-edge"]);
+
+        let unload_failed = FakeScripting::new(true, false);
+        assert!(!reload_kwin_edge_script_with(Some(&unload_failed), path).await);
+        assert_eq!(
+            unload_failed.recorded(),
+            ["is:limina-edge", "unload:limina-edge"]
+        );
+        assert!(!reload_kwin_edge_script_with::<FakeScripting>(None, path).await);
     }
 
     struct FakeConfig {

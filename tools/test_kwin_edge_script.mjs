@@ -72,10 +72,10 @@ function createHarness({ bridgeUp = false } = {}) {
 
 {
     const h = createHarness({ bridgeUp: false });
-    assert.deepEqual(h.methods(), [], "script load must not call D-Bus before bridge availability is known");
+    assert.deepEqual(h.methods(), ["Hello"], "script load should attempt one throttled hello");
 
     h.move(1200, 400);
-    assert.deepEqual(h.methods(), ["Hello"], "first pointer event should attempt hello");
+    assert.deepEqual(h.methods(), ["Hello"], "pointer events must respect the hello throttle");
     h.advance(100);
     h.move(1201, 400);
     assert.equal(h.count("Hello"), 1, "hello retries must be throttled between pointer events");
@@ -91,19 +91,18 @@ function createHarness({ bridgeUp = false } = {}) {
 
 {
     const h = createHarness({ bridgeUp: false });
-    for (let i = 0; i < 20; i += 1) {
+    for (let i = 0; i < 15; i += 1) {
         h.advance(50);
         h.move(1200 + i, 400);
     }
     assert.equal(h.count("Hello"), 1, "pointer motion while offline must not busy-retry hello");
-    h.advance(100);
+    h.advance(300);
     h.move(1220, 400);
     assert.equal(h.count("Hello"), 2, "event-driven retry should resume after throttle");
 }
 
 {
     const h = createHarness({ bridgeUp: true });
-    h.screensChanged();
     assert.equal(h.count("Hello"), 1);
     assert.equal(h.count("Screens"), 1);
 

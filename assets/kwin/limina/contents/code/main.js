@@ -356,3 +356,4 @@ function refreshScreens() {
 workspace.cursorPosChanged.connect(onCursorChanged);
 workspace.screensChanged.connect(refreshScreens);
 workspace.virtualScreenSizeChanged.connect(refreshScreens);
+ensureBridge(Date.now());
