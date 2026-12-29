@@ -1033,6 +1033,8 @@ pub fn evdev_from_name(name: &str) -> Option<u16> {
         "f22" => 192,
         "f23" => 193,
         "f24" => 194,
+        "mouseback" | "mouse_back" => 0x113,
+        "mouseforward" | "mouse_forward" => 0x114,
         _ => return None,
     };
     Some(code)
@@ -1435,6 +1437,10 @@ mod tests {
         assert_eq!(evdev_from_name("PageUp"), Some(104));
         assert_eq!(evdev_from_name("super"), Some(125));
         assert_eq!(evdev_from_name("F24"), Some(194));
+        assert_eq!(evdev_from_name("MouseBack"), Some(BTN_SIDE));
+        assert_eq!(evdev_from_name("MouseForward"), Some(BTN_EXTRA));
+        assert_eq!(evdev_from_name("mouseback"), Some(0x113));
+        assert_eq!(evdev_from_name("mouseforward"), Some(0x114));
         assert_eq!(evdev_from_name("not-a-key"), None);
     }
 

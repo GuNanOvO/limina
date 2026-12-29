@@ -15,9 +15,12 @@ use limina_proto::keymap::modifier;
 
 pub mod coalesce;
 pub mod pointer;
+pub mod scroll;
+pub mod shake;
 pub mod shortcuts;
 pub mod syn_report;
 pub mod timer;
+pub mod touchpad;
 pub mod windows_convert;
 
 pub use timer::HighResTimerGuard;

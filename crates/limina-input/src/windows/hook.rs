@@ -51,8 +51,8 @@ use super::inject::Injector;
 
 use crate::windows_convert::{
     InjectionLoopGuard, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, NULL_HANDLE_SOURCE_BIT,
-    RawAbsoluteTracker, is_external_injection, is_synthetic_modifier, key_event,
-    mouse_button_event, raw_relative_delta, third_party_injection_ignored,
+    RawAbsoluteTracker, WM_XBUTTONDOWN, WM_XBUTTONUP, is_external_injection, is_synthetic_modifier,
+    key_event, mouse_button_event, raw_relative_delta, third_party_injection_ignored,
     third_party_pointer_ignored, wheel_events_accumulated,
 };
 use crate::{DeviceClass, DeviceInfo, EV_REL, EV_SYN, InputBackend, update_pointer_buttons};
@@ -908,6 +908,17 @@ fn observes_mouse_monitor(limina_injected: bool, injected_flag: bool, paused: bo
     !(limina_injected || (paused && injected_flag))
 }
 
+/// Paused mouse side buttons are reported as monitor keys so action hotkeys
+/// can observe `MouseBack` / `MouseForward`; left/right/middle stay pointer
+/// button state only.
+fn paused_mouse_key_event(message: u32, event: Option<WireEvent>) -> Option<WireEvent> {
+    if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+        event
+    } else {
+        None
+    }
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0
         && let Some(shared) = hook_shared()
@@ -1067,6 +1078,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         } else {
             if paused && let Some(event) = button_event.as_ref() {
                 track_paused_event(shared, event.code, event.value != 0);
+                if let Some(monitor_key) = paused_mouse_key_event(message, button_event) {
+                    enqueue_local(shared, WindowsMonitorEvent::Key(monitor_key));
+                }
             }
             enqueue_local(shared, WindowsMonitorEvent::Pointer);
             if !paused {
@@ -1702,14 +1716,16 @@ mod tests {
         EV_REL, EV_SYN, EventQueue, INJECT_TAG, KeyDestination, PRESSED_WORDS, Shared,
         cancel_resume, claim_resume, clear_preheld, clear_preheld_bit, enqueue_local,
         is_limina_injected, key_destination, merge_paused_preheld, note_external_injection,
-        note_pressed, observes_mouse_monitor, physical_key_destination, preheld_event_passthrough,
-        raw_input_is_physical, raw_mouse_source, reset_conflict_state, snapshot_preheld_from,
-        track_paused_event, track_paused_unmapped, trip_input_conflict,
+        note_pressed, observes_mouse_monitor, paused_mouse_key_event, physical_key_destination,
+        preheld_event_passthrough, raw_input_is_physical, raw_mouse_source, reset_conflict_state,
+        snapshot_preheld_from, track_paused_event, track_paused_unmapped, trip_input_conflict,
         unmapped_preheld_passthrough, vk_to_evdev,
     };
     use crate::EV_KEY;
     use crate::windows_convert::{
-        BTN_LEFT, INJECTION_LOOP_THRESHOLD, NULL_HANDLE_SOURCE_BIT, REL_X, REL_Y,
+        BTN_EXTRA, BTN_LEFT, BTN_SIDE, INJECTION_LOOP_THRESHOLD, NULL_HANDLE_SOURCE_BIT, REL_X,
+        REL_Y, WM_LBUTTONDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+        mouse_button_event,
     };
     use limina_proto::InputEvent as WireEvent;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2143,6 +2159,38 @@ mod tests {
         shared.resume_token.store(8, Ordering::Release);
         assert!(cancel_resume(&shared, 8));
         assert!(!claim_resume(&shared, 8));
+    }
+
+    #[test]
+    fn paused_xbuttons_forward_as_monitor_keys() {
+        let down = mouse_button_event(WM_XBUTTONDOWN, XBUTTON1).expect("xbutton1 down");
+        assert_eq!(
+            down,
+            WireEvent {
+                kind: EV_KEY,
+                code: BTN_SIDE,
+                value: 1
+            }
+        );
+        assert_eq!(
+            paused_mouse_key_event(WM_XBUTTONDOWN, Some(down)),
+            Some(down)
+        );
+
+        let up = mouse_button_event(WM_XBUTTONUP, XBUTTON2).expect("xbutton2 up");
+        assert_eq!(
+            up,
+            WireEvent {
+                kind: EV_KEY,
+                code: BTN_EXTRA,
+                value: 0
+            }
+        );
+        assert_eq!(paused_mouse_key_event(WM_XBUTTONUP, Some(up)), Some(up));
+
+        let left = mouse_button_event(WM_LBUTTONDOWN, 0).expect("left down");
+        assert_eq!(paused_mouse_key_event(WM_LBUTTONDOWN, Some(left)), None);
+        assert_eq!(paused_mouse_key_event(WM_XBUTTONDOWN, None), None);
     }
 
     #[test]
