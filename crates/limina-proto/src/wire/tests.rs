@@ -1683,6 +1683,90 @@ fn bulk_manifest_validation_and_manifest_only_roundtrip_with_integrity() {
         skipped_symlinks: 0,
     };
     assert!(validate_bulk_manifest(&too_many).is_err());
+
+    let zero_offer = BulkManifest {
+        offer_id: [0; 16],
+        entries: vec![BulkEntry {
+            rel_path: "file".to_owned(),
+            entry_kind: BulkEntryKind::File,
+            size: 1,
+            mtime_unix: 0,
+            executable: false,
+        }],
+        skipped_symlinks: 0,
+    };
+    assert!(validate_bulk_manifest(&zero_offer).is_err());
+
+    for entries in [
+        vec![
+            BulkEntry {
+                rel_path: "Dir".to_owned(),
+                entry_kind: BulkEntryKind::Dir,
+                size: 0,
+                mtime_unix: 0,
+                executable: false,
+            },
+            BulkEntry {
+                rel_path: "dir/file".to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 1,
+                mtime_unix: 0,
+                executable: false,
+            },
+        ],
+        vec![
+            BulkEntry {
+                rel_path: "Dir".to_owned(),
+                entry_kind: BulkEntryKind::Dir,
+                size: 0,
+                mtime_unix: 0,
+                executable: false,
+            },
+            BulkEntry {
+                rel_path: "Dir/sub".to_owned(),
+                entry_kind: BulkEntryKind::Dir,
+                size: 0,
+                mtime_unix: 0,
+                executable: false,
+            },
+            BulkEntry {
+                rel_path: "dir/sub/file".to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 1,
+                mtime_unix: 0,
+                executable: false,
+            },
+        ],
+    ] {
+        let manifest = BulkManifest {
+            offer_id: [0x22; 16],
+            entries,
+            skipped_symlinks: 0,
+        };
+        assert!(validate_bulk_manifest(&manifest).is_err());
+    }
+
+    let matching_case_prefix = BulkManifest {
+        offer_id: [0x22; 16],
+        entries: vec![
+            BulkEntry {
+                rel_path: "Dir".to_owned(),
+                entry_kind: BulkEntryKind::Dir,
+                size: 0,
+                mtime_unix: 0,
+                executable: false,
+            },
+            BulkEntry {
+                rel_path: "Dir/file".to_owned(),
+                entry_kind: BulkEntryKind::File,
+                size: 1,
+                mtime_unix: 0,
+                executable: false,
+            },
+        ],
+        skipped_symlinks: 0,
+    };
+    validate_bulk_manifest(&matching_case_prefix).expect("matching case prefix");
 }
 
 #[test]
@@ -1807,7 +1891,7 @@ fn bulk_chunks_reject_compression_bombs_and_oversize_limits() {
 
     let declared_too_large = encode_manifest_only(
         &BulkManifest {
-            offer_id: [0; 16],
+            offer_id: [0x22; 16],
             entries: Vec::new(),
             skipped_symlinks: 0,
         },
@@ -1817,7 +1901,7 @@ fn bulk_chunks_reject_compression_bombs_and_oversize_limits() {
 
     let mut manifest_bomb = encode_manifest_only(
         &BulkManifest {
-            offer_id: [0; 16],
+            offer_id: [0x22; 16],
             entries: Vec::new(),
             skipped_symlinks: 0,
         },

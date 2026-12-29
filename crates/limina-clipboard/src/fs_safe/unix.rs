@@ -382,6 +382,69 @@ fn verify_regular_destination(
     }
 }
 
+/// Remove a receive directory tree below `root` without following symlinks.
+/// Missing directories are treated as already removed.
+pub fn remove_receive_dir_all(root: &Path, relative_path: &str) -> Result<(), OpenError> {
+    let (last, parents) = split_receive_path(relative_path)?;
+    let parent = open_receive_parent(root, &parents)?;
+    let dir = match openat(
+        &parent,
+        last,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(dir) => dir,
+        Err(err) if err == Errno::NOENT => return Ok(()),
+        Err(err) if err == Errno::LOOP || err == Errno::NOTDIR => {
+            return Err(OpenError::Symlink);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    remove_dir_contents(&dir)?;
+    drop(dir);
+    match unlinkat(&parent, last, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn remove_dir_contents(dir: &OwnedFd) -> Result<(), OpenError> {
+    let mut entries = rustix::fs::Dir::read_from(dir)?;
+    while let Some(entry) = entries.read() {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_bytes = name.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let child = match openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(child) => Some(child),
+            Err(err) if err == Errno::NOENT => continue,
+            Err(err) if err == Errno::LOOP || err == Errno::NOTDIR => None,
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(child_fd) = child {
+            remove_dir_contents(&child_fd)?;
+            drop(child_fd);
+            match unlinkat(dir, name, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            match unlinkat(dir, name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove a receive file without following symlinks. Missing files are
 /// treated as already removed.
 pub fn remove_receive_file(root: &Path, relative_path: &str) -> Result<(), OpenError> {

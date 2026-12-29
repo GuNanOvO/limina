@@ -64,4 +64,10 @@ mod tests {
         let body = std::fs::read(stream).expect("zone identifier");
         assert_eq!(body, ZONE_IDENTIFIER_BODY);
     }
+
+    #[test]
+    fn motw_ignores_missing_paths_and_empty_lists() {
+        apply_mark_of_the_web(&[]);
+        apply_mark_of_the_web(&[std::path::PathBuf::from("missing-motw-file")]);
+    }
 }

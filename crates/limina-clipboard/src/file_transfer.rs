@@ -103,10 +103,10 @@ pub struct Lane4ServeProgress {
 }
 
 pub fn progress_percent(completed_bytes: u64, total_bytes: u64) -> u8 {
-    if total_bytes == 0 {
-        return 0;
+    if total_bytes == 0 || completed_bytes >= total_bytes {
+        return 100;
     }
-    let percent = completed_bytes.min(total_bytes).saturating_mul(100) / total_bytes;
+    let percent = u128::from(completed_bytes).saturating_mul(100) / u128::from(total_bytes);
     u8::try_from(percent).unwrap_or(100)
 }
 
@@ -115,6 +115,20 @@ pub struct LocalFileOffer {
     pub manifest: BulkManifest,
     pub sources: Vec<Option<ScannedSource>>,
     pub preview_names: Vec<String>,
+}
+
+/// Check that a manifest matches the user-visible offer summary before a
+/// direct offer is accepted or routed.
+pub fn manifest_matches_summary(manifest: &BulkManifest, summary: &FileOfferSummary) -> bool {
+    let Ok(entries) = u32::try_from(manifest.entries.len()) else {
+        return false;
+    };
+    let Some(total_bytes) = fs_safe::manifest_total_bytes(manifest) else {
+        return false;
+    };
+    summary.entries == entries
+        && summary.total_bytes == total_bytes
+        && summary.skipped_symlinks == manifest.skipped_symlinks
 }
 
 impl LocalFileOffer {
@@ -740,6 +754,9 @@ pub struct ReceivedFileOffer {
     pub directory: PathBuf,
     pub paths: Vec<PathBuf>,
     pub manifest: BulkManifest,
+    /// Verified BLAKE3 digest for each manifest entry, aligned by index.
+    /// Directory entries use `None`.
+    pub digests: Vec<Option<[u8; 32]>>,
 }
 
 #[derive(Debug)]
@@ -1041,11 +1058,11 @@ async fn existing_final_matches(
     ctx: &DownloadContext<'_>,
     file_index: usize,
     entry: &lw::BulkEntry,
-) -> Result<bool, ReceiveError> {
+) -> Result<Option<[u8; 32]>, ReceiveError> {
     let final_path = ctx.final_root.join(&entry.rel_path);
     let metadata = match fs::symlink_metadata(&final_path) {
         Ok(metadata) => metadata,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(ReceiveError::Io(err)),
     };
     if fs_safe::is_link_or_reparse(&metadata) || !metadata.is_file() {
@@ -1071,7 +1088,7 @@ async fn existing_final_matches(
             "existing destination digest mismatch",
         ));
     }
-    Ok(true)
+    Ok(Some(digest))
 }
 
 async fn download_file<F>(
@@ -1080,7 +1097,7 @@ async fn download_file<F>(
     entry: &lw::BulkEntry,
     base_done: u64,
     on_progress: &mut F,
-) -> Result<(), ReceiveError>
+) -> Result<[u8; 32], ReceiveError>
 where
     F: FnMut(FileTransferProgress),
 {
@@ -1131,7 +1148,7 @@ where
     let part_relative_owned = part_relative.clone();
     let entry_owned = entry.clone();
     let resume_offset = offset;
-    let mut worker = tokio::task::spawn_blocking(move || -> Result<(), ReceiveError> {
+    let mut worker = tokio::task::spawn_blocking(move || -> Result<[u8; 32], ReceiveError> {
         let mut file = file;
         let mut chunk_rx = chunk_rx;
         let mut hasher = lw::StreamHasher::new(entry_size);
@@ -1192,10 +1209,12 @@ where
                     &entry_owned,
                     &digest,
                 )?;
-                return Ok(());
+                return Ok(digest);
             }
         }
-        Ok(())
+        Err(ReceiveError::Protocol(
+            "file worker exited before final chunk",
+        ))
     });
 
     let mut stream_error: Option<ReceiveError> = None;
@@ -1212,7 +1231,7 @@ where
                 }
                 return match result {
                     Ok(Err(err)) => Err(err),
-                    Ok(Ok(())) => Err(ReceiveError::Protocol("file worker exited before final chunk")),
+                    Ok(Ok(_)) => Err(ReceiveError::Protocol("file worker exited before final chunk")),
                     Err(_) => Err(ReceiveError::Io(io::Error::other("file chunk task failed"))),
                 };
             }
@@ -1380,6 +1399,7 @@ where
     let partial_root = cache::prepare_partial_offer_dir(cache_root, &offer_id)?;
     let final_root = cache::prepare_offer_dir(cache_root, &offer_id)?;
     let mut completed_before = 0u64;
+    let mut digests = vec![None; manifest.entries.len()];
     for (index, entry) in manifest.entries.iter().enumerate() {
         if entry.entry_kind == BulkEntryKind::File {
             let context = DownloadContext {
@@ -1390,16 +1410,24 @@ where
                 final_root: &final_root,
                 total_bytes,
             };
-            if existing_final_matches(&context, index, entry).await? {
-                let transfer_id = new_transfer_id()?;
-                on_progress(FileTransferProgress {
-                    transfer_id,
-                    completed_bytes: completed_before.saturating_add(entry.size),
-                    total_bytes,
-                });
-            } else {
-                download_file(&context, index, entry, completed_before, on_progress).await?;
-            }
+            let digest =
+                if let Some(digest) = existing_final_matches(&context, index, entry).await? {
+                    let transfer_id = new_transfer_id()?;
+                    on_progress(FileTransferProgress {
+                        transfer_id,
+                        completed_bytes: completed_before.saturating_add(entry.size),
+                        total_bytes,
+                    });
+                    digest
+                } else {
+                    download_file(&context, index, entry, completed_before, on_progress).await?
+                };
+            let Some(slot) = digests.get_mut(index) else {
+                return Err(ReceiveError::InvalidManifest(
+                    "manifest digest index overflow",
+                ));
+            };
+            *slot = Some(digest);
             completed_before = completed_before.saturating_add(entry.size);
         }
     }
@@ -1419,6 +1447,7 @@ where
         directory: final_root,
         paths,
         manifest,
+        digests,
     })
 }
 
@@ -1614,6 +1643,45 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn manifest_matches_summary_checks_entries_total_and_skipped_count() {
+        let manifest = test_manifest(
+            [0x31; 16],
+            vec![test_file_entry("a.bin", 5), test_file_entry("b.bin", 7)],
+        );
+        let summary = FileOfferSummary {
+            entries: 2,
+            total_bytes: 12,
+            skipped_symlinks: 0,
+            preview_names: vec!["a.bin".to_owned()],
+        };
+        assert!(manifest_matches_summary(&manifest, &summary));
+        let wrong_entries = FileOfferSummary {
+            entries: 1,
+            ..summary.clone()
+        };
+        assert!(!manifest_matches_summary(&manifest, &wrong_entries));
+        let wrong_total = FileOfferSummary {
+            total_bytes: 11,
+            ..summary.clone()
+        };
+        assert!(!manifest_matches_summary(&manifest, &wrong_total));
+        let wrong_skips = FileOfferSummary {
+            skipped_symlinks: 1,
+            ..summary
+        };
+        assert!(!manifest_matches_summary(&manifest, &wrong_skips));
+    }
+
+    #[test]
+    fn progress_percent_reports_complete_for_zero_byte_and_large_totals() {
+        assert_eq!(progress_percent(0, 0), 100);
+        assert_eq!(progress_percent(0, 10), 0);
+        assert_eq!(progress_percent(5, 10), 50);
+        assert_eq!(progress_percent(10, 10), 100);
+        assert_eq!(progress_percent(11, 10), 100);
     }
 
     #[test]
@@ -1834,6 +1902,13 @@ mod tests {
         assert_eq!(
             std::fs::read(received.directory.join("b.txt")).expect("b"),
             second_content
+        );
+        assert_eq!(
+            received.digests,
+            vec![
+                Some(lw::blake3_digest(&first_content)),
+                Some(lw::blake3_digest(&second_content))
+            ]
         );
         assert!(!partial_root.exists());
         assert!(progress.iter().any(|event| event.completed_bytes == 5));
@@ -2180,6 +2255,53 @@ mod tests {
         assert!(!cache::partial_offer_dir(&cache_root, &offer_id).exists());
         server.await.expect("server");
     }
+
+    #[tokio::test]
+    async fn receive_empty_file_persists_empty_digest_and_reports_complete() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cache_root = temp.path().join("received");
+        let offer_id = [0x35u8; 16];
+        let manifest = test_manifest(offer_id, vec![test_file_entry("empty.bin", 0)]);
+        let socket = temp.path().join("control.sock");
+        let listener = limina_ipc::bind(&socket).await.expect("bind");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server = spawn_test_lane4_server(
+            listener,
+            manifest,
+            vec![Vec::new()],
+            vec![TestFetchBehavior::Full],
+            Arc::clone(&requests),
+        )
+        .await;
+        let client = ClipboardClient::connect(&socket, "test")
+            .await
+            .expect("connect");
+        let mut progress = Vec::new();
+        let received = receive_offer_with_progress(
+            &client,
+            &cache_root,
+            PeerId([6u8; 16]),
+            offer_id,
+            0,
+            1024 * 1024,
+            |event| progress.push(event),
+        )
+        .await
+        .expect("receive empty file");
+        server.await.expect("server");
+        assert_eq!(received.digests, vec![Some(lw::blake3_digest(&[]))]);
+        let path = received.paths.first().expect("received path");
+        assert_eq!(std::fs::metadata(path).expect("metadata").len(), 0);
+        assert!(!progress.is_empty());
+        assert_eq!(
+            progress
+                .last()
+                .map(|event| progress_percent(event.completed_bytes, event.total_bytes)),
+            Some(100)
+        );
+        assert_eq!(*requests.lock().expect("requests"), vec![(0, 0)]);
+    }
+
     #[test]
     fn decode_file_paths_parses_uri_and_gnome_lists_and_rejects_received_roots() {
         let temp = tempfile::tempdir().expect("tempdir");

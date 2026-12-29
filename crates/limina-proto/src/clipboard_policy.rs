@@ -166,6 +166,12 @@ impl DirectFileOffer {
     pub fn validate(&self) -> bool {
         self.offer_id != [0u8; 16] && self.origin.0 != [0u8; 16] && self.file_summary.validate()
     }
+
+    /// Validate this offer and require its claimed origin to match the
+    /// authenticated peer that delivered it.
+    pub fn validate_from(&self, authenticated_peer: PeerId) -> bool {
+        self.validate() && self.origin == authenticated_peer
+    }
 }
 
 /// Receiver decision for one direct-send offer.
@@ -184,6 +190,12 @@ impl DirectFileDecision {
                 reason.len() <= MAX_DIRECT_FILE_DECISION_REASON_BYTES
                     && !reason.chars().any(char::is_control)
             })
+    }
+
+    /// Validate this decision and require the authenticated sender to be the
+    /// expected peer for the outstanding offer.
+    pub fn validate_for_sender(&self, expected_peer: PeerId, sender: PeerId) -> bool {
+        self.validate() && sender == expected_peer
     }
 }
 
@@ -574,6 +586,9 @@ mod tests {
         let mut zero_origin = offer.clone();
         zero_origin.origin = PeerId([0; 16]);
         assert!(!zero_origin.validate());
+        let origin = offer.origin;
+        assert!(offer.validate_from(origin));
+        assert!(!offer.validate_from(PeerId([7; 16])));
         let mut bad_summary = offer;
         bad_summary.file_summary.entries = 0;
         assert!(!bad_summary.validate());
@@ -607,5 +622,14 @@ mod tests {
             reason: None,
         };
         assert!(accepted_without_reason.validate());
+        let expected = PeerId([6; 16]);
+        assert!(decision.validate_for_sender(expected, expected));
+        assert!(!decision.validate_for_sender(expected, PeerId([7; 16])));
+        let zero_sender = DirectFileDecision {
+            offer_id: [0; 16],
+            accepted: false,
+            reason: None,
+        };
+        assert!(!zero_sender.validate_for_sender(expected, expected));
     }
 }

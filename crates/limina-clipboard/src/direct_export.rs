@@ -49,7 +49,8 @@ const COPY_BUFFER_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExportOptions<'a> {
     /// Optional expected BLAKE3 digests aligned with `manifest.entries`.
-    /// Directory entries and unknown file entries use `None`.
+    /// Directory entries use `None`. `export_received_offer` requires complete
+    /// file digests; lower-level staged exports may omit them.
     pub expected_digests: Option<&'a [Option<[u8; 32]>]>,
     /// Optional injectable available-byte override used by tests and callers
     /// that already measured the destination volume.
@@ -110,6 +111,7 @@ impl From<io::Error> for ExportError {
 }
 
 /// Export the staged tree from `received.directory` into `downloads_root`.
+/// Every staged file is verified against the digest recorded during receive.
 /// Staging is read-only and remains intact; call [`cleanup_received_offer`]
 /// after success if the caller owns cleanup.
 pub fn export_received_offer(
@@ -119,18 +121,27 @@ pub fn export_received_offer(
     export_received_offer_with_options(received, downloads_root, ExportOptions::default())
 }
 
-/// Export `received` with explicit options such as expected BLAKE3 digests
-/// or an injectable available-space value.
+/// Export `received` with explicit options such as an expected BLAKE3 digest
+/// override or an injectable available-space value. Every file entry must have
+/// a digest, whether taken from `received.digests` or supplied in `options`.
 pub fn export_received_offer_with_options(
     received: &ReceivedFileOffer,
     downloads_root: &Path,
     options: ExportOptions<'_>,
 ) -> Result<ExportReport, ExportError> {
+    let expected = options
+        .expected_digests
+        .unwrap_or(received.digests.as_slice());
+    validate_complete_file_digests(&received.manifest, expected)?;
+    let effective = ExportOptions {
+        expected_digests: Some(expected),
+        available_bytes: options.available_bytes,
+    };
     export_staged_offer(
         &received.directory,
         &received.manifest,
         downloads_root,
-        options,
+        effective,
     )
 }
 
@@ -263,10 +274,21 @@ pub fn export_staged_offer(
 }
 
 /// Safely remove the managed staging directory and any leftover `.partial`
-/// sibling for a received offer. Call only after a successful export.
+/// sibling for a received offer. The staging path must match the managed
+/// cache layout for `received.offer_id`; nothing is deleted if it does not.
+/// Call only after a successful export.
 pub fn cleanup_received_offer(received: &ReceivedFileOffer) -> io::Result<()> {
-    if let Some(cache_root) = received.directory.parent() {
-        cache::remove_offer_parts_in(cache_root, &received.offer_id)?;
+    let cache_root = received.directory.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staged offer directory has no cache root",
+        )
+    })?;
+    if received.directory != cache::offer_dir(cache_root, &received.offer_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staged offer directory does not match the cache layout",
+        ));
     }
     let metadata = match fs::symlink_metadata(&received.directory) {
         Ok(metadata) => metadata,
@@ -279,7 +301,76 @@ pub fn cleanup_received_offer(received: &ReceivedFileOffer) -> io::Result<()> {
             "staged offer directory is not a real directory",
         ));
     }
-    fs::remove_dir_all(&received.directory)
+    let cache_metadata = fs::symlink_metadata(cache_root)?;
+    if fs_safe::is_link_or_reparse(&cache_metadata) || !cache_metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cache root is not a real directory",
+        ));
+    }
+    remove_managed_offer_parts(cache_root, &received.offer_id)
+}
+
+#[cfg(unix)]
+fn remove_managed_offer_parts(cache_root: &Path, offer_id: &[u8; 16]) -> io::Result<()> {
+    let partial_name = cache::partial_offer_dir_name(offer_id);
+    match remove_receive_tree(cache_root, &partial_name) {
+        Ok(()) | Err(OpenError::Symlink) => {}
+        Err(err) => return Err(open_error_to_io(err)),
+    }
+    remove_receive_tree(cache_root, &cache::offer_dir_name(offer_id)).map_err(open_error_to_io)
+}
+
+#[cfg(unix)]
+fn remove_receive_tree(cache_root: &Path, name: &str) -> Result<(), OpenError> {
+    fs_safe::remove_receive_dir_all(cache_root, name)
+}
+
+#[cfg(unix)]
+fn open_error_to_io(err: OpenError) -> io::Error {
+    match err {
+        OpenError::Io(err) => err,
+        other @ (OpenError::Path(_) | OpenError::NotRegular | OpenError::Symlink) => {
+            io::Error::new(io::ErrorKind::InvalidInput, other.to_string())
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_managed_offer_parts(cache_root: &Path, offer_id: &[u8; 16]) -> io::Result<()> {
+    cache::remove_offer_parts_in(cache_root, offer_id)?;
+    let directory = cache::offer_dir(cache_root, offer_id);
+    let metadata = match fs::symlink_metadata(&directory) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if fs_safe::is_link_or_reparse(&metadata) || !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "staged offer directory is not a real directory",
+        ));
+    }
+    fs::remove_dir_all(directory)
+}
+
+fn validate_complete_file_digests(
+    manifest: &BulkManifest,
+    expected_digests: &[Option<[u8; 32]>],
+) -> Result<(), ExportError> {
+    if expected_digests.len() != manifest.entries.len() {
+        return Err(ExportError::InvalidManifest(
+            "expected digest table length mismatch",
+        ));
+    }
+    for (entry, digest) in manifest.entries.iter().zip(expected_digests) {
+        if entry.entry_kind == BulkEntryKind::File && digest.is_none() {
+            return Err(ExportError::InvalidManifest(
+                "missing expected digest for file",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_manifest(
@@ -311,10 +402,21 @@ fn expected_digest(options: &ExportOptions<'_>, index: usize) -> Option<[u8; 32]
 
 fn candidate_name(base: &str, attempt: usize) -> String {
     if attempt == 0 {
-        base.to_owned()
-    } else {
-        format!("{base} ({attempt})")
+        return base.to_owned();
     }
+    let suffix = format!(" ({attempt})");
+    let max_base = fs_safe::MAX_COMPONENT_BYTES.saturating_sub(suffix.len());
+    let mut prefix = String::with_capacity(max_base);
+    for character in base.chars() {
+        if prefix.len() + character.len_utf8() > max_base {
+            break;
+        }
+        prefix.push(character);
+    }
+    while prefix.ends_with(' ') || prefix.ends_with('.') {
+        prefix.pop();
+    }
+    format!("{prefix}{suffix}")
 }
 
 fn copy_and_verify(
@@ -365,6 +467,34 @@ fn copy_and_verify(
     }
     destination.flush()?;
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_directory_modified_best_effort(path: &Path, modified: std::time::SystemTime) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        let Ok(file) = options.open(path) else {
+            return;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return;
+        };
+        if !metadata.is_dir() || fs_safe::is_link_or_reparse(&metadata) {
+            return;
+        }
+        let _ = file.set_modified(modified);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, modified);
+    }
 }
 
 fn apply_file_metadata(file: &File, entry: &BulkEntry) -> Result<(), ExportError> {
@@ -549,13 +679,14 @@ impl ExportRoot {
         if mtime_unix < 0 {
             return Ok(());
         }
-        let path = fs_safe::safe_join_relative(&self.path, relative)?;
-        let file = File::open(path)?;
+        let Ok(path) = fs_safe::safe_join_relative(&self.path, relative) else {
+            return Ok(());
+        };
         let seconds = u64::try_from(mtime_unix).unwrap_or(0);
         let modified = UNIX_EPOCH
             .checked_add(Duration::from_secs(seconds))
             .unwrap_or(UNIX_EPOCH);
-        let _ = file.set_modified(modified);
+        set_directory_modified_best_effort(&path, modified);
         Ok(())
     }
 }
@@ -955,20 +1086,183 @@ mod tests {
         let cache_root = temp.path().join("received");
         let offer_id = [0x12; 16];
         let directory = cache::offer_dir(&cache_root, &offer_id);
-        fs::create_dir_all(&directory).expect("offer dir");
+        fs::create_dir_all(directory.join("nested")).expect("offer dir");
         fs::write(directory.join("a.txt"), b"a").expect("staged file");
+        fs::write(directory.join("nested/b.txt"), b"b").expect("nested file");
+        #[cfg(unix)]
+        let outside = {
+            let outside = temp.path().join("outside-keep.txt");
+            fs::write(&outside, b"keep").expect("outside file");
+            std::os::unix::fs::symlink(&outside, directory.join("nested/link"))
+                .expect("nested symlink");
+            outside
+        };
         let partial = cache::partial_offer_dir(&cache_root, &offer_id);
-        fs::create_dir_all(&partial).expect("partial dir");
+        fs::create_dir_all(partial.join("nested")).expect("partial dir");
         fs::write(partial.join("a.part"), b"part").expect("partial file");
         let received = ReceivedFileOffer {
             offer_id,
             directory: directory.clone(),
             paths: vec![directory.join("a.txt")],
             manifest: manifest(vec![file_entry("a.txt", 1, 0, false)]),
+            digests: vec![digest(b"a")],
         };
         cleanup_received_offer(&received).expect("cleanup");
         assert!(!directory.exists());
         assert!(!partial.exists());
+        #[cfg(unix)]
+        assert!(outside.exists(), "cleanup must not follow nested symlinks");
+    }
+
+    #[test]
+    fn cleanup_rejects_unrelated_staging_path_without_deleting_siblings() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cache_root = temp.path().join("received");
+        let offer_id = [0x14; 16];
+        let unrelated = cache_root.join("unrelated");
+        fs::create_dir_all(&unrelated).expect("unrelated dir");
+        fs::write(unrelated.join("keep.txt"), b"keep").expect("unrelated file");
+        let partial = cache::partial_offer_dir(&cache_root, &offer_id);
+        fs::create_dir_all(&partial).expect("partial dir");
+        fs::write(partial.join("a.part"), b"part").expect("partial file");
+        let received = ReceivedFileOffer {
+            offer_id,
+            directory: unrelated.clone(),
+            paths: vec![unrelated.join("keep.txt")],
+            manifest: manifest(vec![file_entry("keep.txt", 4, 0, false)]),
+            digests: vec![digest(b"keep")],
+        };
+        let err = cleanup_received_offer(&received).expect_err("mismatched layout");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(unrelated.join("keep.txt")).expect("keep"), b"keep");
+        assert!(partial.join("a.part").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_rejects_symlink_staging_and_preserves_outside_and_partial() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cache_root = temp.path().join("received");
+        fs::create_dir_all(&cache_root).expect("cache root");
+        let offer_id = [0x15; 16];
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(outside.join("keep.txt"), b"keep").expect("outside file");
+        let directory = cache::offer_dir(&cache_root, &offer_id);
+        symlink(&outside, &directory).expect("staging symlink");
+        let partial = cache::partial_offer_dir(&cache_root, &offer_id);
+        fs::create_dir_all(&partial).expect("partial dir");
+        fs::write(partial.join("a.part"), b"part").expect("partial file");
+        let received = ReceivedFileOffer {
+            offer_id,
+            directory,
+            paths: Vec::new(),
+            manifest: manifest(vec![file_entry("keep.txt", 4, 0, false)]),
+            digests: vec![digest(b"keep")],
+        };
+        let err = cleanup_received_offer(&received).expect_err("symlink staging");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read(outside.join("keep.txt")).expect("outside keep"),
+            b"keep"
+        );
+        assert!(partial.join("a.part").exists());
+    }
+
+    #[test]
+    fn default_received_export_verifies_digests_and_rolls_back_tampered_staging() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let staging = temp.path().join("staging");
+        let downloads = temp.path().join("downloads");
+        write_staged(&staging, "a.txt", b"hello");
+        let manifest = manifest(vec![file_entry("a.txt", 5, 0, false)]);
+        let received = ReceivedFileOffer {
+            offer_id: [0x45; 16],
+            directory: staging.clone(),
+            paths: vec![staging.join("a.txt")],
+            manifest,
+            digests: vec![digest(b"hello")],
+        };
+        write_staged(&staging, "a.txt", b"HELLO");
+        let err = export_received_offer(&received, &downloads).expect_err("tampered staging");
+        assert!(matches!(err, ExportError::DigestMismatch { .. }));
+        assert!(!downloads.join("a.txt").exists());
+        if downloads.exists() {
+            assert!(names(&downloads).is_empty());
+        }
+        assert_eq!(fs::read(staging.join("a.txt")).expect("staging"), b"HELLO");
+    }
+
+    #[test]
+    fn received_export_requires_complete_file_digests() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let staging = temp.path().join("staging");
+        let downloads = temp.path().join("downloads");
+        write_staged(&staging, "a.txt", b"hello");
+        let manifest = manifest(vec![file_entry("a.txt", 5, 0, false)]);
+        for digests in [vec![None], Vec::new()] {
+            let received = ReceivedFileOffer {
+                offer_id: [0x46; 16],
+                directory: staging.clone(),
+                paths: vec![staging.join("a.txt")],
+                manifest: manifest.clone(),
+                digests,
+            };
+            let err = export_received_offer(&received, &downloads).expect_err("incomplete digests");
+            assert!(matches!(err, ExportError::InvalidManifest(_)));
+            assert!(!downloads.exists());
+        }
+    }
+
+    #[test]
+    fn received_export_verifies_zero_byte_file_digest() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let staging = temp.path().join("staging");
+        let downloads = temp.path().join("downloads");
+        write_staged(&staging, "empty.bin", b"");
+        let manifest = manifest(vec![file_entry("empty.bin", 0, 0, false)]);
+        let received = ReceivedFileOffer {
+            offer_id: [0x47; 16],
+            directory: staging.clone(),
+            paths: vec![staging.join("empty.bin")],
+            manifest,
+            digests: vec![digest(b"")],
+        };
+        let report = export_received_offer(&received, &downloads).expect("zero-byte export");
+        assert_eq!(report.total_bytes, 0);
+        assert_eq!(
+            fs::read(downloads.join("empty.bin"))
+                .expect("empty file")
+                .len(),
+            0
+        );
+
+        let bad_downloads = temp.path().join("bad-downloads");
+        let mut bad = received;
+        bad.digests = vec![digest(b"x")];
+        let err = export_received_offer(&bad, &bad_downloads).expect_err("bad empty digest");
+        assert!(matches!(err, ExportError::DigestMismatch { .. }));
+        assert!(!bad_downloads.exists() || names(&bad_downloads).is_empty());
+    }
+
+    #[test]
+    fn duplicate_suffix_respects_component_byte_limit_and_utf8() {
+        let utf8_base = "é".repeat(127);
+        let candidate = candidate_name(&utf8_base, 1);
+        assert!(candidate.len() <= fs_safe::MAX_COMPONENT_BYTES);
+        assert!(candidate.ends_with(" (1)"));
+        assert!(fs_safe::valid_component(&candidate));
+
+        let ascii_base = "a".repeat(fs_safe::MAX_COMPONENT_BYTES);
+        let candidate = candidate_name(&ascii_base, MAX_DUPLICATE_ATTEMPTS);
+        assert!(candidate.len() <= fs_safe::MAX_COMPONENT_BYTES);
+        assert!(fs_safe::valid_component(&candidate));
+
+        let dotted_base = format!("{}.b", "a".repeat(250));
+        let candidate = candidate_name(&dotted_base, 1);
+        assert!(fs_safe::valid_component(&candidate));
     }
 
     #[cfg(unix)]

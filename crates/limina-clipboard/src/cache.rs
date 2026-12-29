@@ -125,8 +125,12 @@ pub fn offer_dir(root: &Path, offer_id: &[u8; 16]) -> PathBuf {
     root.join(offer_dir_name(offer_id))
 }
 
+pub fn partial_offer_dir_name(offer_id: &[u8; 16]) -> String {
+    format!("{}{PARTIAL_SUFFIX}", offer_dir_name(offer_id))
+}
+
 pub fn partial_offer_dir(root: &Path, offer_id: &[u8; 16]) -> PathBuf {
-    root.join(format!("{}{PARTIAL_SUFFIX}", offer_dir_name(offer_id)))
+    root.join(partial_offer_dir_name(offer_id))
 }
 
 #[cfg(unix)]

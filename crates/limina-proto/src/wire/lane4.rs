@@ -177,10 +177,13 @@ fn valid_relative_path(path: &str) -> bool {
 }
 
 pub fn validate_bulk_manifest(manifest: &BulkManifest) -> WireResult<()> {
+    if manifest.offer_id == [0u8; 16] {
+        return Err(WireReject::InvalidManifest("zero offer id"));
+    }
     if manifest.entries.len() > MAX_MANIFEST_ENTRIES {
         return Err(WireReject::InvalidManifest("too many entries"));
     }
-    let mut paths: BTreeMap<String, (usize, BulkEntryKind)> = BTreeMap::new();
+    let mut paths: BTreeMap<String, (usize, BulkEntryKind, String)> = BTreeMap::new();
     for (index, entry) in manifest.entries.iter().enumerate() {
         if !valid_relative_path(&entry.rel_path) {
             return Err(WireReject::InvalidManifest("invalid relative path"));
@@ -191,7 +194,10 @@ pub fn validate_bulk_manifest(manifest: &BulkManifest) -> WireResult<()> {
             ));
         }
         if paths
-            .insert(entry.rel_path.to_lowercase(), (index, entry.entry_kind))
+            .insert(
+                entry.rel_path.to_lowercase(),
+                (index, entry.entry_kind, entry.rel_path.clone()),
+            )
             .is_some()
         {
             return Err(WireReject::InvalidManifest("duplicate relative path"));
@@ -200,14 +206,21 @@ pub fn validate_bulk_manifest(manifest: &BulkManifest) -> WireResult<()> {
     for (index, entry) in manifest.entries.iter().enumerate() {
         let mut prefix = entry.rel_path.as_str();
         while let Some((parent, _)) = prefix.rsplit_once('/') {
-            let Some(&(parent_index, parent_kind)) = paths.get(&parent.to_lowercase()) else {
+            let Some((parent_index, parent_kind, canonical_parent)) =
+                paths.get(&parent.to_lowercase())
+            else {
                 return Err(WireReject::InvalidManifest(
                     "missing ancestor directory entry",
                 ));
             };
-            if parent_kind != BulkEntryKind::Dir || parent_index >= index {
+            if *parent_kind != BulkEntryKind::Dir || *parent_index >= index {
                 return Err(WireReject::InvalidManifest(
                     "ancestor directory must precede its child",
+                ));
+            }
+            if canonical_parent.as_str() != parent {
+                return Err(WireReject::InvalidManifest(
+                    "case-folded ancestor collision",
                 ));
             }
             prefix = parent;

@@ -20,6 +20,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
+use limina_clipboard::fs_safe::apply_mark_of_the_web;
 use limina_clipboard::loop_guard::is_under_received_roots;
 use limina_clipboard::policy::{
     ClipboardClassification, classify_formats, decode_png_rgba, decode_utf16_text, dib_to_png,
@@ -379,34 +380,6 @@ fn encode_hdrop(paths: &[PathBuf]) -> Option<Vec<u8>> {
     }
     out.extend_from_slice(&0u16.to_le_bytes());
     Some(out)
-}
-
-fn write_motw(paths: &[PathBuf]) {
-    for path in paths {
-        write_motw_path(path);
-    }
-}
-
-fn write_motw_path(path: &std::path::Path) {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return;
-    };
-    if metadata.file_type().is_symlink() {
-        return;
-    }
-    if metadata.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                write_motw_path(&entry.path());
-            }
-        }
-        return;
-    }
-    if metadata.is_file() {
-        let mut stream = path.as_os_str().to_os_string();
-        stream.push(":Zone.Identifier");
-        let _ = std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n".as_slice());
-    }
 }
 
 enum ClipboardSnapshot {
@@ -770,7 +743,7 @@ impl Win32State {
         }
         // SAFETY: Win32 clipboard/window API called with valid handles and bounded buffers.
         let _ = unsafe { CloseClipboard() };
-        write_motw(&motw_paths);
+        apply_mark_of_the_web(&motw_paths);
         // SAFETY: Win32 clipboard/window API called with valid handles and bounded buffers.
         self.skip_sequence = Some(unsafe { GetClipboardSequenceNumber() });
         self.debounce_deadline = None;
