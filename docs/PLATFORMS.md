@@ -17,13 +17,22 @@ or machine.
 | UAC / secure desktop | not applicable | not applicable | not applicable | installed service only, same explicit opt-ins; QEMU-tested secure desktop and UAC consent, physical hardware unverified | not applicable |
 | Multi-monitor / per-output topology | implemented in layout/bridge; hardware unverified | implemented in layout/bridge; hardware unverified | implemented in X11 bridge/layout; hardware unverified | display geometry code exists; hardware unverified | unsupported |
 | Opt-in passive visual cues | layer-shell Overlay from KWin bridge; live compositor unverified | GNOME Shell extension overlay; live Shell unverified | XFixes ARGB click-through overlay when a compositor is present; live unverified | layered no-activate click-through topmost window; cross-target compile only, live unverified | unsupported |
+| Action shortcuts, mouse side buttons, per-device scroll, game mode | implemented; live desktop unverified | implemented; live desktop unverified | implemented; live desktop unverified | implemented; compile/unit-tested, live unverified | unsupported |
+| Linux touchpad translation (`capture_linux_touchpad`) | implemented; evdev hardware unverified | implemented; evdev hardware unverified | implemented; evdev hardware unverified | not applicable | not applicable |
+| mDNS/DNS-SD candidate discovery | implemented; live multicast/multi-interface unverified | implemented; live multicast/multi-interface unverified | implemented; live multicast/multi-interface unverified | implemented; live Windows multicast unverified | not applicable |
+| Explicit direct file/folder send | implemented; live desktop/multi-host flow unverified | implemented; live desktop/multi-host flow unverified | implemented; live desktop/multi-host flow unverified | implemented; worker compile/unit-tested, live unverified | unsupported |
 | SSH / no-keyboard CLI configuration | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI named-pipe path implemented; Windows host/CI unverified | not applicable |
 | Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | unsigned development package only; QEMU install/lifecycle smoke passed; no signed release or physical run | no |
 
-Implemented opt-in visual cues are passive edge flashes, screen identification,
-and cross-in entry rings. The shake-to-find-cursor ring is not implemented and
-remains deferred; edge and entry cues are unit-tested only and remain unverified
-on live compositors and Windows desktops.
+Implemented opt-in visual cues (off by default; enable with `limina visual-cues
+on`) are passive edge flashes, screen identification, cross-in entry rings, and
+the 700 ms shake-to-find-cursor ring. The ring follows the `shake_to_locate`
+setting (default on) and still requires visual cues to be enabled. Targets
+resolve their own cursor position through the helper where the desktop exposes
+it and otherwise fall back to a last-known or primary-display point; Wayland
+has no global cursor query and uses that fallback instead of trusting XWayland
+coordinates. All cue rendering is unit/integration-tested; live compositor and
+Windows desktop rendering remain unverified.
 
 Physical-hardware verification remains pending; QEMU lifecycle or
 secure-desktop smoke results are not physical-hardware verification.
@@ -86,6 +95,40 @@ grace window or source restriction; local physical keyboard and mouse input
 remains off until explicitly resumed. It does not mean that a lock screen can
 be remotely unlocked on every Linux desktop.
 
+## Cross-platform feature boundaries
+
+- Action shortcuts (device switching, return home, edge-pause/capture/game-mode
+  toggles) and mouse side-button bindings run in the desktop agent; per-device
+  scroll speed and natural scroll are applied on the source side before input
+  leaves the machine, and game mode is a transient relative-pointer mode that
+  suppresses target edge return. Linux local focus uses a read-only input
+  monitor, so bare side buttons cannot be swallowed there; bind a chord such as
+  `Alt+MouseBack` when local focus swallowing matters. Game mode always exits
+  on emergency/TakeFocus, disconnect, lock/sleep, Away, and helper loss. Live
+  desktop input feel remains unverified.
+- mDNS/DNS-SD discovery advertises and queries `_limina._udp.local.` on
+  `224.0.0.251:5353` only on interfaces allowed by the discovery interface
+  filter, alongside UDP 29383 broadcast. Candidates are untrusted hints and
+  still require SPAKE2 pairing and pinned Ed25519 mTLS; `psid` appears in TXT
+  only while pairing is active. Firewalls on trusted LAN/VPN interfaces must
+  allow UDP 5353 (and UDP 29383) for discovery. IPv6 mDNS is currently
+  bind/join only; discovered addresses are not yet added to the peer candidate
+  store.
+- Explicit direct file/folder send streams user-space reads and writes through
+  LWP Lane 4 with BLAKE3 verification and Lane 4 manifests. The daemon never
+  receives local file paths or touches user files; the sender is the CLI or
+  desktop agent and the receiver worker saves accepted offers to
+  `~/Downloads/Limina/` (XDG/Known-Folder resolution, duplicate-safe names,
+  no-follow checks, and Windows MOTW). Explicit consent does not depend on the
+  clipboard mode and does not overwrite clipboard content, but still obeys
+  lock/sleep/Away/network safety gates. Live multi-host transfers and Windows
+  worker notifications remain unverified.
+- The agent canvas can hide individual outputs (shown as dashed translucent
+  outlines with an eye toggle); hidden outputs are excluded from effective
+  edges, and all-hidden nodes never reappear as output 0. `limina watch --json`
+  provides a read-only NDJSON event stream over the status subscription and
+  emits only whitelisted focus/capture/peer/suppression/game-mode changes.
+
 ## Linux / KDE Wayland
 
 Status: primary implementation, historically exercised in QEMU; physical
@@ -102,13 +145,21 @@ hardware verification pending.
   layout layer; the KWin/bridge geometry path still needs a real multi-monitor
   run before it can be called verified.
 - Linux input is event-driven: `/dev/input` hotplug is detected with inotify
-  (no periodic polling), new devices join monitoring/capture, pure absolute
-  multitouch touchpads are not grabbed as relative mice, uinput advertises
-  side/forward/back/task buttons and extended media/function keys, and
-  `SYN_DROPPED` resynchronises key releases. KWin bridge writes a recovery
-  state file before changing `kwinrc`/`hidecursor` and rolls it back on the
-  next launch after a crash. These paths have unit tests but physical-device
-  and live-compositor verification remains pending.
+  (no periodic polling) and new devices join monitoring/capture. Linux
+  multitouch touchpads are captured through a translated relative-motion path
+  when `capture_linux_touchpad` is enabled (default on): one-finger motion,
+  two-finger scrolling with natural-scroll preference, taps, clickpad presses,
+  tap-and-drag, palm rejection, and 250 ms typing suppression; touchscreens
+  marked `PropType::DIRECT`, stylus/tablet devices, and single-axis absolute
+  devices remain excluded. Desktop touchpad preferences are read from KDE
+  `kcminputrc` or GNOME `gsettings` by the bridge and reported to the helper.
+  Touchpad-only laptops also provide the push barrier for edge crossing.
+  uinput advertises side/forward/back/task buttons and extended media/function
+  keys, and `SYN_DROPPED` resynchronises key releases. KWin bridge writes a
+  recovery state file before changing `kwinrc`/`hidecursor` and rolls it back on
+  the next launch after a crash. These paths have unit tests and cross-target
+  compile checks, but physical touchpad, preference, and live-compositor
+  verification remains pending.
 - Seam calibration is stored per machine/output/edge and projects effective
   edges for online peers, including offline middle-node failover. Calibration
   overlays redraw only dirty surfaces and pair drag updates; pointer pacing
@@ -118,8 +169,9 @@ hardware verification pending.
   unverified.
 - Opt-in visual cues (`limina visual-cues on`, off by default) use a visual-only
   `wlr-layer-shell` Overlay surface with an empty input region while the KWin
-  D-Bus bridge continues to own edge reporting. Cue rendering is unit-tested;
-  KWin Plasma 6 live verification is still pending.
+  D-Bus bridge continues to own edge reporting. Cue rendering, including the
+  700 ms locate-cursor ring, is unit-tested; KWin Plasma 6 live verification is
+  still pending.
 - Linux packages are built exclusively by `packaging/nfpm/build.sh` from
   `packaging/nfpm.yaml` (`.deb`, `.rpm`, Arch `.pkg.tar.zst`); `packaging/deb/make-repo.sh`
   consumes the nfpm-built `.deb` for a local APT repository. Install/upgrade
@@ -147,7 +199,8 @@ pending.
   behavior is not claimed as supported or verified.
 - A GNOME logout/login or extension reload may be required after installation.
 - Opt-in visual cues use the Shell extension's passive non-reactive overlay for
-  edge flashes and entry rings. Live GNOME Shell rendering remains unverified.
+  edge flashes, entry rings, and the locate-cursor ring. Live GNOME Shell
+  rendering remains unverified.
 
 ## Linux / X11
 
@@ -246,11 +299,20 @@ verification pending.
   `Clipboard` feature or passing `install-service.ps1 -NoClipboard` appends
   `--no-clipboard` to disable clipboard sharing. Text, rich text, and image
   clipboard transfer use in-memory native formats and `CF_HDROP` plus
-  Zone.Identifier marking for files.
+  Zone.Identifier marking for files. The same worker independently handles
+  explicit direct-file receive subscriptions and exports accepted offers to
+  the user Downloads/Limina folder with MOTW marking and open-folder
+  notification; clipboard state and content are not modified. Windows
+  action-side-button swallowing in local focus is implemented through the
+  helper hook and passes compile/unit checks; live Windows behavior remains
+  unverified.
 - Clipboard-worker behavior with external Windows clipboard managers remains a
-  real-desktop validation boundary for clipboard synchronization.
-- **Explicitly unsupported:** isolation from other same-user programs, and
-  claiming physical-hardware acceptance before those checks are recorded.
+  real-desktop validation boundary for clipboard synchronization. Direct-send
+  worker notifications, acceptance/decline interaction, and Downloads export
+  are also real-desktop validation boundaries.
+- **Explicitly unsupported:** isolation from other same-user programs,
+  claiming physical-hardware acceptance before those checks are recorded, and
+  macOS support.
 - A disposable QEMU Windows 10 VM passed the unsigned development MSI
   install, same-version upgrade with a running agent, and uninstall lifecycle
   smoke, and ran the portable node + agent as two processes with no helper

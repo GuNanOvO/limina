@@ -27,12 +27,17 @@ Limina 是一款面向 Linux 与 Windows 的对称、点对点软件 KVM。一�
 ## 核心特性
 
 - **点对点网状网络** — 任意成员都可以显示一次性配对码；新设备通过任意已有成员加入整个网络。可以保存多个网络，但同一时间只有一个处于活跃状态。
-- **端到端认证传输** — SPAKE2 一次性配对码与固定 Ed25519 身份，基于 QUIC（UDP 29381）的双向 TLS 1.3 承载 LWP v1 五车道协议（Lane 0 指针/校准数据报、Lane 1 输入、Lane 2 控制、Lane 3/4 批量流）。配对使用 TCP 29382，局域网发现使用 UDP 29383；发现报文只提供候选提示，绝不授予信任。
-- **Linux，包括无头环境** — 节点以专用且无特权的 `limina` 系统用户运行；`limina-helper` 以无网络能力、空 capability 集合的专用 `limina-helper` 用户运行，并通过 udev 获取 `evdev`/`uinput` 权限。KDE Plasma（KWin 脚本）、GNOME Wayland（Shell 扩展 + bridge）、X11 以及 wlroots/兼容合成器由运行时选择的 `limina-bridge` 支持。没有键盘的 SSH 主机也可以通过 CLI 完成配置。
+- **端到端认证传输** — SPAKE2 一次性配对码与固定 Ed25519 身份，基于 QUIC（UDP 29381）的双向 TLS 1.3 承载 LWP v1 五车道协议（Lane 0 指针/校准数据报、Lane 1 输入、Lane 2 控制、Lane 3/4 批量流）。配对使用 TCP 29382；局域网发现同时使用 UDP 29383 广播与 mDNS/DNS-SD `_limina._udp.local.`（UDP 5353）。mDNS 只在发现接口过滤器允许的网卡上发送；发现结果仅作为候选提示，绝不授予信任；在可信局域网/VPN 接口上需放行 UDP 29383 与 5353。
+- **Linux，包括无头环境** — 节点以专用且无特权的 `limina` 系统用户运行；`limina-helper` 以无网络能力、空 capability 集合的专用 `limina-helper` 用户运行，并通过 udev 获取 `evdev`/`uinput` 权限。KDE Plasma（KWin 脚本）、GNOME Wayland（Shell 扩展 + bridge）、X11 以及 wlroots/兼容合成器由运行时选择的 `limina-bridge` 支持。没有键盘的 SSH 主机也可以通过 CLI 完成配置。Linux 多点触控板在开启 `capture_linux_touchpad`（默认开启）时通过翻译后的相对位移路径捕获，而 `PropType::DIRECT` 触摸屏、手写板/数位板以及单轴绝对设备仍被排除。
 - **Windows** — MSI 会安装 `LiminaNode` 服务（Session 0，LocalSystem）、每会话 `limina-helper` 和带按机器自启的中等完整性级别托盘 agent。随 ZIP 提供的 `install-service.ps1` 脚本会注册相同的服务与每会话 helper 布局，但不会安装或自启托盘 agent。便携模式（不传 `--service` 直接运行 `limina-node.exe`）会把普通用户 helper 内嵌到节点进程中。UIPI 与安全桌面边界默认 Fail-Closed；锁屏与 UAC 安全桌面输入只在已安装服务模式下由用户显式开启。
 - **对称捕获模型** — “捕获”只决定本机键鼠是否可以离开本机，不阻止他人入站和回切边缘。按目标租约、冲突模式、紧急看门狗以及可配置的边缘切换临时暂停快捷键，保证多机环境始终可恢复。
+- **动作快捷键与输入舒适度** — 可配置动作快捷键切换到编号或下一台在线设备、回到本机、切换边缘暂停或本机捕获、切换游戏模式，并支持鼠标侧键；紧急逃生键始终优先。按目标设备配置的滚轮速度与自然滚动反转在源端应用，不会对高分滚轮重复缩放。游戏模式是手动开启的临时相对位移模式，会阻止目标端边缘回切直到退出。启用视觉提示时可晃动鼠标显示短暂的定位光标圆环；Wayland 下定位环回退到最近已知位置或主显示器中心。
+- **多机便利能力** — 记住每台设备有限数量的候选连接地址，固定 IP 优先并采用低延迟 Happy-Eyeballs 拨号；在拓扑画布上隐藏单块显示器并保留一键恢复；使用 `limina watch --json` 只读输出状态增量事件流。
 - **默认开启的剪贴板同步** — 在已连接设备之间同步复制的纯文本、富文本、图片与文件。自动阈值内的文件/文件夹在聚焦停留后自动传输；更大的内容通过原生通知、桌面界面或 `limina clipboard accept` 显式接收。仅 `--no-clipboard` / `-NoClipboard` 或关闭模式可禁用剪贴板同步。
-- **托盘界面与 CLI** — 浅色/深色 `egui` 桌面界面覆盖配对、网络、拓扑、状态、诊断、设置与快捷键；`limina` 提供状态、发现、配对、拓扑、租约和诊断命令。
+- **显式定向发送文件/文件夹** — 将文件或文件夹拖放到已连接设备卡片，或运行 `limina send <peer> <path>`，接收端确认后通过 LWP Lane 4 以用户态进程流式传输，并保存到接收端 `~/Downloads/Limina/`，使用安全重名处理、摘要校验与 Windows MOTW 标记。该流程不会覆盖或修改剪贴板内容，节点进程不会接收本地文件路径或触碰用户文件；显式同意不受剪贴板模式限制，但仍遵守锁屏、休眠、暂离与网络等安全门控。
+- **托盘界面与 CLI** — 浅色/深色 `egui` 桌面界面覆盖配对、网络、拓扑、状态、诊断、设置、快捷键、动作绑定、按设备指针/滚轮控制、隐藏显示器和拖放文件发送；`limina` 提供状态、发现、配对、拓扑、租约、诊断、`watch --json`、`send`、`peer pin/unpin` 与 `game-mode` 命令。
+
+以上能力均已有自动化测试覆盖；真实硬件、桌面合成器、Windows 运行期与多机实测边界见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
 
 ## 界面预览
 
@@ -109,9 +114,13 @@ limina status
 limina discover
 limina pair join 192.0.2.20:29382 12345678
 limina discover --interface tailscale0 --target 100.64.0.2:29383
+limina watch --json
+limina send desk ./report.pdf ./photos
+limina peer pin desk 192.0.2.20:29381
+limina game-mode on
 ```
 
-`192.0.2.0/24` 是 RFC 5737 文档地址空间；`100.64.0.2` 是常见于 Tailscale 的共享/CGNAT 地址空间示例。配对意图、网络操作、租约语义、拓扑收敛和持久化细节见 [`docs/NETWORKS.md`](docs/NETWORKS.md)。
+`192.0.2.0/24` 是 RFC 5737 文档地址空间；`100.64.0.2` 是常见于 Tailscale 的共享/CGNAT 地址空间示例。配对意图、网络操作、租约语义、拓扑收敛和持久化细节见 [`docs/NETWORKS.md`](docs/NETWORKS.md)。若局域网发现被防火墙阻断，需在可信局域网/VPN 接口放行 UDP 29383 与 mDNS UDP 5353；也可直接使用显式地址配对。
 
 ### 捕获、暂离与恢复
 
@@ -124,6 +133,8 @@ limina discover --interface tailscale0 --target 100.64.0.2:29383
 ### 剪贴板
 
 剪贴板同步默认开启，可在同一网络的设备之间同步复制的纯文本、富文本、图片与文件。设置页提供“全部内容”“文本和图片”“关闭”三种模式；自动文件阈值以内的文件/文件夹在聚焦停留后自动传输，更大的文件/文件夹通过原生通知、桌面界面或 `limina clipboard accept` 显式接收。`liminad --no-clipboard` 可在本次运行中强制关闭剪贴板同步，旧的 `--clipboard` 参数与 `limina-bridge --clipboard` worker 已不再接受。Windows MSI 默认勾选的 `Clipboard` 功能不添加额外服务参数（保持开启）；取消勾选，或运行 `install-service.ps1 -NoClipboard`，会追加 `--no-clipboard` 以关闭同步。剪贴板同步仍只在网络活跃、会话允许且没有锁定或休眠时放行。完整平台矩阵和验证边界见 [`docs/PLATFORMS.md`](docs/PLATFORMS.md)。
+
+显式定向发送独立于剪贴板同步：`limina send` 或在设备卡片上拖放文件会向单个目标发起文件/文件夹 offer，目标必须确认；接收端保存到用户 `~/Downloads/Limina/`，带摘要校验与 Windows MOTW 标记。节点只负责控制消息与 Lane 4 流转发，不接收本地文件路径；所有磁盘读写都由桌面 CLI/agent/worker 用户态进程完成，剪贴板内容保持不变。
 
 ## 平台支持
 
@@ -141,6 +152,8 @@ limina discover --interface tailscale0 --target 100.64.0.2:29383
 - **每个 mesh 连接都固定身份** — 双向 TLS 1.3 要求对端提供有效的自签名 Ed25519 证书，且由 SPKI 派生的 `PeerId` 必须是已信任成员；QUIC 禁用 0-RTT/会话恢复，使用 ALPN `limina/1` 与结构化关闭码，Lane 0 数据报继承已认证的 QUIC 保护。
 - **Linux 最小权限** — `liminad` 以专用 `limina` 用户运行；`limina-helper` 以无网络能力的 `limina-helper` 用户运行，仅能通过 systemd socket 访问，并校验可执行文件和 UID。控制 socket 限制给配置的桌面 UID 和白名单可执行文件。
 - **会话边界 Fail-Closed** — 锁屏、休眠、用户切换、未知会话状态以及 Windows UIPI/安全桌面边界都会停止捕获并释放授权。远程锁屏/UAC 输入默认关闭，并且需要已安装服务模式与显式本地开启。
+- **发现与路由候选均不可信** — UDP 29383 广播、mDNS `_limina._udp.local.` 记录与多候选地址都只是提示，绝不授予信任或焦点。mDNS 只在配对码激活期间携带 `psid`，并且只在接口过滤器允许的网卡上发送；连接仍必须通过 SPAKE2 配对与固定 Ed25519 双向 TLS。
+- **定向发送在用户态并需显式同意** — 守护进程不接收本地文件路径也不触碰用户文件；发送与接收的磁盘访问都在交互用户进程中完成，接收端导出使用安全无跟随路径、摘要校验、防重名与 MOTW，显式同意仍遵守锁屏、休眠、暂离与网络门控。
 - **不记录键击内容** — 日志、诊断和持久化配置不会记录用户输入的键内容或剪贴板正文。
 - **剪贴板按条件放行且可选** — 敏感 offer 在读取前丢弃；传输大小与路径校验会被强制执行。
 
@@ -157,10 +170,10 @@ Limina 是一个包含 15 个 crate 的 Rust workspace（Rust stable，edition 2
 | `limina-pair` | SPAKE2 v2 一次性配对码与加密元数据交换 | 跨平台 |
 | `limina-config` | 身份/证书、对端、网络、设置、路径 | 跨平台 |
 | `limina-layout` | 2D 拓扑校验、外边缘投影、接缝几何 | 跨平台 |
-| `limina-discovery` | 局域网 UDP 发现与网卡过滤 | 跨平台 |
+| `limina-discovery` | 局域网 UDP 广播与 mDNS/DNS-SD 发现、网卡过滤 | 跨平台 |
 | `limina-mesh` | QUIC/TLS 1.3 LWP v1 五车道会话引擎 | 跨平台 |
 | `limina-ipc` | 控制协议与传输（Unix socket / Windows 命名管道） | 跨平台 |
-| `limina-clipboard` | 共享剪贴板校验与安全文件系统原语 | 跨平台 |
+| `limina-clipboard` | 共享剪贴板校验、定向发送流客户端与安全文件系统原语 | 跨平台 |
 | `limina-node` | 对等节点守护进程：捕获策略、租约、路由、剪贴板、服务 | 跨平台 |
 | `limina-input` | 输入捕获/注入与快捷键过滤 | 跨平台 |
 | `limina-helper` | Linux 与 Windows 的隔离输入执行器 | 跨平台 |

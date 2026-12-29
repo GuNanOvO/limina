@@ -36,38 +36,57 @@ target, so enable the expected layout and input method on the target itself.
 
 Action shortcuts run on this device and are never forwarded to the machine
 currently receiving input. While this device controls another machine, a
-matched shortcut and its trigger release are consumed locally, so no part of
-the hit reaches the remote peer.
+matched shortcut chord (including its modifiers and release) is consumed
+locally, so no part of the hit reaches the remote peer. Action shortcuts can
+switch to a numbered online device or the next online device (skipping offline
+and Away devices), return home, toggle edge-switch suppression, toggle local
+capture, or toggle game mode.
 
 - **Linux local focus cannot swallow bare side buttons.** The local monitor is a
   read-only listener (no exclusive `EVIOCGRAB`), so a standalone `MouseBack` or
   `MouseForward` action shortcut still reaches the foreground application when
   focus is local. Prefer a chord such as `Alt+MouseBack` for actions you also
-  want to trigger while working on this machine; the chord works everywhere
-  and does not steal the bare side-button from applications.
+  want to trigger while working on this machine; configured chords are handled
+  as a complete local chord and do not steal the bare side-button from
+  applications.
 - **Windows local focus.** Side buttons configured as action shortcuts are
-  consumed automatically while Limina is forwarding input to another device.
-  When focus is local, a bare side button can also reach the foreground
-  application (for example browser back/forward); use a modifier chord if that
-  matters.
+  reported to the helper hook: while Limina is forwarding input they are
+  consumed locally, and while focus is local configured side buttons are also
+  swallowed by the paused hook. Other side-button presses remain ordinary
+  application input. Live Windows behavior should be verified on the target
+  desktop.
 - **Emergency shortcut priority.** The emergency pull-input-back gesture is
-  always evaluated first. Settings reject any action shortcut that matches or
-  overrides the emergency shortcut or the edge-pause shortcut.
+  always evaluated first. Settings reject any action shortcut that conflicts
+  with the emergency shortcut or the edge-pause shortcut, and action shortcuts
+  are suppressed while a hold or multi-tap emergency gesture is in progress.
+- **Game mode and pointer comfort.** Game mode is a transient relative-pointer
+  mode that lasts only while an outbound link is active and exits on emergency,
+  TakeFocus, disconnect, lock/sleep, Away, or helper loss. Per-device scroll
+  speed and natural-scroll inversion apply to that target on the source side;
+  reserve the configured emergency key as the reliable way out if an unexpected
+  edge behavior occurs.
 
 ## Connection and firewall
 
-Limina uses UDP 29381 for mesh sessions and input, TCP 29382 for pairing, and
-UDP 29383 for LAN discovery. On trusted LAN or VPN interfaces, allow these ports
-through the host firewall on every member:
+Limina uses UDP 29381 for mesh sessions and input, TCP 29382 for pairing, UDP
+29383 for broadcast LAN discovery, and mDNS/DNS-SD on UDP 5353
+(`_limina._udp.local.`) for parallel candidate discovery. On trusted LAN or
+VPN interfaces, allow these ports through the host firewall on every member:
 
 - Windows: the MSI and bundled service script create Domain/Private firewall
   rules named `Limina`. Confirm the active network profile is Domain or Private
-  and that those rules are enabled in Windows Defender Firewall.
-- Linux: allow the same ports in `ufw`, `firewalld`, or `nftables` for the LAN
-  or VPN interface. Check that client isolation, VLAN separation, or a VPN
-  route does not block traffic between peers.
-- Discovery is only a candidate hint, not a connectivity requirement. If LAN
-  discovery is blocked, pair with an explicit address such as
+  and that those rules are enabled in Windows Defender Firewall; allow UDP 5353
+  for mDNS discovery if the network profile blocks multicast discovery.
+- Linux: allow the same ports (including UDP 5353) in `ufw`, `firewalld`, or
+  `nftables` for the LAN or VPN interface. Check that client isolation, VLAN
+  separation, or a VPN route does not block traffic between peers.
+- mDNS is sent only on interfaces allowed by the discovery interface filter and
+  does not fall back to the default route when no interface matches. mDNS
+  candidates are untrusted hints just like UDP 29383 announcements; pairing
+  still requires the one-time SPAKE2 code and pinned Ed25519 mutual TLS. The
+  mDNS `psid` field is advertised only while a pairing code is active.
+- Discovery is only a candidate hint, not a connectivity requirement. If both
+  UDP 29383 and mDNS are blocked, pair with an explicit address such as
   `limina pair join 192.0.2.20:29382 12345678`; `192.0.2.0/24` is RFC 5737
   documentation space. Use `limina status` and `limina discover` to check
   membership and reachability.
@@ -76,6 +95,37 @@ Keep these ports on trusted networks or a VPN; do not expose them to the public
 internet.
 
 ## Manual verification checklist
+- [ ] Touchpad on Linux: enable/disable `capture_linux_touchpad`; verify
+      one-finger motion, two-finger scrolling and natural-scroll preference,
+      taps, physical clickpad presses, tap-and-drag, palm rejection, brief
+      suppression after typing, and that `PropType::DIRECT` touchscreens are
+      not grabbed.
+- [ ] Action shortcuts and mouse side buttons: verify device switching skips
+      offline/Away devices, emergency key wins, edge-pause/capture/game-mode
+      toggles work, matched chords do not leak to the target, and Windows
+      configured side buttons are swallowed in both captured and local-focus
+      states.
+- [ ] Per-device scroll speed and natural-scroll inversion: verify high-res and
+      legacy wheel frames scale once without double notches, settings persist
+      and match the target peer, and lease changes do not carry residual scroll.
+- [ ] Game mode: verify entry/exit restores normal pointer scaling and edge
+      return on the target; test emergency, lock, sleep, Away, disconnect, and
+      edge handoff while active.
+- [ ] Shake-to-locate: verify the 700 ms ring appears at the local/target cursor
+      (or primary-center fallback on Wayland), respects `visual_cues` and
+      `shake_to_locate`, and is skipped by peers without the capability.
+- [ ] Discovery: verify `limina discover` and pairing candidates merge UDP
+      29383 and mDNS records on allowed interfaces without leaking to excluded
+      interfaces; confirm mDNS works with UDP 5353 open and fails cleanly when
+      blocked; verify `psid` appears only during active pairing.
+- [ ] Direct send: drag a file/folder onto a connected device card and run
+      `limina send <peer> <path>`; accept and decline, cancel with Ctrl+C,
+      verify clipboard content is unchanged, files land in `~/Downloads/Limina/`
+      with duplicate names and Windows MOTW, and the node never receives local
+      file paths.
+- [ ] `limina watch --json`, `--raw`, and `--reconnect`: verify NDJSON event
+      types, fatal handshake errors do not loop, raw mode stays snapshot-only,
+      and no key contents/clipboard payloads appear.
 
 - [ ] Linux to Windows with Microsoft Pinyin active: pressing physical
       `CapsLock` toggles Chinese/English once; repeat frames stay
