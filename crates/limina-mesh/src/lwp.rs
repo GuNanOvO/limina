@@ -27,7 +27,8 @@ pub(crate) const LOCAL_CAPABILITIES: u64 = lw::CAP_INPUT_V1
     | lw::CAP_DIRECT_SEND_V1
     | lw::CAP_CLIPBOARD_V2
     | lw::CAP_FILES_BULK_V1
-    | lw::CAP_LZ4_CHUNK;
+    | lw::CAP_LZ4_CHUNK
+    | lw::CAP_LOCATE_CURSOR_V1;
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -269,6 +270,7 @@ pub(crate) fn to_wire_frame(message: &MeshMessage) -> Result<lw::WireMessage, St
                 target: parse_peer(target, "target")?,
             },
         )),
+        MeshMessage::LocateCursor => Ok(lw::WireMessage::LocateCursor(lw::LocateCursor)),
         MeshMessage::LeaseClaim {
             target,
             source,
@@ -592,6 +594,7 @@ pub(crate) fn wire_to_mesh(
         lw::WireMessage::ToggleEdgeSuppress(message) => Ok(MeshMessage::ToggleEdgeSuppress {
             target: peer_hex(message.target),
         }),
+        lw::WireMessage::LocateCursor(_) => Ok(MeshMessage::LocateCursor),
         lw::WireMessage::LeaseClaim(message) => Ok(MeshMessage::LeaseClaim {
             target: peer_hex(message.target),
             source: peer_hex(message.source),
@@ -739,9 +742,6 @@ pub(crate) fn wire_to_mesh(
         lw::WireMessage::DirectFileDecision(decision) => {
             Ok(MeshMessage::DirectFileDecision { decision })
         }
-        lw::WireMessage::LocateCursor(_) => {
-            Err("LocateCursor has no mesh message conversion".to_owned())
-        }
     }
 }
 
@@ -869,6 +869,7 @@ pub(crate) fn message_lane(message: &MeshMessage) -> Result<lw::StreamKind, Stri
         | MeshMessage::NetworkMemberLeft { .. }
         | MeshMessage::NetworkClosed { .. }
         | MeshMessage::IdentifyScreen { .. }
+        | MeshMessage::LocateCursor
         | MeshMessage::ClipboardAnnounce { .. }
         | MeshMessage::ClipboardRevoke { .. }
         | MeshMessage::DirectFileOffer { .. }
@@ -928,6 +929,31 @@ mod tests {
         assert_ne!(LOCAL_CAPABILITIES & lw::CAP_DIRECT_SEND_V1, 0);
         assert_ne!(LOCAL_CAPABILITIES & lw::CAP_FILES_BULK_V1, 0);
         assert_ne!(LOCAL_CAPABILITIES & lw::CAP_CLIPBOARD_V2, 0);
+        assert_ne!(LOCAL_CAPABILITIES & lw::CAP_LOCATE_CURSOR_V1, 0);
+    }
+
+    #[test]
+    fn locate_cursor_round_trips_on_control_lane() {
+        let peer = PeerId([0x11; 16]);
+        let message = MeshMessage::LocateCursor;
+        let wire = to_wire_frame(&message).expect("to wire");
+        assert_eq!(wire, lw::WireMessage::LocateCursor(lw::LocateCursor));
+        assert_eq!(
+            message_lane(&message).expect("lane"),
+            lw::StreamKind::Control
+        );
+        let frame = lw::encode_frame(&wire).expect("encode frame");
+        let decoded = lw::decode_frame(
+            lw::StreamKind::Control,
+            lw::CAP_LOCATE_CURSOR_V1,
+            lw::GateState::ActiveNetworkOnly,
+            &frame,
+        )
+        .expect("decode frame");
+        assert_eq!(decoded.message, wire);
+        assert_eq!(decoded.message.msg_type(), lw::MSG_LOCATE_CURSOR);
+        let round = wire_to_mesh(decoded.message, peer, "net").expect("to mesh");
+        assert_eq!(round, message);
     }
 
     #[test]
@@ -1068,6 +1094,7 @@ mod tests {
             MeshMessage::ToggleEdgeSuppress {
                 target: peer_hex(peer2),
             },
+            MeshMessage::LocateCursor,
             MeshMessage::LeaseClaim {
                 target: peer_hex(peer2),
                 source: peer_hex(peer),
@@ -1241,7 +1268,7 @@ mod tests {
                 },
             },
         ];
-        assert_eq!(messages.len(), 29);
+        assert_eq!(messages.len(), 30);
         for message in messages {
             let wire = to_wire_frame(&message).expect("to wire");
             let spec = *lw::require_message_spec(wire.msg_type()).expect("spec");

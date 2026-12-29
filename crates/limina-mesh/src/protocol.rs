@@ -108,6 +108,7 @@ pub enum MeshMessage {
     ToggleEdgeSuppress {
         target: String,
     },
+    LocateCursor,
     LeaseClaim {
         target: String,
         source: String,

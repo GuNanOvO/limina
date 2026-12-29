@@ -147,6 +147,17 @@ impl MeshHandle {
             .is_some_and(|bits| bits & capability == capability)
     }
 
+    /// Ask one connected peer to visually locate its cursor when it negotiated
+    /// cursor-locate support. Unsupported or disconnected peers are skipped.
+    pub async fn send_locate_cursor(&self, target: PeerId) {
+        if self
+            .peer_supports_capability(target, limina_proto::wire::CAP_LOCATE_CURSOR_V1)
+            .await
+        {
+            self.send(target, MeshMessage::LocateCursor).await;
+        }
+    }
+
     pub fn reload(&self) {
         self.enqueue_control(Command::Reload);
     }
@@ -405,6 +416,46 @@ mod tests {
         let (capabilities, supports) = query.await.expect("query task");
         assert_eq!(capabilities, Some(limina_proto::wire::CAP_DIRECT_SEND_V1));
         assert!(supports);
+    }
+
+    #[tokio::test]
+    async fn send_locate_cursor_gates_on_peer_capability() {
+        let target = PeerId([0x33; 16]);
+        let (commands, mut rx) = mpsc::channel(4);
+        let handle = handle_with(commands);
+        let unsupported = tokio::spawn(async move {
+            handle.send_locate_cursor(target).await;
+        });
+        match rx.recv().await.expect("capability query") {
+            Command::Capabilities { peer, reply } => {
+                assert_eq!(peer, target);
+                let _ = reply.send(Some(limina_proto::wire::CAP_INPUT_V1));
+            }
+            _ => panic!("expected capability query"),
+        }
+        unsupported.await.expect("unsupported task");
+        assert!(
+            rx.try_recv().is_err(),
+            "unsupported peer must not queue a locate cursor send"
+        );
+
+        let (commands, mut rx) = mpsc::channel(4);
+        let handle = handle_with(commands);
+        let supported = tokio::spawn(async move {
+            handle.send_locate_cursor(target).await;
+        });
+        match rx.recv().await.expect("capability query") {
+            Command::Capabilities { peer, reply } => {
+                assert_eq!(peer, target);
+                let _ = reply.send(Some(limina_proto::wire::CAP_LOCATE_CURSOR_V1));
+            }
+            _ => panic!("expected capability query"),
+        }
+        match rx.recv().await.expect("send command") {
+            Command::Send(peer, MeshMessage::LocateCursor) => assert_eq!(peer, target),
+            _ => panic!("expected locate cursor send"),
+        }
+        supported.await.expect("supported task");
     }
 
     #[tokio::test]

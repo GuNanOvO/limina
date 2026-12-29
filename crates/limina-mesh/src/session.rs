@@ -1511,6 +1511,16 @@ async fn process_stream_frame(
             );
             return Ok(());
         }
+        Err(lw::WireReject::CapabilityRequired { required, .. })
+            if required == lw::CAP_LOCATE_CURSOR_V1 =>
+        {
+            tracing::debug!(
+                ?lane,
+                peer = %lwp::peer_hex(ctx.peer),
+                "dropping locate cursor frame without negotiated capability"
+            );
+            return Ok(());
+        }
         Err(err) => {
             tracing::warn!(?lane, %err, peer = %lwp::peer_hex(ctx.peer), "LWP frame rejected");
             return Err(CLOSE_PROTOCOL_VIOLATION);
@@ -1564,6 +1574,7 @@ async fn process_stream_frame(
         | lw::WireMessage::NetworkMemberLeft(_)
         | lw::WireMessage::NetworkClosed(_)
         | lw::WireMessage::IdentifyScreen(_)
+        | lw::WireMessage::LocateCursor(_)
         | lw::WireMessage::CalibrationOpen(_)
         | lw::WireMessage::CalibrationDraft(_)
         | lw::WireMessage::CalibrationClose(_)
@@ -1586,7 +1597,6 @@ async fn process_stream_frame(
             }
             emit_mesh_message(ctx, message).await;
         }
-        lw::WireMessage::LocateCursor(_) => {}
     }
     Ok(())
 }
@@ -1884,6 +1894,12 @@ async fn write_control_message(
     ) && !capabilities.contains(lw::CAP_DIRECT_SEND_V1)
     {
         tracing::debug!("dropping direct file frame for peer without CAP_DIRECT_SEND_V1");
+        return Ok(());
+    }
+    if matches!(message, MeshMessage::LocateCursor)
+        && !capabilities.contains(lw::CAP_LOCATE_CURSOR_V1)
+    {
+        tracing::debug!("dropping locate cursor frame for peer without CAP_LOCATE_CURSOR_V1");
         return Ok(());
     }
     let (lane, frame) = lwp::encode_message_frame(message).map_err(MeshError::Protocol)?;
@@ -4417,6 +4433,133 @@ mod tests {
         })
         .await;
         assert_eq!(received, ping);
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn locate_cursor_delivers_when_negotiated_and_helper_sends() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let caps = lw::CAP_INPUT_V1 | lw::CAP_LOCATE_CURSOR_V1;
+        let (session, mut control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+        assert!(
+            server
+                .handle
+                .peer_supports_capability(client_peer, lw::CAP_LOCATE_CURSOR_V1)
+                .await
+        );
+
+        let locate = MeshMessage::LocateCursor;
+        let (lane, frame) = lwp::encode_message_frame(&locate).expect("locate frame");
+        assert_eq!(lane, lw::StreamKind::Control);
+        control
+            .write_raw_frame(&frame)
+            .await
+            .expect("write locate frame");
+        let received = wait_message(&mut server.events, |message| {
+            matches!(message, MeshMessage::LocateCursor)
+        })
+        .await;
+        assert_eq!(received, locate);
+
+        server.handle.send_locate_cursor(client_peer).await;
+        let raw = tokio::time::timeout(Duration::from_secs(2), control.read_raw_frame())
+            .await
+            .expect("read locate timeout")
+            .expect("read locate")
+            .expect("locate frame");
+        let decoded = lw::decode_frame(
+            lw::StreamKind::Control,
+            caps,
+            lw::GateState::ActiveNetworkOnly,
+            &raw,
+        )
+        .expect("decode locate");
+        assert_eq!(
+            decoded.message,
+            lw::WireMessage::LocateCursor(lw::LocateCursor)
+        );
+        assert!(!session.is_closed());
+    }
+
+    #[tokio::test]
+    async fn unadvertised_locate_cursor_frames_drop_without_closing() {
+        let (mut server, client_identity, server_peer, server_addr, transport) =
+            raw_transport_pair().await;
+        let client_peer = client_identity.peer_id();
+        let caps = lw::CAP_INPUT_V1;
+        let (session, mut control, _input, reject) = raw_handshake(
+            &transport,
+            server_addr,
+            &client_identity,
+            server_peer,
+            "net",
+            1,
+            caps,
+        )
+        .await;
+        assert!(reject.is_none());
+        wait_connected(&mut server.events, client_peer).await;
+        assert!(
+            !server
+                .handle
+                .peer_supports_capability(client_peer, lw::CAP_LOCATE_CURSOR_V1)
+                .await
+        );
+
+        let (_, locate_frame) =
+            lwp::encode_message_frame(&MeshMessage::LocateCursor).expect("encode locate frame");
+        control
+            .write_raw_frame(&locate_frame)
+            .await
+            .expect("write locate frame");
+        let ping = MeshMessage::Ping { seq: 88 };
+        let (_, ping_frame) = lwp::encode_message_frame(&ping).expect("encode ping frame");
+        control
+            .write_raw_frame(&ping_frame)
+            .await
+            .expect("write ping frame");
+        let received = wait_message(&mut server.events, |message| {
+            matches!(message, MeshMessage::Ping { seq: 88 })
+        })
+        .await;
+        assert_eq!(received, ping);
+
+        server.handle.send_locate_cursor(client_peer).await;
+        server
+            .handle
+            .send(client_peer, MeshMessage::LocateCursor)
+            .await;
+        let outbound_ping = MeshMessage::Ping { seq: 77 };
+        server.handle.send(client_peer, outbound_ping).await;
+        let raw = tokio::time::timeout(Duration::from_secs(2), control.read_raw_frame())
+            .await
+            .expect("read ping timeout")
+            .expect("read ping")
+            .expect("ping frame");
+        let decoded = lw::decode_frame(
+            lw::StreamKind::Control,
+            caps,
+            lw::GateState::ActiveNetworkOnly,
+            &raw,
+        )
+        .expect("decode ping");
+        assert_eq!(
+            decoded.message,
+            lw::WireMessage::DiagPing(lw::DiagPing { seq: 77 })
+        );
         assert!(!session.is_closed());
     }
 
