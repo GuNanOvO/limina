@@ -331,12 +331,19 @@ mod tests {
             })
             .await
             .expect("file event");
-        for _ in 0..2 {
+        for transfer_id in [[0x61u8; 16], [0x62u8; 16]] {
             let bulk = accept_serve(&mut listener).await;
             let (mut read, _write) = bulk.into_split();
             let mut bytes = Vec::new();
             read.read_to_end(&mut bytes).await.expect("bulk read");
             assert!(!bytes.is_empty());
+            subscription
+                .write_json_line(&DirectFileEvent::StreamFinished {
+                    transfer_id,
+                    ok: true,
+                })
+                .await
+                .expect("stream finished");
         }
         let _ = manifest;
     }

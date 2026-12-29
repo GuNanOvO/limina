@@ -28,6 +28,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use limina_proto::wire::{BulkEntry, BulkEntryKind, BulkManifest};
 
@@ -55,6 +56,8 @@ pub struct ExportOptions<'a> {
     /// Optional injectable available-byte override used by tests and callers
     /// that already measured the destination volume.
     pub available_bytes: Option<u64>,
+    /// Optional cooperative cancellation flag checked between copy chunks.
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 /// Summary of a successful export.
@@ -75,6 +78,7 @@ pub enum ExportError {
     SizeMismatch { path: String },
     DigestMismatch { path: String },
     DuplicateLimit { name: String },
+    Cancelled,
     Io(io::Error),
 }
 
@@ -97,6 +101,7 @@ impl fmt::Display for ExportError {
                     "too many duplicate destination names for: {name}"
                 )
             }
+            Self::Cancelled => write!(formatter, "file export cancelled"),
             Self::Io(err) => write!(formatter, "file export I/O failed: {err}"),
         }
     }
@@ -136,6 +141,7 @@ pub fn export_received_offer_with_options(
     let effective = ExportOptions {
         expected_digests: Some(expected),
         available_bytes: options.available_bytes,
+        cancel: options.cancel,
     };
     export_staged_offer(
         &received.directory,
@@ -153,6 +159,9 @@ pub fn export_staged_offer(
     downloads_root: &Path,
     options: ExportOptions<'_>,
 ) -> Result<ExportReport, ExportError> {
+    if export_cancelled(options.cancel) {
+        return Err(ExportError::Cancelled);
+    }
     let total_bytes = validate_manifest(manifest, options.expected_digests)?;
     let staging = StagingRoot::open(staging_root)?;
     if let Some(available) = options.available_bytes
@@ -181,6 +190,9 @@ pub fn export_staged_offer(
 
     let result = (|| -> Result<(), ExportError> {
         for (index, entry) in manifest.entries.iter().enumerate() {
+            if export_cancelled(options.cancel) {
+                return Err(ExportError::Cancelled);
+            }
             let (top, rest) = match entry.rel_path.split_once('/') {
                 Some((top, rest)) => (top, Some(rest)),
                 None => (entry.rel_path.as_str(), None),
@@ -214,6 +226,7 @@ pub fn export_staged_offer(
                             entry.size,
                             digest,
                             &entry.rel_path,
+                            options.cancel,
                         )?;
                         apply_file_metadata(&destination, entry)?;
                     }
@@ -247,6 +260,7 @@ pub fn export_staged_offer(
                         entry.size,
                         digest,
                         &entry.rel_path,
+                        options.cancel,
                     )?;
                     apply_file_metadata(&destination, entry)?;
                 }
@@ -419,17 +433,25 @@ fn candidate_name(base: &str, attempt: usize) -> String {
     format!("{prefix}{suffix}")
 }
 
+fn export_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 fn copy_and_verify(
     source: &mut File,
     destination: &mut File,
     expected_size: u64,
     expected_digest: Option<[u8; 32]>,
     relative_path: &str,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), ExportError> {
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
     let mut hasher = blake3::Hasher::new();
     let mut copied = 0u64;
     loop {
+        if export_cancelled(cancel) {
+            return Err(ExportError::Cancelled);
+        }
         let read = source.read(&mut buffer)?;
         if read == 0 {
             break;
@@ -918,6 +940,7 @@ mod tests {
             ExportOptions {
                 expected_digests: Some(&digests),
                 available_bytes: None,
+                cancel: None,
             },
         )
         .expect("export");
@@ -1050,6 +1073,7 @@ mod tests {
             ExportOptions {
                 expected_digests: Some(&digests),
                 available_bytes: None,
+                cancel: None,
             },
         )
         .expect_err("digest mismatch");
@@ -1057,6 +1081,34 @@ mod tests {
         assert!(names(&downloads).is_empty());
         assert!(staging.join("good.txt").exists());
         assert!(staging.join("bad.txt").exists());
+    }
+
+    #[test]
+    fn cancellation_aborts_export_without_touching_staging() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let staging = temp.path().join("staging");
+        let downloads = temp.path().join("downloads");
+        write_staged(&staging, "file.txt", b"payload");
+        let announce = manifest(vec![file_entry("file.txt", 7, 0, false)]);
+        let digests = vec![digest(b"payload")];
+        let cancel = AtomicBool::new(true);
+        let err = export_staged_offer(
+            &staging,
+            &announce,
+            &downloads,
+            ExportOptions {
+                expected_digests: Some(&digests),
+                available_bytes: None,
+                cancel: Some(&cancel),
+            },
+        )
+        .expect_err("cancelled export");
+        assert!(matches!(err, ExportError::Cancelled));
+        assert!(!downloads.exists());
+        assert_eq!(
+            fs::read(staging.join("file.txt")).expect("staging"),
+            b"payload"
+        );
     }
 
     #[test]
@@ -1073,6 +1125,7 @@ mod tests {
             ExportOptions {
                 expected_digests: None,
                 available_bytes: Some(0),
+                cancel: None,
             },
         )
         .expect_err("disk space rejection");

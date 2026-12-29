@@ -565,6 +565,42 @@ fn edge_edit_action(
     }
 }
 
+fn layout_network_summary_card(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    network: &limina_ipc::NetworkView,
+    actions: &UnboundedSender<Action>,
+) {
+    AgentApp::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        network_name_control(ui, model, network, actions, Key::LayoutActiveNetwork);
+        ui.add_space(SPACE_2);
+        device_name_control(ui, model, actions);
+        ui.add_space(SPACE_2);
+        let count = network.member_count().to_string();
+        ui.label(secondary(i18n::format(
+            Key::CommonMembers,
+            &[("count", count.as_str())],
+        )));
+        let reconnect_enabled = action_enabled(model, &Action::Reconnect);
+        AgentApp::aligned_row_wrapped(ui, ControlSize::Standard.height(), |ui| {
+            if AgentApp::secondary_button_width_enabled(
+                ui,
+                icons::with_text(Glyph::Refresh, t(Key::CommonReconnect)),
+                ControlWidth::Regular,
+                reconnect_enabled,
+            )
+            .clicked()
+            {
+                let _ = actions.send(Action::Reconnect);
+            }
+            if !reconnect_enabled {
+                pending_indicator(ui);
+            }
+        });
+    });
+}
+
 pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
     ui.add_space(SPACE_5);
     ui.label(type_text(TypeRole::PageTitle, t(Key::LayoutTitle)));
@@ -603,34 +639,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     };
     let network_label = i18n::display_network_name(&network.name).to_owned();
     let headless = local_input_missing(&model.server.status);
-    AgentApp::card().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        network_name_control(ui, model, &network, actions, Key::LayoutActiveNetwork);
-        ui.add_space(SPACE_2);
-        device_name_control(ui, model, actions);
-        ui.add_space(SPACE_2);
-        let count = network.member_count().to_string();
-        ui.label(secondary(i18n::format(
-            Key::CommonMembers,
-            &[("count", count.as_str())],
-        )));
-        let reconnect_enabled = action_enabled(model, &Action::Reconnect);
-        AgentApp::aligned_row_wrapped(ui, ControlSize::Standard.height(), |ui| {
-            if AgentApp::secondary_button_width_enabled(
-                ui,
-                icons::with_text(Glyph::Refresh, t(Key::CommonReconnect)),
-                ControlWidth::Regular,
-                reconnect_enabled,
-            )
-            .clicked()
-            {
-                let _ = actions.send(Action::Reconnect);
-            }
-            if !reconnect_enabled {
-                pending_indicator(ui);
-            }
-        });
-    });
+    layout_network_summary_card(ui, model, &network, actions);
     ui.add_space(SPACE_2);
     AgentApp::aligned_row_wrapped(ui, ControlSize::Standard.height(), |ui| {
         if AgentApp::secondary_button_width_enabled(

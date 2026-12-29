@@ -16,10 +16,11 @@
     clippy::allow_attributes_without_reason
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use limina_ipc::{
@@ -29,7 +30,9 @@ use limina_ipc::{
 use limina_proto::FileOfferSummary;
 use limina_proto::wire::{self as lw, BulkFetchHeader, BulkFetchMode};
 
-use crate::direct_export::{ExportReport, cleanup_received_offer, export_received_offer};
+use crate::direct_export::{
+    ExportOptions, ExportReport, cleanup_received_offer, export_received_offer_with_options,
+};
 use crate::file_transfer::{
     FileTransferProgress, Lane4ServeProgress, LocalFileOffer, manifest_matches_summary,
     receive_offer_with_progress, serve_lane4_request_with_progress,
@@ -251,21 +254,149 @@ pub fn max_bytes_for_mib(max_file_mib: u32) -> u64 {
     u64::from(mib).saturating_mul(1024 * 1024)
 }
 
+pub fn validate_downloads_base(path: PathBuf) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let text = path.to_str()?;
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::ParentDir | Component::CurDir => return None,
+            Component::Normal(_) => has_normal = true,
+            Component::Prefix(_) | Component::RootDir => {}
+        }
+    }
+    has_normal.then_some(path)
+}
+
+pub fn xdg_download_dir_from_user_dirs(contents: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let mut selected = None;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "XDG_DOWNLOAD_DIR" {
+            continue;
+        }
+        selected = Some(value.trim());
+    }
+    let raw = selected?;
+    let raw = strip_shell_quotes(raw)?;
+    let unescaped = unescape_shell_value(raw)?;
+    let expanded = if let Some(rest) = unescaped.strip_prefix("$HOME") {
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        home?.join(rest)
+    } else if let Some(rest) = unescaped.strip_prefix("${HOME}") {
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        home?.join(rest)
+    } else {
+        PathBuf::from(unescaped)
+    };
+    validate_downloads_base(expanded)
+}
+
+fn strip_shell_quotes(value: &str) -> Option<&str> {
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        return value.get(1..value.len().saturating_sub(1));
+    }
+    if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        return value.get(1..value.len().saturating_sub(1));
+    }
+    if value.contains('"') || value.contains('\'') {
+        return None;
+    }
+    Some(value)
+}
+
+fn unescape_shell_value(value: &str) -> Option<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push(chars.next()?),
+            '"' | '\'' => return None,
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
+}
+
+#[cfg(windows)]
+fn wide_ptr_to_path(raw: *const u16) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut len = 0usize;
+    while len < 32_768 {
+        // SAFETY: `raw` is a valid NUL-terminated UTF-16 buffer owned by the caller.
+        let unit = unsafe { *raw.add(len) };
+        if unit == 0 {
+            break;
+        }
+        len = len.saturating_add(1);
+    }
+    // SAFETY: `raw` is NUL-terminated and `len` remains within the caller's allocation.
+    let slice = unsafe { std::slice::from_raw_parts(raw, len) };
+    let path = PathBuf::from(std::ffi::OsString::from_wide(slice));
+    validate_downloads_base(path)
+}
+
+#[cfg(windows)]
+fn windows_known_downloads_directory() -> Option<PathBuf> {
+    use std::ptr;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
+    let mut raw: *mut u16 = ptr::null_mut();
+    // SAFETY: `raw` is a valid out pointer; the shell allocates the returned NUL-terminated path.
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, ptr::null_mut(), &mut raw) };
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    let path = wide_ptr_to_path(raw);
+    // SAFETY: `raw` was allocated by SHGetKnownFolderPath and is freed exactly once.
+    unsafe {
+        CoTaskMemFree(raw.cast());
+    }
+    path
+}
+
 pub fn default_direct_downloads_root() -> Option<PathBuf> {
     #[cfg(windows)]
-    {
+    let base = windows_known_downloads_directory().or_else(|| {
         std::env::var_os("USERPROFILE")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .map(|home| home.join("Downloads").join("Limina"))
-    }
+            .map(|home| home.join("Downloads"))
+            .and_then(validate_downloads_base)
+    });
     #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME")
+    let base = {
+        let home = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let config_home = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .map(|home| home.join("Downloads").join("Limina"))
-    }
+            .or_else(|| home.as_ref().map(|home| home.join(".config")));
+        let xdg = config_home
+            .and_then(|config| std::fs::read_to_string(config.join("user-dirs.dirs")).ok())
+            .and_then(|contents| xdg_download_dir_from_user_dirs(&contents, home.as_deref()));
+        xdg.or_else(|| home.map(|home| home.join("Downloads")))
+            .and_then(validate_downloads_base)
+    };
+    base.map(|base| base.join("Limina"))
+}
+
+pub fn direct_offer_too_large_reason(total_bytes: u64, max_file_mib: u32) -> Option<String> {
+    let max_bytes = max_bytes_for_mib(max_file_mib);
+    (total_bytes > max_bytes)
+        .then(|| crate::pending::file_too_large_message(total_bytes, max_file_mib))
 }
 
 pub async fn send_direct_offer<F>(
@@ -300,6 +431,7 @@ where
         .collect();
     let mut served_files = BTreeSet::new();
     let mut manifest_served = false;
+    let mut pending_streams: HashMap<[u8; 16], Option<u32>> = HashMap::new();
     let mut served_streams = 0usize;
     let mut accepted = false;
     loop {
@@ -319,6 +451,7 @@ where
             Ok(Err(err)) => return Err(format!("direct file event stream failed: {err}")),
             Ok(Ok(None)) => {
                 if accepted
+                    && pending_streams.is_empty()
                     && manifest_served
                     && expected_files
                         .iter()
@@ -327,7 +460,7 @@ where
                     return Ok(DirectSendOutcome::Sent { served_streams });
                 }
                 return Err(if accepted {
-                    "direct file event stream closed before every file was sent".to_owned()
+                    "direct file event stream closed before every stream finished".to_owned()
                 } else {
                     "direct file event stream closed before a decision".to_owned()
                 });
@@ -361,12 +494,10 @@ where
                 if lane != 4 {
                     return Err("direct file request used an unsupported lane".to_owned());
                 }
-                let header = BulkFetchHeader::decode_meta(&meta_cbor)
+                let header = lw::BulkFetchHeader::decode_meta(&meta_cbor)
                     .map_err(|_| "invalid direct file request".to_owned())?;
-                let file_index = match header.mode {
-                    BulkFetchMode::ManifestOnly => None,
-                    BulkFetchMode::FileRange { file_index, .. } => Some(file_index),
-                };
+                let file_index = validate_direct_serve_request(&header, offer)
+                    .map_err(|reason| format!("invalid direct file request: {reason}"))?;
                 serve_lane4_request_with_progress(
                     client,
                     transfer_id,
@@ -376,13 +507,24 @@ where
                     &mut on_progress,
                 )
                 .await?;
+                if pending_streams.contains_key(&transfer_id) {
+                    return Err("duplicate direct file stream".to_owned());
+                }
+                pending_streams.insert(transfer_id, file_index);
                 served_streams = served_streams.saturating_add(1);
                 if let Some(index) = file_index {
                     served_files.insert(index);
                 } else {
                     manifest_served = true;
                 }
+            }
+            DirectFileEvent::StreamFinished { transfer_id, ok } => {
+                if !ok {
+                    return Err("direct file stream did not finish cleanly".to_owned());
+                }
+                pending_streams.remove(&transfer_id);
                 if accepted
+                    && pending_streams.is_empty()
                     && manifest_served
                     && expected_files
                         .iter()
@@ -399,6 +541,39 @@ where
     }
 }
 
+fn validate_direct_serve_request(
+    header: &BulkFetchHeader,
+    offer: &LocalFileOffer,
+) -> Result<Option<u32>, String> {
+    if header.offer_id != offer.manifest.offer_id {
+        return Err("offer mismatch".to_owned());
+    }
+    match header.mode {
+        BulkFetchMode::ManifestOnly => Ok(None),
+        BulkFetchMode::FileRange {
+            file_index,
+            start_offset,
+        } => {
+            let index = usize::try_from(file_index).map_err(|_| "file index is unavailable")?;
+            let entry = offer
+                .manifest
+                .entries
+                .get(index)
+                .ok_or_else(|| "file index is unavailable".to_owned())?;
+            if entry.entry_kind != lw::BulkEntryKind::File {
+                return Err("manifest entry is not a file".to_owned());
+            }
+            if start_offset > entry.size {
+                return Err("start offset is beyond the file size".to_owned());
+            }
+            if offer.sources.get(index).and_then(Option::as_ref).is_none() {
+                return Err("local file source is unavailable".to_owned());
+            }
+            Ok(Some(file_index))
+        }
+    }
+}
+
 pub async fn receive_and_export_direct<F>(
     client: &DirectFileClient,
     cache_root: &Path,
@@ -410,6 +585,40 @@ pub async fn receive_and_export_direct<F>(
 where
     F: FnMut(FileTransferProgress),
 {
+    receive_and_export_direct_cancellable(
+        client,
+        cache_root,
+        downloads_root,
+        offer,
+        max_total_bytes,
+        DirectReceiveControl::default(),
+        on_progress,
+    )
+    .await
+}
+
+#[derive(Clone, Default)]
+pub struct DirectReceiveControl {
+    pub cancel: Arc<AtomicBool>,
+    pub export_phase: Arc<AtomicBool>,
+}
+
+pub async fn receive_and_export_direct_cancellable<F>(
+    client: &DirectFileClient,
+    cache_root: &Path,
+    downloads_root: &Path,
+    offer: &PendingDirectOffer,
+    max_total_bytes: u64,
+    control: DirectReceiveControl,
+    on_progress: F,
+) -> Result<ExportReport, String>
+where
+    F: FnMut(FileTransferProgress),
+{
+    let DirectReceiveControl {
+        cancel,
+        export_phase,
+    } = control;
     if offer.total_bytes > max_total_bytes {
         return Err("file offer exceeds the maximum transfer size".to_owned());
     }
@@ -431,6 +640,11 @@ where
             return Err(err.to_string());
         }
     };
+    if cancel.load(Ordering::Acquire) {
+        let cleanup = received.clone();
+        let _ = tokio::task::spawn_blocking(move || cleanup_received_offer(&cleanup)).await;
+        return Err("file receive cancelled".to_owned());
+    }
     let summary = FileOfferSummary {
         entries: offer.entries,
         total_bytes: offer.total_bytes,
@@ -442,14 +656,34 @@ where
         let _ = tokio::task::spawn_blocking(move || cleanup_received_offer(&cleanup)).await;
         return Err("received manifest does not match the offer summary".to_owned());
     }
-    let export_input = received.clone();
+    export_phase.store(true, Ordering::Release);
+    let export_received = received.clone();
+    let cleanup_inside = received.clone();
+    let cleanup_fallback = received;
     let downloads = downloads_root.to_path_buf();
-    let export =
-        tokio::task::spawn_blocking(move || export_received_offer(&export_input, &downloads))
-            .await
-            .map_err(|_| "file export task failed".to_owned())?;
-    let _ = tokio::task::spawn_blocking(move || cleanup_received_offer(&received)).await;
-    export.map_err(|err| err.to_string())
+    let cancel_for_export = Arc::clone(&cancel);
+    let export = tokio::task::spawn_blocking(move || {
+        let result = export_received_offer_with_options(
+            &export_received,
+            &downloads,
+            ExportOptions {
+                expected_digests: None,
+                available_bytes: None,
+                cancel: Some(cancel_for_export.as_ref()),
+            },
+        );
+        let _ = cleanup_received_offer(&cleanup_inside);
+        result
+    });
+    match export.await {
+        Ok(Ok(report)) => Ok(report),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => {
+            let _ = tokio::task::spawn_blocking(move || cleanup_received_offer(&cleanup_fallback))
+                .await;
+            Err("file export task failed".to_owned())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -619,6 +853,13 @@ mod tests {
                 .await
                 .expect("read manifest stream");
             assert!(!manifest_bytes.is_empty());
+            subscription
+                .write_json_line(&DirectFileEvent::StreamFinished {
+                    transfer_id: [0x51u8; 16],
+                    ok: true,
+                })
+                .await
+                .expect("manifest finished");
             let bulk = accept_serve(&mut listener).await;
             let (mut read, _write) = bulk.into_split();
             let mut file_bytes = Vec::new();
@@ -626,6 +867,13 @@ mod tests {
                 .await
                 .expect("read file stream");
             assert!(!file_bytes.is_empty());
+            subscription
+                .write_json_line(&DirectFileEvent::StreamFinished {
+                    transfer_id: [0x52u8; 16],
+                    ok: true,
+                })
+                .await
+                .expect("file finished");
             let _ = manifest;
         });
         let client = DirectFileClient::connect(&socket, "test");
@@ -902,5 +1150,393 @@ mod tests {
         .await
         .expect_err("oversized offer must fail");
         assert!(err.contains("maximum"));
+    }
+    #[tokio::test]
+    async fn send_direct_offer_requires_stream_finished_before_sent() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("unfinished.txt");
+        std::fs::write(&file, b"ok").expect("write");
+        let offer_id = [0x47u8; 16];
+        let offer = capture_files(offer_id, std::slice::from_ref(&file), 1024).expect("capture");
+        let socket = temp.path().join("direct-unfinished.sock");
+        let mut listener = limina_ipc::bind(&socket).await.expect("bind");
+        let server = tokio::spawn(async move {
+            let mut subscription = accept_hello(&mut listener).await;
+            assert!(matches!(
+                read_command(&mut subscription).await,
+                Some(Command::DirectFileOfferSubscribe { .. })
+            ));
+            subscription
+                .write_json_line(&Reply::ok("subscribed", None))
+                .await
+                .expect("ack");
+            subscription
+                .write_json_line(&DirectFileEvent::Decision {
+                    offer_id,
+                    accepted: true,
+                    reason: None,
+                })
+                .await
+                .expect("decision");
+            let meta = BulkFetchHeader {
+                offer_id,
+                mode: BulkFetchMode::ManifestOnly,
+            }
+            .encode_meta()
+            .expect("meta");
+            subscription
+                .write_json_line(&DirectFileEvent::ServeStream {
+                    transfer_id: [0x91u8; 16],
+                    offer_id,
+                    lane: 4,
+                    meta_cbor: meta,
+                    lz4_allowed: false,
+                })
+                .await
+                .expect("serve event");
+            let bulk = accept_serve(&mut listener).await;
+            let (mut read, _write) = bulk.into_split();
+            let mut bytes = Vec::new();
+            read.read_to_end(&mut bytes).await.expect("bulk");
+            drop(subscription);
+        });
+        let client = DirectFileClient::connect(&socket, "test");
+        let err = send_direct_offer(
+            &client,
+            "desk".to_owned(),
+            &offer,
+            DirectSendTiming {
+                decision_timeout: Duration::from_secs(5),
+                idle_timeout: Duration::from_secs(5),
+            },
+            |_| {},
+        )
+        .await
+        .expect_err("missing StreamFinished must not report Sent");
+        server.await.expect("server task");
+        assert!(err.contains("stream finished"));
+    }
+
+    #[tokio::test]
+    async fn send_direct_offer_treats_stream_finished_failure_as_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("failed.txt");
+        std::fs::write(&file, b"data").expect("write");
+        let offer_id = [0x48u8; 16];
+        let offer = capture_files(offer_id, std::slice::from_ref(&file), 1024).expect("capture");
+        let socket = temp.path().join("direct-stream-fail.sock");
+        let mut listener = limina_ipc::bind(&socket).await.expect("bind");
+        let server = tokio::spawn(async move {
+            let mut subscription = accept_hello(&mut listener).await;
+            assert!(matches!(
+                read_command(&mut subscription).await,
+                Some(Command::DirectFileOfferSubscribe { .. })
+            ));
+            subscription
+                .write_json_line(&Reply::ok("subscribed", None))
+                .await
+                .expect("ack");
+            subscription
+                .write_json_line(&DirectFileEvent::Decision {
+                    offer_id,
+                    accepted: true,
+                    reason: None,
+                })
+                .await
+                .expect("decision");
+            let meta = BulkFetchHeader {
+                offer_id,
+                mode: BulkFetchMode::ManifestOnly,
+            }
+            .encode_meta()
+            .expect("meta");
+            subscription
+                .write_json_line(&DirectFileEvent::ServeStream {
+                    transfer_id: [0x92u8; 16],
+                    offer_id,
+                    lane: 4,
+                    meta_cbor: meta,
+                    lz4_allowed: false,
+                })
+                .await
+                .expect("serve event");
+            let bulk = accept_serve(&mut listener).await;
+            let (mut read, _write) = bulk.into_split();
+            let mut bytes = Vec::new();
+            read.read_to_end(&mut bytes).await.expect("bulk");
+            subscription
+                .write_json_line(&DirectFileEvent::StreamFinished {
+                    transfer_id: [0x92u8; 16],
+                    ok: false,
+                })
+                .await
+                .expect("stream failure");
+        });
+        let client = DirectFileClient::connect(&socket, "test");
+        let err = send_direct_offer(
+            &client,
+            "desk".to_owned(),
+            &offer,
+            DirectSendTiming {
+                decision_timeout: Duration::from_secs(5),
+                idle_timeout: Duration::from_secs(5),
+            },
+            |_| {},
+        )
+        .await
+        .expect_err("stream failure must fail the send");
+        server.await.expect("server task");
+        assert!(err.contains("did not finish cleanly"));
+    }
+
+    #[tokio::test]
+    async fn send_direct_offer_rejects_invalid_serve_requests_without_progress() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("folder");
+        std::fs::create_dir_all(dir.join("nested")).expect("nested dir");
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"content").expect("write");
+        let offer_id = [0x49u8; 16];
+        let offer =
+            capture_files(offer_id, std::slice::from_ref(&dir), 1024 * 1024).expect("capture");
+        let file_index = offer
+            .manifest
+            .entries
+            .iter()
+            .position(|entry| entry.entry_kind == BulkEntryKind::File)
+            .expect("file entry");
+        let dir_index = offer
+            .manifest
+            .entries
+            .iter()
+            .position(|entry| entry.entry_kind == BulkEntryKind::Dir)
+            .expect("dir entry");
+        let file_index_u32 = u32::try_from(file_index).expect("index");
+        let dir_index_u32 = u32::try_from(dir_index).expect("index");
+        let file_size = offer
+            .manifest
+            .entries
+            .get(file_index)
+            .map(|entry| entry.size)
+            .unwrap_or(0);
+        let mut missing_source = offer.clone();
+        if let Some(slot) = missing_source.sources.get_mut(file_index) {
+            *slot = None;
+        }
+        let cases = vec![
+            (
+                BulkFetchMode::FileRange {
+                    file_index: 99,
+                    start_offset: 0,
+                },
+                offer.clone(),
+            ),
+            (
+                BulkFetchMode::FileRange {
+                    file_index: file_index_u32,
+                    start_offset: file_size.saturating_add(1),
+                },
+                offer.clone(),
+            ),
+            (
+                BulkFetchMode::FileRange {
+                    file_index: dir_index_u32,
+                    start_offset: 0,
+                },
+                offer.clone(),
+            ),
+            (
+                BulkFetchMode::FileRange {
+                    file_index: file_index_u32,
+                    start_offset: 0,
+                },
+                missing_source,
+            ),
+        ];
+        for (case_index, (mode, case_offer)) in cases.into_iter().enumerate() {
+            let meta = BulkFetchHeader { offer_id, mode }
+                .encode_meta()
+                .expect("meta");
+            let header = BulkFetchHeader::decode_meta(&meta).expect("decode");
+            assert!(validate_direct_serve_request(&header, &case_offer).is_err());
+            let socket = temp.path().join(format!("invalid-{case_index}.sock"));
+            let mut listener = limina_ipc::bind(&socket).await.expect("bind");
+            let server_offer_id = offer_id;
+            let server_meta = meta.clone();
+            let server = tokio::spawn(async move {
+                let mut subscription = accept_hello(&mut listener).await;
+                assert!(matches!(
+                    read_command(&mut subscription).await,
+                    Some(Command::DirectFileOfferSubscribe { .. })
+                ));
+                subscription
+                    .write_json_line(&Reply::ok("subscribed", None))
+                    .await
+                    .expect("ack");
+                subscription
+                    .write_json_line(&DirectFileEvent::Decision {
+                        offer_id: server_offer_id,
+                        accepted: true,
+                        reason: None,
+                    })
+                    .await
+                    .expect("decision");
+                subscription
+                    .write_json_line(&DirectFileEvent::ServeStream {
+                        transfer_id: [0x93u8; 16],
+                        offer_id: server_offer_id,
+                        lane: 4,
+                        meta_cbor: server_meta,
+                        lz4_allowed: false,
+                    })
+                    .await
+                    .expect("serve event");
+            });
+            let client = DirectFileClient::connect(&socket, "test");
+            let progress = Arc::new(Mutex::new(Vec::new()));
+            let progress_cb = Arc::clone(&progress);
+            let result = send_direct_offer(
+                &client,
+                "desk".to_owned(),
+                &case_offer,
+                DirectSendTiming {
+                    decision_timeout: Duration::from_secs(5),
+                    idle_timeout: Duration::from_secs(5),
+                },
+                move |event| progress_cb.lock().expect("progress").push(event),
+            )
+            .await;
+            server.await.expect("server task");
+            assert!(result.is_err(), "case {case_index} must fail");
+            assert!(
+                progress.lock().expect("progress").is_empty(),
+                "case {case_index} must not emit progress"
+            );
+        }
+    }
+
+    #[test]
+    fn xdg_download_dir_parser_expands_home_and_rejects_unsafe_values() {
+        let home = PathBuf::from("/home/example");
+        assert_eq!(
+            xdg_download_dir_from_user_dirs(
+                "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n",
+                Some(&home)
+            ),
+            Some(home.join("Downloads"))
+        );
+        assert_eq!(
+            xdg_download_dir_from_user_dirs(
+                "XDG_DOWNLOAD_DIR=\"$HOME/My Downloads\"\n",
+                Some(&home)
+            ),
+            Some(home.join("My Downloads"))
+        );
+        assert_eq!(
+            xdg_download_dir_from_user_dirs("XDG_DOWNLOAD_DIR=\"/srv/Downloads\"\n", None),
+            Some(PathBuf::from("/srv/Downloads"))
+        );
+        assert_eq!(
+            xdg_download_dir_from_user_dirs(
+                "XDG_DOWNLOAD_DIR=\"relative/Downloads\"\n",
+                Some(&home)
+            ),
+            None
+        );
+        assert_eq!(
+            xdg_download_dir_from_user_dirs(
+                "XDG_DOWNLOAD_DIR=\"$HOME/../Downloads\"\n",
+                Some(&home)
+            ),
+            None
+        );
+        assert_eq!(
+            xdg_download_dir_from_user_dirs("XDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n", None),
+            None
+        );
+        assert_eq!(
+            xdg_download_dir_from_user_dirs("XDG_DOWNLOAD_DIR=\"/\"\n", None),
+            None
+        );
+    }
+
+    #[test]
+    fn too_large_reason_uses_configured_limit() {
+        assert_eq!(direct_offer_too_large_reason(1024, 1), None);
+        let reason =
+            direct_offer_too_large_reason(1024 * 1024 + 1, 1).expect("oversized offer reason");
+        assert!(reason.contains("File is too large"));
+    }
+    #[tokio::test]
+    async fn receive_and_export_direct_rejects_preview_name_mismatch_and_cleans_staging() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cache_root = temp.path().join("cache");
+        let downloads_root = temp.path().join("Downloads").join("Limina");
+        std::fs::create_dir_all(&downloads_root).expect("downloads dir");
+        let offer_id = [0x4au8; 16];
+        let content = b"hello".to_vec();
+        let manifest = BulkManifest {
+            offer_id,
+            entries: vec![file_entry("renamed.txt", 5)],
+            skipped_symlinks: 0,
+        };
+        let socket = temp.path().join("direct-preview-mismatch.sock");
+        let mut listener = limina_ipc::bind(&socket).await.expect("bind");
+        let server_manifest = manifest.clone();
+        let server_content = content.clone();
+        let server = tokio::spawn(async move {
+            let (header, bulk) = accept_fetch(&mut listener).await;
+            assert_eq!(header.mode, BulkFetchMode::ManifestOnly);
+            let encoded = lw::encode_manifest_only(&server_manifest, false).expect("manifest");
+            let total_bytes = u64::from(encoded.uncompressed_len);
+            let reply = lw::encode_bulk_reply(&lw::BulkFetchReply::Ok { total_bytes }, &header)
+                .expect("reply");
+            let (mut read, mut write) = bulk.into_split();
+            let _ = &mut read;
+            write.write_all(&reply).await.expect("reply");
+            write.write_all(&encoded.bytes).await.expect("manifest");
+            write.flush().await.expect("flush");
+
+            let (header, bulk) = accept_fetch(&mut listener).await;
+            let BulkFetchMode::FileRange { .. } = header.mode else {
+                panic!("expected file range");
+            };
+            let total_bytes = u64::try_from(server_content.len()).expect("len");
+            let reply = lw::encode_bulk_reply(&lw::BulkFetchReply::Ok { total_bytes }, &header)
+                .expect("reply");
+            let (mut read, mut write) = bulk.into_split();
+            let _ = &mut read;
+            write.write_all(&reply).await.expect("reply");
+            let digest = lw::blake3_digest(&server_content);
+            let chunk = FileRangeChunk::from_data(&server_content, true, Some(digest), false)
+                .expect("chunk");
+            let bytes = lw::encode_file_range_chunk(&chunk).expect("chunk encode");
+            write.write_all(&bytes).await.expect("chunk");
+            write.flush().await.expect("flush");
+        });
+        let offer = PendingDirectOffer {
+            offer_id,
+            peer_id: PeerId([7u8; 16]),
+            peer_name: "Desk".to_owned(),
+            entries: 1,
+            total_bytes: 5,
+            skipped_symlinks: 0,
+            names: vec!["benign.txt".to_owned()],
+        };
+        let client = DirectFileClient::connect(&socket, "test");
+        let err = receive_and_export_direct(
+            &client,
+            &cache_root,
+            &downloads_root,
+            &offer,
+            1024 * 1024,
+            |_| {},
+        )
+        .await
+        .expect_err("preview mismatch must fail");
+        server.await.expect("server task");
+        assert!(err.contains("does not match"));
+        assert!(!cache::offer_dir(&cache_root, &offer_id).exists());
+        assert!(!downloads_root.join("renamed.txt").exists());
     }
 }

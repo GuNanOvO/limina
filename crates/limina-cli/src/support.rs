@@ -445,9 +445,30 @@ pub(crate) fn resolve_operate_target(status: &Status, target: &str) -> Result<St
 }
 
 pub(crate) fn resolve_send_target(status: &Status, target: &str) -> Result<String, String> {
-    resolve_device_target(status, target, |label| {
+    let peer_id = resolve_device_target(status, target, |label| {
         format!("cannot send to this device ({label}); choose another device")
-    })
+    })?;
+    let peer = status
+        .peers
+        .iter()
+        .find(|peer| peer.peer_id.eq_ignore_ascii_case(&peer_id));
+    if peer.is_none_or(|peer| !peer.connected) {
+        return Err(format!(
+            "cannot send to {target:?}: device is offline; reconnect it and try again"
+        ));
+    }
+    if let Some(topology) = status.topology.as_ref()
+        && let Some(node) = topology
+            .nodes
+            .iter()
+            .find(|node| hex(&node.peer.0).eq_ignore_ascii_case(&peer_id))
+        && node.presence != limina_proto::NodePresence::Active
+    {
+        return Err(format!(
+            "cannot send to {target:?}: device is away or unreachable; bring it online and try again"
+        ));
+    }
+    Ok(peer_id)
 }
 
 pub(crate) fn resolve_peer_target(status: &Status, target: &str) -> Result<String, String> {
@@ -1137,6 +1158,48 @@ mod tests {
                 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
                 0xee, 0xff,
             ]))
+        );
+    }
+    #[test]
+    fn send_target_rejects_offline_and_inactive_peers() {
+        let mut status = Status {
+            local_peer_id: "11".repeat(16),
+            peers: vec![limina_ipc::PeerView {
+                peer_id: "22".repeat(16),
+                name: "Desk".to_owned(),
+                address: None,
+                pinned_address: None,
+                connected: false,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
+            }],
+            ..Status::default()
+        };
+        let err = resolve_send_target(&status, "Desk").expect_err("offline peer");
+        assert!(err.contains("offline"));
+        status.peers[0].connected = true;
+        status.topology = Some(limina_proto::TopologyAnnounce {
+            revision: 1,
+            author: limina_proto::PeerId([0x11; 16]),
+            nodes: vec![limina_proto::TopologyNode {
+                peer: limina_proto::PeerId([0x22; 16]),
+                name: "Desk".to_owned(),
+                x: 0,
+                y: 0,
+                presence: limina_proto::NodePresence::Away,
+                hidden_outputs: Vec::new(),
+            }],
+            edges: Vec::new(),
+            aligned: true,
+            alignments: Vec::new(),
+        });
+        let err = resolve_send_target(&status, "Desk").expect_err("away peer");
+        assert!(err.contains("away") || err.contains("unreachable"));
+        status.topology = None;
+        assert_eq!(
+            resolve_send_target(&status, "Desk").expect("connected peer"),
+            "22".repeat(16)
         );
     }
 }

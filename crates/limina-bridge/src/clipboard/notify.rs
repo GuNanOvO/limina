@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 use zbus::zvariant::Value;
 
 const PROGRESS_INTERVAL_MS: u64 = 250;
+const SAVED_NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ProgressUpdate {
@@ -130,7 +131,26 @@ pub(crate) fn spawn_offer(
     on_accept: impl FnOnce() + Send + 'static,
     on_decline: impl FnOnce() + Send + 'static,
 ) -> OfferNotice {
-    if card_active() {
+    spawn_offer_inner(title, body, on_accept, on_decline, false)
+}
+
+pub(crate) fn spawn_direct_offer(
+    title: String,
+    body: String,
+    on_accept: impl FnOnce() + Send + 'static,
+    on_decline: impl FnOnce() + Send + 'static,
+) -> OfferNotice {
+    spawn_offer_inner(title, body, on_accept, on_decline, true)
+}
+
+fn spawn_offer_inner(
+    title: String,
+    body: String,
+    on_accept: impl FnOnce() + Send + 'static,
+    on_decline: impl FnOnce() + Send + 'static,
+    force: bool,
+) -> OfferNotice {
+    if notice_suppressed(force, card_active()) {
         return OfferNotice { cancel: None };
     }
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -339,6 +359,8 @@ pub(crate) fn spawn_saved(title: String, body: String, folder: PathBuf) {
                 return;
             }
         };
+        let mut still_open = true;
+        let deadline = tokio::time::Instant::now() + SAVED_NOTICE_TIMEOUT;
         loop {
             tokio::select! {
                 biased;
@@ -350,6 +372,7 @@ pub(crate) fn spawn_saved(title: String, body: String, folder: PathBuf) {
                     };
                     if event_id == id && (action == "open" || action == "default") {
                         open_folder(&folder);
+                        still_open = false;
                         break;
                     }
                 }
@@ -360,9 +383,23 @@ pub(crate) fn spawn_saved(title: String, body: String, folder: PathBuf) {
                         continue;
                     };
                     if event_id == id {
+                        still_open = false;
                         break;
                     }
                 }
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+        if still_open {
+            let close = tokio::time::timeout(
+                Duration::from_secs(1),
+                proxy.call_method("CloseNotification", &(id,)),
+            )
+            .await;
+            match close {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => eprintln!("limina-bridge: desktop notification failed: {err}"),
+                Err(_) => eprintln!("limina-bridge: desktop notification failed: close timed out"),
             }
         }
     }));
@@ -376,8 +413,16 @@ pub(crate) fn notify_error(title: String, body: String) {
     notify_with_icon(title, body, "dialog-warning", true);
 }
 
+pub(crate) fn notify_direct_error(title: String, body: String) {
+    notify_with_icon(title, body, "dialog-warning", false);
+}
+
+fn notice_suppressed(force: bool, card_active: bool) -> bool {
+    !force && card_active
+}
+
 fn notify_with_icon(title: String, body: String, icon: &'static str, gate: bool) {
-    if gate && card_active() {
+    if notice_suppressed(!gate, card_active()) {
         return;
     }
     tokio::spawn(async move {
@@ -420,7 +465,21 @@ pub(crate) fn spawn<F>(title: String, body: String, on_cancel: F) -> ProgressNot
 where
     F: FnOnce() + Send + 'static,
 {
-    if card_active() {
+    spawn_inner(title, body, on_cancel, false)
+}
+
+pub(crate) fn spawn_direct<F>(title: String, body: String, on_cancel: F) -> ProgressNotice
+where
+    F: FnOnce() + Send + 'static,
+{
+    spawn_inner(title, body, on_cancel, true)
+}
+
+fn spawn_inner<F>(title: String, body: String, on_cancel: F, force: bool) -> ProgressNotice
+where
+    F: FnOnce() + Send + 'static,
+{
+    if notice_suppressed(force, card_active()) {
         return ProgressNotice {
             updates: mpsc::channel(1).0,
             cancel: None,
@@ -593,5 +652,18 @@ where
         updates: update_tx,
         cancel: Some(cancel_tx),
         _task: task,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_notifications_bypass_active_clipboard_card_gate() {
+        assert!(notice_suppressed(false, true));
+        assert!(!notice_suppressed(true, true));
+        assert!(!notice_suppressed(false, false));
+        assert_eq!(SAVED_NOTICE_TIMEOUT, Duration::from_secs(10));
     }
 }

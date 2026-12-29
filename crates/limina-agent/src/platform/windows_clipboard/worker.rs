@@ -14,14 +14,16 @@
 )]
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use limina_clipboard::cache;
 use limina_clipboard::direct_export::ExportReport;
 use limina_clipboard::direct_file::{
-    DirectFileClient, default_direct_downloads_root, max_bytes_for_mib, receive_and_export_direct,
+    DirectFileClient, DirectReceiveControl, default_direct_downloads_root,
+    direct_offer_too_large_reason, max_bytes_for_mib, receive_and_export_direct_cancellable,
 };
 use limina_clipboard::file_transfer::{
     FileTransferProgress, LocalFileOffer, TransferRate, capture_files, is_file_path_list_text,
@@ -128,6 +130,7 @@ enum MainEvent {
     DirectDecline([u8; 16]),
     DirectCancel([u8; 16]),
     DirectRespondFailed {
+        generation: u64,
         offer_id: [u8; 16],
         message: String,
     },
@@ -159,6 +162,8 @@ struct DirectInFlight {
     bytes_per_second: Option<u64>,
     rate: TransferRate,
     notice: Option<notify::ProgressNotice>,
+    cancel: Arc<AtomicBool>,
+    export_phase: Arc<AtomicBool>,
 }
 
 struct Connected {
@@ -222,6 +227,10 @@ struct ActiveFileClipboard {
     origin: PeerId,
     offer_id: Option<[u8; 16]>,
     files: Vec<PathBuf>,
+}
+
+fn direct_offer_timeout_event(offer_id: [u8; 16]) -> MainEvent {
+    MainEvent::DirectDecline(offer_id)
 }
 
 fn direct_peer_label(name: &str) -> String {
@@ -475,9 +484,11 @@ pub(super) async fn run(
                     MainEvent::DirectAccept(offer_id) => worker.respond_direct(offer_id, true),
                     MainEvent::DirectDecline(offer_id) => worker.respond_direct(offer_id, false),
                     MainEvent::DirectCancel(offer_id) => worker.on_direct_cancel(offer_id),
-                    MainEvent::DirectRespondFailed { offer_id, message } => {
-                        worker.on_direct_respond_failed(offer_id, message)
-                    }
+                    MainEvent::DirectRespondFailed {
+                        generation,
+                        offer_id,
+                        message,
+                    } => worker.on_direct_respond_failed(generation, offer_id, message),
                     MainEvent::Disconnected => worker.on_disconnected(),
                 }
             }
@@ -1512,12 +1523,42 @@ impl Worker {
 
     fn abort_all_direct_fetches(&mut self) {
         let cache_root = self.direct_cache_root();
+        let client = self.direct_client.clone();
         for (offer_id, inflight) in self.direct_in_flight.drain() {
+            Self::cancel_direct_inflight(
+                client.clone(),
+                offer_id,
+                inflight,
+                cache_root.as_deref(),
+                false,
+            );
+        }
+    }
+
+    fn cancel_direct_inflight(
+        client: Option<DirectFileClient>,
+        offer_id: [u8; 16],
+        inflight: DirectInFlight,
+        cache_root: Option<&Path>,
+        send_cancel: bool,
+    ) {
+        inflight.cancel.store(true, Ordering::Release);
+        let export_phase = inflight.export_phase.load(Ordering::Acquire);
+        let transfer_id = inflight.transfer_id;
+        if !export_phase {
             inflight.handle.abort();
-            if let Some(root) = cache_root.as_deref() {
+            if let Some(root) = cache_root {
                 let _ = cache::remove_offer_parts_in(root, &offer_id);
                 let _ = cache::remove_offer_dir_in(root, &offer_id);
             }
+        }
+        drop(inflight);
+        if send_cancel && let (Some(client), Some(transfer_id)) = (client, transfer_id) {
+            tokio::spawn(async move {
+                let _ = client
+                    .send_command(&Command::CancelTransfer { transfer_id })
+                    .await;
+            });
         }
     }
 
@@ -1543,8 +1584,14 @@ impl Worker {
         if self.direct_in_flight.contains_key(&offer_id) {
             return;
         }
+        if let Some(reason) = direct_offer_too_large_reason(offer.total_bytes, self.max_file_mib) {
+            notify::spawn_direct_error("File receive failed", &reason);
+            self.send_direct_response(offer_id, false, Some(reason));
+            return;
+        }
         let tx = self.main_tx.clone();
         let accept_tx = tx.clone();
+        let decline_tx = tx;
         let title = format!("Files from {}", direct_peer_label(&offer.peer_name));
         let body = direct_offer_body(&offer);
         let notice = notify::spawn_direct_offer(
@@ -1553,7 +1600,9 @@ impl Worker {
             move || {
                 let _ = accept_tx.try_send(MainEvent::DirectAccept(offer_id));
             },
-            || {},
+            move || {
+                let _ = decline_tx.try_send(direct_offer_timeout_event(offer_id));
+            },
         );
         self.direct_pending.insert(
             offer_id,
@@ -1566,24 +1615,59 @@ impl Worker {
 
     fn respond_direct(&mut self, offer_id: [u8; 16], accepted: bool) {
         self.direct_pending.remove(&offer_id);
+        self.send_direct_response(offer_id, accepted, None);
+    }
+
+    fn send_direct_response(&self, offer_id: [u8; 16], accepted: bool, reason: Option<String>) {
         let Some(client) = self.direct_client.clone() else {
             return;
         };
+        let generation = self.direct_generation;
         let tx = self.main_tx.clone();
         tokio::spawn(async move {
-            if let Err(err) = client.respond_offer(offer_id, accepted, None).await {
+            let failure = match client.respond_offer(offer_id, accepted, reason).await {
+                Ok(reply) if reply.ok => None,
+                Ok(reply) => Some(reply.message),
+                Err(err) => Some(err.to_string()),
+            };
+            if let Some(message) = failure {
                 let _ = tx
                     .send(MainEvent::DirectRespondFailed {
+                        generation,
                         offer_id,
-                        message: err.to_string(),
+                        message,
                     })
                     .await;
             }
         });
     }
 
-    fn on_direct_respond_failed(&mut self, _offer_id: [u8; 16], message: String) {
+    fn on_direct_respond_failed(&mut self, generation: u64, offer_id: [u8; 16], message: String) {
+        if generation != self.direct_generation {
+            return;
+        }
         notify::spawn_direct_error("Could not answer file offer", &message);
+        if self.direct_pending.contains_key(&offer_id)
+            || self.direct_in_flight.contains_key(&offer_id)
+        {
+            return;
+        }
+        let Some(offer) = self
+            .status
+            .as_ref()
+            .and_then(|status| {
+                status
+                    .pending_direct_offers
+                    .iter()
+                    .find(|offer| offer.offer_id == offer_id)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        if direct_offer_too_large_reason(offer.total_bytes, self.max_file_mib).is_none() {
+            self.on_direct_offer(offer);
+        }
     }
 
     fn start_direct_download(&mut self, generation: u64, offer: PendingDirectOffer) {
@@ -1608,11 +1692,10 @@ impl Worker {
             return;
         };
         let max_bytes = max_bytes_for_mib(self.max_file_mib);
-        if offer.total_bytes > max_bytes {
-            notify::spawn_direct_error(
-                "File receive failed",
-                &pending::file_too_large_message(offer.total_bytes, self.max_file_mib),
-            );
+        if let Some(reason) = direct_offer_too_large_reason(offer.total_bytes, self.max_file_mib) {
+            notify::spawn_direct_error("File receive failed", &reason);
+            let _ = cache::remove_offer_parts_in(&cache_root, &offer_id);
+            let _ = cache::remove_offer_dir_in(&cache_root, &offer_id);
             return;
         }
         let peer_name = direct_peer_label(&offer.peer_name);
@@ -1621,15 +1704,23 @@ impl Worker {
         let progress_tx = self.main_tx.clone();
         let downloads_for_task = downloads_root.clone();
         let offer_for_task = offer;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let export_phase = Arc::new(AtomicBool::new(false));
+        let cancel_for_task = Arc::clone(&cancel);
+        let export_phase_for_task = Arc::clone(&export_phase);
         let mut last_progress_at: Option<Instant> = None;
         let mut last_progress_key: Option<(u8, [u8; 16])> = None;
         let handle = tokio::spawn(async move {
-            let result = receive_and_export_direct(
+            let result = receive_and_export_direct_cancellable(
                 &client,
                 &cache_root,
                 &downloads_for_task,
                 &offer_for_task,
                 max_bytes,
+                DirectReceiveControl {
+                    cancel: cancel_for_task,
+                    export_phase: export_phase_for_task,
+                },
                 |progress| {
                     let now = Instant::now();
                     let percent = progress_percent(progress.completed_bytes, progress.total_bytes);
@@ -1673,6 +1764,8 @@ impl Worker {
                 bytes_per_second: None,
                 rate: TransferRate::default(),
                 notice: None,
+                cancel,
+                export_phase,
             },
         );
     }
@@ -1767,20 +1860,9 @@ impl Worker {
         let Some(inflight) = self.direct_in_flight.remove(&offer_id) else {
             return;
         };
-        let transfer_id = inflight.transfer_id;
-        inflight.handle.abort();
-        drop(inflight);
-        if let Some(root) = self.direct_cache_root() {
-            let _ = cache::remove_offer_parts_in(&root, &offer_id);
-            let _ = cache::remove_offer_dir_in(&root, &offer_id);
-        }
-        if let (Some(client), Some(transfer_id)) = (self.direct_client.clone(), transfer_id) {
-            tokio::spawn(async move {
-                let _ = client
-                    .send_command(&Command::CancelTransfer { transfer_id })
-                    .await;
-            });
-        }
+        let cache_root = self.direct_cache_root();
+        let client = self.direct_client.clone();
+        Self::cancel_direct_inflight(client, offer_id, inflight, cache_root.as_deref(), true);
     }
 
     async fn on_backend_input(&mut self, input: BackendInput) {
@@ -2917,5 +2999,20 @@ mod tests {
                 image: None,
             }
         ));
+    }
+    #[test]
+    fn direct_offer_timeout_is_a_decline_event() {
+        assert!(matches!(
+            direct_offer_timeout_event([0x44; 16]),
+            MainEvent::DirectDecline([0x44; 16])
+        ));
+    }
+
+    #[test]
+    fn direct_offer_oversized_reason_uses_configured_limit() {
+        assert_eq!(direct_offer_too_large_reason(1024, 1), None);
+        let reason =
+            direct_offer_too_large_reason(1024 * 1024 + 1, 1).expect("oversized offer reason");
+        assert!(reason.contains("File is too large"));
     }
 }

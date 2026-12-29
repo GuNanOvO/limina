@@ -126,9 +126,31 @@ pub fn manifest_matches_summary(manifest: &BulkManifest, summary: &FileOfferSumm
     let Some(total_bytes) = fs_safe::manifest_total_bytes(manifest) else {
         return false;
     };
-    summary.entries == entries
-        && summary.total_bytes == total_bytes
-        && summary.skipped_symlinks == manifest.skipped_symlinks
+    if summary.entries != entries
+        || summary.total_bytes != total_bytes
+        || summary.skipped_symlinks != manifest.skipped_symlinks
+    {
+        return false;
+    }
+    if !summary.preview_names.is_empty() {
+        let mut names = Vec::new();
+        for entry in &manifest.entries {
+            let Some(top) = entry.rel_path.split('/').next() else {
+                continue;
+            };
+            if !names.iter().any(|name| name == top) {
+                names.push(top.to_owned());
+                if names.len() >= limina_proto::FILE_OFFER_PREVIEW_NAMES_MAX {
+                    break;
+                }
+            }
+        }
+        let preview_names = limina_proto::sanitize_file_preview_names(names);
+        if preview_names != summary.preview_names {
+            return false;
+        }
+    }
+    true
 }
 
 impl LocalFileOffer {
@@ -286,6 +308,17 @@ async fn send_rejection<C: BulkStreamClient + ?Sized>(
     finish_timed(&mut write).await
 }
 
+async fn reject_request<C: BulkStreamClient + ?Sized>(
+    client: &C,
+    transfer_id: [u8; 16],
+    header: &BulkFetchHeader,
+    code: BulkRejectCode,
+    detail: &str,
+) -> Result<(), String> {
+    send_rejection(client, transfer_id, header, code, detail).await?;
+    Err(detail.to_owned())
+}
+
 async fn serve_manifest<C: BulkStreamClient + ?Sized, F>(
     client: &C,
     transfer_id: [u8; 16],
@@ -300,7 +333,7 @@ where
     let encoded = match lw::encode_manifest_only(&offer.manifest, lz4_allowed) {
         Ok(encoded) => encoded,
         Err(_) => {
-            return send_rejection(
+            return reject_request(
                 client,
                 transfer_id,
                 header,
@@ -353,7 +386,7 @@ where
         return Err("bulk request is not a file range".to_owned());
     };
     let Some(entry_index) = usize::try_from(file_index).ok() else {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -363,7 +396,7 @@ where
         .await;
     };
     let Some(entry) = offer.manifest.entries.get(entry_index) else {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -373,7 +406,7 @@ where
         .await;
     };
     if entry.entry_kind != BulkEntryKind::File {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -383,7 +416,7 @@ where
         .await;
     }
     if start_offset > entry.size {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -393,7 +426,7 @@ where
         .await;
     }
     let Some(source) = offer.sources.get(entry_index).and_then(Option::as_ref) else {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -403,7 +436,7 @@ where
         .await;
     };
     let Ok(file) = fs_safe::open_scanned_source(source) else {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -415,7 +448,7 @@ where
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
         Err(_) => {
-            return send_rejection(
+            return reject_request(
                 client,
                 transfer_id,
                 header,
@@ -426,7 +459,7 @@ where
         }
     };
     if metadata.len() != entry.size {
-        return send_rejection(
+        return reject_request(
             client,
             transfer_id,
             header,
@@ -1668,7 +1701,7 @@ mod tests {
             entries: 2,
             total_bytes: 12,
             skipped_symlinks: 0,
-            preview_names: vec!["a.bin".to_owned()],
+            preview_names: vec!["a.bin".to_owned(), "b.bin".to_owned()],
         };
         assert!(manifest_matches_summary(&manifest, &summary));
         let wrong_entries = FileOfferSummary {
@@ -1683,9 +1716,34 @@ mod tests {
         assert!(!manifest_matches_summary(&manifest, &wrong_total));
         let wrong_skips = FileOfferSummary {
             skipped_symlinks: 1,
-            ..summary
+            ..summary.clone()
         };
         assert!(!manifest_matches_summary(&manifest, &wrong_skips));
+        let named = FileOfferSummary {
+            preview_names: vec!["a.bin".to_owned(), "b.bin".to_owned()],
+            ..summary.clone()
+        };
+        assert!(manifest_matches_summary(&manifest, &named));
+        let wrong_name = FileOfferSummary {
+            preview_names: vec!["c.bin".to_owned()],
+            ..summary.clone()
+        };
+        assert!(!manifest_matches_summary(&manifest, &wrong_name));
+        let legacy_empty_preview = FileOfferSummary {
+            preview_names: Vec::new(),
+            ..summary
+        };
+        assert!(manifest_matches_summary(&manifest, &legacy_empty_preview));
+        let mut renamed = manifest.clone();
+        if let Some(entry) = renamed.entries.get_mut(0) {
+            entry.rel_path = "c.bin".to_owned();
+        }
+        assert!(!manifest_matches_summary(&renamed, &named));
+        let mut executable_diff = manifest;
+        if let Some(entry) = executable_diff.entries.get_mut(0) {
+            entry.executable = true;
+        }
+        assert!(manifest_matches_summary(&executable_diff, &named));
     }
 
     #[test]
