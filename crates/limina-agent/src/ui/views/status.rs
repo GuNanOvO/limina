@@ -806,6 +806,58 @@ fn status_notice_banner(ui: &mut egui::Ui, text: &str, urgent: bool) {
         });
 }
 
+fn firewall_guidance_banner(ui: &mut egui::Ui, model: &mut Model) {
+    let needed = model
+        .server
+        .status
+        .last_peer_error
+        .as_ref()
+        .is_some_and(|error| error.code == limina_proto::PeerErrorCode::TlsHandshake)
+        || model.server.status.pairing_error.is_some();
+    if !needed {
+        return;
+    }
+    model.ensure_firewall_status();
+    let Some(command) = model.firewall_hint_command() else {
+        return;
+    };
+    let mut copy = false;
+    egui::Frame::new()
+        .fill(warning_soft())
+        .stroke(egui::Stroke::new(HAIRLINE, warning()))
+        .corner_radius(CORNER_RADIUS)
+        .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_3 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                let text_width = (ui.available_width() - 150.0).max(120.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(text_width);
+                    ui.add(
+                        egui::Label::new(banner_label(
+                            Some((Glyph::Warning, warning())),
+                            t(Key::StatusFirewallHint),
+                        ))
+                        .wrap(),
+                    );
+                });
+                if AgentApp::compact_button(
+                    ui,
+                    icons::with_text(Glyph::Copy, t(Key::DiagnosticsFirewallCopy)),
+                )
+                .clicked()
+                {
+                    copy = true;
+                }
+            });
+        });
+    if copy {
+        ui.ctx().copy_text(command);
+        model.notice = Some(t(Key::DiagnosticsCopied).to_owned());
+    }
+    ui.add_space(SPACE_3);
+}
+
 fn capture_state_banners(ui: &mut egui::Ui, model: &Model) {
     let status = &model.server.status;
     if let Some(reason) = capture_block_status_text(status) {
@@ -1541,6 +1593,17 @@ impl AgentApp {
                 ui.add_space(SPACE_3);
             }
             capture_state_banners(ui, model);
+            firewall_guidance_banner(ui, model);
+            if model
+                .server
+                .status
+                .input_conflict_warning
+                .as_deref()
+                .is_some_and(|warning| !warning.trim().is_empty())
+            {
+                status_notice_banner(ui, t(Key::StatusInputConflictWarning), true);
+                ui.add_space(SPACE_3);
+            }
             connection_issue_banners(ui, model);
         }
         match home_state {
@@ -1831,6 +1894,9 @@ mod tests {
                         name: "Laptop".to_owned(),
                         address: None,
                         connected: true,
+                        app_version: None,
+                        rtt_ms: None,
+                        rttvar_ms: None,
                     }],
                     ..Default::default()
                 },
@@ -1917,6 +1983,9 @@ mod tests {
                 name: "Laptop".to_owned(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             ..Default::default()
         };
@@ -1945,6 +2014,9 @@ mod tests {
                 name: "Laptop".to_owned(),
                 address: None,
                 connected: true,
+                app_version: None,
+                rtt_ms: None,
+                rttvar_ms: None,
             }],
             ..Default::default()
         };
@@ -2222,6 +2294,9 @@ mod tests {
             name: "Tablet".to_owned(),
             address: None,
             connected: false,
+            app_version: None,
+            rtt_ms: None,
+            rttvar_ms: None,
         });
         assert_eq!(device_online_counts(&model.server.status), (1, 2));
         let (actions, _received) = tokio::sync::mpsc::unbounded_channel();

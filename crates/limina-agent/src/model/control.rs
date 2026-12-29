@@ -411,6 +411,22 @@ mod tests {
     }
 
     #[test]
+    fn pairing_connect_errors_append_firewall_hint() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        for code in [
+            ReplyCode::PairingConnectFailed,
+            ReplyCode::PairingConnectTimeout,
+        ] {
+            let reply = Reply::coded(code, "raw detail");
+            let text = reply_error_text(&reply);
+            assert!(text.ends_with(t(Key::ErrorFirewallPairingHint)));
+            assert!(!text.contains("raw detail"));
+        }
+        let other = Reply::coded(ReplyCode::InvalidSettings, "raw detail");
+        assert!(!reply_error_text(&other).contains(t(Key::ErrorFirewallPairingHint)));
+    }
+
+    #[test]
     fn internal_quit_error_has_no_unfilled_placeholder() {
         assert!(!t(Key::ErrorQuitInternal).contains("{error}"));
     }
@@ -518,10 +534,19 @@ mod tests {
 }
 
 pub(super) fn reply_error_text(reply: &Reply) -> String {
-    match reply.code {
+    let mut text = match reply.code {
         Some(code) => i18n::error_text(code, &reply.params),
         None => t(Key::ErrorInvalidReply).to_owned(),
+    };
+    if matches!(
+        reply.code,
+        Some(limina_ipc::ReplyCode::PairingConnectFailed)
+            | Some(limina_ipc::ReplyCode::PairingConnectTimeout)
+    ) {
+        text.push('\n');
+        text.push_str(t(Key::ErrorFirewallPairingHint));
     }
+    text
 }
 
 pub(super) fn setup_error_text(error: SetupError) -> String {

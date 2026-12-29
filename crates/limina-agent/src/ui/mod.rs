@@ -193,6 +193,18 @@ impl AgentApp {
         let screen_width = ctx.screen_rect().width();
         let max_width = (screen_width - 32.0).clamp(220.0, 420.0);
         let mut dismiss: Option<usize> = None;
+        let firewall_hint = t(Key::ErrorFirewallPairingHint);
+        let firewall_cmd = if model
+            .error
+            .as_deref()
+            .is_some_and(|text| text.contains(firewall_hint))
+        {
+            model.ensure_firewall_status();
+            model.firewall_hint_command()
+        } else {
+            None
+        };
+        let mut copy_firewall: Option<String> = None;
         egui::Area::new(egui::Id::new("limina-toasts"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, top))
@@ -249,6 +261,19 @@ impl AgentApp {
                                             ))
                                             .wrap(),
                                         );
+                                        if let Some(command) = firewall_cmd.as_deref()
+                                            && toast.text.contains(firewall_hint)
+                                            && AgentApp::compact_button(
+                                                ui,
+                                                icons::with_text(
+                                                    icons::Glyph::Copy,
+                                                    t(Key::DiagnosticsFirewallCopy),
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            copy_firewall = Some(command.to_owned());
+                                        }
                                     },
                                 );
                                 let close = AgentApp::icon_button(
@@ -266,6 +291,10 @@ impl AgentApp {
             });
         if let Some(index) = dismiss {
             self.dismiss_toast(index, model);
+        }
+        if let Some(command) = copy_firewall {
+            ctx.copy_text(command);
+            model.notice = Some(t(Key::DiagnosticsCopied).to_owned());
         }
         let next_expiry = self
             .toasts
